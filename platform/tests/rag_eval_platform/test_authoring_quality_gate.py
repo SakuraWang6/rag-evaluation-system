@@ -16,22 +16,25 @@ from rag_eval.authoring.models import (
 )
 from rag_eval.authoring.providers import LocalOllamaProvider
 from rag_eval.authoring.quality import (
+    P0_REGRESSION_FIXTURES,
+    REQUIRED_QUALITY_DIMENSIONS,
     AssessmentConfidence,
     AssessmentResult,
     AuditMethod,
     CandidateQualityAssessment,
     DeterministicIncompleteProof,
     GoldCompletenessStatus,
+    QualityDimension,
     QualityFinding,
     QualityInputBinding,
-    QualityDimension,
-    REQUIRED_QUALITY_DIMENSIONS,
-    P0_REGRESSION_FIXTURES,
     TargetAdmissionAssessment,
     target_admission_state,
 )
 from rag_eval.authoring.service import AuthoringService
-from rag_eval.authoring.workflow import AuthoringWorkflowError, _VERSION_AUTHORITY_PATTERN
+from rag_eval.authoring.workflow import (
+    _VERSION_AUTHORITY_PATTERN,
+    AuthoringWorkflowError,
+)
 from rag_eval.datasets.formal import FormalDatasetError, FormalDatasetReleaseService
 from rag_eval.service import PlatformService
 from rag_eval.storage.layout import PlatformPaths

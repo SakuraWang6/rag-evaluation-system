@@ -14,11 +14,12 @@ import json
 import os
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Protocol, TypeVar
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
@@ -263,6 +264,29 @@ def _models_endpoint(provider: LLMProviderConfig) -> str:
     return endpoint + "/models"
 
 
+def _probe_capability(
+    endpoint: str,
+    *,
+    headers: dict[str, str],
+    body: dict[str, str],
+    remaining: float,
+) -> dict[str, Any]:
+    """Optional provider metadata is unknown when a probe fails."""
+    try:
+        response = httpx.post(
+            endpoint,
+            headers=headers,
+            json=body,
+            timeout=max(0.05, min(2.0, remaining)),
+            trust_env=False,
+        )
+        response.raise_for_status()
+        payload = response.json()
+    except (httpx.HTTPError, httpx.InvalidURL, OSError, RuntimeError, ValueError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
 def _ollama_model_catalogues(
     provider: LLMProviderConfig,
     raw_models: list[object],
@@ -296,23 +320,10 @@ def _ollama_model_catalogues(
             if remaining <= 0:
                 unknown.append(name)
                 continue
-            try:
-                response = httpx.post(
-                    show_endpoint,
-                    headers=headers,
-                    json={"model": name},
-                    timeout=max(0.05, min(2.0, remaining)),
-                    trust_env=False,
-                )
-                response.raise_for_status()
-                payload = response.json()
-                raw_capabilities = (
-                    payload.get("capabilities")
-                    if isinstance(payload, dict)
-                    else None
-                )
-            except Exception:
-                raw_capabilities = None
+            payload = _probe_capability(
+                show_endpoint, headers=headers, body={"model": name}, remaining=remaining
+            )
+            raw_capabilities = payload.get("capabilities")
         if not isinstance(raw_capabilities, list):
             unknown.append(name)
             continue
@@ -397,26 +408,20 @@ def _openai_compatible_model_catalogues(
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
-        try:
-            response = httpx.post(
-                embedding_endpoint,
-                headers=headers,
-                json={"model": model, "input": "capability probe"},
-                timeout=max(0.05, min(2.0, remaining)),
-                trust_env=False,
-            )
-            response.raise_for_status()
-            payload = response.json()
-            data = payload.get("data") if isinstance(payload, dict) else None
-            row = data[0] if isinstance(data, list) and data else None
-            if (
-                isinstance(row, dict)
-                and isinstance(row.get("embedding"), list)
-                and row["embedding"]
-            ):
-                verified.append(model)
-        except Exception:
-            continue
+        payload = _probe_capability(
+            embedding_endpoint,
+            headers=headers,
+            body={"model": model, "input": "capability probe"},
+            remaining=remaining,
+        )
+        data = payload.get("data")
+        row = data[0] if isinstance(data, list) and data else None
+        if (
+            isinstance(row, dict)
+            and isinstance(row.get("embedding"), list)
+            and row["embedding"]
+        ):
+            verified.append(model)
     unknown = [model for model in models if model not in verified]
     return models, list(models), verified, unknown
 
@@ -951,7 +956,7 @@ class LLMConfigurationService:
                     raise ValueError("runtime model secret storage is unavailable")
                 secret_value = secret_store.get(provider.api_key_ref)
                 secret_digest = "sha256:" + hashlib.sha256(
-                    f"{provider.api_key_ref}\0{secret_value}".encode("utf-8")
+                    f"{provider.api_key_ref}\0{secret_value}".encode()
                 ).hexdigest()
 
             if role == "generation":
@@ -1010,7 +1015,10 @@ class LLMConfigurationService:
             return None, requested
         if not provider.enabled or not binding.enabled:
             return None, requested
-        from rag_eval.authoring.providers import ConfiguredRemoteProvider, LocalOllamaProvider
+        from rag_eval.authoring.providers import (
+            ConfiguredRemoteProvider,
+            LocalOllamaProvider,
+        )
 
         if provider.kind == LLMProviderKind.OLLAMA and requested == "ollama":
             model = binding.model or provider.model

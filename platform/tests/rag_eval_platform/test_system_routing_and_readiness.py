@@ -11,13 +11,13 @@ from rag_eval.api import create_app
 from rag_eval.authoring.providers import DEFAULT_OLLAMA_MODEL
 from rag_eval.execution_provider import runtime_endpoint, runtime_service_endpoint
 from rag_eval.llm import (
+    STAGE_ORDER,
     LLMConfigurationService,
     LLMHealthStatus,
     LLMProviderConfig,
     LLMProviderKind,
     LLMStage,
     LLMStageBinding,
-    STAGE_ORDER,
     configuration_digest,
 )
 from rag_eval.products import (

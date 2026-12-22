@@ -16,8 +16,8 @@ from rag_eval.contracts.run import RuntimeModelSelection
 from rag_eval.execution_provider import runtime_endpoint
 from rag_eval.llm import LLMConfigurationService
 from rag_eval.products import (
-    ConnectionComponentStatus,
     PRODUCT_SECRET_ENVIRONMENT_KEYS,
+    ConnectionComponentStatus,
     ProductResources,
     SystemConnection,
     deep_merge,
@@ -28,7 +28,6 @@ from rag_eval.secrets import SecretStore
 from rag_eval.storage.atomic import atomic_write_json
 from rag_eval.storage.ids import safe_id
 from rag_eval.worker.process import WorkerCommand
-
 
 _TRANSIENT_READINESS_DIGEST_KEY = os.urandom(32)
 
@@ -201,7 +200,7 @@ def probe_model_requirement(
                 ConnectionComponentStatus.FAILED,
                 f"unsupported model binding {requirement.binding!r}",
             )
-    except Exception as exc:
+    except (httpx.HTTPError, httpx.InvalidURL, OSError, RuntimeError, TypeError, ValueError) as exc:
         return ConnectionComponentStatus.FAILED, str(exc)[:500]
     if requirement.model not in models:
         return (
@@ -234,7 +233,7 @@ def probe_model_requirement(
                 headers=headers,
                 timeout_seconds=timeout_seconds,
             )
-    except Exception as exc:
+    except (httpx.HTTPError, httpx.InvalidURL, OSError, RuntimeError, TypeError, ValueError) as exc:
         return ConnectionComponentStatus.FAILED, str(exc)[:500]
     return ConnectionComponentStatus.PASSED, None
 
@@ -754,7 +753,8 @@ class SystemResolver:
         )
         model = adapter.get("model")
         if not isinstance(model, dict):
-            raise ValueError("system profile does not declare runtime models")
+            # Invalid saved profile data is a configuration error for the API.
+            raise ValueError("system profile does not declare runtime models")  # noqa: TRY004
         environment = resolved.command.environment
 
         if profile.adapter_id == "lightrag":
@@ -865,7 +865,7 @@ def _candidate_readiness_digest(
         "transient_secret_value_digests": {
             key: hmac.new(
                 _TRANSIENT_READINESS_DIGEST_KEY,
-                f"{key}\0{value}".encode("utf-8"),
+                f"{key}\0{value}".encode(),
                 hashlib.sha256,
             ).hexdigest()
             for key, value in sorted(transient_secrets.items())

@@ -7,9 +7,10 @@ import json
 import os
 import secrets
 import stat
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Protocol, TypeVar
+from typing import Protocol, TypeVar
 
 SAFE_ENVIRONMENT_KEYS = {
     "EMBEDDING_BINDING",
@@ -37,6 +38,17 @@ class SecretStore(Protocol):
     def delete(self, reference: str) -> None: ...
 
 
+def _delete_references(store: SecretStore, references: tuple[str, ...]) -> tuple[str, ...]:
+    """Attempt each deletion without masking a configuration write or its failure."""
+    failures: list[str] = []
+    for reference in references:
+        try:
+            store.delete(reference)
+        except Exception as exc:  # noqa: BLE001 - store backends have independent exception types
+            failures.append(f"{reference}: {exc}")
+    return tuple(failures)
+
+
 @dataclass(slots=True)
 class StagedSecretRotation:
     """Allocated replacement references awaiting a durable config write."""
@@ -52,25 +64,13 @@ class StagedSecretRotation:
         if self._finished:
             return
         self._finished = True
-        failures: list[str] = []
-        for reference in self.replaced_references:
-            try:
-                self.store.delete(reference)
-            except Exception as exc:
-                failures.append(f"{reference}: {exc}")
-        self.cleanup_failures = tuple(failures)
+        self.cleanup_failures = _delete_references(self.store, self.replaced_references)
 
     def rollback(self) -> None:
         if self._finished:
             return
         self._finished = True
-        failures: list[str] = []
-        for reference in self.created_references:
-            try:
-                self.store.delete(reference)
-            except Exception as exc:
-                failures.append(f"{reference}: {exc}")
-        self.cleanup_failures = tuple(failures)
+        self.cleanup_failures = _delete_references(self.store, self.created_references)
 
 
 def stage_secret_rotation(
@@ -101,13 +101,7 @@ def stage_secret_rotation(
             if previous is not None and previous != reference:
                 replaced.append(previous)
     except Exception:
-        for reference in created:
-            try:
-                store.delete(reference)
-            except Exception:
-                # Preserve the allocation failure as the authoritative error;
-                # best-effort cleanup must never mask it.
-                pass
+        _delete_references(store, tuple(created))
         raise
     return StagedSecretRotation(
         store=store,

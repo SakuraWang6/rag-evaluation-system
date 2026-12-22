@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Lock, RLock
-from typing import Callable
 
 from rag_eval.authoring.canonical import CANONICALIZER_VERSION, DocxCanonicalizer
 from rag_eval.authoring.models import (
@@ -465,7 +465,7 @@ class AuthoringService:
                         }
                     )
                 )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - persist unexpected parser failures so the job can be retried
             with self.store.mutation_lock:
                 current = self.get_analysis_job(authoring_dataset_id, job_id)
                 completed_at = datetime.now(UTC)

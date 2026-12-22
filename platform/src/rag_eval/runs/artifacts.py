@@ -284,7 +284,8 @@ class ArtifactV2Reader:
             raise ValueError("unsafe Artifact 2.0 case reference")
         payload = json.loads((self.root / path).read_text(encoding="utf-8"))
         if not isinstance(payload, dict):
-            raise ValueError("Artifact 2.0 case is not an object")
+            # Match the ValueError contract for malformed on-disk JSON.
+            raise ValueError("Artifact 2.0 case is not an object")  # noqa: TRY004
         return payload
 
     def verify_integrity(self) -> ArtifactV2Verification:

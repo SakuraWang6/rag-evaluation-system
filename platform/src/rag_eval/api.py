@@ -7,7 +7,8 @@ import logging
 import shutil
 import sys
 import zipfile
-from asyncio import CancelledError, Lock as AsyncLock, Task, create_task, gather
+from asyncio import CancelledError, Task, create_task, gather
+from asyncio import Lock as AsyncLock
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
@@ -18,71 +19,81 @@ from urllib.parse import unquote_to_bytes
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
-from pydantic import BaseModel, ConfigDict, Field, model_validator
 from starlette.concurrency import run_in_threadpool
 
+from rag_eval.api_requests import (
+    AnswerSupportReviewRequest,
+    APIModel,
+    AuthoringBatchGenerationRequest,
+    AuthoringDiscoveryRequest,
+    AuthoringDiscoveryRetryRequest,
+    AuthoringFormalReleaseRequest,
+    AuthoringGenerationRetryRequest,
+    AuthoringQualityJobRequest,
+    AuthoringQualityJobRetryRequest,
+    AuthoringQuestionGenerationRequest,
+    AuthoringQuestionRequest,
+    AuthoringRepresentabilityProfileRequest,
+    AuthoringResolutionGenerationRequest,
+    AuthoringResolutionRequest,
+    AuthoringReviewRequest,
+    AuthoringTargetAdmissionReviewRequest,
+    AuthoringTargetBatchAdmissionRequest,
+    AuthoringTargetRequest,
+    AuthoringTargetRevisionRequest,
+    CaseReviewRequest,
+    ComparisonRequest,
+    EvaluationFinalizeRequest,
+    LLMConfigurationRequest,
+    LLMProviderRequest,
+    LLMStageBindingRequest,
+    NativeEvaluationDraftRequest,
+    RunPresentationRequest,
+    SemanticCaseReviewRequest,
+    SystemConnectionRequest,
+)
 from rag_eval.artifact_contract import artifact_digest
 from rag_eval.authoring.models import (
     AnalysisJobStatus,
-    AnswerEvidenceCandidate,
     AuthoringState,
     DiscoveryJobStatus,
-    DiscoveryMethod,
     GenerationJobStatus,
 )
+from rag_eval.authoring.quality import AdmissionState
 from rag_eval.authoring.storage import MAX_DOCX_BYTES, AuthoringStorageError
 from rag_eval.authoring.workflow import (
     AuthoringJobConflictError,
     AuthoringWorkflowError,
     CandidateConflictError,
 )
-from rag_eval.authoring.quality import (
-    AdmissionState,
-    AssessmentResult,
-    HumanQualityDecisionInput,
-)
 from rag_eval.comparison import (
     ArtifactComparisonRunV2,
     validate_artifact_comparison_v2,
 )
-from rag_eval.contracts.research import ComparisonSpec
-from rag_eval.contracts.run import ComparisonTier, ExperimentSpec, RuntimeModelSelection
+from rag_eval.contracts.run import ExperimentSpec, RuntimeModelSelection
 from rag_eval.datasets.docx_render import render_docx_html
 from rag_eval.datasets.formal import FormalDatasetError
 from rag_eval.execution_provider import ExecutionRequest, cleanup_managed_run
 from rag_eval.jobs import TERMINAL_JOB_STATUSES
-from rag_eval.products import (
-    ConnectionComponentStatus,
-    EvaluationDraft,
-    EvaluationSubmission,
-    ProductMode,
-    SystemConnection,
-    SystemConnectionReadiness,
-    canonical_experiment,
-    readiness_api_view,
-)
-from rag_eval.runtime_admission import (
-    NewRunAdmissionError,
-    require_no_public_corpus_selector,
-)
-from rag_eval.service import PlatformService
-from rag_eval.secrets import persist_with_secret_rotation
-from rag_eval.storage.ids import safe_id
-from rag_eval.systems import probe_external_lightrag_service, probe_model_requirement
 from rag_eval.llm import (
     LLMConfigurationConflict,
     LLMProviderConfig,
     LLMProviderKind,
-    LLMStage,
     LLMStageBinding,
     provider_api_view,
     revision_api_view,
     runtime_provider_config_digest,
 )
+from rag_eval.products import (
+    ConnectionComponentStatus,
+    EvaluationSubmission,
+    SystemConnection,
+    SystemConnectionReadiness,
+    canonical_experiment,
+    readiness_api_view,
+)
 from rag_eval.reviews import (
-    AnswerSupportVerdict,
     CaseReviewSource,
-    CaseReviewVerdict,
     SemanticReviewError,
     case_review_overlay_api_view,
     run_review_summary_api_view,
@@ -94,13 +105,47 @@ from rag_eval.runs.views import (
     RunArtifactOverviewView,
     RunRecordViewV2,
 )
+from rag_eval.runtime_admission import NewRunAdmissionError
+from rag_eval.secrets import persist_with_secret_rotation
+from rag_eval.service import PlatformService
+from rag_eval.storage.ids import safe_id
+from rag_eval.systems import probe_external_lightrag_service, probe_model_requirement
 
+# Keep existing imports from rag_eval.api valid for all request types.
+__all__ = [
+    "APIModel",
+    "AnswerSupportReviewRequest",
+    "AuthoringBatchGenerationRequest",
+    "AuthoringDiscoveryRequest",
+    "AuthoringDiscoveryRetryRequest",
+    "AuthoringFormalReleaseRequest",
+    "AuthoringGenerationRetryRequest",
+    "AuthoringQualityJobRequest",
+    "AuthoringQualityJobRetryRequest",
+    "AuthoringQuestionGenerationRequest",
+    "AuthoringQuestionRequest",
+    "AuthoringRepresentabilityProfileRequest",
+    "AuthoringResolutionGenerationRequest",
+    "AuthoringResolutionRequest",
+    "AuthoringReviewRequest",
+    "AuthoringTargetAdmissionReviewRequest",
+    "AuthoringTargetBatchAdmissionRequest",
+    "AuthoringTargetRequest",
+    "AuthoringTargetRevisionRequest",
+    "CaseReviewRequest",
+    "ComparisonRequest",
+    "EvaluationFinalizeRequest",
+    "LLMConfigurationRequest",
+    "LLMProviderRequest",
+    "LLMStageBindingRequest",
+    "NativeEvaluationDraftRequest",
+    "RunPresentationRequest",
+    "SemanticCaseReviewRequest",
+    "SystemConnectionRequest",
+    "create_app",
+]
 
 _LOGGER = logging.getLogger(__name__)
-
-
-class APIModel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
 
 
 _PRODUCT_SYSTEM_SECRET_KEYS = frozenset(
@@ -124,266 +169,6 @@ def _validated_product_system_secrets(values: dict[str, str]) -> dict[str, str]:
     if empty:
         raise ValueError("system credential values cannot be empty: " + ", ".join(empty))
     return dict(values)
-
-
-class SystemConnectionRequest(APIModel):
-    connection: SystemConnection
-    secrets: dict[str, str] = {}
-    # Existing records require an exact compare-and-swap token so a stale
-    # browser tab cannot silently replace a newer system connection.
-    expected_updated_at: datetime | None = None
-
-    @model_validator(mode="after")
-    def validate_native_route(self) -> SystemConnectionRequest:
-        require_no_public_corpus_selector(self.connection.adapter_overrides)
-        return self
-
-
-class LLMProviderRequest(APIModel):
-    provider_id: str
-    display_name: str
-    kind: LLMProviderKind
-    endpoint: str
-    model: str = ""
-    embedding_model: str | None = None
-    enabled: bool = True
-
-
-class LLMStageBindingRequest(APIModel):
-    stage: LLMStage
-    provider_id: str
-    model: str | None = None
-    enabled: bool = True
-    fallback_provider_id: str | None = None
-
-
-class LLMConfigurationRequest(APIModel):
-    # The WebUI edits the whole provider/binding table.  Requiring its loaded
-    # base revision prevents a stale tab from replacing a newer table.
-    base_revision_id: str = Field(pattern=r"^llm-config-[a-z0-9-]+$")
-    providers: list[LLMProviderRequest]
-    bindings: list[LLMStageBindingRequest]
-    actor: str = "local-user"
-    reason: str = "updated model configuration"
-    # Keys are provider IDs. Values are accepted only on the write path and
-    # are immediately moved to the local SecretStore; never echo them back.
-    secrets: dict[str, str] = {}
-
-
-class EvaluationFinalizeRequest(APIModel):
-    queue: bool = True
-
-
-class NativeEvaluationDraftRequest(APIModel):
-    """Normal product write contract for one release-bound native DOCX run."""
-
-    draft_id: str | None = None
-    mode: ProductMode = ProductMode.BASIC
-    dataset_release_id: str = Field(pattern=r"^[A-Za-z0-9_-]+$")
-    system_id: str = Field(min_length=1)
-    profile_id: str = Field(min_length=1)
-    profile_version: str = Field(pattern=r"^[0-9]+\.[0-9]+\.[0-9]+$")
-    display_name: str = ""
-    adapter_overrides: dict[str, Any] = Field(default_factory=dict)
-    query_overrides: dict[str, Any] = Field(default_factory=dict)
-    metric_overrides: dict[str, Any] = Field(default_factory=dict)
-    # The browser submits only logical provider IDs and model names.  Endpoint
-    # URLs, credentials, provider kinds, and configuration digests are resolved
-    # from the server-owned, health-checked LLM catalogue before persistence.
-    generation_provider_id: str | None = None
-    generation_model: str | None = None
-    embedding_provider_id: str | None = None
-    embedding_model: str | None = None
-    case_ids: list[str] | None = None
-    seed: int = 0
-    repetitions: int = Field(default=1, ge=1)
-
-    @model_validator(mode="after")
-    def validate_native_route(self) -> NativeEvaluationDraftRequest:
-        require_no_public_corpus_selector(self.adapter_overrides)
-        runtime_fields = (
-            self.generation_provider_id,
-            self.generation_model,
-            self.embedding_provider_id,
-            self.embedding_model,
-        )
-        if any(value is not None for value in runtime_fields) and not all(
-            isinstance(value, str) and value.strip() for value in runtime_fields
-        ):
-            raise ValueError(
-                "generation and embedding provider/model selections must be supplied together"
-            )
-        if all(isinstance(value, str) and value.strip() for value in runtime_fields):
-            if "model" in self.adapter_overrides:
-                raise ValueError(
-                    "typed runtime model selections cannot be combined with adapter model overrides"
-                )
-        return self
-
-    def to_stored_draft(
-        self,
-        *,
-        runtime_model_selection: RuntimeModelSelection | None = None,
-    ) -> EvaluationDraft:
-        values = self.model_dump(
-            mode="python",
-            exclude={
-                "generation_provider_id",
-                "generation_model",
-                "embedding_provider_id",
-                "embedding_model",
-            },
-        )
-        if self.draft_id is None:
-            values.pop("draft_id")
-        return EvaluationDraft(
-            **values,
-            formal=False,
-            runtime_model_selection=runtime_model_selection,
-        )
-
-
-class ComparisonRequest(APIModel):
-    run_ids: list[str]
-    tier: ComparisonTier
-    comparison_spec: ComparisonSpec | None = None
-
-
-class AuthoringDiscoveryRequest(APIModel):
-    provider: DiscoveryMethod = DiscoveryMethod.OLLAMA
-    seed: int = 0
-    remote_consent: bool = False
-    timeout_seconds: float = Field(default=120.0, gt=0, le=3600)
-
-
-class AuthoringQuestionRequest(APIModel):
-    target_id: str
-    question: str
-    language: str = "zh-CN"
-
-
-class AuthoringTargetRequest(APIModel):
-    capability: str
-    source_object_ids: list[str]
-    primary_object_ids: list[str] | None = None
-    context_object_ids: list[str] | None = None
-    retrieval_route: list[str]
-    distractor_object_ids: list[str] = []
-    rationale: str = "manual reviewer target"
-
-
-class AuthoringQuestionGenerationRequest(APIModel):
-    target_id: str
-    provider: DiscoveryMethod = DiscoveryMethod.OLLAMA
-    seed: int = 0
-    remote_consent: bool = False
-
-
-class AuthoringBatchGenerationRequest(APIModel):
-    target_ids: list[str]
-    provider: DiscoveryMethod = DiscoveryMethod.OLLAMA
-    seed: int = 0
-    remote_consent: bool = False
-    timeout_seconds: float = Field(default=120.0, gt=0, le=3600)
-
-
-class AuthoringGenerationRetryRequest(APIModel):
-    target_ids: list[str] | None = None
-    remote_consent: bool = False
-
-
-class AuthoringResolutionRequest(APIModel):
-    expected_candidate_version: int = Field(ge=1)
-    resolution: AnswerEvidenceCandidate
-
-
-class AuthoringResolutionGenerationRequest(APIModel):
-    expected_candidate_version: int = Field(ge=1)
-    provider: DiscoveryMethod = DiscoveryMethod.OLLAMA
-    seed: int = 0
-    remote_consent: bool = False
-
-
-class AuthoringReviewRequest(APIModel):
-    expected_candidate_version: int = Field(ge=1)
-    decision: str
-    reviewer: str
-    note: str = ""
-    edited_question: str | None = None
-    edited_resolution: AnswerEvidenceCandidate | None = None
-    quality_decision: HumanQualityDecisionInput | None = None
-
-
-class AuthoringTargetAdmissionReviewRequest(APIModel):
-    decision: AssessmentResult
-    reviewer: str
-    reason: str
-
-
-class AuthoringTargetBatchAdmissionRequest(APIModel):
-    target_ids: list[str] = Field(min_length=1, max_length=50)
-    reviewer: str
-    reason: str
-
-
-class AuthoringTargetRevisionRequest(APIModel):
-    reviewer: str
-    reason: str
-
-
-class AuthoringQualityJobRequest(APIModel):
-    candidate_ids: list[str]
-    provider: DiscoveryMethod = DiscoveryMethod.OLLAMA
-    seed: int = 0
-    remote_consent: bool = False
-    timeout_seconds: float = Field(default=120.0, gt=0, le=3600)
-
-
-class AuthoringQualityJobRetryRequest(APIModel):
-    candidate_ids: list[str] | None = None
-    remote_consent: bool = False
-
-
-class AuthoringDiscoveryRetryRequest(APIModel):
-    remote_consent: bool = False
-
-
-class AuthoringFormalReleaseRequest(APIModel):
-    display_name: str | None = None
-    release_version: str
-    actor: str
-    quality_profile: Literal["standard", "successor_pilot"] = "standard"
-    known_p0_regressions: list[str] = Field(default_factory=list)
-
-
-class AuthoringRepresentabilityProfileRequest(APIModel):
-    profile_id: str
-    system_id: str
-    adapter_id: str
-    execution_profile_digest: str
-    runtime_map: dict[str, Any]
-
-
-class CaseReviewRequest(APIModel):
-    verdict: CaseReviewVerdict
-    reviewer: str = "local-reviewer"
-    note: str = ""
-
-
-class AnswerSupportReviewRequest(APIModel):
-    verdict: AnswerSupportVerdict
-    reviewer: str = "local-reviewer"
-    note: str = ""
-
-
-class SemanticCaseReviewRequest(APIModel):
-    remote_consent: bool = False
-
-
-class RunPresentationRequest(APIModel):
-    display_name: str
-    actor: str = "local-user"
-    note: str = ""
 
 
 def _authoring_target_api_view(target: Any) -> dict[str, Any]:
@@ -513,7 +298,9 @@ def _run_product_system_readiness(
                 "Worker health identity does not match the selected adapter"
             )
         worker_status = ConnectionComponentStatus.PASSED
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
+        # Provider-specific startup or health failures must leave both model
+        # probes runnable and the worker check marked as failed.
         worker_message = str(exc)[:500]
     finally:
         if handle is not None:
@@ -1297,6 +1084,8 @@ def create_app(
         except (ValueError, AuthoringWorkflowError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    default_discovery_retry = AuthoringDiscoveryRetryRequest()
+
     @app.post(
         "/api/v1/authoring/datasets/{authoring_dataset_id}/discovery-jobs/{job_id}/retry",
         status_code=202,
@@ -1305,7 +1094,7 @@ def create_app(
         authoring_dataset_id: str,
         job_id: str,
         background_tasks: BackgroundTasks,
-        request: AuthoringDiscoveryRetryRequest = AuthoringDiscoveryRetryRequest(),
+        request: AuthoringDiscoveryRetryRequest = default_discovery_retry,
     ) -> dict[str, Any]:
         authoring = require_authoring()
         try:
@@ -2779,10 +2568,8 @@ def create_app(
                             # The new configuration is already durable. Failure
                             # to remove an unreferenced old credential must not
                             # be reported as if the save itself failed.
-                            try:
+                            with suppress(Exception):
                                 service.secrets.delete(previous.api_key_ref)
-                            except Exception:
-                                pass
                     return saved
 
                 saved = configuration.compare_and_update(
@@ -2997,10 +2784,9 @@ def create_app(
             except KeyError as exc:
                 raise HTTPException(status_code=404, detail=f"secret {environment_key!r} is not configured") from exc
             saved = service.products.save_connection(connection.model_copy(update={"secret_bindings": bindings}))
-            try:
+            # The binding is already revoked. Backend cleanup cannot undo it.
+            with suppress(Exception):
                 service.secrets.delete(reference)
-            except Exception:
-                pass
         return _product_system_api_view(
             saved,
             profile_available=_product_system_profile_available(service, saved),
@@ -3055,11 +2841,11 @@ def create_app(
             # worker. A run-scoped worker is independently named.
             if removed.execution_provider == "docker":
                 cleanup_managed_run(f"connection-test-{system_id}")
+            # Deletion is committed. Try every credential even if one backend
+            # deletion fails, without exposing secret-store errors.
             for reference in sorted(set(removed.secret_bindings.values())):
-                try:
+                with suppress(Exception):
                     service.secrets.delete(reference)
-                except Exception:
-                    pass
         return {
             "system_id": removed.system_id,
             "deleted": True,
@@ -3155,15 +2941,18 @@ def create_app(
             draft_connection = service.products.get_connection(draft.system_id)
         except FileNotFoundError:
             draft_connection = None
-        if draft_connection is not None and draft_connection.connection_mode == "direct_service":
-            if draft.generation_provider_id is not None:
-                raise HTTPException(
-                    status_code=400,
-                    detail=(
-                        "direct LightRAG service mode owns its model configuration; "
-                        "Platform runtime model selections must be omitted"
-                    ),
-                )
+        if (
+            draft_connection is not None
+            and draft_connection.connection_mode == "direct_service"
+            and draft.generation_provider_id is not None
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "direct LightRAG service mode owns its model configuration; "
+                    "Platform runtime model selections must be omitted"
+                ),
+            )
         runtime_model_selection: RuntimeModelSelection | None = None
         if draft.generation_provider_id is not None:
             if service.llm is None:
@@ -3197,10 +2986,12 @@ def create_app(
         except (OSError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    default_evaluation_finalize = EvaluationFinalizeRequest()
+
     @app.post("/api/v1/product/evaluation-drafts/{draft_id}/finalize")
     async def finalize_evaluation_draft(
         draft_id: str,
-        request: EvaluationFinalizeRequest = EvaluationFinalizeRequest(),
+        request: EvaluationFinalizeRequest = default_evaluation_finalize,
     ) -> dict[str, Any]:
         require_product()
         assert service.products is not None
@@ -3209,45 +3000,47 @@ def create_app(
             # through Job admission, and serialize concurrent retries of the
             # same draft.  Both locks are re-entrant for the service calls
             # below.
-            with service.configuration_mutation_lock:
-                with service.products.submission_transaction():
-                    try:
-                        submission = service.products.get_submission(draft_id)
-                    except FileNotFoundError:
-                        draft = service.products.get_draft(draft_id)
-                        spec = _canonical_draft(service, draft_id)
-                        submission = EvaluationSubmission(
-                            submission_id=draft.draft_id,
-                            draft_id=draft.draft_id,
-                            draft_digest=artifact_digest(draft),
-                            experiment=spec,
-                            queue_requested=request.queue,
-                            job_id=(
-                                service.jobs.idempotent_job_id(draft.draft_id)
-                                if request.queue
-                                else None
-                            ),
+            with (
+                service.configuration_mutation_lock,
+                service.products.submission_transaction(),
+            ):
+                try:
+                    submission = service.products.get_submission(draft_id)
+                except FileNotFoundError:
+                    draft = service.products.get_draft(draft_id)
+                    spec = _canonical_draft(service, draft_id)
+                    submission = EvaluationSubmission(
+                        submission_id=draft.draft_id,
+                        draft_id=draft.draft_id,
+                        draft_digest=artifact_digest(draft),
+                        experiment=spec,
+                        queue_requested=request.queue,
+                        job_id=(
+                            service.jobs.idempotent_job_id(draft.draft_id)
+                            if request.queue
+                            else None
+                        ),
+                    )
+                    submission = service.products.create_submission(
+                        submission
+                    )
+                spec = submission.experiment
+                service.admit_new_public_experiment(spec)
+                service.experiments.create(spec)
+                response: dict[str, Any] = {
+                    "submission": submission.model_dump(mode="json"),
+                    "experiment": spec.model_dump(mode="json"),
+                }
+                if submission.queue_requested:
+                    job = service.queue_new_public_experiment(
+                        spec,
+                        submission_id=submission.submission_id,
+                    )
+                    if job.job_id != submission.job_id:
+                        raise ValueError(
+                            "evaluation submission resolved to an unexpected Job"
                         )
-                        submission = service.products.create_submission(
-                            submission
-                        )
-                    spec = submission.experiment
-                    service.admit_new_public_experiment(spec)
-                    service.experiments.create(spec)
-                    response: dict[str, Any] = {
-                        "submission": submission.model_dump(mode="json"),
-                        "experiment": spec.model_dump(mode="json"),
-                    }
-                    if submission.queue_requested:
-                        job = service.queue_new_public_experiment(
-                            spec,
-                            submission_id=submission.submission_id,
-                        )
-                        if job.job_id != submission.job_id:
-                            raise ValueError(
-                                "evaluation submission resolved to an unexpected Job"
-                            )
-                        response["job"] = job.model_dump(mode="json")
+                    response["job"] = job.model_dump(mode="json")
             if submission.queue_requested:
                 service.supervisor.notify()
             return response

@@ -15,7 +15,6 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-
 AUTHORING_QUALITY_POLICY_VERSION = "authoring-quality-gate/1.1"
 P0_REGRESSION_FIXTURES = {
     "HRQ-P0-01": (
@@ -153,10 +152,12 @@ class TargetAdmissionAssessment(QualityModel):
     prompt_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
     @model_validator(mode="after")
-    def _method_constraints(self) -> "TargetAdmissionAssessment":
-        if self.audit_method == AuditMethod.LLM_ASSISTED_SEMANTIC:
-            if not self.needs_human_review:
-                raise ValueError("LLM-assisted target assessments must require human review")
+    def _method_constraints(self) -> TargetAdmissionAssessment:
+        if (
+            self.audit_method == AuditMethod.LLM_ASSISTED_SEMANTIC
+            and not self.needs_human_review
+        ):
+            raise ValueError("LLM-assisted target assessments must require human review")
         if self.assessment_result in {AssessmentResult.WARN, AssessmentResult.REVIEW} and not self.needs_human_review:
             raise ValueError("WARN/REVIEW target assessments must require human review")
         if tuple(sorted(set(self.reason_codes))) != self.reason_codes:
@@ -247,7 +248,7 @@ class QualityInputBinding(QualityModel):
         target_revision_digest: str,
         canonical_document_digest: str,
         policy_version: str = AUTHORING_QUALITY_POLICY_VERSION,
-    ) -> "QualityInputBinding":
+    ) -> QualityInputBinding:
         components: dict[str, Any] = {
             "case_revision_id": case_revision_id,
             "gold_revision_id": gold_revision_id,
@@ -288,7 +289,7 @@ class CandidateQualityAssessment(QualityModel):
     prompt_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
     @model_validator(mode="after")
-    def _quality_contract(self) -> "CandidateQualityAssessment":
+    def _quality_contract(self) -> CandidateQualityAssessment:
         dimensions = [item.dimension for item in self.findings]
         if set(dimensions) != set(REQUIRED_QUALITY_DIMENSIONS) or len(dimensions) != len(set(dimensions)):
             raise ValueError("candidate quality assessment must contain every required dimension exactly once")
@@ -388,7 +389,7 @@ class HumanQualityDecisionInput(QualityModel):
     overall_reason: str = Field(min_length=1)
 
     @model_validator(mode="after")
-    def _human_only(self) -> "HumanQualityDecisionInput":
+    def _human_only(self) -> HumanQualityDecisionInput:
         if any(item.audit_method != AuditMethod.HUMAN_VERIFIED for item in self.findings):
             raise ValueError("human quality input must use HUMAN_VERIFIED findings")
         return self
@@ -400,7 +401,7 @@ class HumanQualityDecisionInput(QualityModel):
         reason: str,
         alternative_reviews: tuple[AlternativeEvidenceReview, ...] = (),
         confidence: AssessmentConfidence = AssessmentConfidence.HIGH,
-    ) -> "HumanQualityDecisionInput":
+    ) -> HumanQualityDecisionInput:
         findings = tuple(
             QualityFinding(
                 dimension=dimension,

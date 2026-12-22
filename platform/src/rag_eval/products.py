@@ -573,7 +573,7 @@ def normalize_direct_service_url(value: str) -> str:
     if parsed.query or parsed.fragment:
         raise ValueError("direct LightRAG service URL must not contain query or fragment")
     try:
-        parsed.port
+        _ = parsed.port  # urlsplit defers range validation until this property is read.
     except ValueError as exc:
         raise ValueError("direct LightRAG service URL has an invalid port") from exc
     if parsed.path not in {"", "/"}:

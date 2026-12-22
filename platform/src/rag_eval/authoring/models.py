@@ -182,7 +182,7 @@ class BenchmarkTargetCandidate(AuthoringModel):
     revised_at: datetime | None = None
 
     @model_validator(mode="after")
-    def _target_revision_and_assessments(self) -> "BenchmarkTargetCandidate":
+    def _target_revision_and_assessments(self) -> BenchmarkTargetCandidate:
         has_explicit_roles = bool(self.primary_object_ids or self.context_object_ids)
         if has_explicit_roles:
             if not self.primary_object_ids:

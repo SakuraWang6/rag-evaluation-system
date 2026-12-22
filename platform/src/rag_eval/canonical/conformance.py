@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
-from typing import Callable
+from collections.abc import Callable, Mapping, Sequence
 
 from rag_eval.contracts.canonical import (
     CANONICAL_GOLD_ELIGIBILITY_POLICY_IDENTITY,

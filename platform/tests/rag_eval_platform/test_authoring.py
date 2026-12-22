@@ -11,6 +11,7 @@ from urllib.parse import quote
 
 import pytest
 from fastapi.testclient import TestClient
+from httpx import Response
 
 from rag_eval.api import create_app
 from rag_eval.authoring.models import (
@@ -29,7 +30,6 @@ from rag_eval.authoring.canonical import CANONICALIZER_VERSION
 from rag_eval.authoring.providers import ProposalProviderError
 from rag_eval.authoring.quality import (
     AlternativeEvidenceReview,
-    AssessmentResult,
     HumanQualityDecisionInput,
 )
 from rag_eval.authoring.storage import CANONICALIZER_IDENTITY, AuthoringStorageError
@@ -38,7 +38,6 @@ from rag_eval.authoring.workflow import (
     AuthoringWorkflowError,
     _eligible_rule_body_block,
 )
-from rag_eval.datasets.formal import FormalDatasetError, FormalDatasetReleaseService
 from rag_eval.service import PlatformService
 from rag_eval.storage.layout import PlatformPaths
 
@@ -423,7 +422,7 @@ def test_compatibility_analysis_endpoint_does_not_block_other_requests(
     original = service.authoring.canonicalizer.canonicalize
     started = Event()
     release = Event()
-    response: dict[str, object] = {}
+    response: dict[str, Response] = {}
 
     def paused_canonicalize(**kwargs: object):
         started.set()
@@ -457,7 +456,7 @@ def test_compatibility_analysis_endpoint_does_not_block_other_requests(
             worker.join(2)
 
     assert not worker.is_alive()
-    assert getattr(response["value"], "status_code") == 200
+    assert response["value"].status_code == 200
 
 
 def test_app_startup_resumes_queued_analysis_discovery_and_quality_jobs(

@@ -85,13 +85,9 @@ class AuthoringWorkflowError(ValueError):
 class CandidateConflictError(AuthoringWorkflowError):
     """A caller attempted to mutate a candidate snapshot it did not read."""
 
-    pass
-
 
 class AuthoringJobConflictError(AuthoringWorkflowError):
     """A second request conflicts with one active durable authoring job."""
-
-    pass
 
 
 def _json_digest(value: object) -> str:
@@ -258,7 +254,7 @@ def _normalize_duplicate_question(value: str) -> str:
 _RULE_TARGET_BODY_KINDS = frozenset({"paragraph", "list_item"})
 _TOC_ENTRY_PATTERN = re.compile(
     r"^\s*(?:\d+(?:\.\d+){0,5}|附录\s*[A-ZＡ-Ｚ](?:\.\d+)*)\s+.{1,100}\s+(?:\d+|[IVXLCDM]+)\s*$",
-    re.I,
+    re.IGNORECASE,
 )
 _VERSION_AUTHORITY_PATTERN = re.compile(
     r"(?:版本|version)\s*[:：]?\s*[vV]?\d+(?:\.\d+)+|"
@@ -271,7 +267,7 @@ _PLACEHOLDER_VALUES = frozenset(
 _MAX_HUMAN_ALTERNATIVE_CANDIDATES = 8
 _SELF_REFERENCE_ONLY_PATTERN = re.compile(
     r"^(?:详?见|参见|请见)\s*(?:图|表|章节?|附录)\s*[A-Za-z0-9一二三四五六七八九十.-]+\s*[。.]?$",
-    re.I,
+    re.IGNORECASE,
 )
 
 
@@ -1939,10 +1935,10 @@ class AuthoringWorkflow:
                 )
                 else configured
             )
-            method = DiscoveryMethod(configured_method)
+            # Validate the configured method before sending the candidate for review.
+            DiscoveryMethod(configured_method)
         elif provider == DiscoveryMethod.OLLAMA:
             selected = LocalOllamaProvider(timeout_seconds=timeout_seconds)
-            method = provider
         elif provider == DiscoveryMethod.REMOTE:
             if not remote_consent:
                 raise AuthoringWorkflowError("remote quality assistance requires explicit UI consent")
@@ -1950,7 +1946,6 @@ class AuthoringWorkflow:
                 ConfiguredRemoteProvider.from_environment(),
                 timeout_seconds=timeout_seconds,
             )
-            method = provider
         else:
             raise AuthoringWorkflowError("semantic quality assistance requires an LLM provider")
         value = selected.propose(
@@ -2369,7 +2364,7 @@ class AuthoringWorkflow:
                         "completed_at": datetime.now(UTC),
                     }
                 )
-            except Exception as exc:  # durable diagnostic, as in generation jobs
+            except Exception as exc:  # noqa: BLE001 - record each failed assessment and continue the batch
                 code, detail = self._generation_failure(exc)
                 completed = running.model_copy(
                     update={

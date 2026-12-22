@@ -10,6 +10,7 @@ from rag_eval.api import create_app
 from rag_eval.llm import LLMHealthStatus
 from rag_eval.products import (
     ConnectionComponentStatus,
+    SystemConnection,
     SystemConnectionReadiness,
 )
 from rag_eval.service import PlatformService
@@ -90,8 +91,9 @@ def test_draft_connection_test_is_side_effect_free_and_carries_unsaved_secret(
         "QUERY_LLM_BINDING_API_KEY": "unsaved-value"
     }
     candidate = observed["connection"]
-    assert getattr(candidate, "python_executable") == sys.executable
-    assert getattr(candidate, "non_secret_environment") == {}
+    assert isinstance(candidate, SystemConnection)
+    assert candidate.python_executable == sys.executable
+    assert candidate.non_secret_environment == {}
     assert service.products is not None
     assert service.products.connections.list() == []
     assert "unsaved-value" not in response.text
