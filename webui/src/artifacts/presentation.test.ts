@@ -3,12 +3,12 @@ import {
   metricDescriptorSummary,
   observationPresentation,
   resolveMetricDescriptor,
-} from './artifactPresentation'
+} from './presentation'
 import type {
   AggregateMetricV2,
   MetricDescriptorBindingV2,
   StageObservationV2,
-} from './types'
+} from '../types'
 
 const descriptor = {
   metric_id: 'ranked_metric@5',

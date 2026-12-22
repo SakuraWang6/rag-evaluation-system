@@ -2,8 +2,9 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { Archive, ArrowLeft, ArrowRight, CheckCircle2, CircleAlert, Eye, GitCompareArrows, ShieldCheck } from 'lucide-react'
 
 import { api } from '../api'
-import { resolveMetricDescriptor } from '../artifactPresentation'
-import { ArtifactMetricCell, Empty, ErrorBanner, localizedProofReason, StageObservationPanel, StateMark } from '../components'
+import { resolveMetricDescriptor } from './presentation'
+import { ArtifactMetricCell, localizedProofReason, StageObservationPanel } from './metrics'
+import { Empty, ErrorBanner, StateMark } from '../components/feedback'
 import { localizeEnumKey, type MessageKey } from '../i18n'
 import { useLocale } from '../i18n/context'
 import type {
@@ -21,8 +22,8 @@ import type {
   RunRecordViewV2,
   RunReviewSummary,
 } from '../types'
-import { Button, Modal, StatusBadge, Surface } from './primitives'
-import { FormalDocumentViewer } from './ProductPages'
+import { Button, Modal, StatusBadge, Surface } from '../components/primitives'
+import { FormalDocumentViewer } from '../documents/FormalDocumentViewer'
 
 type ResultPage = 'runs' | 'cases' | 'run-detail'
 type Go = (page: ResultPage, params?: Record<string, string>) => void

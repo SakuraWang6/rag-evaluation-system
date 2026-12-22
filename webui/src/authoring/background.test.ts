@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { authoringJobProgressLabel, authoringPollTargets, authoringRecoveryKinds, isAuthoringJobActive, visibleAuthoringJob } from './authoringBackground'
-import type { AuthoringAnalysisJob, AuthoringGenerationJob } from './types'
+import { authoringJobProgressLabel, authoringPollTargets, authoringRecoveryKinds, isAuthoringJobActive, visibleAuthoringJob } from './background'
+import type { AuthoringAnalysisJob, AuthoringGenerationJob } from '../types'
 
 const analysisJob = (id: string, state: AuthoringAnalysisJob['state']): AuthoringAnalysisJob => ({
   job_id: id,

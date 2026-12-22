@@ -1,4 +1,4 @@
-import type { AuthoringDataset, AuthoringDiscoveryJob, AuthoringGenerationJob } from './types'
+import type { AuthoringDataset, AuthoringDiscoveryJob, AuthoringGenerationJob } from '../types'
 
 const terminalAuthoringStates = new Set(['registered', 'formal_released', 'archived', 'deleted'])
 

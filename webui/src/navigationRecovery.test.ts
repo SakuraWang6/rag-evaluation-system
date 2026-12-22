@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import { resolveProductAvailabilityRoute } from './App'
-import { resolveCasesRunId } from './components/ArtifactPages'
+import { resolveCasesRunId } from './artifacts/ArtifactPages'
 
 describe('deep-link recovery', () => {
   it.each(['overview', 'new-evaluation', 'datasets', 'llm'] as const)(

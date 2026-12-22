@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { canSubmitAuthoringReview, defaultAuthoringReleaseName, generationJobProgress, latestResumableAuthoringDataset, visibleDiscoveryJob, visibleGenerationJob } from './authoringGeneration'
-import type { AuthoringDataset, AuthoringDiscoveryJob, AuthoringGenerationJob } from './types'
+import { canSubmitAuthoringReview, defaultAuthoringReleaseName, generationJobProgress, latestResumableAuthoringDataset, visibleDiscoveryJob, visibleGenerationJob } from './generation'
+import type { AuthoringDataset, AuthoringDiscoveryJob, AuthoringGenerationJob } from '../types'
 
 const dataset = (id: string, state: string, updatedAt: string, releaseIds: string[] = []): AuthoringDataset => ({
   authoring_dataset_id: id,

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { errorRemediation } from './components'
+import { errorRemediation } from './feedback'
 
 describe('error remediation', () => {
   it('describes target discovery failures as an authoring operation, not a platform outage', () => {

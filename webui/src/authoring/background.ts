@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { api } from './api'
+import { api } from '../api'
 import type {
   AuthoringAnalysisJob,
   AuthoringDataset,
   AuthoringDiscoveryJob,
   AuthoringGenerationJob,
   AuthoringQualityJob,
-} from './types'
+} from '../types'
 
 export type AuthoringJobKind = 'analysis' | 'discovery' | 'generation' | 'quality'
 export type AuthoringBackgroundJob = AuthoringAnalysisJob | AuthoringDiscoveryJob | AuthoringGenerationJob | AuthoringQualityJob

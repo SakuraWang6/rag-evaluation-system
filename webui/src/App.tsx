@@ -7,7 +7,6 @@ import {
   Boxes,
   Database,
   ExternalLink,
-  FileSearch,
   GitCompareArrows,
   Menu,
   Play,
@@ -16,16 +15,17 @@ import {
   X,
 } from 'lucide-react'
 import { api } from './api'
-import { useAuthoringBackground } from './authoringBackground'
-import { Empty, ErrorBanner, StateMark } from './components'
+import { ProductDatasetsPage } from './authoring/DatasetsPage'
+import { useAuthoringBackground } from './authoring/background'
+import { Empty, ErrorBanner, StateMark } from './components/feedback'
 import { AppShell, PageHeader, Sidebar, Toolbar } from './components/AppShell'
 import {
   ArtifactCasesPage as CasesPage,
   ArtifactComparePage as ComparePage,
   ArtifactRunDetailPage as RunDetailPage,
-} from './components/ArtifactPages'
+} from './artifacts/ArtifactPages'
 import { Button, IconButton, SegmentedControl, StatusBadge, Surface } from './components/primitives'
-import { LLMConfigurationPage, NewEvaluationPage, OverviewPage, ProductDatasetsPage, ProductSystemsPage } from './components/ProductPages'
+import { LLMConfigurationPage, NewEvaluationPage, OverviewPage, ProductSystemsPage } from './components/ProductPages'
 import { localizeEnumKey, type MessageKey } from './i18n'
 import { useLocale } from './i18n/context'
 import { confirmNavigation } from './navigationGuard'

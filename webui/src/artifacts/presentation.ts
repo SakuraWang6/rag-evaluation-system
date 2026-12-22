@@ -3,7 +3,7 @@ import type {
   MetricDescriptorBindingV2,
   MetricDescriptorV2,
   StageObservationV2,
-} from './types'
+} from '../types'
 
 export interface ResolvedMetricDescriptor {
   descriptor: MetricDescriptorV2 | null
