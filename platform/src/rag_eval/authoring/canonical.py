@@ -13,7 +13,7 @@ import re
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from lxml import etree
 
@@ -66,6 +66,22 @@ def _digest_records(records: list[dict[str, Any]]) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
+def _serialize_lines(
+    values: Iterable[Any],
+    serializer: Callable[[Any], str],
+    *,
+    checkpoint: Callable[[], None] | None = None,
+) -> str:
+    lines: list[str] = []
+    for index, value in enumerate(values):
+        if checkpoint is not None and index % 256 == 0:
+            checkpoint()
+        lines.append(serializer(value) + "\n")
+    if checkpoint is not None:
+        checkpoint()
+    return "".join(lines)
+
+
 @dataclass(frozen=True, slots=True)
 class CanonicalizationResult:
     document_id: str
@@ -116,7 +132,13 @@ class DocxCanonicalizer:
         source_sha256: str,
         configuration_digest: str,
         parser_identity: str = "rag-eval-authoring-ooxml/1",
+        checkpoint: Callable[[], None] | None = None,
     ) -> CanonicalizationResult:
+        def check() -> None:
+            if checkpoint is not None:
+                checkpoint()
+
+        check()
         document_id = f"doc-{source_sha256[:16]}"
         canonical_dir = output_root / "canonical"
         diagnostics_dir = output_root / "diagnostics"
@@ -138,9 +160,11 @@ class DocxCanonicalizer:
                 notes=notes,
                 document_id=document_id,
                 source_sha256=source_sha256,
+                checkpoint=checkpoint,
             )
             package_diagnostics = self._package_diagnostics(package, document, notes)
 
+        check()
         base_records = [self._base_record(record) for record in records]
         provisional_contract = LegacyDocxCanonicalAdapter().adapt(
             document_id=document_id,
@@ -149,9 +173,13 @@ class DocxCanonicalizer:
             parser_identity=parser_identity,
             canonicalizer_identity=CANONICALIZER_VERSION,
             configuration_digest=configuration_digest,
+            checkpoint=checkpoint,
         )
         suite = CanonicalConformanceSuite()
-        provisional_conformance = suite.evaluate(provisional_contract)
+        provisional_conformance = suite.evaluate(
+            provisional_contract, checkpoint=checkpoint
+        )
+        check()
         eligibility = suite.eligibility_attributes(provisional_conformance)
         base_records = [
             record | eligibility[str(record["object_id"])] for record in base_records
@@ -161,7 +189,11 @@ class DocxCanonicalizer:
             record | {"canonical_digest": canonical_digest, "canonicalizer": CANONICALIZER_VERSION}
             for record in base_records
         ]
-        record_text = "".join(_json_line(record) for record in records)
+        record_text = _serialize_lines(
+            records,
+            lambda record: _json_line(record).removesuffix("\n"),
+            checkpoint=checkpoint,
+        )
         execution_markdown = self._normalize_markdown(markdown)
         evidence_path = canonical_dir / "evidence.jsonl"
         objects_path = canonical_dir / "objects.jsonl"
@@ -178,11 +210,16 @@ class DocxCanonicalizer:
             parser_identity=parser_identity,
             canonicalizer_identity=CANONICALIZER_VERSION,
             configuration_digest=configuration_digest,
+            checkpoint=checkpoint,
         )
-        conformance = suite.evaluate(contract)
+        conformance = suite.evaluate(contract, checkpoint=checkpoint)
+        check()
+        conformance_by_object_id = {
+            item.object_id: item for item in conformance.object_results
+        }
         if any(
             item.attributes.get("gold_evidence_eligible")
-            != conformance.result_for(item.object_id).gold_evidence_eligible
+            != conformance_by_object_id[item.object_id].gold_evidence_eligible
             or item.attributes.get("gold_eligibility_policy")
             != conformance.policy_identity
             for item in contract.objects
@@ -194,12 +231,17 @@ class DocxCanonicalizer:
         contract_relations_path = snapshot_dir / "relations.jsonl"
         conformance_path = snapshot_dir / "conformance.json"
         manifest_payload = (canonical_json(contract.manifest) + "\n").encode("utf-8")
-        objects_payload = "".join(
-            canonical_json(item) + "\n" for item in contract.objects
+        objects_payload = _serialize_lines(
+            contract.objects,
+            canonical_json,
+            checkpoint=checkpoint,
         ).encode("utf-8")
-        relations_payload = "".join(
-            canonical_json(item) + "\n" for item in contract.relations
+        relations_payload = _serialize_lines(
+            contract.relations,
+            canonical_json,
+            checkpoint=checkpoint,
         ).encode("utf-8")
+        check()
         conformance_payload = (canonical_json(conformance) + "\n").encode("utf-8")
         conformance_sha256 = hashlib.sha256(conformance_payload).hexdigest()
         for path, payload in (
@@ -208,7 +250,9 @@ class DocxCanonicalizer:
             (contract_relations_path, relations_payload),
             (conformance_path, conformance_payload),
         ):
+            check()
             self._write_immutable_snapshot_file(path, payload)
+        check()
         diagnostics = self._diagnostics(
             records=records,
             extraction=extraction,
@@ -372,6 +416,7 @@ class DocxCanonicalizer:
         notes: dict[str, dict[str, str]],
         document_id: str,
         source_sha256: str,
+        checkpoint: Callable[[], None] | None = None,
     ) -> tuple[list[dict[str, Any]], list[str], dict[str, Any]]:
         body = document.find("w:body", NS)
         if body is None:
@@ -458,6 +503,8 @@ class DocxCanonicalizer:
         equation_ordinal = 0
         reference_ordinal = 0
         for body_ordinal, child in enumerate(body):
+            if checkpoint is not None and body_ordinal % 64 == 0:
+                checkpoint()
             if child.tag == _tag(W, "sectPr"):
                 continue
             if child.tag == _tag(W, "p"):

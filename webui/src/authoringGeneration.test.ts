@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { generationJobProgress, latestResumableAuthoringDataset, visibleDiscoveryJob, visibleGenerationJob } from './authoringGeneration'
+import { canSubmitAuthoringReview, defaultAuthoringReleaseName, generationJobProgress, latestResumableAuthoringDataset, visibleDiscoveryJob, visibleGenerationJob } from './authoringGeneration'
 import type { AuthoringDataset, AuthoringDiscoveryJob, AuthoringGenerationJob } from './types'
 
 const dataset = (id: string, state: string, updatedAt: string, releaseIds: string[] = []): AuthoringDataset => ({
@@ -45,6 +45,7 @@ const discoveryJob = (id: string, state: AuthoringDiscoveryJob['state']): Author
   requested_at: '2026-09-01T00:00:00Z',
   started_at: '2026-09-01T00:00:01Z',
   completed_at: null,
+  cancel_requested: false,
   total_source_records: 42,
   model_source_records: 28,
   rule_target_count: 18,
@@ -54,6 +55,12 @@ const discoveryJob = (id: string, state: AuthoringDiscoveryJob['state']): Author
 })
 
 describe('DOCX authoring recovery rules', () => {
+  it('allows review before release metadata is collected', () => {
+    expect(canSubmitAuthoringReview('dataset-1', 'local-reviewer')).toBe(true)
+    expect(canSubmitAuthoringReview('dataset-1', '   ')).toBe(false)
+    expect(defaultAuthoringReleaseName('示例手册（Demo01）_V2.0.docx')).toBe('示例手册（Demo01）_V2.0')
+  })
+
   it('never resumes an authoring record already published as a formal dataset', () => {
     expect(latestResumableAuthoringDataset([
       dataset('published-state', 'formal_released', '2026-09-01T10:00:00Z'),
@@ -65,7 +72,7 @@ describe('DOCX authoring recovery rules', () => {
   it('keeps a live job visible over an older completed job and counts all settled work', () => {
     const active = job('generation-live', 'running')
     expect(visibleGenerationJob([job('generation-old', 'completed'), active])?.job_id).toBe('generation-live')
-    expect(generationJobProgress(active)).toEqual({ completed: 3, succeeded: 1, failed: 1, total: 3 })
+    expect(generationJobProgress(active)).toEqual({ completed: 3, running: 0, succeeded: 1, failed: 1, total: 3 })
   })
 
   it('keeps the live target-discovery checkpoint visible after a reopen', () => {

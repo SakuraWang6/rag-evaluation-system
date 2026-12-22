@@ -46,6 +46,12 @@ class PlatformPaths:
         return self.product / "evaluation-drafts"
 
     @property
+    def evaluation_submissions(self) -> Path:
+        """Immutable draft-to-Experiment/Job idempotency records."""
+
+        return self.product / "evaluation-submissions"
+
+    @property
     def system_connections(self) -> Path:
         return self.product / "system-connections"
 
@@ -114,6 +120,7 @@ class PlatformPaths:
             paths.extend(
                 (
                     self.evaluation_drafts,
+                    self.evaluation_submissions,
                     self.system_connections,
                     self.product_uploads,
                     self.authoring_datasets,

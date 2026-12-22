@@ -1,0 +1,834 @@
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+from threading import Event, Thread
+
+import pytest
+from fastapi.testclient import TestClient
+
+from rag_eval.api import create_app
+from rag_eval.authoring.providers import DEFAULT_OLLAMA_MODEL
+from rag_eval.execution_provider import runtime_endpoint, runtime_service_endpoint
+from rag_eval.llm import (
+    LLMConfigurationService,
+    LLMHealthStatus,
+    LLMProviderConfig,
+    LLMProviderKind,
+    LLMStage,
+    LLMStageBinding,
+    STAGE_ORDER,
+    configuration_digest,
+)
+from rag_eval.products import (
+    ConnectionComponentStatus,
+    EvaluationDraft,
+    ProductResources,
+    SystemConnection,
+    SystemConnectionReadiness,
+    canonical_experiment,
+    readiness_api_view,
+)
+from rag_eval.secrets import persist_with_secret_rotation
+from rag_eval.service import PlatformService
+from rag_eval.storage.layout import PlatformPaths
+from rag_eval.systems import (
+    ModelReadinessRequirement,
+    SystemRegistry,
+    SystemResolver,
+    probe_external_lightrag_service,
+    probe_model_requirement,
+)
+
+
+class FakeSecrets:
+    def __init__(self) -> None:
+        self.values: dict[str, str] = {}
+        self.deleted: list[str] = []
+
+    def set(self, value: str) -> str:
+        reference = f"secret://local/{len(self.values) + 1}"
+        self.values[reference] = value
+        return reference
+
+    def get(self, reference: str) -> str:
+        return self.values[reference]
+
+    def delete(self, reference: str) -> None:
+        self.deleted.append(reference)
+        self.values.pop(reference, None)
+
+
+def resources(tmp_path: Path) -> ProductResources:
+    return ProductResources(
+        drafts=tmp_path / "drafts",
+        connections=tmp_path / "connections",
+    )
+
+
+def connection(*, endpoint: str = "ollama.local") -> SystemConnection:
+    return SystemConnection(
+        system_id="lightrag",
+        display_name="LightRAG",
+        profile_id="lightrag",
+        profile_version="1.0.2",
+        logical_endpoint_ref=endpoint,
+        python_executable=sys.executable,
+    )
+
+
+def endpoint_digest(value: SystemConnection) -> str:
+    _, metadata = runtime_endpoint(
+        value.logical_endpoint_ref,
+        value.execution_provider,
+    )
+    return str(metadata["effective_endpoint_identity_digest"])
+
+
+def test_latest_profile_is_first_and_saved_version_is_never_rewritten(
+    tmp_path: Path,
+) -> None:
+    product = resources(tmp_path)
+    versions = [
+        item.profile_version
+        for item in product.profiles.list()
+        if item.profile_id == "lightrag"
+    ]
+    assert versions == ["1.0.2", "1.0.1", "1.0.0"]
+    assert product.profiles.latest("lightrag").profile_version == "1.0.2"
+    assert product.profiles.is_latest("lightrag", "1.0.2") is True
+    pinned = connection().model_copy(update={"profile_version": "1.0.1"})
+    product.save_connection(pinned)
+    assert product.get_connection("lightrag").profile_version == "1.0.1"
+
+
+def test_docker_runtime_translates_only_loopback_model_endpoints() -> None:
+    assert runtime_service_endpoint(
+        "http://127.0.0.1:11434/v1", "docker"
+    ) == "http://host.docker.internal:11434/v1"
+    assert runtime_service_endpoint(
+        "https://models.example.invalid/v1", "docker"
+    ) == "https://models.example.invalid/v1"
+
+
+def test_readiness_is_componentized_digest_bound_and_invalidated_on_change(
+    tmp_path: Path,
+) -> None:
+    product = resources(tmp_path)
+    saved = product.save_connection(connection())
+    readiness = SystemConnectionReadiness(
+        configuration_digest=saved.configuration_digest(),
+        effective_endpoint_identity_digest=endpoint_digest(saved),
+        worker_status=ConnectionComponentStatus.PASSED,
+        generation_model_status=ConnectionComponentStatus.PASSED,
+        embedding_model_status=ConnectionComponentStatus.PASSED,
+    )
+    tested = product.record_connection_readiness(saved, readiness)
+    assert tested.readiness_is_current is True
+    assert readiness_api_view(readiness) == {
+        "status": "passed",
+        "config_digest": saved.configuration_digest(),
+        "effective_endpoint_identity_digest": endpoint_digest(saved),
+        "tested_at": readiness.tested_at,
+        "worker": {"status": "passed", "message": None},
+        "model": {"status": "passed", "message": None},
+        "embedding": {"status": "passed", "message": None},
+    }
+
+    renamed = product.save_connection(
+        tested.model_copy(update={"display_name": "Renamed LightRAG"})
+    )
+    assert renamed.readiness_is_current is True
+    changed = product.save_connection(
+        renamed.model_copy(update={"logical_endpoint_ref": "ollama.other"})
+    )
+    assert changed.connection_test_status == "not_tested"
+    assert changed.connection_test_config_digest is None
+    assert changed.readiness_is_current is False
+
+
+def test_readiness_rejects_a_result_for_another_candidate() -> None:
+    candidate = connection()
+    stale = SystemConnectionReadiness(
+        configuration_digest="sha256:" + "0" * 64,
+        effective_endpoint_identity_digest=endpoint_digest(candidate),
+        worker_status=ConnectionComponentStatus.PASSED,
+        generation_model_status=ConnectionComponentStatus.PASSED,
+        embedding_model_status=ConnectionComponentStatus.PASSED,
+    )
+    with pytest.raises(ValueError, match="does not match candidate"):
+        candidate.with_readiness(stale)
+
+
+def _configured_llm(tmp_path: Path, secrets: FakeSecrets) -> LLMConfigurationService:
+    llm = LLMConfigurationService(tmp_path / "llm")
+    remote_ref = secrets.set("remote-key")
+    providers = [
+        LLMProviderConfig(
+            provider_id="ollama-local",
+            display_name="Local",
+            kind=LLMProviderKind.OLLAMA,
+            endpoint="http://127.0.0.1:11434",
+            model=DEFAULT_OLLAMA_MODEL,
+            embedding_model="bge-m3:latest",
+        ),
+        LLMProviderConfig(
+            provider_id="remote-one",
+            display_name="Remote",
+            kind=LLMProviderKind.OPENAI_COMPATIBLE,
+            endpoint="https://models.example.invalid/v1",
+            model="gpt-test",
+            api_key_ref=remote_ref,
+        ),
+    ]
+    bindings = [
+        LLMStageBinding(
+            stage=stage,
+            provider_id="ollama-local",
+            model=(
+                "bge-m3:latest"
+                if stage == LLMStage.RUNTIME_EMBEDDING
+                else DEFAULT_OLLAMA_MODEL
+            ),
+        )
+        for stage in STAGE_ORDER
+    ]
+    llm.save(providers, bindings, actor="test", reason="provider routing")
+    llm.update_health(
+        "ollama-local",
+        status=LLMHealthStatus.HEALTHY,
+        models=[DEFAULT_OLLAMA_MODEL, "bge-m3:latest"],
+        chat_models=[DEFAULT_OLLAMA_MODEL],
+        embedding_models=["bge-m3:latest"],
+        message=None,
+    )
+    llm.update_health(
+        "remote-one",
+        status=LLMHealthStatus.HEALTHY,
+        models=["gpt-test"],
+        chat_models=["gpt-test"],
+        embedding_models=[],
+        message=None,
+    )
+    return llm
+
+
+def test_provider_aware_selection_reaches_worker_launch_without_endpoint_in_spec(
+    tmp_path: Path,
+) -> None:
+    secrets = FakeSecrets()
+    llm = _configured_llm(tmp_path, secrets)
+    selection = llm.runtime_model_selection(
+        generation_provider_id="remote-one",
+        generation_model="gpt-test",
+        embedding_provider_id="ollama-local",
+        embedding_model="bge-m3:latest",
+    )
+    product = resources(tmp_path / "product")
+    candidate = product.save_connection(connection())
+    profile = product.profiles.get("lightrag", "1.0.2")
+    draft = EvaluationDraft(
+        dataset_release_id="release-1",
+        system_id="lightrag",
+        profile_id="lightrag",
+        profile_version="1.0.2",
+        runtime_model_selection=selection,
+    )
+    experiment = canonical_experiment(
+        draft,
+        candidate,
+        profile,
+        case_ids=["case-1"],
+    )
+    serialized = experiment.model_dump_json()
+    assert "models.example.invalid" not in serialized
+    assert experiment.adapter_config["model"] == {
+        "llm_binding": "openai",
+        "embedding_binding": "ollama",
+        "llm_model": "gpt-test",
+        "embedding_model": "bge-m3:latest",
+        "query_llm_binding": "openai",
+        "query_llm_model": "gpt-test",
+    }
+
+    resolver = SystemResolver(
+        SystemRegistry(tmp_path / "legacy"),
+        product,
+        secrets,
+        llm,
+    )
+    resolved = resolver.resolve(
+        "lightrag",
+        runtime_model_selection=experiment.runtime_model_selection,
+    )
+    assert resolved.command.environment["QUERY_LLM_BINDING_HOST"] == (
+        "https://models.example.invalid/v1"
+    )
+    assert resolved.command.environment["QUERY_LLM_BINDING_API_KEY"] == "remote-key"
+    assert resolved.command.environment["EMBEDDING_BINDING_HOST"] == (
+        "http://127.0.0.1:11434"
+    )
+    identity = resolver.plan_identity(
+        "lightrag",
+        expected_adapter_id="lightrag",
+        runtime_model_selection=experiment.runtime_model_selection,
+    )
+    assert identity.system_config_digest.startswith("sha256:")
+
+
+def test_runtime_selection_fails_closed_after_provider_endpoint_change(
+    tmp_path: Path,
+) -> None:
+    secrets = FakeSecrets()
+    llm = _configured_llm(tmp_path, secrets)
+    selection = llm.runtime_model_selection(
+        generation_provider_id="remote-one",
+        generation_model="gpt-test",
+        embedding_provider_id="ollama-local",
+        embedding_model="bge-m3:latest",
+    )
+    current = llm.current()
+    changed = [
+        item.model_copy(update={"endpoint": "https://changed.example.invalid/v1"})
+        if item.provider_id == "remote-one"
+        else item
+        for item in current.providers
+    ]
+    llm.save(changed, current.bindings, actor="test", reason="endpoint changed")
+    with pytest.raises(ValueError, match="configuration changed after admission"):
+        llm.resolve_runtime_model_selection(
+            selection,
+            execution_provider="local",
+            secret_store=secrets,
+        )
+
+
+def test_empty_model_catalogue_is_not_healthy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Response:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, list[object]]:
+            return {"models": []}
+
+    monkeypatch.setattr("rag_eval.llm.httpx.get", lambda *args, **kwargs: Response())
+    llm = LLMConfigurationService(tmp_path / "llm")
+    checked = llm.check_provider("ollama-local")
+    assert checked.health_status == LLMHealthStatus.MODEL_UNAVAILABLE
+    assert checked.health_message == "endpoint returned an empty model catalogue"
+    assert checked.health_config_digest is not None
+
+
+def test_candidate_resolution_and_model_probe_are_side_effect_free(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Response:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, list[dict[str, str]]]:
+            return {"models": [{"name": DEFAULT_OLLAMA_MODEL}]}
+
+    class InvocationResponse(Response):
+        def json(self) -> dict[str, str]:
+            return {"response": "O"}
+
+    product = resources(tmp_path / "product")
+    resolver = SystemResolver(SystemRegistry(tmp_path / "legacy"), product)
+    before = product.connections.list()
+    requirements = resolver.readiness_requirements(connection())
+    assert product.connections.list() == before
+    assert requirements.generation.model == DEFAULT_OLLAMA_MODEL
+    monkeypatch.setattr("rag_eval.systems.httpx.get", lambda *args, **kwargs: Response())
+    monkeypatch.setattr(
+        "rag_eval.systems.httpx.post",
+        lambda *args, **kwargs: InvocationResponse(),
+    )
+    status, message = probe_model_requirement(requirements.generation)
+    assert status == ConnectionComponentStatus.PASSED
+    assert message is None
+
+    missing, detail = probe_model_requirement(
+        ModelReadinessRequirement(
+            role="embedding",
+            binding="ollama",
+            model="missing-model",
+            endpoint="http://127.0.0.1:11434",
+        )
+    )
+    assert missing == ConnectionComponentStatus.FAILED
+    assert "not advertised" in str(detail)
+
+
+def test_unsaved_secret_is_bound_to_draft_test_digest_without_being_exposed(
+    tmp_path: Path,
+) -> None:
+    product = resources(tmp_path / "product")
+    resolver = SystemResolver(SystemRegistry(tmp_path / "legacy"), product)
+    first = resolver.readiness_requirements(
+        connection(),
+        transient_secrets={"QUERY_LLM_BINDING_API_KEY": "first-secret"},
+    )
+    second = resolver.readiness_requirements(
+        connection(),
+        transient_secrets={"QUERY_LLM_BINDING_API_KEY": "second-secret"},
+    )
+    assert first.configuration_digest != second.configuration_digest
+    assert "first-secret" not in first.configuration_digest
+    assert "second-secret" not in second.configuration_digest
+    assert product.connections.list() == []
+
+
+def test_secret_rotation_rolls_back_new_reference_when_config_write_fails() -> None:
+    secrets = FakeSecrets()
+    old_reference = secrets.set("old")
+
+    def fail(_bindings: dict[str, str]) -> None:
+        raise RuntimeError("disk unavailable")
+
+    with pytest.raises(RuntimeError, match="disk unavailable"):
+        persist_with_secret_rotation(
+            secrets,
+            {"API_KEY": old_reference},
+            {"API_KEY": "new"},
+            fail,
+        )
+    assert secrets.get(old_reference) == "old"
+    assert list(secrets.values) == [old_reference]
+
+
+def test_secret_rotation_deletes_old_reference_only_after_config_write() -> None:
+    secrets = FakeSecrets()
+    old_reference = secrets.set("old")
+    persisted: list[dict[str, str]] = []
+
+    result = persist_with_secret_rotation(
+        secrets,
+        {"API_KEY": old_reference},
+        {"API_KEY": "new"},
+        lambda bindings: persisted.append(dict(bindings)) or dict(bindings),
+    )
+
+    assert result == persisted[0]
+    new_reference = result["API_KEY"]
+    assert secrets.get(new_reference) == "new"
+    assert old_reference not in secrets.values
+    assert secrets.deleted == [old_reference]
+
+
+def test_secret_rotation_cleanup_failure_does_not_report_persist_failure() -> None:
+    class CleanupFailureSecrets(FakeSecrets):
+        def delete(self, reference: str) -> None:
+            if self.values.get(reference) == "old":
+                raise RuntimeError("keychain cleanup unavailable")
+            super().delete(reference)
+
+    secrets = CleanupFailureSecrets()
+    old_reference = secrets.set("old")
+    result = persist_with_secret_rotation(
+        secrets,
+        {"API_KEY": old_reference},
+        {"API_KEY": "new"},
+        lambda bindings: dict(bindings),
+    )
+
+    assert secrets.get(result["API_KEY"]) == "new"
+    # Old-reference cleanup is best effort after the authoritative config
+    # write; it must not turn a successful rotation into a false API failure.
+    assert secrets.get(old_reference) == "old"
+
+
+def test_llm_candidate_validation_does_not_persist(tmp_path: Path) -> None:
+    llm = LLMConfigurationService(tmp_path / "llm")
+    current = llm.current()
+    before = llm.current_path.read_bytes()
+    invalid = list(current.bindings)
+    invalid[0] = invalid[0].model_copy(update={"provider_id": "missing-provider"})
+    with pytest.raises(ValueError, match="unknown provider"):
+        llm.prepare_candidate(current.providers, invalid)
+    assert llm.current_path.read_bytes() == before
+    assert len(llm.revisions()) == 1
+
+
+def test_llm_configuration_digest_binds_secret_reference_without_exposing_it(
+    tmp_path: Path,
+) -> None:
+    llm = LLMConfigurationService(tmp_path / "llm")
+    current = llm.current()
+    original = current.providers[0].model_copy(
+        update={"api_key_ref": "secret://local/first-private-reference"}
+    )
+    rotated = original.model_copy(
+        update={"api_key_ref": "secret://local/second-private-reference"}
+    )
+    first = configuration_digest([original], current.bindings)
+    second = configuration_digest([rotated], current.bindings)
+    assert first != second
+    assert "private-reference" not in first
+    assert "private-reference" not in second
+
+
+def test_evaluation_draft_api_resolves_provider_ids_server_side(
+    tmp_path: Path,
+) -> None:
+    service = PlatformService(
+        PlatformPaths(tmp_path / "platform"), product_enabled=True
+    )
+    secrets = FakeSecrets()
+    service.secrets = secrets  # type: ignore[assignment]
+    service.llm = _configured_llm(tmp_path / "configured", secrets)
+    client = TestClient(create_app(service, start_supervisor=False))
+    response = client.post(
+        "/api/v1/product/evaluation-drafts",
+        json={
+            "mode": "basic",
+            "dataset_release_id": "release-1",
+            "system_id": "lightrag",
+            "profile_id": "lightrag",
+            "profile_version": "1.0.2",
+            "display_name": "provider-aware",
+            "adapter_overrides": {},
+            "query_overrides": {},
+            "metric_overrides": {},
+            "generation_provider_id": "remote-one",
+            "generation_model": "gpt-test",
+            "embedding_provider_id": "ollama-local",
+            "embedding_model": "bge-m3:latest",
+            "case_ids": None,
+            "seed": 0,
+            "repetitions": 1,
+        },
+    )
+    assert response.status_code == 200
+    selection = response.json()["runtime_model_selection"]
+    assert selection["generation"]["provider_id"] == "remote-one"
+    assert selection["embedding"]["provider_id"] == "ollama-local"
+    assert "models.example.invalid" not in response.text
+
+
+def test_draft_system_test_returns_component_readiness_without_persistence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = PlatformService(
+        PlatformPaths(tmp_path / "platform"), product_enabled=True
+    )
+
+    def fake_readiness(
+        _service: PlatformService,
+        candidate: SystemConnection,
+        *,
+        transient_secrets: dict[str, str] | None = None,
+    ) -> tuple[SystemConnectionReadiness, str, str]:
+        assert transient_secrets == {
+            "QUERY_LLM_BINDING_API_KEY": "unsaved-secret"
+        }
+        return (
+            SystemConnectionReadiness(
+                configuration_digest=candidate.configuration_digest(),
+                effective_endpoint_identity_digest=(
+                    _service.system_resolver.readiness_requirements(
+                        candidate
+                    ).effective_endpoint_identity_digest
+                ),
+                worker_status=ConnectionComponentStatus.PASSED,
+                generation_model_status=ConnectionComponentStatus.PASSED,
+                embedding_model_status=ConnectionComponentStatus.PASSED,
+            ),
+            "lightrag",
+            "local",
+        )
+
+    monkeypatch.setattr("rag_eval.api._run_product_system_readiness", fake_readiness)
+    client = TestClient(create_app(service, start_supervisor=False))
+    response = client.post(
+        "/api/v1/product/systems/test-draft",
+        json={
+            "connection": connection().model_dump(mode="json"),
+            "secrets": {"QUERY_LLM_BINDING_API_KEY": "unsaved-secret"},
+        },
+    )
+    assert response.status_code == 200
+    assert response.json()["worker"] == {"status": "passed", "message": None}
+    assert response.json()["model"] == {"status": "passed", "message": None}
+    assert response.json()["embedding"] == {"status": "passed", "message": None}
+    assert service.products is not None
+    assert service.products.connections.list() == []
+
+
+def test_saved_system_test_persists_digest_bound_readiness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = PlatformService(
+        PlatformPaths(tmp_path / "platform"), product_enabled=True
+    )
+
+    def fake_readiness(
+        _service: PlatformService,
+        candidate: SystemConnection,
+        *,
+        transient_secrets: dict[str, str] | None = None,
+    ) -> tuple[SystemConnectionReadiness, str, str]:
+        assert transient_secrets is None
+        return (
+            SystemConnectionReadiness(
+                configuration_digest=candidate.configuration_digest(),
+                effective_endpoint_identity_digest=(
+                    _service.system_resolver.readiness_requirements(
+                        candidate
+                    ).effective_endpoint_identity_digest
+                ),
+                worker_status=ConnectionComponentStatus.PASSED,
+                generation_model_status=ConnectionComponentStatus.PASSED,
+                embedding_model_status=ConnectionComponentStatus.PASSED,
+            ),
+            "lightrag",
+            "local",
+        )
+
+    monkeypatch.setattr("rag_eval.api._run_product_system_readiness", fake_readiness)
+    client = TestClient(create_app(service, start_supervisor=False))
+    saved = client.post(
+        "/api/v1/product/systems",
+        json={"connection": connection().model_dump(mode="json")},
+    )
+    assert saved.status_code == 200
+    tested = client.post("/api/v1/product/systems/lightrag/test")
+    assert tested.status_code == 200
+    summary = client.get("/api/v1/product/systems").json()[0]
+    assert summary["profile_available"] is True
+    assert summary["readiness_current"] is True
+    assert summary["worker_test_status"] == "passed"
+    assert summary["generation_model_test_status"] == "passed"
+    assert summary["embedding_model_test_status"] == "passed"
+
+
+def test_saved_system_with_retired_profile_is_reported_but_not_ready(
+    tmp_path: Path,
+) -> None:
+    service = PlatformService(
+        PlatformPaths(tmp_path / "platform"), product_enabled=True
+    )
+    assert service.products is not None
+    retired = connection().model_copy(
+        update={
+            "system_id": "retired-system",
+            "display_name": "Retired profile system",
+            "profile_id": "retired-profile",
+            "profile_version": "9.9.9",
+            "connection_test_status": "passed",
+        }
+    )
+    service.products.connections.save(retired, retired.system_id)
+
+    client = TestClient(create_app(service, start_supervisor=False))
+    response = client.get("/api/v1/product/systems")
+
+    assert response.status_code == 200
+    summary = response.json()[0]
+    assert summary["system_id"] == "retired-system"
+    assert summary["profile_available"] is False
+    assert summary["readiness_current"] is False
+
+
+def test_saved_system_rejects_duplicate_connection_tests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = PlatformService(
+        PlatformPaths(tmp_path / "platform"), product_enabled=True
+    )
+    started = Event()
+    release = Event()
+
+    def blocking_readiness(
+        _service: PlatformService,
+        candidate: SystemConnection,
+        *,
+        transient_secrets: dict[str, str] | None = None,
+    ) -> tuple[SystemConnectionReadiness, str, str]:
+        assert transient_secrets is None
+        started.set()
+        assert release.wait(timeout=5)
+        return (
+            SystemConnectionReadiness(
+                configuration_digest=candidate.configuration_digest(),
+                effective_endpoint_identity_digest=endpoint_digest(candidate),
+                worker_status=ConnectionComponentStatus.PASSED,
+                generation_model_status=ConnectionComponentStatus.PASSED,
+                embedding_model_status=ConnectionComponentStatus.PASSED,
+            ),
+            "lightrag",
+            "local",
+        )
+
+    monkeypatch.setattr(
+        "rag_eval.api._run_product_system_readiness", blocking_readiness
+    )
+    with TestClient(create_app(service, start_supervisor=False)) as client:
+        saved = client.post(
+            "/api/v1/product/systems",
+            json={"connection": connection().model_dump(mode="json")},
+        )
+        assert saved.status_code == 200
+        responses: list[int] = []
+        first = Thread(
+            target=lambda: responses.append(
+                client.post("/api/v1/product/systems/lightrag/test").status_code
+            )
+        )
+        first.start()
+        assert started.wait(timeout=5)
+        duplicate = client.post("/api/v1/product/systems/lightrag/test")
+        assert duplicate.status_code == 409
+        assert "already running" in duplicate.json()["detail"]
+        release.set()
+        first.join(timeout=5)
+        assert responses == [200]
+
+
+def test_direct_lightrag_connection_is_query_only_and_strips_model_claims(
+    tmp_path: Path,
+) -> None:
+    service = PlatformService(
+        PlatformPaths(tmp_path / "platform"), product_enabled=True
+    )
+    assert service.products is not None
+    direct = SystemConnection(
+        system_id="lightrag",
+        display_name="Existing LightRAG",
+        profile_id="lightrag",
+        profile_version="1.0.2",
+        execution_provider="local",
+        connection_mode="direct_service",
+        service_url="http://127.0.0.1:49153/",
+        python_executable=sys.executable,
+    )
+    assert direct.service_url == "http://127.0.0.1:49153"
+    assert direct.provenance_capability == "answer_only"
+
+    resolved = service.system_resolver.resolve_candidate(direct)
+    assert resolved.execution_metadata["connection_mode"] == "direct_service"
+    assert resolved.execution_metadata["provenance_capability"] == "answer_only"
+    assert "OLLAMA_HOST" not in resolved.command.environment
+    requirements = service.system_resolver.readiness_requirements(direct)
+    assert requirements.generation.endpoint == direct.service_url
+    assert requirements.generation.model == "service_managed_unverified"
+
+    profile = service.products.profiles.get("lightrag", "1.0.2")
+    spec = canonical_experiment(
+        EvaluationDraft(
+            dataset_release_id="release-direct",
+            system_id="lightrag",
+            profile_id="lightrag",
+            profile_version="1.0.2",
+            display_name="direct run",
+        ),
+        direct,
+        profile,
+        case_ids=["case-1"],
+    )
+    assert spec.adapter_config["connection_mode"] == "direct_service"
+    assert spec.adapter_config["service_url"] == "http://127.0.0.1:49153"
+    assert "model" not in spec.adapter_config
+    assert spec.runtime_model_selection is None
+
+    with pytest.raises(ValueError, match="local Worker"):
+        SystemConnection(
+            **{**direct.model_dump(mode="python"), "execution_provider": "docker"}
+        )
+    with pytest.raises(ValueError, match="must not contain credentials"):
+        SystemConnection(
+            **{
+                **direct.model_dump(mode="python"),
+                "service_url": "http://user:secret@127.0.0.1:49153",
+            }
+        )
+
+
+def test_external_lightrag_readiness_uses_health_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[str, dict[str, object]]] = []
+
+    class Response:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, str]:
+            return {"status": "healthy"}
+
+    def get(url: str, **kwargs: object) -> Response:
+        calls.append((url, kwargs))
+        return Response()
+
+    monkeypatch.setattr("rag_eval.systems.httpx.get", get)
+    status, message = probe_external_lightrag_service(
+        ModelReadinessRequirement(
+            role="external_lightrag",
+            binding="external_lightrag",
+            model="service_managed_unverified",
+            endpoint="http://127.0.0.1:49153",
+            api_key="test-key",
+        )
+    )
+
+    assert status == ConnectionComponentStatus.PASSED
+    assert "unverified" in message
+    assert calls == [
+        (
+            "http://127.0.0.1:49153/health",
+            {
+                "headers": {"X-API-Key": "test-key"},
+                "timeout": 8.0,
+                "follow_redirects": False,
+                "trust_env": False,
+            },
+        )
+    ]
+
+
+def test_direct_system_api_exposes_boundary_and_rejects_platform_models(
+    tmp_path: Path,
+) -> None:
+    service = PlatformService(
+        PlatformPaths(tmp_path / "platform"), product_enabled=True
+    )
+    client = TestClient(create_app(service, start_supervisor=False))
+    saved = client.post(
+        "/api/v1/product/systems",
+        json={
+            "connection": {
+                "system_id": "lightrag",
+                "display_name": "Existing LightRAG",
+                "profile_id": "lightrag",
+                "profile_version": "1.0.2",
+                "execution_provider": "local",
+                "connection_mode": "direct_service",
+                "service_url": "http://127.0.0.1:49153",
+                "logical_endpoint_ref": "ollama.local",
+            }
+        },
+    )
+    assert saved.status_code == 200
+    assert saved.json()["connection_mode"] == "direct_service"
+    assert saved.json()["provenance_capability"] == "answer_only"
+    assert saved.json()["service_url"] == "http://127.0.0.1:49153"
+
+    draft = client.post(
+        "/api/v1/product/evaluation-drafts",
+        json={
+            "mode": "basic",
+            "dataset_release_id": "release-direct",
+            "system_id": "lightrag",
+            "profile_id": "lightrag",
+            "profile_version": "1.0.2",
+            "display_name": "direct",
+            "generation_provider_id": "provider-a",
+            "generation_model": "model-a",
+            "embedding_provider_id": "provider-a",
+            "embedding_model": "embed-a",
+        },
+    )
+    assert draft.status_code == 400
+    assert "owns its model configuration" in draft.json()["detail"]

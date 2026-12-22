@@ -1,16 +1,6 @@
-import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
-import { localeStorageKey, resolveLocale, translate, type Locale, type MessageKey, type MessageValues } from './index'
-
-interface LocaleContextValue {
-  locale: Locale
-  setLocale: (locale: Locale) => void
-  t: (key: MessageKey, values?: MessageValues) => string
-  formatDate: (value: string | number | Date) => string
-  formatNumber: (value: number, options?: Intl.NumberFormatOptions) => string
-  formatPercent: (value: number, maximumFractionDigits?: number) => string
-}
-
-const LocaleContext = createContext<LocaleContextValue | null>(null)
+import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { localeStorageKey, resolveLocale, translate, type Locale } from './index'
+import { LocaleContext, type LocaleContextValue } from './context'
 
 function browserLocales(): string[] {
   if (typeof navigator === 'undefined') return []
@@ -41,10 +31,4 @@ export function LocaleProvider({ children }: { children: ReactNode }) {
   }), [locale])
 
   return <LocaleContext.Provider value={value}>{children}</LocaleContext.Provider>
-}
-
-export function useLocale(): LocaleContextValue {
-  const context = useContext(LocaleContext)
-  if (!context) throw new Error('useLocale must be used inside LocaleProvider')
-  return context
 }

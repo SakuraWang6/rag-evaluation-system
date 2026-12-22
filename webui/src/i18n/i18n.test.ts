@@ -20,4 +20,8 @@ describe('i18n foundation', () => {
       expect(translate(locale, 'product.authoring.generateBatch', { count: 3 })).not.toBe('')
     }
   })
+
+  it('falls back to the requested key instead of crashing on a new backend phase', () => {
+    expect(translate('zh-CN', 'product.authoring.analysisPhase.future_phase' as never)).toBe('product.authoring.analysisPhase.future_phase')
+  })
 })

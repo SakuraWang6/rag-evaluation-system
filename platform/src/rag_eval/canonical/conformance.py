@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import hashlib
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
+from typing import Callable
 
 from rag_eval.contracts.canonical import (
     CANONICAL_GOLD_ELIGIBILITY_POLICY_IDENTITY,
@@ -168,23 +169,78 @@ class CanonicalConformanceSuite:
 
     policy_identity = CANONICAL_GOLD_ELIGIBILITY_POLICY_IDENTITY
 
-    def evaluate(self, document: CanonicalDocument) -> CanonicalConformanceReport:
+    def evaluate(
+        self,
+        document: CanonicalDocument,
+        *,
+        checkpoint: Callable[[], None] | None = None,
+    ) -> CanonicalConformanceReport:
+        if checkpoint is not None:
+            checkpoint()
         objects = {item.object_id: item for item in document.objects}
         relations = {
             (item.relation_type, item.source_object_id, item.target_object_id)
             for item in document.relations
         }
-        duplicate_locators = self._duplicate_typed_locators(document.objects)
-        results = tuple(
-            self._evaluate_object(
-                document=document,
-                item=item,
-                objects=objects,
-                relations=relations,
-                duplicate_locators=duplicate_locators,
-            )
-            for item in document.objects
+        if checkpoint is not None:
+            checkpoint()
+        # These indexes are shared by every per-object rule.  Rebuilding the
+        # parent-edge set and rescanning every relation for every object made
+        # conformance quadratic in document size (14k objects x 66k relations
+        # for a representative DOCX).  Besides making analysis take minutes,
+        # that pure-Python scan could monopolize the GIL long enough to starve
+        # otherwise unrelated ASGI requests even though analysis itself ran in
+        # a worker thread.
+        parent_edges = frozenset(
+            (source, target)
+            for relation_type, source, target in relations
+            if relation_type == CanonicalRelationType.PARENT_CHILD
         )
+        parented_object_ids = frozenset(target for _source, target in parent_edges)
+        relation_counts_by_source = Counter(
+            (relation_type, source)
+            for relation_type, source, _target in relations
+        )
+        logical_cells_by_table: dict[str, list[CanonicalObject]] = defaultdict(list)
+        for index, item in enumerate(document.objects):
+            if checkpoint is not None and index % 256 == 0:
+                checkpoint()
+            if item.object_type != CanonicalObjectType.LOGICAL_CELL:
+                continue
+            table_id = item.attributes.get("table_id")
+            if isinstance(table_id, str):
+                logical_cells_by_table[table_id].append(item)
+        table_subtypes: dict[str, str] = {}
+        for index, item in enumerate(document.objects):
+            if checkpoint is not None and index % 256 == 0:
+                checkpoint()
+            if item.object_type == CanonicalObjectType.TABLE:
+                table_subtypes[item.object_id] = self._table_subtype(
+                    item, logical_cells_by_table
+                )
+        duplicate_locators = self._duplicate_typed_locators(
+            document.objects, checkpoint=checkpoint
+        )
+        result_values: list[CanonicalObjectConformance] = []
+        for index, item in enumerate(document.objects):
+            if checkpoint is not None and index % 256 == 0:
+                checkpoint()
+            result_values.append(
+                self._evaluate_object(
+                    document=document,
+                    item=item,
+                    objects=objects,
+                    relations=relations,
+                    parent_edges=parent_edges,
+                    parented_object_ids=parented_object_ids,
+                    relation_counts_by_source=relation_counts_by_source,
+                    table_subtypes=table_subtypes,
+                    duplicate_locators=duplicate_locators,
+                )
+            )
+        results = tuple(result_values)
+        if checkpoint is not None:
+            checkpoint()
         return CanonicalConformanceReport.build(
             canonical_digest=document.manifest.canonical_digest,
             source_sha256=document.manifest.source_sha256,
@@ -218,6 +274,12 @@ class CanonicalConformanceSuite:
         item: CanonicalObject,
         objects: Mapping[str, CanonicalObject],
         relations: set[tuple[CanonicalRelationType, str, str]],
+        parent_edges: frozenset[tuple[str, str]],
+        parented_object_ids: frozenset[str],
+        relation_counts_by_source: Mapping[
+            tuple[CanonicalRelationType, str], int
+        ],
+        table_subtypes: Mapping[str, str],
         duplicate_locators: set[tuple[CanonicalObjectType, str]],
     ) -> CanonicalObjectConformance:
         locator_digest = self._locator_digest(item)
@@ -226,7 +288,7 @@ class CanonicalConformanceSuite:
             if item.canonical_value is not None
             else None
         )
-        subtype = self._subtype(item, objects)
+        subtype = self._subtype(item, objects, table_subtypes)
         reasons = self._identity_reasons(document, item)
         if (item.object_type, locator_digest) in duplicate_locators:
             reasons.append("duplicate_typed_locator")
@@ -254,6 +316,9 @@ class CanonicalConformanceSuite:
                 item=item,
                 objects=objects,
                 relations=relations,
+                parent_edges=parent_edges,
+                parented_object_ids=parented_object_ids,
+                relation_counts_by_source=relation_counts_by_source,
             )
         )
         rule = _RULE_BY_SUBTYPE.get(subtype)
@@ -296,10 +361,15 @@ class CanonicalConformanceSuite:
         return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
 
     def _duplicate_typed_locators(
-        self, objects: Sequence[CanonicalObject]
+        self,
+        objects: Sequence[CanonicalObject],
+        *,
+        checkpoint: Callable[[], None] | None = None,
     ) -> set[tuple[CanonicalObjectType, str]]:
         typed: dict[tuple[CanonicalObjectType, str], list[str]] = defaultdict(list)
-        for item in objects:
+        for index, item in enumerate(objects):
+            if checkpoint is not None and index % 256 == 0:
+                checkpoint()
             if not item.provenance.source_spans:
                 continue
             digest = self._locator_digest(item)
@@ -337,6 +407,7 @@ class CanonicalConformanceSuite:
         self,
         item: CanonicalObject,
         objects: Mapping[str, CanonicalObject],
+        table_subtypes: Mapping[str, str],
     ) -> str:
         if item.object_type == CanonicalObjectType.PARAGRAPH:
             return (
@@ -347,12 +418,12 @@ class CanonicalConformanceSuite:
         if item.object_type == CanonicalObjectType.TEXT_SPAN:
             return "text_span.standard"
         if item.object_type == CanonicalObjectType.TABLE:
-            return self._table_subtype(item, objects)
+            return table_subtypes[item.object_id]
         if item.object_type == CanonicalObjectType.LOGICAL_CELL:
             table = objects.get(str(item.attributes.get("table_id") or ""))
             if table is None or table.object_type != CanonicalObjectType.TABLE:
                 return "logical_cell.missing_table"
-            return self._table_subtype(table, objects).replace(
+            return table_subtypes[table.object_id].replace(
                 "table.", "logical_cell.", 1
             )
         if item.object_type == CanonicalObjectType.CELL:
@@ -362,7 +433,7 @@ class CanonicalConformanceSuite:
     @staticmethod
     def _table_subtype(
         table: CanonicalObject,
-        objects: Mapping[str, CanonicalObject],
+        logical_cells_by_table: Mapping[str, Sequence[CanonicalObject]],
     ) -> str:
         classes = {
             str(value)
@@ -380,12 +451,7 @@ class CanonicalConformanceSuite:
         header_columns = int(table.attributes.get("header_column_count") or 0)
         if not (header_rows or header_columns):
             return "table.headerless"
-        logical_cells = [
-            item
-            for item in objects.values()
-            if item.object_type == CanonicalObjectType.LOGICAL_CELL
-            and item.attributes.get("table_id") == table.object_id
-        ]
+        logical_cells = logical_cells_by_table.get(table.object_id, ())
         has_data = any(
             int(item.attributes.get("logical_row_start") or 0) > header_rows
             and (
@@ -415,6 +481,11 @@ class CanonicalConformanceSuite:
         item: CanonicalObject,
         objects: Mapping[str, CanonicalObject],
         relations: set[tuple[CanonicalRelationType, str, str]],
+        parent_edges: frozenset[tuple[str, str]],
+        parented_object_ids: frozenset[str],
+        relation_counts_by_source: Mapping[
+            tuple[CanonicalRelationType, str], int
+        ],
     ) -> list[str]:
         reasons: list[str] = []
         span = item.provenance.source_spans[0] if item.provenance.source_spans else None
@@ -422,13 +493,8 @@ class CanonicalConformanceSuite:
         if not isinstance(coordinates.get("body_ordinal"), int):
             reasons.append("body_ordinal_missing")
 
-        parent_edges = {
-            (source, target)
-            for relation_type, source, target in relations
-            if relation_type == CanonicalRelationType.PARENT_CHILD
-        }
         if item.object_type == CanonicalObjectType.PARAGRAPH:
-            if not any(target == item.object_id for _source, target in parent_edges):
+            if item.object_id not in parented_object_ids:
                 reasons.append("paragraph_parent_relation_missing")
         elif item.object_type == CanonicalObjectType.TEXT_SPAN:
             block_id = item.attributes.get("block_id")
@@ -448,21 +514,22 @@ class CanonicalConformanceSuite:
             expected_logical_columns = int(
                 item.attributes.get("logical_column_count") or 0
             )
-            actual_rows = sum(
-                relation_type == CanonicalRelationType.TABLE_CONTAINS_ROW
-                and source == item.object_id
-                for relation_type, source, _target in relations
+            actual_rows = relation_counts_by_source.get(
+                (CanonicalRelationType.TABLE_CONTAINS_ROW, item.object_id), 0
             )
-            actual_logical_rows = sum(
-                relation_type == CanonicalRelationType.TABLE_CONTAINS_LOGICAL_ROW
-                and source == item.object_id
-                for relation_type, source, _target in relations
+            actual_logical_rows = relation_counts_by_source.get(
+                (
+                    CanonicalRelationType.TABLE_CONTAINS_LOGICAL_ROW,
+                    item.object_id,
+                ),
+                0,
             )
-            actual_logical_columns = sum(
-                relation_type
-                == CanonicalRelationType.TABLE_CONTAINS_LOGICAL_COLUMN
-                and source == item.object_id
-                for relation_type, source, _target in relations
+            actual_logical_columns = relation_counts_by_source.get(
+                (
+                    CanonicalRelationType.TABLE_CONTAINS_LOGICAL_COLUMN,
+                    item.object_id,
+                ),
+                0,
             )
             if actual_rows != expected_rows:
                 reasons.append("table_physical_row_relation_count_mismatch")

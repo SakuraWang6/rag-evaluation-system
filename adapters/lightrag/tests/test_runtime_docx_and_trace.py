@@ -47,6 +47,11 @@ class _AliveServer:
         return None
 
 
+class _DirectClient:
+    async def aclose(self) -> None:
+        return None
+
+
 class _CapturedAsyncResponse:
     def raise_for_status(self) -> None:
         return None
@@ -326,6 +331,111 @@ def test_query_retains_native_trace_and_exposes_rendered_prompt() -> None:
     assert observation.capabilities.prompt_trace is True
 
 
+def test_direct_service_is_answer_only_and_never_ingests_or_stops_service(
+    tmp_path: Path,
+) -> None:
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    payload = b"PK\x03\x04direct-service-docx"
+    (source_dir / "fixture.docx").write_bytes(payload)
+    canonical = source_dir / "canonical.jsonl"
+    canonical.write_text('{"document_id":"direct-doc"}\n', encoding="utf-8")
+    adapter = LightRAGAdapter()
+
+    async def connect_direct(_config):
+        adapter._client = _DirectClient()  # type: ignore[assignment]
+        adapter._endpoint = "http://127.0.0.1:49153"
+        return {"status": "healthy", "version": "external"}
+
+    async def forbidden_upload(*_args, **_kwargs):
+        raise AssertionError("direct service mode must never upload the benchmark DOCX")
+
+    async def query(_path: str, _payload: dict[str, object]):
+        return {
+            "response": "42 ms",
+            # Even a similarly shaped payload is not trusted without a
+            # separately verified external trace contract.
+            "evaluation_trace": {"retrieval_stages": {"raw_retrieval": []}},
+        }
+
+    adapter._connect_direct_service = connect_direct  # type: ignore[method-assign]
+    adapter._post_document = forbidden_upload  # type: ignore[method-assign]
+    adapter._post_json = query  # type: ignore[method-assign]
+    config = {
+        "connection_mode": "direct_service",
+        "service_url": "http://127.0.0.1:49153/",
+    }
+    prepared = asyncio.run(
+        adapter.prepare(
+            OriginalDocumentV2(
+                document_id="direct-doc",
+                source_path="fixture.docx",
+                source_sha256=hashlib.sha256(payload).hexdigest(),
+                original_name="fixture.docx",
+                canonical_catalog_path=canonical.name,
+                canonical_catalog_sha256=hashlib.sha256(canonical.read_bytes()).hexdigest(),
+            ),
+            ResolvedAdapterConfigV2(
+                run_id="direct-service-test",
+                work_dir=str(tmp_path / "work"),
+                source_dir=str(source_dir),
+                platform_version="test",
+                seed=0,
+                repetition=1,
+                adapter_config=config,
+                adapter_config_digest=digest_json(config),
+            ),
+        )
+    )
+    assert prepared.ingestion_receipt.ingested_documents == 0
+    assert prepared.ingestion_receipt.details["ingestion_performed"] is False
+    assert prepared.observation_profile.capabilities.answer is True
+    assert prepared.observation_profile.capabilities.provenance is False
+    assert prepared.observation_profile.capabilities.candidate_retrieval is False
+
+    result = asyncio.run(
+        adapter.query(
+            prepared,
+            NativeQueryV2(
+                case_id="case-direct",
+                question="受控延迟是多少？",
+                generate_answer=True,
+                retrieval_candidate_k=20,
+                final_context_k=5,
+                max_context_tokens=4096,
+                generation_options={},
+            ),
+        )
+    )
+    assert result.trace.answer.observation_status == ObservationStatus.OBSERVED
+    assert result.trace.answer.content == "42 ms"
+    assert result.trace.raw_retrieval.observation_status == ObservationStatus.UNSUPPORTED
+    asyncio.run(adapter.close())
+    assert adapter._server is None
+
+
+def test_direct_service_health_does_not_report_unhealthy_payload_as_ready() -> None:
+    adapter = LightRAGAdapter()
+    adapter._config = resolve_config(
+        {
+            "connection_mode": "direct_service",
+            "service_url": "http://127.0.0.1:49153",
+        }
+    )
+    adapter._client = _DirectClient()  # type: ignore[assignment]
+
+    async def degraded_health(_path: str, *, timeout: float):
+        assert timeout == 2.0
+        return {"status": "degraded"}
+
+    adapter._get_json = degraded_health  # type: ignore[method-assign]
+    report = asyncio.run(adapter.health())
+
+    assert report.status == "degraded"
+    assert report.ready is False
+    assert report.details["reason"] == "external service health is not ready"
+
+
 def _formal_native_fixture(tmp_path: Path) -> tuple[object, str, str, dict[str, object]]:
     source_sha = hashlib.sha256(b"formal-native-docx").hexdigest()
     document_id = "doc-formal-native"
@@ -341,7 +451,7 @@ def _formal_native_fixture(tmp_path: Path) -> tuple[object, str, str, dict[str, 
                     "document_id": document_id,
                     "object_id": f"{document_id}:cell:{row}{column}",
                     "object_type": "cell",
-                    "canonicalizer": "rag-eval-authoring-canonicalizer/5",
+                    "canonicalizer": "rag-eval-authoring-canonicalizer/6",
                     "source_sha256": source_sha,
                     "canonical_value": value,
                     "status": "supported",
@@ -362,7 +472,7 @@ def _formal_native_fixture(tmp_path: Path) -> tuple[object, str, str, dict[str, 
             "document_id": document_id,
             "object_id": f"{document_id}:block:00001",
             "object_type": "block",
-            "canonicalizer": "rag-eval-authoring-canonicalizer/5",
+            "canonicalizer": "rag-eval-authoring-canonicalizer/6",
             "source_sha256": source_sha,
             "canonical_value": "Repeated",
             "status": "supported",
@@ -375,7 +485,7 @@ def _formal_native_fixture(tmp_path: Path) -> tuple[object, str, str, dict[str, 
             "document_id": document_id,
             "object_id": f"{document_id}:table:00001",
             "object_type": "table",
-            "canonicalizer": "rag-eval-authoring-canonicalizer/5",
+            "canonicalizer": "rag-eval-authoring-canonicalizer/6",
             "source_sha256": source_sha,
             "canonical_value": "A | B\nC | D",
             "status": "supported",

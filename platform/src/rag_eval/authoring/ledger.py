@@ -26,6 +26,7 @@ from rag_eval.authoring.models import (
     QuestionCandidate,
 )
 from rag_eval.authoring.storage import AuthoringWorkspaceStore
+from rag_eval.authoring.quality import CandidateQualityAssessment
 from rag_eval.storage.atomic import atomic_write_json
 from rag_eval.storage.ids import safe_id
 
@@ -300,6 +301,7 @@ class Review(LedgerModel):
     reviewer_role: Literal[ActorRole.REVIEWER] = ActorRole.REVIEWER
     decision: ReviewDecision
     checklist: dict[str, bool] = Field(default_factory=dict)
+    quality_decision: CandidateQualityAssessment | None = None
     comments: str = ""
     created_at: datetime
 
@@ -530,10 +532,19 @@ class AuthoringLedger:
         reviewer: str,
         decision: ReviewDecision,
         checklist: dict[str, bool] | None = None,
+        quality_decision: CandidateQualityAssessment | None = None,
         comments: str = "",
     ) -> Review:
         target = self._revision_by_id(dataset_id, target_kind, reviewed_revision_id)
-        if target.lifecycle not in {LifecycleState.PROPOSED, LifecycleState.REVIEWED}:
+        exact_payload_confirmation = (
+            target.lifecycle == LifecycleState.APPROVED
+            and decision == ReviewDecision.APPROVE
+            and quality_decision is not None
+        )
+        if (
+            target.lifecycle not in {LifecycleState.PROPOSED, LifecycleState.REVIEWED}
+            and not exact_payload_confirmation
+        ):
             raise LedgerError("only proposed or reviewed revisions can be reviewed")
         if reviewer == target.actor:
             raise LedgerError("an author cannot review their own revision")
@@ -544,6 +555,7 @@ class AuthoringLedger:
             reviewer_identity=reviewer,
             decision=decision,
             checklist=checklist or {},
+            quality_decision=quality_decision,
             comments=comments,
             created_at=_now(),
         )

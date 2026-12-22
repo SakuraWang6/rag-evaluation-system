@@ -20,7 +20,7 @@ from typing import Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from rag_eval.adapters.native_observation import unavailable_native_result
 from rag_eval.contracts.native import (
     IngestionReceiptV2,
@@ -54,6 +54,30 @@ ADAPTER_VERSION = "0.1.0"
 # experiment contract; this short, non-configurable allowance is only for the
 # loopback server to serialize and return that result without racing httpx.
 QUERY_RESPONSE_GRACE_SECONDS = 15.0
+DIRECT_SERVICE_READY_STATUSES = frozenset({"healthy", "ready", "ok", "running"})
+
+
+def lightrag_server_available() -> bool:
+    """Return whether this worker runtime can launch LightRAG's API server."""
+    try:
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import lightrag.api.lightrag_server; "
+                    "import lightrag.parser.docx.parse_document"
+                ),
+            ],
+            check=False,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +134,8 @@ class LightRAGAdapterConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     profile: Literal["legacy", "structured"] = "legacy"
+    connection_mode: Literal["managed_worker", "direct_service"] = "managed_worker"
+    service_url: str | None = None
     query_mode: Literal["naive"] = "naive"
     chunking: ChunkingConfig = Field(default_factory=ChunkingConfig)
     retrieval_candidate_k: int = Field(default=20, ge=1)
@@ -138,6 +164,16 @@ class LightRAGAdapterConfig(BaseModel):
     # QUERY_LLM_TIMEOUT as an integer environment value.
     query_timeout_seconds: int = Field(default=300, ge=30)
     poll_interval_seconds: float = Field(default=0.25, gt=0)
+
+    @model_validator(mode="after")
+    def validate_connection(self) -> LightRAGAdapterConfig:
+        if self.connection_mode == "direct_service":
+            if self.service_url is None:
+                raise ValueError("direct LightRAG service URL is required")
+            self.service_url = normalize_service_url(self.service_url)
+        elif self.service_url is not None:
+            raise ValueError("managed Worker mode must not set a direct service URL")
+        return self
 
     def validate_invariants(self) -> None:
         if self.chunking.chunk_overlap_token_size >= self.chunking.chunk_token_size:
@@ -208,7 +244,11 @@ class LightRAGAdapter:
         ingestion = await self._ingest_document(original_docx)
         source, runtime, observation = build_prepared_identities(
             document=original_docx,
-            runtime_config=self._require_prepared().model_dump(mode="json"),
+            runtime_config=(
+                prepared.effective_config
+                if self._require_prepared().connection_mode == "direct_service"
+                else self._require_prepared().model_dump(mode="json")
+            ),
             system_version=prepared.system_version,
             adapter_version=ADAPTER_VERSION,
         )
@@ -229,6 +269,9 @@ class LightRAGAdapter:
                 str(artifact_digest) if artifact_digest is not None else None
             ),
             details=dict(ingestion.details),
+            ingested_documents=(
+                0 if ingestion.details.get("ingestion_performed") is False else 1
+            ),
         )
         self._prepared_system = PreparedSystemV2.build(
             effective_config=prepared.effective_config,
@@ -259,10 +302,37 @@ class LightRAGAdapter:
         self._resolved_config = resolved_config
         self._config = effective
         self._work_dir = work_dir
+        if effective.connection_mode == "direct_service":
+            health = await self._connect_direct_service(effective)
+            health_digest = hashlib.sha256(
+                json.dumps(health, sort_keys=True, separators=(",", ":")).encode()
+            ).hexdigest()
+            return _RuntimePreparation(
+                effective_config={
+                    **effective.model_dump(mode="json", exclude={"model"}),
+                    "ingestion_policy": {
+                        "ingestion_performed": False,
+                        "external_preexisting_index": True,
+                    },
+                    "runtime": {
+                        "connection_mode": "direct_service",
+                        "service_endpoint_digest": hashlib.sha256(
+                            (effective.service_url or "").encode()
+                        ).hexdigest(),
+                        "health_observation_digest": health_digest,
+                        "model_identity": "service_managed_unverified",
+                    },
+                    "model_digests": {},
+                    "model_artifacts": {},
+                    "cache_policy": {"answer": "external_service_owned"},
+                    "isolation": "external_preexisting_service",
+                    "provenance_capability": "answer_only",
+                    "code_identity": code_identity(),
+                },
+                system_version="external-lightrag-unverified",
+            )
         await self._start_server(work_dir)
-        runtime_identity = safe_runtime_identity(
-            build_server_environment(effective, work_dir)
-        )
+        runtime_identity = safe_runtime_identity(build_server_environment(effective, work_dir))
         model_artifacts = await ollama_model_artifacts(runtime_identity)
         return _RuntimePreparation(
             effective_config={
@@ -288,7 +358,39 @@ class LightRAGAdapter:
     async def health(self) -> NativeHealthReportV2:
         if self._closed:
             return NativeHealthReportV2(status="closed", ready=False)
+        if self._config is not None and self._config.connection_mode == "direct_service":
+            try:
+                payload = await self._get_json("/health", timeout=2.0)
+            except Exception as exc:  # noqa: BLE001
+                return NativeHealthReportV2(
+                    status="failed", ready=False, details={"reason": str(exc)}
+                )
+            observed_status = str(payload.get("status") or "unknown")
+            ready = observed_status.casefold() in DIRECT_SERVICE_READY_STATUSES
+            return NativeHealthReportV2(
+                status=observed_status,
+                ready=ready,
+                details={
+                    "endpoint": "external_service",
+                    "prepared": self._prepared_system is not None,
+                    "provenance_capability": "answer_only",
+                    **(
+                        {}
+                        if ready
+                        else {"reason": "external service health is not ready"}
+                    ),
+                },
+            )
         if self._server is None:
+            if not lightrag_server_available():
+                return NativeHealthReportV2(
+                    status="missing_dependency",
+                    ready=False,
+                    details={
+                        "prepared": False,
+                        "required_module": "lightrag.api.lightrag_server",
+                    },
+                )
             return NativeHealthReportV2(
                 status="initialized", ready=True, details={"prepared": False}
             )
@@ -321,6 +423,35 @@ class LightRAGAdapter:
         self._native_observation_snapshot = None
         self._native_observation_status = ObservationStatus.UNOBSERVED
         self._native_observation_reason = "native DOCX observation was not admitted"
+        if config.connection_mode == "direct_service":
+            _source_name, source_bytes = self._materialize_document(0, document)
+            if hashlib.sha256(source_bytes).hexdigest() != document.source_sha256:
+                raise ValueError("source checksum does not match the staged DOCX")
+            self._native_observation_status = ObservationStatus.UNSUPPORTED
+            self._native_observation_reason = (
+                "external pre-existing LightRAG indexes do not expose a verified "
+                "canonical provenance contract"
+            )
+            service_identity = hashlib.sha256(
+                (config.service_url or "").encode("utf-8")
+            ).hexdigest()
+            self._index_fingerprint = hashlib.sha256(
+                f"external-service\0{service_identity}".encode("utf-8")
+            ).hexdigest()
+            return _IngestionOutcome(
+                index_fingerprint=self._index_fingerprint,
+                details={
+                    "failed_documents": 0,
+                    "ingestion_performed": False,
+                    "external_preexisting_index": True,
+                    "external_service_identity_digest": service_identity,
+                    "provenance_capability": "answer_only",
+                    "native_observation": {
+                        "observation_status": self._native_observation_status.value,
+                        "reason": self._native_observation_reason,
+                    },
+                },
+            )
         digest = hashlib.sha256()
         digest.update(
             json.dumps(
@@ -457,6 +588,33 @@ class LightRAGAdapter:
         endpoint = "/query" if request.generate_answer else "/query/data"
         response = await self._post_json(endpoint, payload)
         elapsed = monotonic() - started
+        if config.connection_mode == "direct_service":
+            answer = response.get("response") if request.generate_answer else None
+            if request.generate_answer and not isinstance(answer, str):
+                return unavailable_native_result(
+                    prepared=prepared_system,
+                    query=request,
+                    status=ObservationStatus.FAILED,
+                    reason="external LightRAG answer response is malformed",
+                    answer=None,
+                    telemetry={
+                        "latency": {"native_query_latency": elapsed},
+                        "native_query_executions": 1,
+                        "provenance_capability": "answer_only",
+                    },
+                )
+            return unavailable_native_result(
+                prepared=prepared_system,
+                query=request,
+                status=ObservationStatus.UNSUPPORTED,
+                reason=self._native_observation_reason,
+                answer=answer,
+                telemetry={
+                    "latency": {"native_query_latency": elapsed},
+                    "native_query_executions": 1,
+                    "provenance_capability": "answer_only",
+                },
+            )
         trace = response.get("evaluation_trace")
         if not isinstance(trace, dict):
             return unavailable_native_result(
@@ -576,11 +734,7 @@ class LightRAGAdapter:
             "a", encoding="utf-8"
         )
         environment = build_server_environment(self._config, work_dir)
-        self._server_log_redactions = tuple(
-            value
-            for key, value in environment.items()
-            if key.endswith("_HOST") and value
-        )
+        self._server_log_redactions = runtime_log_redactions(environment)
         command = [
             sys.executable,
             "-m",
@@ -632,6 +786,25 @@ class LightRAGAdapter:
             await asyncio.sleep(0.2)
         self._redact_server_logs()
         raise TimeoutError("managed LightRAG server did not become healthy")
+
+    async def _connect_direct_service(
+        self, config: LightRAGAdapterConfig
+    ) -> dict[str, Any]:
+        self._endpoint = config.service_url
+        api_key = os.getenv("LIGHTRAG_API_KEY", "").strip()
+        headers = {"X-API-Key": api_key} if api_key else None
+        self._client = httpx.AsyncClient(
+            base_url=self._endpoint or "",
+            headers=headers,
+            timeout=180.0,
+            trust_env=False,
+            follow_redirects=False,
+        )
+        payload = await self._get_json("/health", timeout=5.0)
+        status = str(payload.get("status") or "").casefold()
+        if status not in DIRECT_SERVICE_READY_STATUSES:
+            raise RuntimeError("external LightRAG health response is not ready")
+        return payload
 
     def _redact_server_logs(self) -> None:
         if self._server_log is not None:
@@ -818,11 +991,15 @@ class LightRAGAdapter:
     def _require_prepared(self) -> LightRAGAdapterConfig:
         if self._closed:
             raise RuntimeError("adapter is closed")
-        if self._config is None or self._server is None:
+        if self._config is None:
             raise RuntimeError("adapter is not prepared")
-        if self._server.poll() is not None:
+        if self._config.connection_mode == "direct_service" and self._client is None:
+            raise RuntimeError("direct LightRAG client is not prepared")
+        if self._config.connection_mode == "managed_worker" and (
+            self._server is None or self._server.poll() is not None
+        ):
             raise RuntimeError(
-                f"managed LightRAG server exited with code {self._server.returncode}"
+                "managed LightRAG server is not running"
             )
         return self._config
 
@@ -863,13 +1040,16 @@ def build_server_environment(
             "http_proxy",
             "https_proxy",
             "LLM_BINDING",
+            "LLM_BINDING_API_KEY",
             "LLM_MODEL",
             "LLM_BINDING_HOST",
             "OLLAMA_HOST",
             "QUERY_LLM_BINDING",
+            "QUERY_LLM_BINDING_API_KEY",
             "QUERY_LLM_MODEL",
             "QUERY_LLM_BINDING_HOST",
             "EMBEDDING_BINDING",
+            "EMBEDDING_BINDING_API_KEY",
             "EMBEDDING_MODEL",
             "EMBEDDING_BINDING_HOST",
         }
@@ -933,15 +1113,28 @@ def build_server_environment(
 
 
 def redact_runtime_endpoints_in_log(path: Path, values: Iterable[str]) -> None:
-    """Remove launch-only endpoint values before a worker log persists with a run."""
+    """Remove launch-only endpoint/credential values from persisted logs.
+
+    Do not retain a digest of a credential: low-entropy tokens can otherwise
+    be guessed offline from the supposedly sanitized run artifact.
+    """
     try:
         text = path.read_text(encoding="utf-8")
     except OSError:
         return
     for value in sorted(set(values), key=len, reverse=True):
-        digest = hashlib.sha256(value.encode("utf-8")).hexdigest()
-        text = text.replace(value, f"[redacted endpoint sha256:{digest}]")
+        text = text.replace(value, "[redacted runtime value]")
     path.write_text(text, encoding="utf-8")
+
+
+def runtime_log_redactions(environment: dict[str, str]) -> tuple[str, ...]:
+    """Return launch-only endpoints and credentials that logs must never retain."""
+
+    return tuple(
+        value
+        for key, value in environment.items()
+        if (key.endswith("_HOST") or key.endswith("_API_KEY")) and value
+    )
 
 
 def redact_runtime_endpoints_in_logs(directory: Path, values: Iterable[str]) -> None:
@@ -1227,6 +1420,24 @@ def safe_direct_url(value: str) -> str:
     hostname = parsed.hostname or ""
     port = f":{parsed.port}" if parsed.port else ""
     return urlunsplit((parsed.scheme, hostname + port, parsed.path, "", ""))
+
+
+def normalize_service_url(value: str) -> str:
+    candidate = value.strip()
+    parsed = urlsplit(candidate)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("direct LightRAG service URL must be absolute HTTP(S)")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("direct LightRAG service URL must not contain credentials")
+    if parsed.query or parsed.fragment:
+        raise ValueError("direct LightRAG service URL must not contain query or fragment")
+    try:
+        parsed.port
+    except ValueError as exc:
+        raise ValueError("direct LightRAG service URL has an invalid port") from exc
+    if parsed.path not in {"", "/"}:
+        raise ValueError("direct LightRAG service URL must not contain a path")
+    return urlunsplit((parsed.scheme.lower(), parsed.netloc, "", "", ""))
 
 
 def identity_digest(binding: str, model: str) -> str:

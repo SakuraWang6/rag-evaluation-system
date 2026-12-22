@@ -5,13 +5,35 @@
 Install the Platform and WebUI dependencies. From `platform/`, run:
 
 ```bash
-conda activate lightrag-memory-eval
-nvm use 24.12.0
-./scripts/start-local.sh
+# One-time setup from the evaluation-system root:
+# uv sync --locked --python 3.12.12 --all-packages --extra test
+# From platform/:
+mise exec -- ./scripts/start-local.sh
 ```
 
-The maintained local baseline is Python 3.11.15 in that Conda environment and
-Node 24.12.0 through NVM.
+The local Platform uses the existing `evaluation-system/.venv` (uv-managed
+Python 3.12.12). Node 24.12.0 is selected by the parent `mise.toml`.
+The local LightRAG worker uses `rags/LightRAG/.venv` (Python 3.11.15,
+repository fork 1.5.7), independently of the registry LightRAG contract in
+the Platform workspace. Restore that worker and its optional local service
+capabilities from the LightRAG repository with:
+
+```bash
+uv sync --locked --python 3.11.15 --extra api --extra test \
+  --group local-services --group smart-heading-models
+```
+
+For daily use, keep the maintained startup scripts above; they use the restored
+virtual environments directly. For an ad hoc Python command, use `uv run
+--no-sync python ...` in the relevant repository. When rebuilding or explicitly
+synchronizing an environment, keep all the flags in its restore command above;
+a base-only sync does not restore the API, test and local-service capabilities.
+
+These groups preserve the local PostgreSQL/reranker packages and the pinned
+native DOCX language models. Select that interpreter when saving a
+Platform-managed LightRAG connection. Saving a changed interpreter clears
+previous connection-readiness results; run Test connection again before an
+actual evaluation.
 
 Open `http://127.0.0.1:4178`. The API defaults to
 `http://127.0.0.1:8765/api/v1`.
@@ -19,11 +41,12 @@ Open `http://127.0.0.1:4178`. The API defaults to
 ## Create and evaluate a Benchmark
 
 1. Choose **Create from document** and upload one DOCX.
-2. Inspect Canonical analysis and discovered targets. Resolve candidate
-   questions, answers and evidence, then complete the required reviews.
+2. Inspect Canonical analysis and the full discovered-target census. Generate
+   only admitted targets, resolve candidate questions/answers/evidence, review
+   alternative Gold candidates, and submit an exact-payload Human PASS.
 3. Seal an immutable Benchmark Release.
-4. Choose **Add RAG system**, select LightRAG or RAG-Anything, save it and run
-   **Test connection**.
+4. Choose **Add RAG system**, select LightRAG or RAG-Anything, choose the
+   connection mode, save it and run **Test connection**.
 5. Choose **New evaluation**, select the Release and RAG system, then resolve
    the generation model, embedding model and query settings.
 6. Review the expanded configuration and choose **Confirm and run**.
@@ -33,6 +56,17 @@ Open `http://127.0.0.1:4178`. The API defaults to
 The Platform rejects the request before queueing if the Release does not bind
 one Original DOCX, the System/Worker profile is unresolved, query or resource
 configuration is incomplete, or a non-native input route is requested.
+
+LightRAG supports two connection modes. **Platform-managed Worker** starts an
+isolated run-scoped LightRAG service, ingests the Release DOCX, and can prove
+canonical retrieval/evidence provenance when observation validation succeeds.
+**Existing LightRAG URL** starts only a local Worker bridge and treats the
+external index and models as service-owned. It never uploads, deletes,
+restarts, or rewrites that service. Direct runs are therefore answer-only by
+default: answer metrics may be observed, while retrieval, context,
+evidence-jump, model identity, and canonical provenance claims remain
+explicitly unavailable. The connection test performs one read-only `/health`
+request and no query.
 
 ## Interpret results
 

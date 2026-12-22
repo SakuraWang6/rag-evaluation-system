@@ -10,8 +10,106 @@ from typing import Any, Protocol
 
 import httpx
 
+from rag_eval.authoring.quality import REQUIRED_QUALITY_DIMENSIONS
+
 
 DEFAULT_OLLAMA_MODEL = "qwen3:4b-instruct"
+
+_CANDIDATE_QUALITY_DIMENSIONS = tuple(
+    dimension.value for dimension in REQUIRED_QUALITY_DIMENSIONS
+)
+
+
+def _quality_finding_schema() -> dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": {
+            "judgment": {
+                "type": "string",
+                "enum": ["PASS", "WARN", "FAIL", "REVIEW"],
+            },
+            "reason": {"type": "string"},
+            "confidence": {
+                "type": "string",
+                "enum": ["HIGH", "MEDIUM", "LOW"],
+            },
+            "needs_human_review": {"type": "boolean", "enum": [True]},
+        },
+        "required": [
+            "judgment",
+            "reason",
+            "confidence",
+            "needs_human_review",
+        ],
+        "additionalProperties": False,
+    }
+
+
+def _quality_screening_schema() -> dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": {
+            "judgment": {
+                "type": "string",
+                "enum": ["POSSIBLY_SUPPORTS", "UNCERTAIN"],
+            },
+            "reason": {"type": "string"},
+            "confidence": {
+                "type": "string",
+                "enum": ["HIGH", "MEDIUM", "LOW"],
+            },
+            "needs_human_review": {"type": "boolean", "enum": [True]},
+        },
+        "required": ["judgment", "reason", "confidence", "needs_human_review"],
+        "additionalProperties": False,
+    }
+
+
+def _candidate_quality_format(source: list[dict[str, Any]]) -> dict[str, Any]:
+    alternative_ids = sorted(
+        {
+            str(item.get("alternative_id"))
+            for item in (
+                source[0].get("alternative_candidates", []) if source else []
+            )
+            if isinstance(item, dict) and item.get("alternative_id")
+        }
+    )
+    return {
+        "type": "object",
+        "properties": {
+            "overall_reason": {"type": "string"},
+            "gold_completeness": {
+                "type": "string",
+                "enum": ["LIKELY_INCOMPLETE", "HUMAN_REVIEW_REQUIRED"],
+            },
+            "findings": {
+                "type": "object",
+                "properties": {
+                    dimension: _quality_finding_schema()
+                    for dimension in _CANDIDATE_QUALITY_DIMENSIONS
+                },
+                "required": list(_CANDIDATE_QUALITY_DIMENSIONS),
+                "additionalProperties": False,
+            },
+            "alternative_screenings": {
+                "type": "object",
+                "properties": {
+                    alternative_id: _quality_screening_schema()
+                    for alternative_id in alternative_ids
+                },
+                "required": alternative_ids,
+                "additionalProperties": False,
+            },
+        },
+        "required": [
+            "overall_reason",
+            "gold_completeness",
+            "findings",
+            "alternative_screenings",
+        ],
+        "additionalProperties": False,
+    }
 
 
 class ProposalProviderError(RuntimeError):
@@ -36,16 +134,19 @@ class LocalOllamaProvider:
     endpoint: str = os.environ.get("RAG_EVAL_AUTHORING_OLLAMA_URL", "http://127.0.0.1:11434/api/generate")
     model: str = os.environ.get("RAG_EVAL_AUTHORING_OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL)
     provider_id: str = "ollama-local"
-    # Question and answer proposal calls retain the normal 60-second timeout.
-    # Durable target-discovery jobs explicitly use ``None``: they run outside
-    # the request lifecycle and may legitimately need longer on a local model.
+    # Every authoring model request is bounded. Durable jobs may choose a
+    # larger persisted timeout, but never disable it entirely.
     timeout_seconds: float | None = 60.0
 
     def propose(self, *, task: str, source: list[dict[str, Any]], prompt: str, seed: int) -> dict[str, Any]:
         payload = {
             "model": self.model,
             "stream": False,
-            "format": "json",
+            "format": (
+                _candidate_quality_format(source)
+                if task == "candidate_quality_assessment"
+                else "json"
+            ),
             "options": {"seed": seed, "temperature": 0},
             "prompt": prompt + "\n\nSOURCE JSON:\n" + json.dumps(source, ensure_ascii=False, sort_keys=True),
         }
@@ -77,6 +178,7 @@ class ConfiguredRemoteProvider:
     model: str
     authorization: str | None = None
     provider_id: str = "remote-configured"
+    timeout_seconds: float = 60.0
 
     @classmethod
     def from_environment(cls) -> ConfiguredRemoteProvider:
@@ -90,7 +192,12 @@ class ConfiguredRemoteProvider:
         headers = {"Authorization": self.authorization} if self.authorization else {}
         payload = {"task": task, "model": self.model, "seed": seed, "prompt": prompt, "source": source}
         try:
-            response = httpx.post(self.endpoint, json=payload, headers=headers, timeout=60)
+            response = httpx.post(
+                self.endpoint,
+                json=payload,
+                headers=headers,
+                timeout=self.timeout_seconds,
+            )
             response.raise_for_status()
             value = response.json()
         except (httpx.HTTPError, ValueError) as exc:

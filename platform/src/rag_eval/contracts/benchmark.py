@@ -60,8 +60,17 @@ class BenchmarkAnswerV2(BenchmarkContractModel):
         if self.kind == BenchmarkAnswerKindV2.ABSTAIN:
             if self.canonical not in (None, "", ()):
                 raise ValueError("abstention cannot contain a canonical answer")
-        elif self.canonical in (None, "", ()):
-            raise ValueError("non-abstain Gold requires a canonical answer")
+        elif self.kind == BenchmarkAnswerKindV2.SET:
+            if not isinstance(self.canonical, tuple) or not self.canonical:
+                raise ValueError("set Gold requires a non-empty canonical tuple")
+            normalized_members = [item.strip() for item in self.canonical]
+            if (
+                any(not item for item in normalized_members)
+                or len(set(normalized_members)) != len(normalized_members)
+            ):
+                raise ValueError("set Gold canonical values must be non-empty and unique")
+        elif not isinstance(self.canonical, str) or not self.canonical.strip():
+            raise ValueError("text, numeric, and formula Gold require a scalar canonical answer")
         if self.kind != BenchmarkAnswerKindV2.NUMERIC and self.tolerance is not None:
             raise ValueError("tolerance is valid only for numeric answers")
         return self

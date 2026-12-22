@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { LucideIcon } from 'lucide-react'
 import {
   Activity,
@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react'
 import { api } from './api'
+import { useAuthoringBackground } from './authoringBackground'
 import { Empty, ErrorBanner, StateMark } from './components'
 import { AppShell, PageHeader, Sidebar, Toolbar } from './components/AppShell'
 import {
@@ -25,8 +26,9 @@ import {
 } from './components/ArtifactPages'
 import { Button, IconButton, SegmentedControl, StatusBadge, Surface } from './components/primitives'
 import { LLMConfigurationPage, NewEvaluationPage, OverviewPage, ProductDatasetsPage, ProductSystemsPage } from './components/ProductPages'
-import type { MessageKey } from './i18n'
-import { useLocale } from './i18n/LocaleProvider'
+import { localizeEnumKey, type MessageKey } from './i18n'
+import { useLocale } from './i18n/context'
+import { confirmNavigation } from './navigationGuard'
 import type {
   FormalDatasetsResponse,
   ExperimentSpec,
@@ -36,8 +38,8 @@ import type {
   ProductSystemSummary,
 } from './types'
 
-type NavigationPage = 'overview' | 'new-evaluation' | 'datasets' | 'systems' | 'llm' | 'experiments' | 'runs' | 'compare'
-type Page = NavigationPage | 'cases' | 'run-detail'
+export type NavigationPage = 'overview' | 'new-evaluation' | 'datasets' | 'systems' | 'llm' | 'experiments' | 'runs' | 'compare'
+export type Page = NavigationPage | 'cases' | 'run-detail'
 
 type NavigationGroupId = 'overview' | 'evaluation' | 'resources' | 'advanced'
 const nav: Array<{ id: NavigationPage; labelKey: MessageKey; icon: LucideIcon; group: NavigationGroupId; product?: boolean }> = [
@@ -51,6 +53,11 @@ const nav: Array<{ id: NavigationPage; labelKey: MessageKey; icon: LucideIcon; g
   { id: 'experiments', labelKey: 'nav.experiments', icon: Beaker, group: 'advanced' },
 ]
 
+export function resolveProductAvailabilityRoute(page: Page, productEnabled: boolean): Page {
+  if (productEnabled || page === 'cases' || page === 'run-detail') return page
+  return nav.find((item) => item.id === page)?.product ? 'systems' : page
+}
+
 function useHashRoute() {
   const read = () => {
     const raw = window.location.hash.replace(/^#\/?/, '')
@@ -63,7 +70,18 @@ function useHashRoute() {
   const [route, setRoute] = useState(read)
 
   useEffect(() => {
-    const update = () => setRoute(read())
+    let acceptedHash = window.location.hash
+    const update = () => {
+      if (!confirmNavigation()) {
+        // Replace the rejected hash entry instead of assigning location.hash.
+        // Assignment appends another history entry, so Back could repeatedly
+        // reopen the discarded destination and prompt in a loop.
+        window.history.replaceState(null, '', acceptedHash || '#/overview')
+        return
+      }
+      acceptedHash = window.location.hash
+      setRoute(read())
+    }
     window.addEventListener('hashchange', update)
     if (!window.location.hash) window.location.hash = '#/overview'
     return () => window.removeEventListener('hashchange', update)
@@ -74,7 +92,12 @@ function useHashRoute() {
     const query = params ? `?${new URLSearchParams(params)}` : ''
     window.location.hash = `#/${pathname}${query}`
   }
-  return { ...route, go }
+  const replace = (page: Page, params?: Record<string, string>) => {
+    const pathname = page === 'run-detail' ? 'runs' : page
+    const query = params ? `?${new URLSearchParams(params)}` : ''
+    window.location.replace(`#/${pathname}${query}`)
+  }
+  return { ...route, go, replace }
 }
 
 function usePlatformData() {
@@ -87,27 +110,63 @@ function usePlatformData() {
   const [connected, setConnected] = useState(false)
   const [productEnabled, setProductEnabled] = useState(false)
   const [loading, setLoading] = useState(true)
+  const refreshInFlight = useRef<Promise<void> | null>(null)
 
-  const refresh = useCallback(async () => {
-    try {
-      const [health, nextFormalDatasets, nextSystems, nextExperiments, nextRuns, nextJobs] = await Promise.all([
-        api.health(), api.formalDatasets(), api.systems(), api.experiments(), api.runs(), api.jobs(),
-      ])
-      setConnected(health.status === 'ok')
-      setProductEnabled(health.product_layer_enabled === true)
-      setFormalDatasets(nextFormalDatasets)
-      setSystems(nextSystems)
-      setExperiments(nextExperiments)
-      setRuns(nextRuns.sort((a, b) => b.created_at.localeCompare(a.created_at)))
-      setJobs(nextJobs.sort((a, b) => b.updated_at.localeCompare(a.updated_at)))
-      setError('')
-    } catch (cause) {
-      setConnected(false)
-      setProductEnabled(false)
-      setError(cause instanceof Error ? cause.message : String(cause))
-    } finally {
-      setLoading(false)
-    }
+  const refresh = useCallback(() => {
+    // A catalog refresh can legitimately take longer than the active-job poll
+    // interval for a large DOCX release.  Starting a new refresh every three
+    // seconds used to invalidate every older response, so a completed worker
+    // could remain displayed as "running" forever.  Coalesce callers onto the
+    // same request and always allow one authoritative snapshot to commit.
+    if (refreshInFlight.current) return refreshInFlight.current
+    const request = (async () => {
+      try {
+        const healthRequest = api.health().then((health) => {
+          setConnected(health.status === 'ok')
+          setProductEnabled(health.product_layer_enabled === true)
+          return health
+        })
+        const formalDatasetsRequest = api.formalDatasets().then((value) => {
+          setFormalDatasets(value)
+          return value
+        })
+        const systemsRequest = api.systems().then((value) => {
+          setSystems(value)
+          return value
+        })
+        const experimentsRequest = api.experiments().then((value) => {
+          setExperiments(value)
+          return value
+        })
+        const runsRequest = api.runs().then((value) => {
+          setRuns(value.sort((a, b) => b.created_at.localeCompare(a.created_at)))
+          return value
+        })
+        const jobsRequest = api.jobs().then((value) => {
+          setJobs(value.sort((a, b) => b.updated_at.localeCompare(a.updated_at)))
+          return value
+        })
+        const [healthResult, formalDatasetsResult, systemsResult, experimentsResult, runsResult, jobsResult] = await Promise.allSettled([
+          healthRequest, formalDatasetsRequest, systemsRequest, experimentsRequest, runsRequest, jobsRequest,
+        ])
+        if (healthResult.status === 'rejected') throw healthResult.reason
+        const partialFailures = [formalDatasetsResult, systemsResult, experimentsResult, runsResult, jobsResult]
+          .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
+          .map((result) => result.reason instanceof Error ? result.reason.message : String(result.reason))
+        setError(partialFailures.join(' · '))
+      } catch (cause) {
+        setConnected(false)
+        setProductEnabled(false)
+        setError(cause instanceof Error ? cause.message : String(cause))
+      } finally {
+        setLoading(false)
+      }
+    })()
+    refreshInFlight.current = request
+    void request.finally(() => {
+      if (refreshInFlight.current === request) refreshInFlight.current = null
+    })
+    return request
   }, [])
 
   useEffect(() => {
@@ -130,25 +189,33 @@ function usePlatformData() {
 export default function App() {
   const route = useHashRoute()
   const data = usePlatformData()
+  const authoring = useAuthoringBackground(data.productEnabled)
   const { locale, setLocale, t } = useLocale()
   const [mobileNav, setMobileNav] = useState(false)
   const [productSystems, setProductSystems] = useState<ProductSystemSummary[]>([])
+  const refreshProductSystems = useCallback(async () => {
+    if (!data.productEnabled) { setProductSystems([]); return }
+    setProductSystems(await api.productSystems())
+  }, [data.productEnabled])
   const activeJobs = data.jobs.filter((job) => ['queued', 'running', 'cancelling'].includes(job.status)).length
-  const activePage: NavigationPage = route.page === 'run-detail' || route.page === 'cases' ? 'runs' : route.page
+  const availablePage = data.loading ? route.page : resolveProductAvailabilityRoute(route.page, data.productEnabled)
+  const activePage: NavigationPage = availablePage === 'run-detail' || availablePage === 'cases' ? 'runs' : availablePage
   const activeItem = nav.find((item) => item.id === activePage)!
-  const pageTitle = route.page === 'run-detail'
+  const pageTitle = availablePage === 'run-detail'
     ? t('page.runDetail.title')
-    : route.page === 'cases'
+    : availablePage === 'cases'
       ? t('nav.cases')
       : t(activeItem.labelKey)
 
   useEffect(() => {
-    if (!data.productEnabled) { setProductSystems([]); return }
-    void api.productSystems().then(setProductSystems).catch(() => setProductSystems([]))
-  }, [data.productEnabled, data.runs.length, data.formalDatasets.releases.length])
+    void refreshProductSystems().catch(() => setProductSystems([]))
+  }, [data.runs.length, data.formalDatasets.releases.length, refreshProductSystems])
 
   useEffect(() => {
-    if (!data.loading && !data.productEnabled && (route.page === 'overview' || route.page === 'new-evaluation')) route.go('runs')
+    if (!data.loading) {
+      const destination = resolveProductAvailabilityRoute(route.page, data.productEnabled)
+      if (destination !== route.page) route.replace(destination)
+    }
   }, [data.loading, data.productEnabled, route.page])
 
   return <AppShell
@@ -169,13 +236,14 @@ export default function App() {
     toolbar={<Toolbar>
       <IconButton className="toolbar__menu" label={t('toolbar.openNavigation')} onClick={() => setMobileNav(true)}><Menu size={18} /></IconButton>
       <div className="toolbar__title">
-        <span className="toolbar__crumb">{t('app.product')}<span aria-hidden="true">/</span>{t(activeItem.labelKey)}{route.page === 'run-detail' && <><span aria-hidden="true">/</span>{t('page.runDetail.title')}</>}</span>
+        <span className="toolbar__crumb">{t('app.product')}<span aria-hidden="true">/</span>{t(activeItem.labelKey)}{availablePage === 'run-detail' && <><span aria-hidden="true">/</span>{t('page.runDetail.title')}</>}</span>
         <h1>{pageTitle}</h1>
       </div>
       <div className="toolbar__actions">
         <span className="toolbar-stat">{t('toolbar.runs', { count: data.runs.length })}</span>
-        <span className="toolbar-stat">{t('toolbar.activeJobs', { count: activeJobs })}</span>
-        <IconButton label={t('toolbar.refresh')} onClick={() => void data.refresh()}><RefreshCw size={16} /></IconButton>
+        <span className="toolbar-stat">{t('toolbar.activeEvaluations', { count: activeJobs })}</span>
+        {authoring.activeCount > 0 && <span className="toolbar-stat toolbar-stat--authoring">{t('toolbar.activeAuthoringJobs', { count: authoring.activeCount })}</span>}
+        <IconButton label={t('toolbar.refresh')} onClick={() => { void Promise.allSettled([data.refresh(), authoring.refreshCatalog(true)]) }}><RefreshCw size={16} /></IconButton>
         <SegmentedControl label={t('toolbar.language')} value={locale} onChange={setLocale} options={[
           { value: 'zh-CN', label: t('toolbar.chinese') },
           { value: 'en-US', label: t('toolbar.english') },
@@ -185,16 +253,16 @@ export default function App() {
   >
     {data.error && <ErrorBanner message={t('common.platformApi', { message: data.error })} />}
     {data.loading ? <Loading /> : <div className="page-content">
-      {route.page === 'overview' && data.productEnabled && <OverviewPage formalDatasets={data.formalDatasets} systems={productSystems} runs={data.runs.length} onNewEvaluation={() => route.go('new-evaluation')} onAddDataset={() => route.go('datasets')} onAddSystem={() => route.go('systems')} />}
-      {route.page === 'new-evaluation' && data.productEnabled && <NewEvaluationPage formalDatasets={data.formalDatasets} onQueued={() => { void data.refresh(); route.go('runs') }} />}
-      {route.page === 'datasets' && data.productEnabled && <ProductDatasetsPage formalDatasets={data.formalDatasets} refresh={data.refresh} />}
-      {route.page === 'systems' && (data.productEnabled ? <ProductSystemsPage /> : <SystemsPage systems={data.systems} />)}
-      {route.page === 'llm' && data.productEnabled && <LLMConfigurationPage />}
-      {route.page === 'experiments' && <ExperimentsPage experiments={data.experiments} />}
-      {route.page === 'runs' && <RunsPage runs={data.runs} jobs={data.jobs} go={route.go} />}
-      {route.page === 'run-detail' && <RunDetailPage runId={route.params.get('run') || ''} runs={data.runs} go={route.go} />}
-      {route.page === 'cases' && <CasesPage runs={data.runs} initialRun={route.params.get('run') || ''} go={route.go} />}
-      {route.page === 'compare' && <ComparePage runs={data.runs} />}
+      {availablePage === 'overview' && data.productEnabled && <OverviewPage formalDatasets={data.formalDatasets} systems={productSystems} runs={data.runs.length} onNewEvaluation={() => route.go('new-evaluation')} onAddDataset={() => route.go('datasets')} onAddSystem={() => route.go('systems')} />}
+      {availablePage === 'new-evaluation' && data.productEnabled && <NewEvaluationPage formalDatasets={data.formalDatasets} onQueued={() => { void data.refresh(); route.go('runs') }} />}
+      {availablePage === 'datasets' && data.productEnabled && <ProductDatasetsPage formalDatasets={data.formalDatasets} refresh={data.refresh} authoringDatasets={authoring.datasets} authoringJobs={authoring.snapshots} authoringReconciling={authoring.reconcilingDatasetIds} authoringCatalogError={authoring.catalogError} refreshAuthoring={authoring.refreshCatalog} observeAuthoringJobs={authoring.observeJobLists} setForegroundAuthoringDataset={authoring.setForegroundDatasetId} />}
+      {availablePage === 'systems' && (data.productEnabled ? <ProductSystemsPage onChanged={refreshProductSystems} /> : <SystemsPage systems={data.systems} />)}
+      {availablePage === 'llm' && data.productEnabled && <LLMConfigurationPage />}
+      {availablePage === 'experiments' && <ExperimentsPage experiments={data.experiments} />}
+      {availablePage === 'runs' && <RunsPage runs={data.runs} jobs={data.jobs} go={route.go} />}
+      {availablePage === 'run-detail' && <RunDetailPage runId={route.params.get('run') || ''} runs={data.runs} go={route.go} onChanged={data.refresh} />}
+      {availablePage === 'cases' && <CasesPage runs={data.runs} initialRun={route.params.get('run') || ''} go={route.go} replace={route.replace} />}
+      {availablePage === 'compare' && <ComparePage runs={data.runs} />}
     </div>}
   </AppShell>
 }
@@ -243,7 +311,7 @@ function RunsPage({ runs, jobs, go }: { runs: RunRecordViewV2[]; jobs: JobRecord
   return <>
     <PageIntro titleKey="page.runs.title" descriptionKey="page.runs.description" />
     {!!jobs.length && <Surface className="job-tape" tone="inset">{jobs.slice(0, 5).map((job) => <div key={job.job_id}><StateMark state={job.status} /><span>{job.experiment.display_name?.trim() || job.experiment.experiment_id}</span>{['queued', 'running', 'cancelling'].includes(job.status) && <Button variant="quiet" onClick={() => void api.cancelJob(job.job_id)}>{t('common.cancel')}</Button>}{job.error && <small>{job.error}</small>}</div>)}</Surface>}
-    <Surface className="runs-navigator">{runs.map((run) => <button key={run.run_id} className="runs-navigator__row" onClick={() => go('run-detail', { run: run.run_id })}><span><StateMark state={run.state} /><span><strong>{runTitle(run)}</strong><small>{run.adapter_id} · {formatDate(run.started_at ?? run.created_at)}</small></span></span><span className="runs-navigator__cases">{run.state === 'completed' ? 'Artifact 2.0' : run.state}</span><ExternalLink size={15} aria-hidden="true" /></button>)}</Surface>
+    <Surface className="runs-navigator">{runs.map((run) => { const statusKey = localizeEnumKey(run.state); return <button key={run.run_id} className="runs-navigator__row" onClick={() => go('run-detail', { run: run.run_id })}><span><StateMark state={run.state} /><span><strong>{runTitle(run)}</strong><small>{run.adapter_id} · {formatDate(run.started_at ?? run.created_at)}</small></span></span><span className="runs-navigator__cases">{run.state === 'completed' ? 'Artifact 2.0' : statusKey ? t(statusKey) : run.state}</span><ExternalLink size={15} aria-hidden="true" /></button> })}</Surface>
     {!runs.length && <Empty>{t('page.runs.empty')}</Empty>}
   </>
 }

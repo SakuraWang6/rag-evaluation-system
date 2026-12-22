@@ -36,7 +36,7 @@ from rag_eval.datasets.portfolio import (
     PortfolioSlotState,
 )
 from rag_eval.contracts.canonical import RepresentationStatus
-from tests.rag_eval_platform.test_authoring import mini_docx
+from tests.rag_eval_platform.test_authoring import mini_docx, verified_quality_decision
 
 
 SHA = "a" * 64
@@ -195,7 +195,7 @@ def test_case_admission_requires_evidence_minimality_human_review_and_contaminat
     target = next(
         item
         for item in authoring.workflow.discover_targets(dataset, provider=DiscoveryMethod.RULE)
-        if item.capability == "table_lookup" and not item.flags
+        if item.capability == "table_lookup" and item.generation_eligible
     )
     candidate = authoring.workflow.create_question(
         authoring.get(dataset.authoring_dataset_id),
@@ -208,7 +208,7 @@ def test_case_admission_requires_evidence_minimality_human_review_and_contaminat
         resolution=AnswerEvidenceCandidate(
             answer_kind="text",
             canonical_answer="42 ms",
-            evidence=[CandidateEvidence(source_object_id=target.source_object_ids[0])],
+            evidence=[CandidateEvidence(source_object_id=target.primary_object_ids[0])],
         ),
     )
     authoring.workflow.review(
@@ -216,6 +216,9 @@ def test_case_admission_requires_evidence_minimality_human_review_and_contaminat
         candidate_id=candidate.candidate_id,
         decision="accept",
         reviewer="independent-reviewer",
+        quality_decision=verified_quality_decision(
+            authoring, dataset, candidate.candidate_id
+        ),
     )
     ledger = authoring.workflow.ledger
     case_id = ledger.case_id_for_candidate(candidate.candidate_id)

@@ -17,11 +17,38 @@ from rag_eval.datasets.formal import (
     ValidationReport,
 )
 from rag_eval.execution import RunExecutor, stage_original_document
-from rag_eval.products import SystemConnection
+from rag_eval.products import (
+    ConnectionComponentStatus,
+    SystemConnection,
+    SystemConnectionReadiness,
+)
 from rag_eval.runtime_admission import NewRunAdmissionError
 from rag_eval.service import PlatformService
 from rag_eval.storage.layout import PlatformPaths
 from tests.rag_eval_platform.test_bundle_v3 import _release_context
+
+
+def _mark_connection_ready(
+    service: PlatformService,
+    system_id: str,
+) -> None:
+    """Seed a fully bound readiness observation without contacting a runtime."""
+
+    assert service.products is not None
+    connection = service.products.get_connection(system_id)
+    requirements = service.system_resolver.readiness_requirements(connection)
+    service.products.record_connection_readiness(
+        connection,
+        SystemConnectionReadiness(
+            configuration_digest=connection.configuration_digest(),
+            effective_endpoint_identity_digest=(
+                requirements.effective_endpoint_identity_digest
+            ),
+            worker_status=ConnectionComponentStatus.PASSED,
+            generation_model_status=ConnectionComponentStatus.PASSED,
+            embedding_model_status=ConnectionComponentStatus.PASSED,
+        ),
+    )
 
 
 def _native_product_service(
@@ -48,6 +75,7 @@ def _native_product_service(
             python_executable=sys.executable,
         )
     )
+    _mark_connection_ready(service, profile.system_id)
     return (
         service,
         TestClient(create_app(service, start_supervisor=False)),

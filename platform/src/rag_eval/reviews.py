@@ -13,6 +13,7 @@ import json
 import threading
 from datetime import UTC, datetime
 from enum import StrEnum
+from math import isfinite
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
@@ -50,6 +51,8 @@ class SemanticReviewRunState(StrEnum):
     NOT_CONFIGURED = "not_configured"
     QUEUED = "queued"
     RUNNING = "running"
+    CANCELLING = "cancelling"
+    CANCELLED = "cancelled"
     COMPLETED = "completed"
     COMPLETED_WITH_ERRORS = "completed_with_errors"
     SKIPPED = "skipped"
@@ -183,6 +186,7 @@ class SemanticReviewRunStatus(ReviewModel):
     adjudicated_count: int = Field(default=0, ge=0)
     needs_human_count: int = Field(default=0, ge=0)
     error_count: int = Field(default=0, ge=0)
+    cancel_requested: bool = False
     detail: str | None = Field(default=None, max_length=1200)
     started_at: datetime | None = None
     completed_at: datetime | None = None
@@ -409,6 +413,180 @@ class AnswerSupportReviewStore:
         return self.root / "_runs" / f"{safe_id(run_id)}.json"
 
 
+def case_review_overlay_api_view(
+    *,
+    run_id: str,
+    case: RunArtifactCaseV2,
+    case_reviews: CaseReviewStore,
+    answer_support_reviews: AnswerSupportReviewStore,
+) -> dict[str, object]:
+    """Project mutable review ledgers beside one immutable Artifact Case.
+
+    The digest-bound stores remain the authority for post-run decisions.  This
+    function only reads them and deliberately keeps the overlay outside the
+    Artifact presentation contract, so retrieving a review can never rewrite
+    or reinterpret the persisted evaluation result.
+    """
+
+    correctness_review = case_reviews.get(
+        run_id,
+        case.case_id,
+        case.repetition,
+        artifact_case_digest=case.case_digest,
+    )
+    support_review = answer_support_reviews.get(
+        run_id,
+        case.case_id,
+        case.repetition,
+        artifact_case_digest=case.case_digest,
+    )
+    return {
+        "schema_version": "case-review-overlay/1",
+        "run_id": run_id,
+        "case_id": case.case_id,
+        "repetition": case.repetition,
+        "artifact_case_digest": case.case_digest,
+        "answer_correctness": {
+            "rule_judgment": case.answer_judgment.model_dump(mode="json"),
+            "review": correctness_review.api_view(),
+            "batch_status": case_reviews.review_run_status(run_id).api_view(),
+        },
+        "answer_support": {
+            "review": support_review.api_view(),
+            "batch_status": answer_support_reviews.review_run_status(run_id).api_view(),
+        },
+    }
+
+
+def run_review_summary_api_view(
+    *,
+    run_id: str,
+    cases: list[RunArtifactCaseV2],
+    case_reviews: CaseReviewStore,
+    answer_support_reviews: AnswerSupportReviewStore,
+) -> dict[str, object]:
+    """Derive effective review outcomes without mutating research artifacts.
+
+    Correctness precedence is human, then LLM, then the persisted rule result.
+    Support remains a separate axis and has no invented rule fallback.
+    Loading each ledger with the Artifact Case digest also makes stale overlays
+    fail closed instead of being projected onto different evidence.
+    """
+
+    correctness_cases: list[dict[str, object]] = []
+    support_cases: list[dict[str, object]] = []
+    correctness_counts: dict[str, int] = {
+        "correct": 0,
+        "incorrect": 0,
+        "needs_review": 0,
+        "unavailable": 0,
+    }
+    support_counts: dict[str, int] = {
+        "supported": 0,
+        "unsupported": 0,
+        "needs_review": 0,
+        "not_reviewed": 0,
+    }
+
+    for case in sorted(cases, key=lambda item: (item.repetition, item.case_id)):
+        correctness = case_reviews.get(
+            run_id,
+            case.case_id,
+            case.repetition,
+            artifact_case_digest=case.case_digest,
+        )
+        human_correctness = correctness.latest_human
+        llm_correctness = next(
+            (
+                decision
+                for decision in reversed(correctness.decisions)
+                if decision.source == CaseReviewSource.LLM
+            ),
+            None,
+        )
+        selected_correctness = human_correctness or llm_correctness
+        if selected_correctness is not None:
+            correctness_verdict = selected_correctness.verdict.value
+            correctness_source = selected_correctness.source.value
+            correctness_revision: int | None = selected_correctness.revision
+        else:
+            correctness_verdict = (
+                case.answer_judgment.value
+                if case.answer_judgment.status == ArtifactAnswerStatus.OBSERVED
+                else case.answer_judgment.status.value
+            )
+            correctness_source = "rule"
+            correctness_revision = None
+        correctness_counts[correctness_verdict] = (
+            correctness_counts.get(correctness_verdict, 0) + 1
+        )
+        correctness_cases.append(
+            {
+                "case_id": case.case_id,
+                "repetition": case.repetition,
+                "artifact_case_digest": case.case_digest,
+                "effective_verdict": correctness_verdict,
+                "effective_source": correctness_source,
+                "review_revision": correctness_revision,
+                "rule_judgment": case.answer_judgment.model_dump(mode="json"),
+            }
+        )
+
+        support = answer_support_reviews.get(
+            run_id,
+            case.case_id,
+            case.repetition,
+            artifact_case_digest=case.case_digest,
+        )
+        human_support = support.latest_human
+        llm_support = next(
+            (
+                decision
+                for decision in reversed(support.decisions)
+                if decision.source == CaseReviewSource.LLM
+            ),
+            None,
+        )
+        selected_support = human_support or llm_support
+        support_verdict = (
+            selected_support.verdict.value
+            if selected_support is not None
+            else "not_reviewed"
+        )
+        support_source = (
+            selected_support.source.value if selected_support is not None else "none"
+        )
+        support_counts[support_verdict] = support_counts.get(support_verdict, 0) + 1
+        support_cases.append(
+            {
+                "case_id": case.case_id,
+                "repetition": case.repetition,
+                "artifact_case_digest": case.case_digest,
+                "effective_verdict": support_verdict,
+                "effective_source": support_source,
+                "review_revision": (
+                    selected_support.revision if selected_support is not None else None
+                ),
+            }
+        )
+
+    return {
+        "schema_version": "run-review-summary/1",
+        "run_id": run_id,
+        "raw_artifact_metrics_immutable": True,
+        "correctness": {
+            "counts": correctness_counts,
+            "cases": correctness_cases,
+            "batch_status": case_reviews.review_run_status(run_id).api_view(),
+        },
+        "answer_support": {
+            "counts": support_counts,
+            "cases": support_cases,
+            "batch_status": answer_support_reviews.review_run_status(run_id).api_view(),
+        },
+    }
+
+
 class SemanticReviewError(RuntimeError):
     pass
 
@@ -434,17 +612,30 @@ class SemanticAnswerReviewer:
     ``uncertain`` proposal keeps the Case in human-review state.
     """
 
-    def __init__(self, store: CaseReviewStore, llm: "LLMConfigurationService | None") -> None:
+    def __init__(
+        self,
+        store: CaseReviewStore,
+        llm: "LLMConfigurationService | None",
+        *,
+        timeout_seconds: float = 120.0,
+    ) -> None:
+        if (
+            not isfinite(timeout_seconds)
+            or timeout_seconds <= 0
+            or timeout_seconds > 3600
+        ):
+            raise ValueError("semantic-review timeout must be between 0 and 3600 seconds")
         self.store = store
         self.llm = llm
+        self.timeout_seconds = timeout_seconds
 
     def automatically_available(self) -> tuple[bool, str]:
         """Whether this host can safely start local automatic review.
 
         Remote providers remain an explicit per-user action because their use
-        requires consent.  A local Ollama binding has no arbitrary request
-        timeout; the background coordinator reports progress independently of
-        the completed evaluation job.
+        requires consent. Local requests are still bounded by the configured
+        semantic-review timeout so cancellation and shutdown cannot wait on an
+        unbounded provider call.
         """
 
         if self.llm is None:
@@ -541,9 +732,7 @@ class SemanticAnswerReviewer:
                 endpoint=_ollama_generate_endpoint(provider_config.endpoint),
                 model=model,
                 provider_id=provider_config.provider_id,
-                # Review is explicitly user initiated and its UI has an active
-                # progress state. Do not impose an arbitrary local-model cap.
-                timeout_seconds=None,
+                timeout_seconds=self.timeout_seconds,
             )
         elif provider_config.kind == LLMProviderKind.OPENAI_COMPATIBLE:
             if not remote_consent:
@@ -557,6 +746,7 @@ class SemanticAnswerReviewer:
                 model=model,
                 authorization=authorization,
                 provider_id=provider_config.provider_id,
+                timeout_seconds=self.timeout_seconds,
             )
         else:  # pragma: no cover - exhaustiveness guard for future providers
             raise SemanticReviewError("unsupported semantic-review provider")
@@ -638,9 +828,18 @@ class SemanticAnswerSupportReviewer:
         self,
         store: AnswerSupportReviewStore,
         llm: "LLMConfigurationService | None",
+        *,
+        timeout_seconds: float = 120.0,
     ) -> None:
+        if (
+            not isfinite(timeout_seconds)
+            or timeout_seconds <= 0
+            or timeout_seconds > 3600
+        ):
+            raise ValueError("semantic-review timeout must be between 0 and 3600 seconds")
         self.store = store
         self.llm = llm
+        self.timeout_seconds = timeout_seconds
 
     def automatically_available(self) -> tuple[bool, str]:
         if self.llm is None:
@@ -732,7 +931,7 @@ class SemanticAnswerSupportReviewer:
                 endpoint=_ollama_generate_endpoint(provider_config.endpoint),
                 model=model,
                 provider_id=provider_config.provider_id,
-                timeout_seconds=None,
+                timeout_seconds=self.timeout_seconds,
             )
         elif provider_config.kind == LLMProviderKind.OPENAI_COMPATIBLE:
             if not remote_consent:
@@ -744,6 +943,7 @@ class SemanticAnswerSupportReviewer:
                 model=model,
                 authorization=None,
                 provider_id=provider_config.provider_id,
+                timeout_seconds=self.timeout_seconds,
             )
         else:  # pragma: no cover - exhaustiveness guard for future providers
             raise SemanticReviewError("unsupported semantic-review provider")
@@ -835,9 +1035,16 @@ class SemanticReviewCoordinator:
         self.reviewer = reviewer
         self.cases_for_run = cases_for_run
         self._threads: dict[str, threading.Thread] = {}
-        self._lock = threading.Lock()
+        # Status files are atomic on disk, but read-modify-write transitions
+        # still need one in-process critical section so a cancellation cannot
+        # be overwritten by a worker finishing its current provider call.
+        self._lock = threading.RLock()
 
     def schedule(self, run_id: str) -> SemanticReviewRunStatus:
+        with self._lock:
+            return self._schedule_locked(run_id)
+
+    def _schedule_locked(self, run_id: str) -> SemanticReviewRunStatus:
         store = self.reviewer.store
         current = store.review_run_status(run_id)
         if current.state in {
@@ -846,6 +1053,21 @@ class SemanticReviewCoordinator:
             SemanticReviewRunState.SKIPPED,
         }:
             return current
+        # A cancelled batch is terminal for startup recovery, but an explicit
+        # user action may start a fresh pass.  Decisions already appended to
+        # the ledger remain authoritative and therefore become ineligible.
+        if current.state == SemanticReviewRunState.CANCELLED:
+            current = current.model_copy(
+                update={
+                    "state": SemanticReviewRunState.NOT_STARTED,
+                    "cancel_requested": False,
+                    "detail": None,
+                    "started_at": None,
+                    "completed_at": None,
+                }
+            )
+        if current.cancel_requested or current.state == SemanticReviewRunState.CANCELLING:
+            return self._finish_cancelled(current)
         if current.state in {
             SemanticReviewRunState.QUEUED,
             SemanticReviewRunState.RUNNING,
@@ -899,6 +1121,7 @@ class SemanticReviewCoordinator:
                     "adjudicated_count": 0,
                     "needs_human_count": 0,
                     "error_count": 0,
+                    "cancel_requested": False,
                     "detail": "waiting for the local semantic-review model",
                     "started_at": None,
                     "completed_at": None,
@@ -919,11 +1142,66 @@ class SemanticReviewCoordinator:
             thread.start()
         return queued
 
+    def cancel(self, run_id: str) -> SemanticReviewRunStatus:
+        """Cooperatively stop one batch without touching completed decisions.
+
+        A request already inside the finite provider timeout may finish.  Its
+        append-only decision is retained, then the coordinator stops before
+        the next Case.
+        """
+
+        with self._lock:
+            return self._cancel_locked(run_id)
+
+    def _cancel_locked(self, run_id: str) -> SemanticReviewRunStatus:
+        store = self.reviewer.store
+        current = store.review_run_status(run_id)
+        if current.state in {
+            SemanticReviewRunState.CANCELLED,
+            SemanticReviewRunState.COMPLETED,
+            SemanticReviewRunState.COMPLETED_WITH_ERRORS,
+            SemanticReviewRunState.SKIPPED,
+            SemanticReviewRunState.NOT_CONFIGURED,
+            SemanticReviewRunState.NOT_STARTED,
+        }:
+            return current
+        if current.state == SemanticReviewRunState.QUEUED:
+            return self._finish_cancelled(current)
+        return store.save_review_run_status(
+            current.model_copy(
+                update={
+                    "state": SemanticReviewRunState.CANCELLING,
+                    "cancel_requested": True,
+                    "detail": (
+                        "cancellation requested; the current bounded model request "
+                        "may finish before the batch stops"
+                    ),
+                }
+            )
+        )
+
+    def cancel_pending(self) -> list[SemanticReviewRunStatus]:
+        """Close interrupted batches when automatic startup resume is disabled."""
+
+        cancelled: list[SemanticReviewRunStatus] = []
+        for status in self.reviewer.store.review_run_statuses():
+            if status.state not in {
+                SemanticReviewRunState.QUEUED,
+                SemanticReviewRunState.RUNNING,
+                SemanticReviewRunState.CANCELLING,
+            }:
+                continue
+            cancelled.append(self._finish_cancelled(status))
+        return cancelled
+
     def resume_pending(self) -> list[SemanticReviewRunStatus]:
         """Resume only interrupted queued/running local review batches."""
 
         resumed: list[SemanticReviewRunStatus] = []
         for status in self.reviewer.store.review_run_statuses():
+            if status.state == SemanticReviewRunState.CANCELLING:
+                resumed.append(self._finish_cancelled(status))
+                continue
             if status.state not in {
                 SemanticReviewRunState.QUEUED,
                 SemanticReviewRunState.RUNNING,
@@ -938,67 +1216,139 @@ class SemanticReviewCoordinator:
         """Perform one already-selected review batch; public for deterministic tests."""
 
         store = self.reviewer.store
-        status = store.review_run_status(run_id).model_copy(
-            update={
-                "state": SemanticReviewRunState.RUNNING,
-                "candidate_count": len(cases),
-                "detail": "the local semantic-review model is adjudicating answers",
-                "started_at": datetime.now(UTC),
-                "completed_at": None,
-            }
-        )
-        store.save_review_run_status(status)
+        with self._lock:
+            persisted = store.review_run_status(run_id)
+            if persisted.cancel_requested or persisted.state in {
+                SemanticReviewRunState.CANCELLING,
+                SemanticReviewRunState.CANCELLED,
+            }:
+                return self._finish_cancelled(persisted)
+            status = persisted.model_copy(
+                update={
+                    "state": SemanticReviewRunState.RUNNING,
+                    "candidate_count": len(cases),
+                    "cancel_requested": False,
+                    "detail": "the local semantic-review model is adjudicating answers",
+                    "started_at": datetime.now(UTC),
+                    "completed_at": None,
+                }
+            )
+            store.save_review_run_status(status)
         for case in cases:
+            with self._lock:
+                status = store.review_run_status(run_id)
+                if status.cancel_requested or status.state in {
+                    SemanticReviewRunState.CANCELLING,
+                    SemanticReviewRunState.CANCELLED,
+                }:
+                    return self._finish_cancelled(status)
             # A human may have reviewed this Case while the previous local
             # model request was running. Respect that decision and move on.
             if not self.reviewer.eligible(run_id, case):
-                status = status.model_copy(
-                    update={"processed_count": status.processed_count + 1}
-                )
-                store.save_review_run_status(status)
+                with self._lock:
+                    status = store.review_run_status(run_id)
+                    if status.cancel_requested or status.state in {
+                        SemanticReviewRunState.CANCELLING,
+                        SemanticReviewRunState.CANCELLED,
+                    }:
+                        return self._finish_cancelled(status)
+                    store.save_review_run_status(
+                        status.model_copy(
+                            update={"processed_count": status.processed_count + 1}
+                        )
+                    )
                 continue
             try:
                 record = self.reviewer.review(run_id, case)
                 decision = record.latest
-                status = status.model_copy(
-                    update={
-                        "processed_count": status.processed_count + 1,
-                        "adjudicated_count": status.adjudicated_count + 1,
-                        "needs_human_count": status.needs_human_count
-                        + int(
-                            decision is None
-                            or str(decision.verdict)
-                            == CaseReviewVerdict.NEEDS_REVIEW.value
-                        ),
-                    }
+                adjudicated_delta = 1
+                needs_human_delta = int(
+                    decision is None
+                    or str(decision.verdict)
+                    == CaseReviewVerdict.NEEDS_REVIEW.value
                 )
+                error_delta = 0
+                error_detail = None
             except SemanticReviewError as exc:
                 # A semantic-review error must not fail or relabel the Run.
                 # Retain the deterministic needs-review state for a human.
-                status = status.model_copy(
+                adjudicated_delta = 0
+                needs_human_delta = 1
+                error_delta = 1
+                error_detail = str(exc)
+            # Reload and save under one lock after the bounded provider call.
+            # This preserves a cancellation written while the call was in
+            # flight and prevents a stale RUNNING snapshot from reviving it.
+            with self._lock:
+                status = store.review_run_status(run_id)
+                values: dict[str, object] = {
+                    "processed_count": status.processed_count + 1,
+                    "adjudicated_count": status.adjudicated_count
+                    + adjudicated_delta,
+                    "needs_human_count": status.needs_human_count
+                    + needs_human_delta,
+                    "error_count": status.error_count + error_delta,
+                }
+                if error_detail is not None:
+                    values["detail"] = error_detail
+                status = store.save_review_run_status(
+                    status.model_copy(update=values)
+                )
+                if status.cancel_requested or status.state in {
+                    SemanticReviewRunState.CANCELLING,
+                    SemanticReviewRunState.CANCELLED,
+                }:
+                    return self._finish_cancelled(status)
+        with self._lock:
+            status = store.review_run_status(run_id)
+            if status.cancel_requested or status.state in {
+                SemanticReviewRunState.CANCELLING,
+                SemanticReviewRunState.CANCELLED,
+            }:
+                return self._finish_cancelled(status)
+            final_state = (
+                SemanticReviewRunState.COMPLETED_WITH_ERRORS
+                if status.error_count
+                else SemanticReviewRunState.COMPLETED
+            )
+            return store.save_review_run_status(
+                status.model_copy(
                     update={
-                        "processed_count": status.processed_count + 1,
-                        "needs_human_count": status.needs_human_count + 1,
-                        "error_count": status.error_count + 1,
-                        "detail": str(exc),
+                        "state": final_state,
+                        "detail": (
+                            "semantic review completed with cases left for human confirmation"
+                            if status.needs_human_count
+                            else "semantic review completed"
+                        ),
+                        "completed_at": datetime.now(UTC),
+                        "cancel_requested": False,
                     }
                 )
-            store.save_review_run_status(status)
-        final_state = (
-            SemanticReviewRunState.COMPLETED_WITH_ERRORS
-            if status.error_count
-            else SemanticReviewRunState.COMPLETED
-        )
-        return store.save_review_run_status(
-            status.model_copy(
-                update={
-                    "state": final_state,
-                    "detail": (
-                        "semantic review completed with cases left for human confirmation"
-                        if status.needs_human_count
-                        else "semantic review completed"
-                    ),
-                    "completed_at": datetime.now(UTC),
-                }
             )
-        )
+
+    def _finish_cancelled(
+        self, status: SemanticReviewRunStatus
+    ) -> SemanticReviewRunStatus:
+        with self._lock:
+            current = self.reviewer.store.review_run_status(status.run_id)
+            if current.state in {
+                SemanticReviewRunState.CANCELLED,
+                SemanticReviewRunState.COMPLETED,
+                SemanticReviewRunState.COMPLETED_WITH_ERRORS,
+                SemanticReviewRunState.SKIPPED,
+                SemanticReviewRunState.NOT_CONFIGURED,
+            }:
+                return current
+            return self.reviewer.store.save_review_run_status(
+                current.model_copy(
+                    update={
+                        "state": SemanticReviewRunState.CANCELLED,
+                        "cancel_requested": True,
+                        "detail": (
+                            "semantic review batch was cancelled; completed decisions "
+                            "were retained"
+                        ),
+                        "completed_at": datetime.now(UTC),
+                    }
+                )
+            )

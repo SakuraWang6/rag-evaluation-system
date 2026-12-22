@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import json
 from pathlib import Path
+from time import monotonic
 import zipfile
 
 import pytest
@@ -11,6 +12,7 @@ from pydantic import ValidationError
 
 from rag_eval.authoring.canonical import DocxCanonicalizer
 from rag_eval.authoring.service import AuthoringService
+from rag_eval.canonical.conformance import CanonicalConformanceSuite
 from rag_eval.contracts.canonical import (
     CANONICAL_SCHEMA_VERSION,
     CanonicalContractError,
@@ -87,6 +89,48 @@ def relation(
             source_object_ids=(source, target),
         ),
     )
+
+
+def test_canonical_conformance_large_flat_document_has_bounded_latency() -> None:
+    """Per-object validation must use shared indexes, not rescan all edges."""
+
+    paragraph_count = 10_000
+    objects = (
+        canonical_object("doc", CanonicalObjectType.DOCUMENT, 0),
+        *(
+            canonical_object(
+                f"paragraph-{index}",
+                CanonicalObjectType.PARAGRAPH,
+                index + 1,
+            )
+            for index in range(paragraph_count)
+        ),
+    )
+    relations = tuple(
+        relation(
+            f"parent-{index}",
+            CanonicalRelationType.PARENT_CHILD,
+            "doc",
+            f"paragraph-{index}",
+        )
+        for index in range(paragraph_count)
+    )
+    document = CanonicalDocument.build(
+        document_id="doc-1",
+        source_sha256=SOURCE_DIGEST,
+        parser_identity="docx-parser/1",
+        canonicalizer_identity="canonicalizer/1",
+        configuration_digest=CONFIG_DIGEST,
+        objects=objects,
+        relations=relations,
+    )
+
+    started_at = monotonic()
+    report = CanonicalConformanceSuite().evaluate(document)
+    elapsed = monotonic() - started_at
+
+    assert len(report.object_results) == paragraph_count + 1
+    assert elapsed < 2.0
 
 
 def test_canonical_contract_validates_hierarchy_siblings_and_table_topology() -> None:

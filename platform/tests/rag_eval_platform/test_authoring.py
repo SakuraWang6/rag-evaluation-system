@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import io
 import json
+from threading import Event, Thread
+from time import monotonic, sleep
+from types import SimpleNamespace
 import zipfile
 from pathlib import Path
 from urllib.parse import quote
@@ -11,7 +14,10 @@ from fastapi.testclient import TestClient
 
 from rag_eval.api import create_app
 from rag_eval.authoring.models import (
+    AnalysisJobPhase,
+    AnalysisJobStatus,
     AuthoringState,
+    BenchmarkTargetCandidate,
     DiscoveryJobPhase,
     DiscoveryJobStatus,
     GenerationJobItemState,
@@ -21,8 +27,17 @@ from rag_eval.authoring.models import AnswerEvidenceCandidate, CandidateEvidence
 from rag_eval.authoring.service import AuthoringService
 from rag_eval.authoring.canonical import CANONICALIZER_VERSION
 from rag_eval.authoring.providers import ProposalProviderError
+from rag_eval.authoring.quality import (
+    AlternativeEvidenceReview,
+    AssessmentResult,
+    HumanQualityDecisionInput,
+)
 from rag_eval.authoring.storage import CANONICALIZER_IDENTITY, AuthoringStorageError
-from rag_eval.authoring.workflow import AuthoringWorkflowError
+from rag_eval.authoring.workflow import (
+    AuthoringWorkflow,
+    AuthoringWorkflowError,
+    _eligible_rule_body_block,
+)
 from rag_eval.datasets.formal import FormalDatasetError, FormalDatasetReleaseService
 from rag_eval.service import PlatformService
 from rag_eval.storage.layout import PlatformPaths
@@ -94,8 +109,69 @@ def mini_docx() -> bytes:
     return value.getvalue()
 
 
+def verified_quality_decision(
+    authoring: AuthoringService,
+    dataset,
+    candidate_id: str,
+) -> HumanQualityDecisionInput:
+    """Build an explicit human fixture decision bound to current alternatives."""
+
+    alternatives = authoring.workflow.discover_alternative_evidence(
+        authoring.get(dataset.authoring_dataset_id),
+        candidate_id=candidate_id,
+    )
+    reviews = tuple(
+        AlternativeEvidenceReview(
+            alternative_id=item.alternative_id,
+            decision="not_equivalent",
+            reason="fixture reviewer checked this discovered evidence candidate",
+        )
+        for item in alternatives
+    )
+    return HumanQualityDecisionInput.pass_all(
+        reason="fixture independent reviewer verified the exact benchmark payload",
+        alternative_reviews=reviews,
+    )
+
+
+def test_rule_body_filter_excludes_structure_and_toc_rows() -> None:
+    assert not _eligible_rule_body_block(
+        {"object_type": "block", "block_kind": "heading", "canonical_value": "系统概述"}
+    )
+    assert not _eligible_rule_body_block(
+        {"object_type": "block", "block_kind": "caption", "canonical_value": "表 1 延迟指标"}
+    )
+    assert not _eligible_rule_body_block(
+        {"object_type": "block", "block_kind": "paragraph", "canonical_value": "4 整体测评 46"}
+    )
+    assert _eligible_rule_body_block(
+        {"object_type": "block", "block_kind": "paragraph", "canonical_value": "受控延迟为 42 ms。"}
+    )
+
+
 def test_source_manifest_identity_tracks_canonicalizer_implementation() -> None:
     assert CANONICALIZER_IDENTITY == CANONICALIZER_VERSION
+
+
+def test_answer_proposal_keeps_only_distinct_noncanonical_accepted_values() -> None:
+    normalized, changes = AuthoringWorkflow._normalize_answer_evidence_proposal(
+        {
+            "answer_kind": "text",
+            "canonical_answer": "Audit",
+            "accepted_values": [
+                "",
+                "  ",
+                "ＡＵＤＩＴ",
+                "audit trail",
+                " Audit Trail ",
+                "审计",
+            ],
+            "evidence": [],
+        }
+    )
+
+    assert normalized["accepted_values"] == ["audit trail", "审计"]
+    assert "accepted_values:removed-empty-or-normalized-duplicate" in changes
 
 
 def runtime_provenance_map(
@@ -181,6 +257,344 @@ def test_authoring_delete_requires_an_explicit_archive(tmp_path: Path) -> None:
     authoring.delete(dataset.authoring_dataset_id)
     with pytest.raises(FileNotFoundError):
         authoring.get(dataset.authoring_dataset_id)
+
+
+def test_analysis_job_persists_failure_and_retries_without_model_discovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    authoring = AuthoringService(tmp_path / "authoring")
+    dataset = authoring.upload_docx(filename="private.docx", payload=mini_docx())
+    original = authoring.canonicalizer.canonicalize
+    attempts = 0
+
+    def flaky_canonicalize(**kwargs: object):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("fixture canonicalizer failure")
+        return original(**kwargs)
+
+    def unexpected_discovery(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("analysis must not trigger target/model discovery")
+
+    monkeypatch.setattr(authoring.canonicalizer, "canonicalize", flaky_canonicalize)
+    monkeypatch.setattr(authoring.workflow, "discover_targets", unexpected_discovery)
+    job = authoring.create_analysis_job(dataset.authoring_dataset_id)
+
+    failed = authoring.run_analysis_job(dataset.authoring_dataset_id, job_id=job.job_id)
+
+    assert failed.state == AnalysisJobStatus.FAILED
+    assert failed.phase == AnalysisJobPhase.FAILED
+    assert failed.error_code == "document_analysis_failed"
+    assert failed.error_detail == "fixture canonicalizer failure"
+    assert authoring.get(dataset.authoring_dataset_id).state == AuthoringState.FAILED
+    assert authoring.get(dataset.authoring_dataset_id).failure == "fixture canonicalizer failure"
+
+    queued = authoring.retry_analysis_job(dataset.authoring_dataset_id, job_id=job.job_id)
+    assert queued.state == AnalysisJobStatus.QUEUED
+    assert queued.error_detail is None
+    completed = authoring.run_analysis_job(
+        dataset.authoring_dataset_id, job_id=job.job_id
+    )
+
+    assert completed.state == AnalysisJobStatus.COMPLETED
+    assert completed.phase == AnalysisJobPhase.COMPLETED
+    assert completed.attempts == 2
+    assert authoring.get(dataset.authoring_dataset_id).state == AuthoringState.ANALYZED
+
+
+def test_analysis_job_cancellation_is_durable_and_retryable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    authoring = AuthoringService(tmp_path / "authoring")
+    dataset = authoring.upload_docx(filename="private.docx", payload=mini_docx())
+    job = authoring.create_analysis_job(dataset.authoring_dataset_id)
+    original = authoring.canonicalizer.canonicalize
+
+    def cancel_after_parse(**kwargs: object):
+        result = original(**kwargs)
+        authoring.cancel_analysis_job(dataset.authoring_dataset_id, job_id=job.job_id)
+        return result
+
+    monkeypatch.setattr(authoring.canonicalizer, "canonicalize", cancel_after_parse)
+    cancelled = authoring.run_analysis_job(
+        dataset.authoring_dataset_id, job_id=job.job_id
+    )
+
+    assert cancelled.state == AnalysisJobStatus.CANCELLED
+    assert cancelled.phase == AnalysisJobPhase.CANCELLED
+    assert cancelled.cancel_requested
+    assert authoring.get(dataset.authoring_dataset_id).state == AuthoringState.INTERRUPTED
+
+    retried = authoring.retry_analysis_job(dataset.authoring_dataset_id, job_id=job.job_id)
+    assert retried.state == AnalysisJobStatus.QUEUED
+    assert not retried.cancel_requested
+
+
+def test_analysis_job_duplicate_dispatch_is_serialized_and_idempotent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    authoring = AuthoringService(tmp_path / "authoring")
+    dataset = authoring.upload_docx(filename="private.docx", payload=mini_docx())
+    job = authoring.create_analysis_job(dataset.authoring_dataset_id)
+    original = authoring.canonicalizer.canonicalize
+    started = Event()
+    release = Event()
+    calls = 0
+    results: list[object] = []
+
+    def paused_canonicalize(**kwargs: object):
+        nonlocal calls
+        calls += 1
+        started.set()
+        assert release.wait(2)
+        return original(**kwargs)
+
+    def run() -> None:
+        results.append(
+            authoring.run_analysis_job(
+                dataset.authoring_dataset_id, job_id=job.job_id
+            )
+        )
+
+    monkeypatch.setattr(authoring.canonicalizer, "canonicalize", paused_canonicalize)
+    first = Thread(target=run)
+    second = Thread(target=run)
+    first.start()
+    assert started.wait(1)
+    second.start()
+    sleep(0.05)
+    assert calls == 1
+    release.set()
+    first.join(2)
+    second.join(2)
+
+    assert not first.is_alive()
+    assert not second.is_alive()
+    assert calls == 1
+    assert len(results) == 2
+    completed = authoring.get_analysis_job(
+        dataset.authoring_dataset_id, job.job_id
+    )
+    assert completed.state == AnalysisJobStatus.COMPLETED
+    assert completed.attempts == 1
+
+
+def test_analysis_job_api_exposes_durable_progress_and_elapsed_time(
+    tmp_path: Path,
+) -> None:
+    service = PlatformService(PlatformPaths(tmp_path / "platform"), product_enabled=True)
+    client = TestClient(create_app(service, start_supervisor=False))
+    uploaded = client.post(
+        "/api/v1/authoring/datasets",
+        content=mini_docx(),
+        headers={"x-rag-eval-filename": "private.docx"},
+    )
+    dataset_id = uploaded.json()["authoring_dataset_id"]
+
+    queued = client.post(
+        f"/api/v1/authoring/datasets/{dataset_id}/analysis-jobs"
+    )
+
+    assert queued.status_code == 202
+    assert queued.json()["state"] == AnalysisJobStatus.QUEUED
+    assert queued.json()["phase"] == AnalysisJobPhase.QUEUED
+    assert queued.json()["elapsed_seconds"] == 0.0
+    deadline = monotonic() + 2
+    while True:
+        listed = client.get(
+            f"/api/v1/authoring/datasets/{dataset_id}/analysis-jobs"
+        )
+        if listed.json()[0]["state"] == AnalysisJobStatus.COMPLETED:
+            break
+        assert monotonic() < deadline
+        sleep(0.01)
+    assert listed.status_code == 200
+    assert listed.json()[0]["state"] == AnalysisJobStatus.COMPLETED
+    assert listed.json()[0]["phase"] == AnalysisJobPhase.COMPLETED
+    assert listed.json()[0]["elapsed_seconds"] >= 0
+
+
+def test_compatibility_analysis_endpoint_does_not_block_other_requests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = PlatformService(PlatformPaths(tmp_path / "platform"), product_enabled=True)
+    assert service.authoring is not None
+    original = service.authoring.canonicalizer.canonicalize
+    started = Event()
+    release = Event()
+    response: dict[str, object] = {}
+
+    def paused_canonicalize(**kwargs: object):
+        started.set()
+        if not release.wait(2):
+            raise AssertionError("fixture analysis was not released")
+        return original(**kwargs)
+
+    monkeypatch.setattr(
+        service.authoring.canonicalizer, "canonicalize", paused_canonicalize
+    )
+    with TestClient(create_app(service, start_supervisor=False)) as client:
+        uploaded = client.post(
+            "/api/v1/authoring/datasets",
+            content=mini_docx(),
+            headers={"x-rag-eval-filename": "private.docx"},
+        )
+        dataset_id = uploaded.json()["authoring_dataset_id"]
+
+        def analyze_request() -> None:
+            response["value"] = client.post(
+                f"/api/v1/authoring/datasets/{dataset_id}/analyze"
+            )
+
+        worker = Thread(target=analyze_request)
+        worker.start()
+        try:
+            assert started.wait(1)
+            assert client.get("/api/v1/health").status_code == 200
+        finally:
+            release.set()
+            worker.join(2)
+
+    assert not worker.is_alive()
+    assert getattr(response["value"], "status_code") == 200
+
+
+def test_app_startup_resumes_queued_analysis_discovery_and_quality_jobs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = PlatformService(PlatformPaths(tmp_path / "platform"), product_enabled=True)
+    assert service.authoring is not None
+    dataset = SimpleNamespace(authoring_dataset_id="dataset-startup-fixture")
+    analysis_job = SimpleNamespace(
+        job_id="analysis-job-startup-fixture",
+        state=AnalysisJobStatus.QUEUED,
+    )
+    discovery_job = SimpleNamespace(
+        job_id="discovery-job-startup-fixture",
+        state=DiscoveryJobStatus.RUNNING,
+    )
+    quality_job = SimpleNamespace(
+        job_id="quality-job-startup-fixture",
+        state=GenerationJobStatus.QUEUED,
+    )
+    analysis_resumed = Event()
+    discovery_resumed = Event()
+    resumed = Event()
+    monkeypatch.setattr(service.authoring, "list", lambda: [dataset])
+    monkeypatch.setattr(
+        service.authoring,
+        "list_analysis_jobs",
+        lambda _dataset_id: [analysis_job],
+    )
+    monkeypatch.setattr(
+        service.authoring.workflow, "list_generation_jobs", lambda _dataset: []
+    )
+    monkeypatch.setattr(
+        service.authoring.workflow,
+        "list_discovery_jobs",
+        lambda _dataset: [discovery_job],
+    )
+    monkeypatch.setattr(
+        service.authoring.workflow,
+        "list_quality_assessment_jobs",
+        lambda _dataset: [quality_job],
+    )
+
+    def resume_analysis(
+        _dataset_id: str, *, job_id: str, should_interrupt: object
+    ) -> SimpleNamespace:
+        assert job_id == analysis_job.job_id
+        assert callable(should_interrupt)
+        analysis_resumed.set()
+        return SimpleNamespace(state=AnalysisJobStatus.COMPLETED)
+
+    def resume_discovery(_dataset: object, *, job_id: str) -> None:
+        assert job_id == discovery_job.job_id
+        discovery_resumed.set()
+
+    def resume_quality(_dataset: object, *, job_id: str) -> None:
+        assert job_id == quality_job.job_id
+        resumed.set()
+
+    monkeypatch.setattr(service.authoring, "run_analysis_job", resume_analysis)
+    monkeypatch.setattr(
+        service.authoring.workflow, "run_discovery_job", resume_discovery
+    )
+    monkeypatch.setattr(
+        service.authoring.workflow,
+        "run_quality_assessment_job",
+        resume_quality,
+    )
+
+    with TestClient(create_app(service, start_supervisor=False)):
+        assert analysis_resumed.wait(2)
+        assert discovery_resumed.wait(2)
+        assert resumed.wait(2)
+
+
+def test_app_startup_never_replays_terminal_authoring_jobs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = PlatformService(PlatformPaths(tmp_path / "platform"), product_enabled=True)
+    assert service.authoring is not None
+    dataset = SimpleNamespace(authoring_dataset_id="dataset-terminal-fixture")
+    scanned = Event()
+    monkeypatch.setattr(service.authoring, "list", lambda: [dataset])
+    monkeypatch.setattr(
+        service.authoring,
+        "list_analysis_jobs",
+        lambda _dataset_id: [
+            SimpleNamespace(
+                job_id="analysis-terminal", state=AnalysisJobStatus.COMPLETED
+            )
+        ],
+    )
+    monkeypatch.setattr(
+        service.authoring.workflow,
+        "list_generation_jobs",
+        lambda _dataset: [
+            SimpleNamespace(
+                job_id="generation-terminal", state=GenerationJobStatus.COMPLETED
+            )
+        ],
+    )
+    monkeypatch.setattr(
+        service.authoring.workflow,
+        "list_discovery_jobs",
+        lambda _dataset: [
+            SimpleNamespace(
+                job_id="discovery-terminal", state=DiscoveryJobStatus.COMPLETED
+            )
+        ],
+    )
+
+    def terminal_quality_jobs(_dataset: object) -> list[SimpleNamespace]:
+        scanned.set()
+        return [
+            SimpleNamespace(
+                job_id="quality-terminal", state=GenerationJobStatus.CANCELLED
+            )
+        ]
+
+    monkeypatch.setattr(
+        service.authoring.workflow,
+        "list_quality_assessment_jobs",
+        terminal_quality_jobs,
+    )
+
+    def unexpected(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("startup must not replay a terminal authoring job")
+
+    monkeypatch.setattr(service.authoring, "run_analysis_job", unexpected)
+    monkeypatch.setattr(service.authoring.workflow, "run_generation_job", unexpected)
+    monkeypatch.setattr(service.authoring.workflow, "run_discovery_job", unexpected)
+    monkeypatch.setattr(
+        service.authoring.workflow, "run_quality_assessment_job", unexpected
+    )
+
+    with TestClient(create_app(service, start_supervisor=False)):
+        assert scanned.wait(2)
 
 
 def test_canonicalization_is_deterministic_and_inventories_rich_objects(tmp_path: Path) -> None:
@@ -291,7 +705,7 @@ def test_authoring_document_view_is_cached_until_canonical_reanalysis(tmp_path: 
 def test_authoring_api_accepts_utf8_encoded_filename_header(tmp_path: Path) -> None:
     service = PlatformService(PlatformPaths(tmp_path / "platform"), product_enabled=True)
     client = TestClient(create_app(service, start_supervisor=False))
-    filename = "XXX网站系统（S2A2G2）_V2.0.docx"
+    filename = "示例手册（Demo01）_V2.0.docx"
 
     uploaded = client.post(
         "/api/v1/authoring/datasets",
@@ -318,7 +732,9 @@ def test_rule_targets_manual_candidate_review_and_native_release(tmp_path: Path)
     dataset = service.authoring.upload_docx(filename="private.docx", payload=mini_docx())
     dataset = service.authoring.analyze(dataset.authoring_dataset_id)
     targets = service.authoring.workflow.discover_targets(dataset, provider=DiscoveryMethod.RULE)
-    table_target = next(item for item in targets if item.capability == "table_lookup" and not item.flags)
+    table_target = next(
+        item for item in targets if item.capability == "table_lookup" and item.generation_eligible
+    )
     candidate = service.authoring.workflow.create_question(
         service.authoring.get(dataset.authoring_dataset_id),
         target_id=table_target.target_id,
@@ -330,7 +746,7 @@ def test_rule_targets_manual_candidate_review_and_native_release(tmp_path: Path)
         resolution=AnswerEvidenceCandidate(
             answer_kind="text",
             canonical_answer="42 ms",
-            evidence=[CandidateEvidence(source_object_id=table_target.source_object_ids[0])],
+            evidence=[CandidateEvidence(source_object_id=table_target.primary_object_ids[0])],
         ),
     )
     assert resolved.state == CandidateState.REVIEW_REQUIRED
@@ -340,6 +756,9 @@ def test_rule_targets_manual_candidate_review_and_native_release(tmp_path: Path)
         candidate_id=candidate.candidate_id,
         decision="accept",
         reviewer="fixture-reviewer",
+        quality_decision=verified_quality_decision(
+            service.authoring, dataset, candidate.candidate_id
+        ),
     )
     assert approved.state == CandidateState.APPROVED
     assert service.formal_datasets is not None
@@ -356,6 +775,37 @@ def test_rule_targets_manual_candidate_review_and_native_release(tmp_path: Path)
     assert native.cases[0].case_id == case_id
     assert native.original_docx_path.suffix == ".docx"
     assert native.source_identity.source_sha256 == release.document.source_digest
+
+
+def test_positive_target_cannot_be_resolved_as_an_abstention(tmp_path: Path) -> None:
+    authoring = AuthoringService(tmp_path / "authoring")
+    dataset = authoring.analyze(
+        authoring.upload_docx(filename="private.docx", payload=mini_docx()).authoring_dataset_id
+    )
+    target = next(
+        item
+        for item in authoring.workflow.discover_targets(dataset, provider=DiscoveryMethod.RULE)
+        if item.capability == "table_lookup" and item.generation_eligible
+    )
+    candidate = authoring.workflow.create_question(
+        authoring.get(dataset.authoring_dataset_id),
+        target_id=target.target_id,
+        question="延迟指标对应的数值是多少？",
+    )
+
+    resolved = authoring.workflow.resolve_answer_evidence(
+        authoring.get(dataset.authoring_dataset_id),
+        candidate_id=candidate.candidate_id,
+        resolution=AnswerEvidenceCandidate(
+            answer_kind="abstain",
+            negative_scope_object_ids=list(target.source_object_ids),
+            negative_rationale="provider returned no answer",
+        ),
+    )
+
+    assert resolved.state == CandidateState.BLOCKED
+    gate = next(item for item in resolved.gates if item.gate_id == "negative_absence")
+    assert gate.status == "FAIL"
 
 
 @pytest.mark.parametrize(
@@ -378,7 +828,7 @@ def test_runtime_evidence_representability_remains_a_review_diagnostic(
     target = next(
         item
         for item in authoring.workflow.discover_targets(dataset, provider=DiscoveryMethod.RULE)
-        if item.capability == "table_lookup" and not item.flags
+        if item.capability == "table_lookup" and item.generation_eligible
     )
     assert dataset.document_id and dataset.canonical_digest
     profile = authoring.workflow.register_representability_profile(
@@ -390,7 +840,7 @@ def test_runtime_evidence_representability_remains_a_review_diagnostic(
         runtime_map=runtime_provenance_map(
             document_id=dataset.document_id,
             canonical_digest=dataset.canonical_digest,
-            object_id=target.source_object_ids[0],
+            object_id=target.primary_object_ids[0],
             coverage=coverage,
         ),
     )
@@ -406,7 +856,7 @@ def test_runtime_evidence_representability_remains_a_review_diagnostic(
         resolution=AnswerEvidenceCandidate(
             answer_kind="text",
             canonical_answer="42 ms",
-            evidence=[CandidateEvidence(source_object_id=target.source_object_ids[0])],
+            evidence=[CandidateEvidence(source_object_id=target.primary_object_ids[0])],
         ),
     )
     gate = next(
@@ -423,6 +873,9 @@ def test_runtime_evidence_representability_remains_a_review_diagnostic(
         decision="accept",
         reviewer="fixture-reviewer",
         note="representability classification reviewed",
+        quality_decision=verified_quality_decision(
+            authoring, dataset, candidate.candidate_id
+        ),
     )
     assert approved.state == CandidateState.APPROVED
     approved_gate = next(
@@ -444,13 +897,13 @@ def test_runtime_evidence_representability_rejects_non_round_tripping_map(
     target = next(
         item
         for item in authoring.workflow.discover_targets(dataset, provider=DiscoveryMethod.RULE)
-        if item.capability == "table_lookup" and not item.flags
+        if item.capability == "table_lookup" and item.generation_eligible
     )
     assert dataset.document_id and dataset.canonical_digest
     runtime_map = runtime_provenance_map(
         document_id=dataset.document_id,
         canonical_digest=dataset.canonical_digest,
-        object_id=target.source_object_ids[0],
+        object_id=target.primary_object_ids[0],
         coverage="full",
     )
     runtime_map["runtime_chunks"]["runtime-chunk-001"]["canonical_objects"] = []  # type: ignore[index]
@@ -465,7 +918,7 @@ def test_runtime_evidence_representability_rejects_non_round_tripping_map(
         )
 
 
-def test_native_release_rejects_gold_prohibited_negative_cell_scope(
+def test_gold_prohibited_negative_cell_scope_is_rejected_before_generation(
     tmp_path: Path,
 ) -> None:
     authoring = AuthoringService(tmp_path / "authoring")
@@ -490,52 +943,28 @@ def test_native_release_rejects_gold_prohibited_negative_cell_scope(
         source_object_ids=[cell["object_id"]],
         retrieval_route=["table", "scoped_absence"],
     )
-    negative = authoring.workflow.create_question(
-        authoring.get(dataset.authoring_dataset_id),
-        target_id=target.target_id,
-        question="该表是否提供了未列出的延迟版本？",
-    )
-    negative = authoring.workflow.resolve_answer_evidence(
-        authoring.get(dataset.authoring_dataset_id),
-        candidate_id=negative.candidate_id,
-        resolution=AnswerEvidenceCandidate(
-            answer_kind="abstain",
-            negative_scope_object_ids=[cell["object_id"]],
-            negative_rationale="the scoped cell contains no separate version field",
-        ),
-    )
-    negative = authoring.workflow.review(
-        authoring.get(dataset.authoring_dataset_id),
-        candidate_id=negative.candidate_id,
-        decision="accept",
-        reviewer="fixture-reviewer",
-    )
-    selected_case_id = f"case-{negative.candidate_id.removeprefix('candidate-')}"
-    formal = FormalDatasetReleaseService(
-        authoring_store=authoring.store,
-        release_root=tmp_path / "formal-releases",
-    )
-    with pytest.raises(FormalDatasetError, match="formal validation failed"):
-        formal.freeze(
-            dataset.authoring_dataset_id,
-            release_version="1.0.0",
-            case_ids=(selected_case_id,),
-            actor="fixture-release-manager",
+    assert target.admission_state.value == "REJECTED"
+    assert not target.generation_eligible
+    with pytest.raises(AuthoringWorkflowError, match="not generation-eligible"):
+        authoring.workflow.create_question(
+            authoring.get(dataset.authoring_dataset_id),
+            target_id=target.target_id,
+            question="该表是否提供了未列出的延迟版本？",
         )
 
 
 def test_failed_leakage_candidate_cannot_be_accepted_and_edit_versions_candidate(tmp_path: Path) -> None:
     authoring = AuthoringService(tmp_path / "authoring")
     dataset = authoring.analyze(authoring.upload_docx(filename="private.docx", payload=mini_docx()).authoring_dataset_id)
-    target = next(item for item in authoring.workflow.discover_targets(dataset, provider=DiscoveryMethod.RULE) if item.capability == "table_lookup" and not item.flags)
+    target = next(item for item in authoring.workflow.discover_targets(dataset, provider=DiscoveryMethod.RULE) if item.capability == "table_lookup" and item.generation_eligible)
     candidate = authoring.workflow.create_question(authoring.get(dataset.authoring_dataset_id), target_id=target.target_id, question="42 ms 是延迟指标的数值吗？")
-    failed = authoring.workflow.resolve_answer_evidence(authoring.get(dataset.authoring_dataset_id), candidate_id=candidate.candidate_id, resolution=AnswerEvidenceCandidate(answer_kind="text", canonical_answer="42 ms", evidence=[CandidateEvidence(source_object_id=target.source_object_ids[0])]))
+    failed = authoring.workflow.resolve_answer_evidence(authoring.get(dataset.authoring_dataset_id), candidate_id=candidate.candidate_id, resolution=AnswerEvidenceCandidate(answer_kind="text", canonical_answer="42 ms", evidence=[CandidateEvidence(source_object_id=target.primary_object_ids[0])]))
     assert failed.state == CandidateState.BLOCKED
     assert any(gate.gate_id == "answer_leakage" and gate.status == "FAIL" for gate in failed.gates)
     with pytest.raises(AuthoringWorkflowError, match="gate-reviewed"):
         authoring.workflow.review(authoring.get(dataset.authoring_dataset_id), candidate_id=candidate.candidate_id, decision="accept", reviewer="fixture-reviewer")
     edited = authoring.workflow.review(authoring.get(dataset.authoring_dataset_id), candidate_id=candidate.candidate_id, decision="edit", reviewer="fixture-reviewer", edited_question="延迟指标对应的数值是多少？")
-    assert edited.version == 2
+    assert edited.version == failed.version + 1
     assert edited.state == CandidateState.REVIEW_REQUIRED
     assert authoring.workflow.list_reviews(authoring.get(dataset.authoring_dataset_id))[0].decision == "edit"
 
@@ -548,7 +977,7 @@ def test_rejected_candidate_does_not_block_regenerating_the_same_question(tmp_pa
     target = next(
         item
         for item in authoring.workflow.discover_targets(dataset, provider=DiscoveryMethod.RULE)
-        if item.capability == "table_lookup" and not item.flags
+        if item.capability == "table_lookup" and item.generation_eligible
     )
     question = "延迟指标对应的数值是多少？"
     first = authoring.workflow.create_question(
@@ -560,7 +989,7 @@ def test_rejected_candidate_does_not_block_regenerating_the_same_question(tmp_pa
         resolution=AnswerEvidenceCandidate(
             answer_kind="text",
             canonical_answer="42 ms",
-            evidence=[CandidateEvidence(source_object_id=target.source_object_ids[0])],
+            evidence=[CandidateEvidence(source_object_id=target.primary_object_ids[0])],
         ),
     )
     assert first.state == CandidateState.REVIEW_REQUIRED
@@ -581,7 +1010,7 @@ def test_rejected_candidate_does_not_block_regenerating_the_same_question(tmp_pa
         resolution=AnswerEvidenceCandidate(
             answer_kind="text",
             canonical_answer="42 ms",
-            evidence=[CandidateEvidence(source_object_id=target.source_object_ids[0])],
+            evidence=[CandidateEvidence(source_object_id=target.primary_object_ids[0])],
         ),
     )
     assert regenerated.state == CandidateState.REVIEW_REQUIRED
@@ -604,7 +1033,7 @@ def test_rejected_candidate_does_not_block_regenerating_the_same_question(tmp_pa
         resolution=AnswerEvidenceCandidate(
             answer_kind="text",
             canonical_answer="42 ms",
-            evidence=[CandidateEvidence(source_object_id=target.source_object_ids[0])],
+            evidence=[CandidateEvidence(source_object_id=target.primary_object_ids[0])],
         ),
     )
     assert retried.state == CandidateState.REVIEW_REQUIRED
@@ -620,7 +1049,7 @@ def test_non_ascii_evidence_group_is_serialized_with_a_safe_ledger_clause_id(tmp
     target = next(
         item
         for item in authoring.workflow.discover_targets(dataset, provider=DiscoveryMethod.RULE)
-        if item.capability == "table_lookup" and not item.flags
+        if item.capability == "table_lookup" and item.generation_eligible
     )
     candidate = authoring.workflow.create_question(
         authoring.get(dataset.authoring_dataset_id),
@@ -634,9 +1063,10 @@ def test_non_ascii_evidence_group_is_serialized_with_a_safe_ledger_clause_id(tmp
         resolution=AnswerEvidenceCandidate(
             answer_kind="text",
             canonical_answer="42 ms",
+            accepted_values=[" 42 ms ", "42ms", "42MS", ""],
             evidence=[
                 CandidateEvidence(
-                    source_object_id=target.source_object_ids[0],
+                    source_object_id=target.primary_object_ids[0],
                     required_group="符合情况",
                 )
             ],
@@ -644,6 +1074,8 @@ def test_non_ascii_evidence_group_is_serialized_with_a_safe_ledger_clause_id(tmp
     )
 
     assert resolved.state == CandidateState.REVIEW_REQUIRED
+    assert resolved.answer_evidence is not None
+    assert resolved.answer_evidence.accepted_values == ["42ms"]
     gold = authoring.workflow.ledger.current_gold(
         dataset.authoring_dataset_id,
         authoring.workflow.ledger.gold_id_for_case(
@@ -651,6 +1083,7 @@ def test_non_ascii_evidence_group_is_serialized_with_a_safe_ledger_clause_id(tmp
         ),
     )
     assert gold.payload.mses_paths[0].clauses[0].clause_id == "clause-1"
+    assert gold.payload.answer.accepted_values == ("42ms",)
 
 
 def test_target_discovery_source_is_bounded_without_witnesses(tmp_path: Path) -> None:
@@ -735,6 +1168,7 @@ def test_combined_proposal_normalizes_known_model_schema_variants(
         for object_id in target.source_object_ids
         if records[object_id]["canonical_value"] == "42 ms"
     )
+    answer_prompts: list[str] = []
 
     def generated(**kwargs: object) -> tuple[dict[str, object], dict[str, object], DiscoveryMethod]:
         if kwargs["task"] == "question_generation":
@@ -747,6 +1181,7 @@ def test_combined_proposal_normalizes_known_model_schema_variants(
                 DiscoveryMethod.OLLAMA,
             )
         assert kwargs["task"] == "answer_evidence_resolution"
+        answer_prompts.append(str(kwargs["prompt"]))
         # These are realistic provider variants, not valid Platform contract
         # values.  The workflow must normalize their shape before validation.
         return (
@@ -785,6 +1220,10 @@ def test_combined_proposal_normalizes_known_model_schema_variants(
     ]
     assert "answer_kind:canonical->text" in candidate.answer_evidence.provider_metadata["contract_normalizations"]
     assert "dependency_graph:adjacency-object->list" in candidate.answer_evidence.provider_metadata["contract_normalizations"]
+    assert "do not repeat canonical_answer" in answer_prompts[0]
+    assert "same required_group" in answer_prompts[0]
+    assert "near-miss objects in near_miss_object_ids" in answer_prompts[0]
+    assert "never treat conflicting evidence as positive" in answer_prompts[0]
 
 
 def test_malformed_local_answer_proposal_safely_falls_back_to_direct_canonical_value(
@@ -913,12 +1352,12 @@ def test_authoring_api_generates_one_complete_reviewable_proposal(
         item
         for item in targets
         if item["capability"] == "table_lookup"
-        and not item["flags"]
-        and any(records[object_id]["canonical_value"] == "42 ms" for object_id in item["source_object_ids"])
+        and item["generation_eligible"]
+        and any(records[object_id]["canonical_value"] == "42 ms" for object_id in item["primary_object_ids"])
     )
     answer_object_id = next(
         object_id
-        for object_id in target["source_object_ids"]
+        for object_id in target["primary_object_ids"]
         if records[object_id]["canonical_value"] == "42 ms"
     )
 
@@ -991,7 +1430,11 @@ def test_authoring_api_publishes_and_removes_formal_catalog_version_without_eras
         f"/api/v1/authoring/datasets/{dataset_id}/targets/discover",
         json={"provider": "rule"},
     ).json()
-    target = next(item for item in targets if item["capability"] == "table_lookup" and not item["flags"])
+    target = next(
+        item
+        for item in targets
+        if item["capability"] == "table_lookup" and item["generation_eligible"]
+    )
     created = client.post(
         f"/api/v1/authoring/datasets/{dataset_id}/candidates",
         json={"target_id": target["target_id"], "question": "延迟指标对应的数值是多少？"},
@@ -1001,17 +1444,26 @@ def test_authoring_api_publishes_and_removes_formal_catalog_version_without_eras
     resolved = client.post(
         f"/api/v1/authoring/datasets/{dataset_id}/candidates/{candidate_id}/resolve",
         json={
+            "expected_candidate_version": 1,
             "resolution": {
                 "answer_kind": "text",
                 "canonical_answer": "42 ms",
-                "evidence": [{"source_object_id": target["source_object_ids"][0]}],
+                "evidence": [{"source_object_id": target["primary_object_ids"][0]}],
             }
         },
     )
     assert resolved.json()["state"] == "review_required"
+    quality_decision = verified_quality_decision(
+        service.authoring, service.authoring.get(dataset_id), candidate_id
+    )
     assert client.post(
         f"/api/v1/authoring/datasets/{dataset_id}/candidates/{candidate_id}/review",
-        json={"decision": "accept", "reviewer": "fixture-reviewer"},
+        json={
+            "expected_candidate_version": resolved.json()["version"],
+            "decision": "accept",
+            "reviewer": "fixture-reviewer",
+            "quality_decision": quality_decision.model_dump(mode="json"),
+        },
     ).json()["state"] == "approved"
 
     published = client.post(
@@ -1044,6 +1496,7 @@ def test_authoring_api_publishes_and_removes_formal_catalog_version_without_eras
     frozen_mutation = client.post(
         f"/api/v1/authoring/datasets/{dataset_id}/candidates/{candidate_id}/resolve",
         json={
+            "expected_candidate_version": resolved.json()["version"],
             "resolution": {
                 "answer_kind": "text",
                 "canonical_answer": "42 ms",
@@ -1075,7 +1528,7 @@ def test_authoring_batch_generation_job_persists_partial_failure_and_retry(
     targets = [
         item
         for item in authoring.workflow.discover_targets(dataset, provider=DiscoveryMethod.RULE)
-        if not item.flags
+        if item.generation_eligible
     ][:2]
     assert len(targets) == 2
     attempts: dict[str, int] = {}
@@ -1085,6 +1538,7 @@ def test_authoring_batch_generation_job_persists_partial_failure_and_retry(
             self.candidate_id = f"candidate-{target_id.removeprefix('target-')[:16]}"
 
     def generated(_dataset: object, *, target_id: str, **_: object) -> Generated:
+        assert _["timeout_seconds"] == 120.0
         attempts[target_id] = attempts.get(target_id, 0) + 1
         if target_id == targets[1].target_id and attempts[target_id] == 1:
             raise ProposalProviderError("fixture model connection timed out")
@@ -1114,7 +1568,44 @@ def test_authoring_batch_generation_job_persists_partial_failure_and_retry(
     assert [item.attempts for item in completed.items] == [1, 2]
 
 
-def test_authoring_discovery_job_persists_progress_and_allows_a_slow_local_model(
+def test_queued_generation_job_cancels_without_calling_a_provider(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    authoring = AuthoringService(tmp_path / "authoring")
+    dataset = authoring.analyze(
+        authoring.upload_docx(
+            filename="private.docx", payload=mini_docx()
+        ).authoring_dataset_id
+    )
+    target = next(
+        item
+        for item in authoring.workflow.discover_targets(
+            dataset, provider=DiscoveryMethod.RULE
+        )
+        if item.generation_eligible
+    )
+    job = authoring.workflow.create_generation_job(
+        dataset, target_ids=[target.target_id], timeout_seconds=9.0
+    )
+
+    def unexpected(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("cancelled generation must not call a provider")
+
+    monkeypatch.setattr(
+        authoring.workflow, "generate_question_and_answer", unexpected
+    )
+    cancelled = authoring.workflow.cancel_generation_job(
+        dataset, job_id=job.job_id
+    )
+    replayed = authoring.workflow.run_generation_job(dataset, job_id=job.job_id)
+
+    assert cancelled.state == GenerationJobStatus.CANCELLED
+    assert cancelled.timeout_seconds == 9.0
+    assert cancelled.items[0].state == GenerationJobItemState.CANCELLED
+    assert replayed == cancelled
+
+
+def test_authoring_discovery_job_persists_progress_with_a_finite_model_timeout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     authoring = AuthoringService(tmp_path / "authoring")
@@ -1133,7 +1624,7 @@ def test_authoring_discovery_job_persists_progress_and_allows_a_slow_local_model
 
     completed = authoring.workflow.run_discovery_job(dataset, job_id=job.job_id)
 
-    assert observed_timeouts == [None]
+    assert observed_timeouts == [120.0]
     assert completed.state == DiscoveryJobStatus.COMPLETED
     assert completed.phase == DiscoveryJobPhase.COMPLETED
     assert completed.total_source_records > 0
@@ -1141,6 +1632,149 @@ def test_authoring_discovery_job_persists_progress_and_allows_a_slow_local_model
     assert completed.target_count > 0
     assert authoring.workflow.get_discovery_job(dataset, job.job_id) == completed
     assert authoring.workflow.list_targets(dataset)
+
+
+def test_authoring_discovery_job_honors_custom_timeout_and_cancellation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    authoring = AuthoringService(tmp_path / "authoring")
+    dataset = authoring.analyze(
+        authoring.upload_docx(
+            filename="private.docx", payload=mini_docx()
+        ).authoring_dataset_id
+    )
+    observed_timeouts: list[float | None] = []
+    job = authoring.workflow.create_discovery_job(
+        dataset, timeout_seconds=7.5
+    )
+
+    def model_targets(
+        *_args: object, timeout_seconds: float | None, **_kwargs: object
+    ) -> list[object]:
+        observed_timeouts.append(timeout_seconds)
+        authoring.workflow.cancel_discovery_job(dataset, job_id=job.job_id)
+        return []
+
+    monkeypatch.setattr(authoring.workflow, "_ollama_targets", model_targets)
+    cancelled = authoring.workflow.run_discovery_job(dataset, job_id=job.job_id)
+
+    assert observed_timeouts == [7.5]
+    assert cancelled.state == DiscoveryJobStatus.CANCELLED
+    assert cancelled.phase == DiscoveryJobPhase.CANCELLED
+    assert cancelled.cancel_requested
+    assert authoring.workflow.list_targets(dataset)
+
+    retried = authoring.workflow.retry_discovery_job(dataset, job_id=job.job_id)
+    assert retried.state == DiscoveryJobStatus.QUEUED
+    assert not retried.cancel_requested
+
+
+def test_legacy_targets_are_explicitly_migrated_and_reassessed_as_one_snapshot(
+    tmp_path: Path,
+) -> None:
+    authoring = AuthoringService(tmp_path / "authoring")
+    dataset = authoring.analyze(
+        authoring.upload_docx(
+            filename="private.docx", payload=mini_docx()
+        ).authoring_dataset_id
+    )
+    targets = authoring.workflow.discover_targets(
+        dataset, provider=DiscoveryMethod.RULE
+    )
+    current = next(
+        item
+        for item in targets
+        if item.capability == "single_document_retrieval"
+        and item.generation_eligible
+    )
+    legacy = BenchmarkTargetCandidate(
+        **current.model_dump(
+            exclude={
+                "primary_object_ids",
+                "context_object_ids",
+                "target_revision_digest",
+                "admission_assessments",
+            },
+            mode="python",
+        ),
+        primary_object_ids=[],
+        context_object_ids=[],
+        target_revision_digest=None,
+        admission_assessments=[],
+    )
+    authoring.workflow._save_target_snapshot(
+        dataset,
+        [legacy if item.target_id == current.target_id else item for item in targets],
+    )
+    with pytest.raises(AuthoringWorkflowError, match="legacy_unassessed"):
+        authoring.workflow.create_generation_job(
+            authoring.get(dataset.authoring_dataset_id),
+            target_ids=[current.target_id],
+        )
+
+    reassessed, summary = authoring.workflow.migrate_and_reassess_targets(
+        authoring.get(dataset.authoring_dataset_id)
+    )
+
+    migrated = next(item for item in reassessed if item.target_id == current.target_id)
+    assert migrated.target_id == current.target_id
+    assert migrated.target_revision_digest
+    assert migrated.primary_object_ids == legacy.source_object_ids
+    assert "legacy_admission_metadata_migrated" in migrated.flags
+    assert migrated.generation_eligible
+    assert summary["migrated_count"] == 1
+    assert summary["reassessed_count"] == 1
+    assert summary["admitted_count"] >= 1
+    queued = authoring.workflow.create_generation_job(
+        authoring.get(dataset.authoring_dataset_id),
+        target_ids=[migrated.target_id],
+    )
+    assert queued.state == GenerationJobStatus.QUEUED
+
+
+def test_legacy_target_reassessment_is_atomic_on_invalid_source_binding(
+    tmp_path: Path,
+) -> None:
+    authoring = AuthoringService(tmp_path / "authoring")
+    dataset = authoring.analyze(
+        authoring.upload_docx(
+            filename="private.docx", payload=mini_docx()
+        ).authoring_dataset_id
+    )
+    targets = authoring.workflow.discover_targets(
+        dataset, provider=DiscoveryMethod.RULE
+    )
+    current = targets[0]
+    invalid_legacy = BenchmarkTargetCandidate(
+        **current.model_dump(
+            exclude={
+                "source_sha256",
+                "primary_object_ids",
+                "context_object_ids",
+                "target_revision_digest",
+                "admission_assessments",
+            },
+            mode="python",
+        ),
+        source_sha256="f" * 64,
+        primary_object_ids=[],
+        context_object_ids=[],
+        target_revision_digest=None,
+        admission_assessments=[],
+    )
+    authoring.workflow._save_target_snapshot(
+        dataset,
+        [invalid_legacy, *targets[1:]],
+    )
+    path = authoring.store.target_path(dataset.authoring_dataset_id)
+    before = path.read_bytes()
+
+    with pytest.raises(AuthoringWorkflowError, match="different frozen source"):
+        authoring.workflow.migrate_and_reassess_targets(
+            authoring.get(dataset.authoring_dataset_id)
+        )
+
+    assert path.read_bytes() == before
 
 
 def test_authoring_discovery_job_api_queues_and_lists_a_persisted_job(
@@ -1173,7 +1807,7 @@ def test_authoring_discovery_job_api_queues_and_lists_a_persisted_job(
     assert jobs.status_code == 200
     assert jobs.json()[0]["job_id"] == job_id
     assert jobs.json()[0]["state"] == DiscoveryJobStatus.COMPLETED
-    assert observed_timeouts == [None]
+    assert observed_timeouts == [120.0]
 
 
 def test_authoring_batch_generation_api_queues_and_lists_a_persisted_job(
@@ -1192,7 +1826,7 @@ def test_authoring_batch_generation_api_queues_and_lists_a_persisted_job(
         f"/api/v1/authoring/datasets/{dataset_id}/targets/discover",
         json={"provider": "rule"},
     ).json()
-    target = next(item for item in targets if not item["flags"])
+    target = next(item for item in targets if item["generation_eligible"])
 
     class Generated:
         candidate_id = "candidate-fixture-job"
@@ -1222,7 +1856,11 @@ def test_authoring_target_preview_exposes_frozen_source_without_internal_ids(tmp
     dataset_id = uploaded.json()["authoring_dataset_id"]
     assert client.post(f"/api/v1/authoring/datasets/{dataset_id}/analyze").status_code == 200
     targets = client.post(f"/api/v1/authoring/datasets/{dataset_id}/targets/discover", json={"provider": "rule"})
-    target = next(item for item in targets.json() if item["capability"] == "table_lookup" and not item["flags"])
+    target = next(
+        item
+        for item in targets.json()
+        if item["capability"] == "table_lookup" and item["generation_eligible"]
+    )
 
     preview = client.get(f"/api/v1/authoring/datasets/{dataset_id}/targets/{target['target_id']}/preview")
 

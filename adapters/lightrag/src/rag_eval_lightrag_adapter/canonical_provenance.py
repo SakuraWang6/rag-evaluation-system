@@ -20,12 +20,18 @@ from typing import Any, Mapping
 MAP_SCHEMA_VERSION = 2
 SUPPORTED_CANONICALIZER = "rag-eval-authoring-canonicalizer/1"
 SUPPORTED_NATIVE_DOCX_CANONICALIZER = "rag-eval-authoring-canonicalizer/2"
-# The platform's current OOXML canonicalizer keeps the same structural
-# coordinates as the native /2 contract while publishing the contract as /5.
-# Accept both identities here; the source SHA and locator checks below remain
-# mandatory for either version.
+# The platform's later OOXML canonicalizers keep the same structural
+# coordinates as the native /2 contract. Version /5 added richer object
+# coverage, while /6 added platform-owned Gold eligibility metadata without
+# changing the native locator contract. Accept those identities here; the
+# source SHA, sidecar digest, locator, and witness checks below remain
+# mandatory for every version.
 SUPPORTED_NATIVE_DOCX_CANONICALIZERS = frozenset(
-    {SUPPORTED_NATIVE_DOCX_CANONICALIZER, "rag-eval-authoring-canonicalizer/5"}
+    {
+        SUPPORTED_NATIVE_DOCX_CANONICALIZER,
+        "rag-eval-authoring-canonicalizer/5",
+        "rag-eval-authoring-canonicalizer/6",
+    }
 )
 NATIVE_WITNESS_SCHEMA = "nfkc-whitespace-v1"
 

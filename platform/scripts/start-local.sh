@@ -82,6 +82,8 @@ fi
 
 if [[ -x "$PLATFORM_ROOT/.venv/bin/rag-eval" ]]; then
   RAG_EVAL_COMMAND=("$PLATFORM_ROOT/.venv/bin/rag-eval")
+elif [[ -x "$MONOREPO_ROOT/.venv/bin/rag-eval" ]]; then
+  RAG_EVAL_COMMAND=("$MONOREPO_ROOT/.venv/bin/rag-eval")
 elif command -v rag-eval >/dev/null 2>&1; then
   RAG_EVAL_COMMAND=("$(command -v rag-eval)")
 else

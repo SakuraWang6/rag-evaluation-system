@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -16,7 +17,7 @@ def test_launcher_bootstrap_registers_system_without_starting_worker(
     monkeypatch.setenv("RAG_EVAL_BOOTSTRAP_LOCAL_SYSTEM", "1")
     monkeypatch.setenv(
         "RAG_EVAL_LIGHTRAG_WORKER_PYTHON",
-        str(Path(__file__).resolve()),
+        sys.executable,
     )
     service = PlatformService(PlatformPaths(tmp_path / "platform"))
 

@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
+import unicodedata
 import uuid
 from collections import Counter, defaultdict
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Lock, RLock
 from typing import Any, Callable, Iterable
 
 from rag_eval.authoring.models import (
@@ -27,14 +30,35 @@ from rag_eval.authoring.models import (
     EvidenceRepresentabilityProfile,
     EvidenceRepresentabilityStatus,
     AuthoringGenerationJob,
+    AuthoringQualityAssessmentJob,
     GenerationJobItem,
     GenerationJobItemState,
     GenerationJobStatus,
     GateStatus,
     QualityGateResult,
+    QualityAssessmentJobItem,
     QuestionCandidate,
     ReviewRecord,
     RuntimeEvidenceCoverage,
+)
+from rag_eval.authoring.quality import (
+    AUTHORING_QUALITY_POLICY_VERSION,
+    AdmissionState,
+    AlternativeEvidenceCandidate,
+    AlternativeEvidenceScreening,
+    AssessmentConfidence,
+    AssessmentResult,
+    AuditMethod,
+    CandidateQualityAssessment,
+    GoldCompletenessStatus,
+    HumanQualityDecisionInput,
+    QualityDimension,
+    QualityFinding,
+    QualityInputBinding,
+    REQUIRED_QUALITY_DIMENSIONS,
+    SuccessorPilotSelection,
+    TargetAdmissionAssessment,
+    canonical_digest,
 )
 from rag_eval.authoring.ledger import (
     ActorRole,
@@ -58,6 +82,18 @@ class AuthoringWorkflowError(ValueError):
     pass
 
 
+class CandidateConflictError(AuthoringWorkflowError):
+    """A caller attempted to mutate a candidate snapshot it did not read."""
+
+    pass
+
+
+class AuthoringJobConflictError(AuthoringWorkflowError):
+    """A second request conflicts with one active durable authoring job."""
+
+    pass
+
+
 def _json_digest(value: object) -> str:
     encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(encoded).hexdigest()
@@ -78,11 +114,176 @@ def _normalize(value: str) -> str:
     return re.sub(r"\s+", "", value).casefold()
 
 
+def _normalize_answer_value(value: str) -> str:
+    """Match the deterministic answer scorer's text normalization."""
+
+    return re.sub(
+        r"\s+", " ", unicodedata.normalize("NFKC", value).strip().casefold()
+    )
+
+
+def _has_strong_normalized_answer_containment(
+    normalized_record: str, normalized_answers: set[str]
+) -> bool:
+    """Reject incidental short fragments while retaining whole-answer witnesses."""
+
+    return any(
+        answer
+        and (
+            answer in normalized_record
+            or (
+                normalized_record in answer
+                and len(normalized_record) >= 4
+                and len(normalized_record) / len(answer) >= 0.85
+            )
+        )
+        for answer in normalized_answers
+    )
+
+
+def _clean_accepted_values(
+    canonical_answer: object, accepted_values: list[object]
+) -> list[object]:
+    """Keep only distinct, non-empty answer variants.
+
+    Non-string provider values are deliberately retained so Pydantic can reject
+    the malformed contract instead of silently coercing semantic content.
+    """
+
+    canonical_values = (
+        canonical_answer if isinstance(canonical_answer, list) else [canonical_answer]
+    )
+    canonical_keys = {
+        _normalize_answer_value(value)
+        for value in canonical_values
+        if isinstance(value, str) and _normalize_answer_value(value)
+    }
+    seen = set(canonical_keys)
+    cleaned: list[object] = []
+    for raw_value in accepted_values:
+        if not isinstance(raw_value, str):
+            cleaned.append(raw_value)
+            continue
+        value = raw_value.strip()
+        key = _normalize_answer_value(value)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        cleaned.append(value)
+    return cleaned
+
+
 def _tokens(value: str) -> set[str]:
     return {
         item.casefold()
         for item in re.findall(r"[A-Za-z][A-Za-z0-9_.-]{1,}|\d+(?:\.\d+)?|[\u4e00-\u9fff]{2,8}", value)
     }
+
+
+def _semantic_terms(value: str) -> tuple[str, ...]:
+    """Deterministic terms for lexical/BM25 candidate discovery.
+
+    Chinese bigrams make matching less dependent on the regex chunk boundary;
+    these are candidate-recall signals only and never prove evidence.
+    """
+
+    normalized = unicodedata.normalize("NFKC", value).casefold()
+    terms = re.findall(r"[a-z][a-z0-9_.-]*|\d+(?:\.\d+)?", normalized)
+    for sequence in re.findall(r"[\u4e00-\u9fff]+", normalized):
+        if len(sequence) <= 12:
+            terms.append(sequence)
+        terms.extend(
+            sequence[index : index + 2]
+            for index in range(max(0, len(sequence) - 1))
+        )
+    return tuple(term for term in terms if term)
+
+
+def _bm25_scores(
+    query_terms: tuple[str, ...], documents: dict[str, tuple[str, ...]]
+) -> dict[str, float]:
+    """Return stable, max-normalized BM25 scores for candidate ranking."""
+
+    if not query_terms or not documents:
+        return {}
+    document_count = len(documents)
+    average_length = sum(len(terms) for terms in documents.values()) / max(
+        1, document_count
+    )
+    document_frequency: Counter[str] = Counter()
+    for terms in documents.values():
+        document_frequency.update(set(terms))
+    query = set(query_terms)
+    raw_scores: dict[str, float] = {}
+    k1 = 1.2
+    b = 0.75
+    for object_id, terms in documents.items():
+        frequencies = Counter(terms)
+        length_normalizer = k1 * (
+            1 - b + b * len(terms) / max(1.0, average_length)
+        )
+        score = 0.0
+        for term in query:
+            frequency = frequencies.get(term, 0)
+            if not frequency:
+                continue
+            frequency_in_documents = document_frequency[term]
+            inverse_frequency = math.log(
+                1
+                + (document_count - frequency_in_documents + 0.5)
+                / (frequency_in_documents + 0.5)
+            )
+            score += inverse_frequency * (
+                frequency * (k1 + 1) / (frequency + length_normalizer)
+            )
+        if score > 0:
+            raw_scores[object_id] = score
+    maximum = max(raw_scores.values(), default=0.0)
+    if maximum <= 0:
+        return {}
+    return {
+        object_id: score / maximum
+        for object_id, score in raw_scores.items()
+    }
+
+
+def _normalize_duplicate_question(value: str) -> str:
+    normalized = unicodedata.normalize("NFKC", value).casefold()
+    normalized = normalized.translate(
+        str.maketrans({"？": "?", "！": "!", "：": ":", "，": ",", "。": "."})
+    )
+    return re.sub(r"\s+", "", normalized)
+
+
+_RULE_TARGET_BODY_KINDS = frozenset({"paragraph", "list_item"})
+_TOC_ENTRY_PATTERN = re.compile(
+    r"^\s*(?:\d+(?:\.\d+){0,5}|附录\s*[A-ZＡ-Ｚ](?:\.\d+)*)\s+.{1,100}\s+(?:\d+|[IVXLCDM]+)\s*$",
+    re.I,
+)
+_VERSION_AUTHORITY_PATTERN = re.compile(
+    r"(?:版本|version)\s*[:：]?\s*[vV]?\d+(?:\.\d+)+|"
+    r"(?:批准|发布|编制|作者|author)\s*(?:人|机构|单位|日期)?\s*[:：]\s*[^，。；;]{2,40}",
+    re.I,
+)
+_PLACEHOLDER_VALUES = frozenset(
+    {"-", "--", "—", "/", "n/a", "na", "null", "none", "无", "暂无", "待定", "同上", "见上"}
+)
+_MAX_HUMAN_ALTERNATIVE_CANDIDATES = 8
+_SELF_REFERENCE_ONLY_PATTERN = re.compile(
+    r"^(?:详?见|参见|请见)\s*(?:图|表|章节?|附录)\s*[A-Za-z0-9一二三四五六七八九十.-]+\s*[。.]?$",
+    re.I,
+)
+
+
+def _eligible_rule_body_block(record: dict[str, Any]) -> bool:
+    """Keep deterministic questions on prose, not headings, captions, or TOC rows."""
+
+    if record.get("object_type") != "block":
+        return False
+    if record.get("block_kind") not in _RULE_TARGET_BODY_KINDS:
+        return False
+    text = str(record.get("canonical_value") or "").strip()
+    return bool(text) and not _TOC_ENTRY_PATTERN.fullmatch(text)
 
 
 class AuthoringWorkflow:
@@ -99,6 +300,31 @@ class AuthoringWorkflow:
         self.ledger = AuthoringLedger(store)
         self.llm_configuration = llm_configuration
         self.secret_store = secret_store
+        self._candidate_mutation_lock: RLock = store.mutation_lock
+        self._generation_job_locks_guard = Lock()
+        self._generation_job_locks: dict[str, RLock] = {}
+
+    def _generation_job_lock(self, job_id: str) -> RLock:
+        """Serialize duplicate worker dispatches for one durable job only."""
+
+        with self._generation_job_locks_guard:
+            return self._generation_job_locks.setdefault(job_id, RLock())
+
+    @staticmethod
+    def _require_expected_candidate_version(
+        candidate: QuestionCandidate, expected_candidate_version: int | None
+    ) -> None:
+        # Direct in-process integrations predating the HTTP CAS contract may
+        # omit the value.  Public mutation requests always require it at the
+        # request-model boundary; when supplied, the domain check is atomic
+        # with the subsequent mutation under ``_candidate_mutation_lock``.
+        if expected_candidate_version is None:
+            return
+        if candidate.version != expected_candidate_version:
+            raise CandidateConflictError(
+                "candidate changed since it was loaded "
+                f"(expected version {expected_candidate_version}, current version {candidate.version})"
+            )
 
     def discover_targets(
         self,
@@ -107,6 +333,7 @@ class AuthoringWorkflow:
         provider: DiscoveryMethod = DiscoveryMethod.OLLAMA,
         seed: int = 0,
         remote_consent: bool = False,
+        timeout_seconds: float = 60.0,
     ) -> list[BenchmarkTargetCandidate]:
         """Discover targets synchronously for the legacy API surface.
 
@@ -115,12 +342,16 @@ class AuthoringWorkflow:
         normal provider timeout for a direct HTTP request.
         """
 
+        if timeout_seconds <= 0 or timeout_seconds > 3600:
+            raise AuthoringWorkflowError(
+                "target discovery timeout must be between 0 and 3600 seconds"
+            )
         return self._discover_targets(
             dataset,
             provider=provider,
             seed=seed,
             remote_consent=remote_consent,
-            ollama_timeout_seconds=60.0,
+            ollama_timeout_seconds=timeout_seconds,
         )
 
     def _discover_targets(
@@ -130,7 +361,7 @@ class AuthoringWorkflow:
         provider: DiscoveryMethod,
         seed: int,
         remote_consent: bool,
-        ollama_timeout_seconds: float | None,
+        ollama_timeout_seconds: float,
         on_progress: Callable[[DiscoveryJobPhase, str, dict[str, int]], None] | None = None,
     ) -> list[BenchmarkTargetCandidate]:
         self._require_analyzed(dataset)
@@ -150,15 +381,21 @@ class AuthoringWorkflow:
             # result before waiting for Ollama so authors can begin from it
             # instead of being blocked by a slow advisory suggestion.
             rule_unique = {target.target_id: target for target in targets}
-            rule_targets = sorted(rule_unique.values(), key=lambda item: item.target_id)
-            self._save_target_snapshot(dataset, rule_targets)
+            rule_targets = self._assess_target_snapshot(
+                dataset,
+                sorted(rule_unique.values(), key=lambda item: item.target_id),
+                records,
+            )
+            self._save_target_snapshot(
+                dataset, self._merge_discovered_targets(dataset, rule_targets)
+            )
             model_source_records = min(
                 28, sum(record.get("status") == "supported" for record in records)
             )
             if on_progress is not None:
                 on_progress(
                     DiscoveryJobPhase.AWAITING_MODEL,
-                    "规则目标已生成，正在等待本地模型补充结构化建议；此步骤会持续运行，不设请求超时。",
+                    "规则目标已生成，正在等待本地模型补充结构化建议。",
                     {
                         "total_source_records": len(records),
                         "model_source_records": model_source_records,
@@ -198,7 +435,14 @@ class AuthoringWorkflow:
         elif provider == DiscoveryMethod.REMOTE:
             if not remote_consent:
                 raise AuthoringWorkflowError("remote generation requires explicit UI consent")
-            targets.extend(self._remote_targets(dataset, records, seed=seed))
+            targets.extend(
+                self._remote_targets(
+                    dataset,
+                    records,
+                    seed=seed,
+                    timeout_seconds=ollama_timeout_seconds,
+                )
+            )
         elif provider not in {DiscoveryMethod.RULE, DiscoveryMethod.MANUAL}:
             raise AuthoringWorkflowError(f"unsupported discovery provider: {provider}")
         unique = {target.target_id: target for target in targets}
@@ -206,6 +450,8 @@ class AuthoringWorkflow:
             target.model_copy(update={"flags": sorted(set(target.flags + provider_flags))})
             for target in sorted(unique.values(), key=lambda item: item.target_id)
         ]
+        normalized = self._assess_target_snapshot(dataset, normalized, records)
+        normalized = self._merge_discovered_targets(dataset, normalized)
         if on_progress is not None:
             on_progress(
                 DiscoveryJobPhase.SAVING_RESULTS,
@@ -218,6 +464,38 @@ class AuthoringWorkflow:
             )
         self._save_target_snapshot(dataset, normalized)
         return normalized
+
+    def _merge_discovered_targets(
+        self,
+        dataset: AuthoringDataset,
+        discovered: list[BenchmarkTargetCandidate],
+    ) -> list[BenchmarkTargetCandidate]:
+        """Preserve proposal provenance and append-only assessments across discovery runs."""
+
+        existing = {item.target_id: item for item in self.list_targets(dataset)}
+        merged = dict(existing)
+        for target in discovered:
+            previous = existing.get(target.target_id)
+            if (
+                previous is not None
+                and previous.target_revision_digest == target.target_revision_digest
+            ):
+                target = target.model_copy(
+                    update={
+                        "flags": sorted(set(previous.flags + target.flags)),
+                        "admission_assessments": previous.admission_assessments
+                        or target.admission_assessments,
+                        "revision_family_id": previous.revision_family_id,
+                        "revision_number": previous.revision_number,
+                        "parent_target_id": previous.parent_target_id,
+                        "superseded_by_target_id": previous.superseded_by_target_id,
+                        "revision_reason": previous.revision_reason,
+                        "revision_author": previous.revision_author,
+                        "revised_at": previous.revised_at,
+                    }
+                )
+            merged[target.target_id] = target
+        return [merged[key] for key in sorted(merged)]
 
     def _save_target_snapshot(
         self, dataset: AuthoringDataset, targets: list[BenchmarkTargetCandidate]
@@ -242,6 +520,136 @@ class AuthoringWorkflow:
         if payload.get("source_sha256") != dataset.source.sha256 or payload.get("canonical_digest") != dataset.canonical_digest:
             raise AuthoringWorkflowError("target discovery was created against a different frozen source")
         return [BenchmarkTargetCandidate.model_validate(value) for value in payload.get("targets", [])]
+
+    def migrate_and_reassess_targets(
+        self, dataset: AuthoringDataset
+    ) -> tuple[list[BenchmarkTargetCandidate], dict[str, int]]:
+        """Explicitly upgrade legacy target snapshots and assess them atomically.
+
+        Historical snapshots predate primary/context roles and therefore have
+        neither a revision digest nor an admission assessment.  Generation
+        must not guess past that boundary.  This operation derives the
+        narrowest deterministic roles it can, validates and assesses the full
+        snapshot in memory, and performs one atomic replacement only after
+        every target validates.
+        """
+
+        self._require_analyzed(dataset)
+        original = self.list_targets(dataset)
+        identifiers = [item.target_id for item in original]
+        if len(identifiers) != len(set(identifiers)):
+            raise AuthoringWorkflowError(
+                "target snapshot contains duplicate IDs and cannot be reassessed safely"
+            )
+        records = self._records(dataset.authoring_dataset_id)
+        known = {str(item["object_id"]): item for item in records}
+        prepared: list[BenchmarkTargetCandidate] = []
+        migrated_count = 0
+        reassessed_count = 0
+        for target in original:
+            if (
+                target.source_sha256 != dataset.source.sha256
+                or target.canonical_digest != dataset.canonical_digest
+            ):
+                raise AuthoringWorkflowError(
+                    f"target {target.target_id} belongs to a different frozen source"
+                )
+            current = target
+            if target.target_revision_digest is None:
+                primary, context = self._legacy_target_roles(target, known)
+                revision_payload = {
+                    "target_id": target.target_id,
+                    "source_sha256": target.source_sha256,
+                    "canonical_digest": target.canonical_digest,
+                    "capability": target.capability,
+                    "primary_object_ids": sorted(set(primary)),
+                    "context_object_ids": sorted(set(context)),
+                    "retrieval_route": target.retrieval_route,
+                    "discovery_method": target.discovery_method.value,
+                    "policy_version": AUTHORING_QUALITY_POLICY_VERSION,
+                }
+                current = BenchmarkTargetCandidate(
+                    **target.model_dump(
+                        exclude={
+                            "primary_object_ids",
+                            "context_object_ids",
+                            "source_object_ids",
+                            "flags",
+                            "target_revision_digest",
+                            "admission_assessments",
+                        },
+                        mode="python",
+                    ),
+                    source_object_ids=sorted(set(primary + context)),
+                    primary_object_ids=sorted(set(primary)),
+                    context_object_ids=sorted(set(context)),
+                    target_revision_digest=canonical_digest(revision_payload),
+                    admission_assessments=[],
+                    flags=sorted(
+                        set(target.flags + ["legacy_admission_metadata_migrated"])
+                    ),
+                )
+                migrated_count += 1
+            if not current.admission_assessments:
+                reassessed_count += 1
+            prepared.append(current)
+
+        assessed = self._assess_target_snapshot(dataset, prepared, records)
+        # A final round trip proves the entire replacement is schema-valid
+        # before the authoritative file is touched.
+        validated = [
+            BenchmarkTargetCandidate.model_validate(item.model_dump(mode="json"))
+            for item in assessed
+        ]
+        if migrated_count or reassessed_count:
+            self._save_target_snapshot(dataset, validated)
+        counts = Counter(item.admission_state.value for item in validated)
+        return validated, {
+            "target_count": len(validated),
+            "migrated_count": migrated_count,
+            "reassessed_count": reassessed_count,
+            "admitted_count": counts[AdmissionState.ADMITTED.value],
+            "pending_count": counts[AdmissionState.PENDING.value],
+            "rejected_count": counts[AdmissionState.REJECTED.value],
+        }
+
+    def _legacy_target_roles(
+        self,
+        target: BenchmarkTargetCandidate,
+        records: dict[str, dict[str, Any]],
+    ) -> tuple[list[str], list[str]]:
+        """Infer only unambiguous legacy table roles; leave ambiguity to policy."""
+
+        source_ids = sorted(set(target.source_object_ids))
+        if target.capability != "table_lookup" or len(source_ids) == 1:
+            return source_ids, []
+        source_cells = [
+            records[item]
+            for item in source_ids
+            if item in records and records[item].get("object_type") == "logical_cell"
+        ]
+        table_cells: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for record in records.values():
+            if record.get("object_type") == "logical_cell" and record.get("table_id"):
+                table_cells[str(record["table_id"])].append(record)
+        data_cells: list[dict[str, Any]] = []
+        for cell in source_cells:
+            siblings = table_cells.get(str(cell.get("table_id") or ""), [])
+            if not siblings:
+                continue
+            min_row = min(self._cell_position(item)[0] for item in siblings)
+            min_column = min(self._cell_position(item)[1] for item in siblings)
+            max_column = max(self._cell_position(item)[1] for item in siblings)
+            row, column = self._cell_position(cell)
+            if row > min_row and (max_column == min_column or column > min_column):
+                data_cells.append(cell)
+        if len(data_cells) == 1:
+            primary = [str(data_cells[0]["object_id"])]
+            return primary, [item for item in source_ids if item not in primary]
+        # Ambiguous legacy evidence is deliberately not guessed.  Treating all
+        # cited objects as primary makes the structural policy reject or flag
+        # it, after which an author can create a corrected target revision.
+        return source_ids, []
 
     def target_preview(self, dataset: AuthoringDataset, target_id: str) -> dict[str, Any]:
         """Return a small, user-facing projection of a frozen authoring target.
@@ -295,10 +703,13 @@ class AuthoringWorkflow:
                 )
             return values
 
-        context_ids = self._table_context_ids(records, target.source_object_ids)
+        primary_ids = target.primary_object_ids or target.source_object_ids
+        context_ids = target.context_object_ids or self._table_context_ids(
+            records, primary_ids
+        )
         return {
             "target_id": target.target_id,
-            "source": preview(target.source_object_ids),
+            "source": preview(primary_ids),
             "context": preview(context_ids),
             "distractors": preview(target.distractor_object_ids),
         }
@@ -310,6 +721,8 @@ class AuthoringWorkflow:
         capability: str,
         source_object_ids: list[str],
         retrieval_route: list[str],
+        primary_object_ids: list[str] | None = None,
+        context_object_ids: list[str] | None = None,
         distractor_object_ids: list[str] | None = None,
         rationale: str = "manual reviewer target",
     ) -> BenchmarkTargetCandidate:
@@ -319,6 +732,14 @@ class AuthoringWorkflow:
         if not capability.strip() or not source_object_ids or not retrieval_route:
             raise AuthoringWorkflowError(
                 "manual target requires capability, source objects, and retrieval route"
+            )
+        primary = primary_object_ids if primary_object_ids is not None else source_object_ids
+        context = context_object_ids or []
+        if not primary:
+            raise AuthoringWorkflowError("manual target requires at least one primary object")
+        if sorted(set(primary + context)) != sorted(set(source_object_ids)):
+            raise AuthoringWorkflowError(
+                "manual target source objects must equal primary/context union"
             )
         records = {
             str(record["object_id"]): record
@@ -338,7 +759,10 @@ class AuthoringWorkflow:
             confidence=1.0,
             rationale=rationale.strip(),
             method=DiscoveryMethod.MANUAL,
+            primary_ids=primary,
+            context_ids=context,
         )
+        target = self._assess_target_snapshot(dataset, [target], list(records.values()))[0]
         targets = {item.target_id: item for item in self.list_targets(dataset)}
         targets[target.target_id] = target
         ordered = [targets[key] for key in sorted(targets)]
@@ -362,19 +786,32 @@ class AuthoringWorkflow:
         language: str = "zh-CN",
         method: DiscoveryMethod = DiscoveryMethod.MANUAL,
         provider_metadata_value: dict[str, Any] | None = None,
+        candidate_id: str | None = None,
     ) -> QuestionCandidate:
         self._require_analyzed(dataset)
-        target = self._target(dataset, target_id)
+        target = self._require_generation_eligible_target(dataset, target_id)
         if not question.strip():
             raise AuthoringWorkflowError("question cannot be empty")
+        candidate_identifier = candidate_id or f"candidate-{uuid.uuid4().hex}"
+        candidate_path = self.store.candidate_path(
+            dataset.authoring_dataset_id, candidate_identifier
+        )
+        if candidate_path.is_file():
+            existing = self.get_candidate(dataset, candidate_identifier)
+            if existing.target_id != target.target_id:
+                raise AuthoringWorkflowError(
+                    "deterministic candidate ID belongs to a different target"
+                )
+            self._ensure_ledger_candidate(dataset, existing)
+            return existing
         candidate = QuestionCandidate(
-            candidate_id=f"candidate-{uuid.uuid4().hex}",
+            candidate_id=candidate_identifier,
             target_id=target.target_id,
             question=question.strip(),
             language=language,
             source_sha256=dataset.source.sha256,
             canonical_digest=self._canonical_digest(dataset),
-            source_object_ids=target.source_object_ids,
+            source_object_ids=target.primary_object_ids or target.source_object_ids,
             generation_method=method,
             provider_metadata=provider_metadata_value or {},
         )
@@ -391,6 +828,8 @@ class AuthoringWorkflow:
         seed: int = 0,
         provider: DiscoveryMethod = DiscoveryMethod.OLLAMA,
         remote_consent: bool = False,
+        timeout_seconds: float = 60.0,
+        candidate_id: str | None = None,
     ) -> QuestionCandidate:
         """Generate one structured question only after canonical source freeze.
 
@@ -400,15 +839,17 @@ class AuthoringWorkflow:
         direct-evidence targets.  It never approves or freezes the result.
         """
 
-        target = self._target(dataset, target_id)
+        target = self._require_generation_eligible_target(dataset, target_id)
         records = {
             str(record["object_id"]): record
             for record in self._records(dataset.authoring_dataset_id)
         }
+        primary_ids = target.primary_object_ids or target.source_object_ids
         source_ids = list(
             dict.fromkeys(
-                target.source_object_ids
-                + self._table_context_ids(records, target.source_object_ids)
+                primary_ids
+                + target.context_object_ids
+                + self._table_context_ids(records, primary_ids)
             )
         )
         source = self._source_subset(dataset, source_ids)
@@ -417,7 +858,7 @@ class AuthoringWorkflow:
             "Return JSON {question, source_object_ids}. Do not include object IDs, file names, titles as cues, "
             "or an answer. The question must require retrieval; do not use a fixed template. "
             "For tables, SOURCE may include visible header context. Cite only one or more of these target "
-            f"source IDs: {json.dumps(target.source_object_ids, ensure_ascii=False)}."
+            f"source IDs: {json.dumps(primary_ids, ensure_ascii=False)}."
         )
         try:
             value, metadata, method = self._proposal(
@@ -427,6 +868,7 @@ class AuthoringWorkflow:
                 seed=seed,
                 provider=provider,
                 remote_consent=remote_consent,
+                timeout_seconds=timeout_seconds,
             )
             citations = value.get("source_object_ids")
             question = value.get("question")
@@ -434,7 +876,7 @@ class AuthoringWorkflow:
                 raise AuthoringWorkflowError("question proposal is missing a question")
             if not isinstance(citations, list) or not all(isinstance(item, str) for item in citations):
                 raise AuthoringWorkflowError("question proposal must cite canonical object IDs")
-            if not set(citations).issubset(set(target.source_object_ids)):
+            if not set(citations).issubset(set(primary_ids)):
                 raise AuthoringWorkflowError("question proposal cites objects outside its frozen target")
         except ProposalProviderError:
             question, citations = self._rule_question_proposal(target, records)
@@ -465,6 +907,7 @@ class AuthoringWorkflow:
             question=question,
             method=method,
             provider_metadata_value=metadata,
+            candidate_id=candidate_id,
         )
         candidate = candidate.model_copy(update={"source_object_ids": citations})
         self._save_candidate(dataset, candidate)
@@ -479,6 +922,8 @@ class AuthoringWorkflow:
         seed: int = 0,
         provider: DiscoveryMethod = DiscoveryMethod.OLLAMA,
         remote_consent: bool = False,
+        timeout_seconds: float = 60.0,
+        candidate_id: str | None = None,
     ) -> QuestionCandidate:
         """Create one reviewable question, answer, and evidence proposal.
 
@@ -497,6 +942,8 @@ class AuthoringWorkflow:
             seed=seed,
             provider=provider,
             remote_consent=remote_consent,
+            timeout_seconds=timeout_seconds,
+            candidate_id=candidate_id,
         )
         return self.generate_answer_evidence(
             dataset,
@@ -504,6 +951,7 @@ class AuthoringWorkflow:
             seed=seed,
             provider=provider,
             remote_consent=remote_consent,
+            timeout_seconds=timeout_seconds,
         )
 
     def resolve_answer_evidence(
@@ -512,23 +960,63 @@ class AuthoringWorkflow:
         *,
         candidate_id: str,
         resolution: AnswerEvidenceCandidate,
+        expected_candidate_version: int | None = None,
+    ) -> QuestionCandidate:
+        """CAS-update one candidate with a source-grounded answer/evidence proposal."""
+
+        with self._candidate_mutation_lock:
+            return self._resolve_answer_evidence_locked(
+                dataset,
+                candidate_id=candidate_id,
+                resolution=resolution,
+                expected_candidate_version=expected_candidate_version,
+            )
+
+    def _resolve_answer_evidence_locked(
+        self,
+        dataset: AuthoringDataset,
+        *,
+        candidate_id: str,
+        resolution: AnswerEvidenceCandidate,
+        expected_candidate_version: int | None,
     ) -> QuestionCandidate:
         """Attach a separately supplied/manual source-grounded answer/evidence pass."""
 
+        dataset = self.store.get(dataset.authoring_dataset_id)
         self._require_editable(dataset)
         candidate = self.get_candidate(dataset, candidate_id)
+        self._require_expected_candidate_version(candidate, expected_candidate_version)
+        self._require_generation_eligible_target(dataset, candidate.target_id)
         self._ensure_ledger_candidate(dataset, candidate)
         if candidate.state in {CandidateState.APPROVED, CandidateState.REJECTED}:
             raise AuthoringWorkflowError("reviewed candidates cannot be re-resolved")
+        cleaned_values = _clean_accepted_values(
+            resolution.canonical_answer, list(resolution.accepted_values)
+        )
+        if cleaned_values != resolution.accepted_values:
+            resolution = resolution.model_copy(
+                update={"accepted_values": cleaned_values}
+            )
         self._validate_resolution(dataset, resolution)
         resolved = candidate.model_copy(
-            update={"answer_evidence": resolution, "state": CandidateState.ANSWER_RESOLVED, "gates": []}
+            update={
+                "version": candidate.version + 1,
+                "answer_evidence": resolution,
+                "state": CandidateState.ANSWER_RESOLVED,
+                "gates": [],
+            }
         )
         gates = self._run_gates(dataset, resolved)
         new_state = CandidateState.BLOCKED if any(gate.status == GateStatus.FAIL for gate in gates) else CandidateState.REVIEW_REQUIRED
         resolved = resolved.model_copy(update={"state": new_state, "gates": gates})
-        self._save_candidate(dataset, resolved)
+        # The append-only ledger is the formal authority.  Validate/commit its
+        # transition before replacing the mutable candidate projection so a
+        # rejected ledger transition cannot resurrect candidate content.
         self._record_ledger_resolution(dataset, candidate, resolved)
+        self._save_candidate(dataset, resolved)
+        self.assess_candidate_structurally(
+            dataset, candidate_id=resolved.candidate_id
+        )
         self._advance_state(dataset, AuthoringState.REVIEW_REQUIRED if new_state == CandidateState.REVIEW_REQUIRED else AuthoringState.BLOCKED)
         return resolved
 
@@ -540,6 +1028,8 @@ class AuthoringWorkflow:
         seed: int = 0,
         provider: DiscoveryMethod = DiscoveryMethod.OLLAMA,
         remote_consent: bool = False,
+        timeout_seconds: float = 60.0,
+        expected_candidate_version: int | None = None,
     ) -> QuestionCandidate:
         """Run the answer/evidence proposal independently from question generation.
 
@@ -550,12 +1040,22 @@ class AuthoringWorkflow:
 
         self._require_editable(dataset)
         candidate = self.get_candidate(dataset, candidate_id)
-        target = self._target(dataset, candidate.target_id)
+        target = self._require_generation_eligible_target(dataset, candidate.target_id)
         source_ids = sorted(set(target.source_object_ids + target.distractor_object_ids))
         source = self._source_subset(dataset, source_ids)
         prompt = (
             "Resolve the following RAG question using only SOURCE JSON. Return JSON "
             "{answer_kind,canonical_answer,accepted_values,evidence:[{source_object_id,required_group,near_miss_object_ids}],dependency_graph}. "
+            "accepted_values may contain only genuine answer variants: omit empty values, "
+            "do not repeat canonical_answer after Unicode/case/whitespace normalization, "
+            "and do not repeat equivalent accepted values. Collect every eligible source "
+            "object present in SOURCE JSON that independently supports the same answer as an "
+            "MSES alternative by "
+            "emitting one evidence entry per object with the same required_group (objects in "
+            "one required_group are OR alternatives; different required_group values are AND "
+            "requirements). Include only semantically equivalent supporting sources as positive "
+            "evidence; put approximate or near-miss objects in near_miss_object_ids and never "
+            "treat conflicting evidence as positive. "
             "Cite actual source_object_id values. If the source cannot answer, use answer_kind=abstain with "
             "negative_scope_object_ids and negative_rationale. Do not invent facts.\nQUESTION:\n"
             + candidate.question
@@ -568,6 +1068,7 @@ class AuthoringWorkflow:
                 seed=seed,
                 provider=provider,
                 remote_consent=remote_consent,
+                timeout_seconds=timeout_seconds,
             )
             try:
                 value, normalizations = self._normalize_answer_evidence_proposal(value)
@@ -599,7 +1100,16 @@ class AuthoringWorkflow:
                 target,
                 fallback_reason="invalid_local_model_answer_contract",
             )
-        return self.resolve_answer_evidence(dataset, candidate_id=candidate_id, resolution=resolution)
+        return self.resolve_answer_evidence(
+            dataset,
+            candidate_id=candidate_id,
+            resolution=resolution,
+            expected_candidate_version=(
+                candidate.version
+                if expected_candidate_version is None
+                else expected_candidate_version
+            ),
+        )
 
     @staticmethod
     def _normalize_answer_evidence_proposal(
@@ -644,6 +1154,15 @@ class AuthoringWorkflow:
             normalized["accepted_values"] = [accepted_values]
             changes.append("accepted_values:string->list")
 
+        accepted_values = normalized.get("accepted_values")
+        if isinstance(accepted_values, list):
+            cleaned_values = _clean_accepted_values(
+                normalized.get("canonical_answer"), accepted_values
+            )
+            if cleaned_values != accepted_values:
+                normalized["accepted_values"] = cleaned_values
+                changes.append("accepted_values:removed-empty-or-normalized-duplicate")
+
         evidence = normalized.get("evidence")
         if isinstance(evidence, dict):
             normalized["evidence"] = [evidence]
@@ -684,6 +1203,1216 @@ class AuthoringWorkflow:
             self._validate_candidate_source(dataset, value)
         return values
 
+    def select_successor_pilot_targets(
+        self,
+        dataset: AuthoringDataset,
+        *,
+        prose_quota: int = 12,
+        table_quota: int = 12,
+    ) -> SuccessorPilotSelection:
+        """Select a reproducible 12/12 pilot without manufacturing quota fill."""
+
+        if prose_quota < 1 or table_quota < 1:
+            raise AuthoringWorkflowError("pilot quotas must be positive")
+        admitted = [item for item in self.list_targets(dataset) if item.generation_eligible]
+
+        def stable(values: list[BenchmarkTargetCandidate]) -> list[BenchmarkTargetCandidate]:
+            return sorted(
+                values,
+                key=lambda item: (
+                    hashlib.sha256(
+                        f"{item.target_id}\0{AUTHORING_QUALITY_POLICY_VERSION}".encode()
+                    ).hexdigest(),
+                    item.target_id,
+                ),
+            )
+
+        table = stable([item for item in admitted if item.capability == "table_lookup"])
+        prose = stable([item for item in admitted if item.capability != "table_lookup"])
+        return SuccessorPilotSelection(
+            requested_prose=prose_quota,
+            requested_table=table_quota,
+            admitted_prose_census=len(prose),
+            admitted_table_census=len(table),
+            prose_target_ids=tuple(item.target_id for item in prose[:prose_quota]),
+            table_target_ids=tuple(item.target_id for item in table[:table_quota]),
+        )
+
+    def list_quality_assessments(
+        self,
+        dataset: AuthoringDataset,
+        *,
+        candidate_id: str | None = None,
+    ) -> list[CandidateQualityAssessment]:
+        values = [
+            self.store.load_model(path, CandidateQualityAssessment)
+            for path in sorted(
+                self.store.quality_assessments_root(dataset.authoring_dataset_id).glob("*.json")
+            )
+        ]
+        filtered = [
+            item
+            for item in values
+            if candidate_id is None or item.candidate_id == candidate_id
+        ]
+        return sorted(filtered, key=lambda item: (item.created_at, item.assessment_id))
+
+    def quality_assessment_is_stale(
+        self,
+        dataset: AuthoringDataset,
+        assessment: CandidateQualityAssessment,
+    ) -> bool:
+        """Derive staleness without mutating append-only assessment history."""
+
+        try:
+            candidate = self.get_candidate(dataset, assessment.candidate_id)
+            current = self._quality_input_binding(dataset, candidate)
+        except (FileNotFoundError, AuthoringWorkflowError):
+            return True
+        return (
+            candidate.version != assessment.candidate_version
+            or current != assessment.binding
+        )
+
+    def _save_quality_assessment(
+        self, dataset: AuthoringDataset, assessment: CandidateQualityAssessment
+    ) -> CandidateQualityAssessment:
+        path = self.store.quality_assessment_path(
+            dataset.authoring_dataset_id, assessment.assessment_id
+        )
+        if path.is_file():
+            existing = self.store.load_model(path, CandidateQualityAssessment)
+            if existing != assessment:
+                raise AuthoringWorkflowError("quality assessment ID collision")
+            return existing
+        self.store.save_model(path, assessment)
+        return assessment
+
+    def _quality_input_binding(
+        self, dataset: AuthoringDataset, candidate: QuestionCandidate
+    ) -> QualityInputBinding:
+        self._validate_candidate_source(dataset, candidate)
+        target = self._target(dataset, candidate.target_id)
+        if target.target_revision_digest is None:
+            raise AuthoringWorkflowError("legacy target has no quality-bound revision")
+        case_id = self.ledger.case_id_for_candidate(candidate.candidate_id)
+        case = self.ledger.current_case(dataset.authoring_dataset_id, case_id)
+        gold = self.ledger.current_gold_for_case(dataset.authoring_dataset_id, case_id)
+        question = {
+            "question": case.draft.question,
+            "language": case.draft.language,
+            "capability": target.capability,
+            "target_id": case.draft.target_id,
+            "source_object_ids": list(case.draft.source_object_ids),
+        }
+        answer = gold.payload.answer.model_dump(mode="json")
+        semantics = gold.payload.model_dump(mode="json")
+        semantics.pop("answer", None)
+        return QualityInputBinding.build(
+            case_revision_id=case.case_revision_id,
+            gold_revision_id=gold.gold_revision_id,
+            question=question,
+            answer=answer,
+            gold_semantics=semantics,
+            target_revision_digest=target.target_revision_digest,
+            canonical_document_digest=(
+                dataset.canonical_contract_digest or self._canonical_digest(dataset)
+            ),
+        )
+
+    @staticmethod
+    def _quality_result(findings: tuple[QualityFinding, ...]) -> AssessmentResult:
+        judgments = {item.judgment for item in findings}
+        if AssessmentResult.FAIL in judgments:
+            return AssessmentResult.FAIL
+        if AssessmentResult.REVIEW in judgments:
+            return AssessmentResult.REVIEW
+        if AssessmentResult.WARN in judgments:
+            return AssessmentResult.WARN
+        return AssessmentResult.PASS
+
+    @staticmethod
+    def _quality_confidence(
+        findings: tuple[QualityFinding, ...],
+    ) -> AssessmentConfidence:
+        if any(item.confidence == AssessmentConfidence.LOW for item in findings):
+            return AssessmentConfidence.LOW
+        if any(item.confidence == AssessmentConfidence.MEDIUM for item in findings):
+            return AssessmentConfidence.MEDIUM
+        return AssessmentConfidence.HIGH
+
+    def _deterministic_duplicate_status(
+        self,
+        dataset: AuthoringDataset,
+        candidate: QuestionCandidate,
+    ) -> tuple[AssessmentResult, str]:
+        all_peers = [
+            item
+            for item in self.list_candidates(dataset)
+            if item.candidate_id != candidate.candidate_id
+        ]
+        # A blocked/rejected attempt may be regenerated for the same frozen
+        # target.  Across different targets, however, the same question with a
+        # different answer is precisely the ambiguity the duplicate gate must
+        # prevent, so terminal peers remain authoritative duplicate evidence.
+        duplicate_peers = [
+            item
+            for item in all_peers
+            if item.target_id != candidate.target_id
+            or item.state not in {CandidateState.REJECTED, CandidateState.BLOCKED}
+        ]
+        exact = [
+            item.candidate_id
+            for item in duplicate_peers
+            if item.question == candidate.question
+        ]
+        if exact:
+            return (
+                AssessmentResult.FAIL,
+                "EXACT_DUPLICATE with active candidate(s): " + ", ".join(sorted(exact)),
+            )
+        normalized_question = _normalize_duplicate_question(candidate.question)
+        normalized = [
+            item.candidate_id
+            for item in duplicate_peers
+            if _normalize_duplicate_question(item.question) == normalized_question
+        ]
+        if normalized:
+            return (
+                AssessmentResult.FAIL,
+                "NORMALIZED_DUPLICATE with active candidate(s): "
+                + ", ".join(sorted(normalized)),
+            )
+        return (
+            AssessmentResult.REVIEW,
+            "no exact or normalized duplicate; SEMANTIC_DUPLICATE requires intent + expected answer + evidence capability review",
+        )
+
+    def discover_alternative_evidence(
+        self, dataset: AuthoringDataset, *, candidate_id: str
+    ) -> tuple[AlternativeEvidenceCandidate, ...]:
+        """Find recall-oriented review candidates without claiming completeness.
+
+        Text similarity and Canonical structure only nominate objects for human
+        review.  None of these signals, including exact witness equality, is a
+        semantic completeness decision by itself.
+        """
+
+        candidate = self.get_candidate(dataset, candidate_id)
+        case_id = self.ledger.case_id_for_candidate(candidate.candidate_id)
+        gold = self.ledger.current_gold_for_case(dataset.authoring_dataset_id, case_id)
+        answer = gold.payload.answer
+        if answer.kind == "abstain" or answer.canonical in (None, "", ()):
+            return ()
+        answers = (
+            answer.canonical
+            if isinstance(answer.canonical, tuple)
+            else [answer.canonical]
+        )
+        normalized_answers = {
+            _normalize(str(item)) for item in answers if str(item).strip()
+        }
+        answer_semantic_terms = set().union(
+            *(_semantic_terms(str(item)) for item in answers)
+        )
+        semantic_query = " ".join(
+            [candidate.question, *(str(item) for item in answers)]
+        )
+        answer_tokens = set().union(*(_tokens(str(item)) for item in answers))
+        registered = {
+            item.canonical_object_id for item in gold.payload.evidence
+        }
+        records = self._records(dataset.authoring_dataset_id)
+        registered_records = {
+            str(item["object_id"]): item
+            for item in records
+            if str(item["object_id"]) in registered
+        }
+        registered_normalized_witnesses = {
+            _normalize(
+                str(item.get("canonical_value") or item.get("witness") or "")
+            )
+            for item in registered_records.values()
+            if str(item.get("canonical_value") or item.get("witness") or "").strip()
+        }
+        registered_sections = {
+            str((item.get("structural_locator") or {}).get("section_id") or "")
+            for item in registered_records.values()
+        }
+        registered_tables = {
+            str(item.get("table_id") or "") for item in registered_records.values()
+        }
+        registered_blocks = {
+            (
+                str((item.get("structural_locator") or {}).get("section_id") or ""),
+                int((item.get("structural_locator") or {}).get("body_ordinal")),
+            )
+            for item in registered_records.values()
+            if item.get("object_type") == "block"
+            and isinstance(
+                (item.get("structural_locator") or {}).get("body_ordinal"), int
+            )
+        }
+
+        def cell_interval(
+            record: dict[str, Any], axis: str
+        ) -> tuple[int, int] | None:
+            locator = record.get("structural_locator") or {}
+            start = record.get(f"logical_{axis}_start", locator.get(axis))
+            end = record.get(f"logical_{axis}_end", start)
+            if not isinstance(start, int) or not isinstance(end, int):
+                return None
+            return (min(start, end), max(start, end))
+
+        def intervals_overlap(
+            first: tuple[int, int] | None,
+            second: tuple[int, int] | None,
+        ) -> bool:
+            return bool(
+                first is not None
+                and second is not None
+                and first[0] <= second[1]
+                and second[0] <= first[1]
+            )
+
+        eligible_records = [
+            record
+            for record in records
+            if str(record["object_id"]) not in registered
+            and record.get("status") == "supported"
+            and record.get("gold_evidence_eligible") is not False
+            and not (
+                record.get("object_type") == "block"
+                and not _eligible_rule_body_block(record)
+            )
+            and str(
+                record.get("canonical_value") or record.get("witness") or ""
+            ).strip()
+            and _normalize(
+                str(record.get("canonical_value") or record.get("witness") or "")
+            )
+            not in _PLACEHOLDER_VALUES
+        ]
+        terms_by_object = {
+            str(record["object_id"]): _semantic_terms(
+                str(record.get("canonical_value") or record.get("witness") or "")
+            )
+            for record in eligible_records
+        }
+        bm25 = _bm25_scores(_semantic_terms(semantic_query), terms_by_object)
+        relation_neighbours: dict[str, set[str]] = defaultdict(set)
+        for relation in self._canonical_relations(dataset):
+            source_id = str(relation.get("source_object_id") or "")
+            target_id = str(relation.get("target_object_id") or "")
+            relation_type = str(relation.get("relation_type") or "unknown")
+            if source_id in registered and target_id not in registered:
+                relation_neighbours[target_id].add(relation_type)
+            if target_id in registered and source_id not in registered:
+                relation_neighbours[source_id].add(relation_type)
+
+        registered_cells = [
+            record
+            for record in registered_records.values()
+            if record.get("object_type") == "logical_cell"
+        ]
+        alternatives: list[AlternativeEvidenceCandidate] = []
+        for record in eligible_records:
+            object_id = str(record["object_id"])
+            text = str(record.get("canonical_value") or record.get("witness") or "").strip()
+            normalized = _normalize(text)
+            exact = normalized in registered_normalized_witnesses
+            methods: set[str] = set()
+            score = 0.0
+            semantic_match = False
+            if exact:
+                methods.add("normalized_witness_exact")
+                score = 1.0
+                semantic_match = True
+            elif _has_strong_normalized_answer_containment(
+                normalized, normalized_answers
+            ):
+                methods.add("normalized_answer_containment")
+                score = max(score, 0.86)
+                semantic_match = True
+            tokens = _tokens(text)
+            overlap = len(tokens & answer_tokens) / len(tokens | answer_tokens) if tokens and answer_tokens else 0.0
+            if overlap >= 0.5:
+                methods.add("lexical_overlap")
+                score = max(score, min(0.85, overlap))
+                semantic_match = True
+            bm25_score = bm25.get(object_id, 0.0)
+            candidate_semantic_terms = set(terms_by_object.get(object_id, ()))
+            answer_term_recall = (
+                len(candidate_semantic_terms & answer_semantic_terms)
+                / len(answer_semantic_terms)
+                if answer_semantic_terms
+                else 0.0
+            )
+            # BM25 is normalized against the entire document, so a high score
+            # alone often means only "best of many weak matches".  Require
+            # meaningful answer-term recall before asking a human to review it.
+            if bm25_score >= 0.55 and answer_term_recall >= 0.35:
+                methods.add("bm25")
+                score = max(score, 0.5 + 0.25 * bm25_score)
+                semantic_match = True
+
+            section = str((record.get("structural_locator") or {}).get("section_id") or "")
+            table = str(record.get("table_id") or "")
+            body_ordinal = (record.get("structural_locator") or {}).get(
+                "body_ordinal"
+            )
+            if (
+                record.get("object_type") == "block"
+                and isinstance(body_ordinal, int)
+                and any(
+                    section == registered_section
+                    and abs(body_ordinal - registered_ordinal) == 1
+                    for registered_section, registered_ordinal in registered_blocks
+                )
+            ):
+                methods.add("adjacent_paragraph")
+                score = max(score, 0.65)
+
+            for relation_type in sorted(relation_neighbours.get(object_id, ())):
+                methods.add(f"canonical_relation:{relation_type}")
+                score = max(score, 0.62)
+
+            if record.get("object_type") == "logical_cell" and table:
+                candidate_row = cell_interval(record, "row")
+                candidate_column = cell_interval(record, "column")
+                candidate_headers = set(record.get("effective_header_ids") or ())
+                for registered_cell in registered_cells:
+                    if str(registered_cell.get("table_id") or "") != table:
+                        continue
+                    if intervals_overlap(
+                        candidate_row, cell_interval(registered_cell, "row")
+                    ):
+                        methods.add("same_table_row")
+                        score = max(score, 0.64)
+                    if intervals_overlap(
+                        candidate_column,
+                        cell_interval(registered_cell, "column"),
+                    ):
+                        methods.add("same_table_column")
+                        score = max(score, 0.58)
+                    registered_headers = set(
+                        registered_cell.get("effective_header_ids") or ()
+                    )
+                    if (
+                        object_id in registered_headers
+                        or str(registered_cell["object_id"]) in candidate_headers
+                        or candidate_headers.intersection(registered_headers)
+                    ):
+                        methods.add("effective_header_context")
+                        score = max(score, 0.6)
+            if section and section in registered_sections and methods:
+                methods.add("same_section")
+                score = min(1.0, score + 0.03)
+            if table and table in registered_tables and methods:
+                methods.add("same_table")
+                score = min(1.0, score + 0.05)
+            # Structural proximity explains and ranks a semantically plausible
+            # witness; it must not nominate every neighbouring table cell as an
+            # independently reviewable answer source.
+            if not semantic_match or score < 0.5:
+                continue
+            alternatives.append(
+                AlternativeEvidenceCandidate(
+                    alternative_id=_stable_id(
+                        "alternative",
+                        {
+                            "candidate_id": candidate.candidate_id,
+                            "candidate_version": candidate.version,
+                            "canonical_object_id": object_id,
+                            "answer": sorted(normalized_answers),
+                        },
+                    ),
+                    canonical_object_id=object_id,
+                    discovery_methods=tuple(sorted(methods)),
+                    score=score,
+                    rationale="candidate discovered from " + ", ".join(sorted(methods)),
+                    exact_normalized_witness=exact,
+                )
+            )
+        return tuple(
+            sorted(
+                alternatives,
+                key=lambda item: (-item.score, item.canonical_object_id),
+            )[:_MAX_HUMAN_ALTERNATIVE_CANDIDATES]
+        )
+
+    def assess_candidate_structurally(
+        self, dataset: AuthoringDataset, *, candidate_id: str
+    ) -> CandidateQualityAssessment:
+        candidate = self.get_candidate(dataset, candidate_id)
+        if candidate.answer_evidence is None:
+            raise AuthoringWorkflowError("candidate has no answer/evidence resolution")
+        binding = self._quality_input_binding(dataset, candidate)
+        alternatives = self.discover_alternative_evidence(
+            dataset, candidate_id=candidate_id
+        )
+        failed_gates = {item.gate_id for item in candidate.gates if item.status == GateStatus.FAIL}
+        duplicate_result, duplicate_reason = self._deterministic_duplicate_status(
+            dataset, candidate
+        )
+        representability = next(
+            (item for item in candidate.gates if item.gate_id == "export_representability"),
+            None,
+        )
+        failed_gate_dimensions: dict[QualityDimension, set[str]] = {
+            QualityDimension.QUESTION_EVIDENCE_DEPENDENCY: {
+                "source_evidence_digest_match",
+                "title_file_object_id_leakage",
+                "answer_leakage",
+                "single_block_shortcut",
+            },
+            QualityDimension.CAPABILITY_QUESTION_TYPE: {
+                "negative_absence",
+                "single_block_shortcut",
+                "multi_hop_removal",
+            },
+            QualityDimension.ANSWER_CORRECTNESS: {"negative_absence"},
+            QualityDimension.EVIDENCE_SUPPORT: {
+                "source_evidence_digest_match",
+                "locator_witness_round_trip",
+                "target_primary_evidence_alignment",
+            },
+            QualityDimension.EVIDENCE_LOGIC_REPRESENTABILITY: {
+                "export_representability",
+            },
+        }
+        mapped_failed_gates = set().union(*failed_gate_dimensions.values())
+        unmapped_failed_gates = failed_gates.difference(mapped_failed_gates)
+        if unmapped_failed_gates:
+            failed_gate_dimensions[
+                QualityDimension.EVIDENCE_LOGIC_REPRESENTABILITY
+            ].update(unmapped_failed_gates)
+        findings: list[QualityFinding] = []
+        for dimension in REQUIRED_QUALITY_DIMENSIONS:
+            judgment = AssessmentResult.REVIEW
+            reason = "semantic quality requires independent human verification"
+            confidence = AssessmentConfidence.MEDIUM
+            dimension_failures = failed_gates.intersection(
+                failed_gate_dimensions.get(dimension, set())
+            )
+            if dimension == QualityDimension.DUPLICATE_STATUS:
+                judgment = duplicate_result
+                reason = duplicate_reason
+                confidence = AssessmentConfidence.HIGH
+            elif dimension_failures:
+                judgment = AssessmentResult.FAIL
+                reason = "candidate failed structural gates: " + ", ".join(
+                    sorted(dimension_failures)
+                )
+                confidence = AssessmentConfidence.HIGH
+            elif dimension == QualityDimension.EVIDENCE_LOGIC_REPRESENTABILITY and representability is not None:
+                judgment = (
+                    AssessmentResult.PASS
+                    if representability.status == GateStatus.PASS
+                    else AssessmentResult.FAIL
+                )
+                reason = representability.message
+                confidence = AssessmentConfidence.HIGH
+            elif dimension == QualityDimension.GOLD_COMPLETENESS:
+                judgment = AssessmentResult.REVIEW
+                reason = (
+                    f"{len(alternatives)} alternative evidence candidate(s) require review"
+                    if alternatives
+                    else "no alternative evidence was found; this does not prove completeness"
+                )
+            findings.append(
+                QualityFinding(
+                    dimension=dimension,
+                    judgment=judgment,
+                    reason=reason,
+                    confidence=confidence,
+                    needs_human_review=judgment in {AssessmentResult.WARN, AssessmentResult.REVIEW},
+                    audit_method=AuditMethod.AUTOMATED_STRUCTURAL,
+                )
+            )
+        findings_tuple = tuple(findings)
+        assessment_result = self._quality_result(findings_tuple)
+        assessment = CandidateQualityAssessment(
+            quality_schema_version="1.1",
+            assessment_id=f"quality-assessment-{uuid.uuid4().hex}",
+            candidate_id=candidate.candidate_id,
+            candidate_version=candidate.version,
+            question_type=self._target(dataset, candidate.target_id).capability,
+            binding=binding,
+            assessment_result=assessment_result,
+            overall_reason="deterministic structure is necessary but semantic admission remains human-owned",
+            confidence=self._quality_confidence(findings_tuple),
+            needs_human_review=assessment_result in {
+                AssessmentResult.WARN,
+                AssessmentResult.REVIEW,
+            },
+            findings=findings_tuple,
+            gold_completeness=(
+                GoldCompletenessStatus.LIKELY_INCOMPLETE
+                if alternatives
+                else GoldCompletenessStatus.NO_ALTERNATIVE_FOUND
+            ),
+            alternative_candidates=alternatives,
+            audit_method=AuditMethod.AUTOMATED_STRUCTURAL,
+            assessor_identity="candidate-quality-policy",
+        )
+        return self._save_quality_assessment(dataset, assessment)
+
+    def refresh_structural_quality_assessment(
+        self, dataset: AuthoringDataset, *, candidate_id: str
+    ) -> CandidateQualityAssessment:
+        """Materialize the current structural policy result without using an LLM.
+
+        Assessment history is append-only, so policy changes leave older results
+        available but stale.  Returning an already-current structural assessment
+        makes repeated UI actions idempotent and avoids duplicate history rows.
+        """
+
+        with self._candidate_mutation_lock:
+            dataset = self.store.get(dataset.authoring_dataset_id)
+            self._require_editable(dataset)
+            candidate = self.get_candidate(dataset, candidate_id)
+            current = [
+                item
+                for item in self.list_quality_assessments(
+                    dataset, candidate_id=candidate.candidate_id
+                )
+                if item.audit_method == AuditMethod.AUTOMATED_STRUCTURAL
+                and not self.quality_assessment_is_stale(dataset, item)
+            ]
+            if current:
+                return current[-1]
+            return self.assess_candidate_structurally(
+                dataset, candidate_id=candidate.candidate_id
+            )
+
+    def record_human_quality_assessment(
+        self,
+        dataset: AuthoringDataset,
+        *,
+        candidate_id: str,
+        reviewer: str,
+        decision: HumanQualityDecisionInput,
+    ) -> CandidateQualityAssessment:
+        if not reviewer.strip():
+            raise AuthoringWorkflowError("quality reviewer is required")
+        candidate = self.get_candidate(dataset, candidate_id)
+        alternatives = self.discover_alternative_evidence(
+            dataset, candidate_id=candidate_id
+        )
+        known = {item.alternative_id for item in alternatives}
+        reviewed = {item.alternative_id for item in decision.alternative_reviews}
+        if known != reviewed:
+            raise AuthoringWorkflowError(
+                "human quality decision must review the exact current alternative evidence set"
+            )
+        binding = self._quality_input_binding(dataset, candidate)
+        result = self._quality_result(decision.findings)
+        assessment = CandidateQualityAssessment(
+            quality_schema_version="1.1",
+            assessment_id=f"quality-assessment-{uuid.uuid4().hex}",
+            candidate_id=candidate.candidate_id,
+            candidate_version=candidate.version,
+            question_type=self._target(dataset, candidate.target_id).capability,
+            binding=binding,
+            assessment_result=result,
+            overall_reason=decision.overall_reason,
+            confidence=self._quality_confidence(decision.findings),
+            needs_human_review=result in {
+                AssessmentResult.WARN,
+                AssessmentResult.REVIEW,
+            },
+            findings=decision.findings,
+            gold_completeness=decision.gold_completeness,
+            alternative_candidates=alternatives,
+            alternative_reviews=decision.alternative_reviews,
+            evidence_complete=decision.evidence_complete,
+            completeness_reason=decision.completeness_reason,
+            audit_method=AuditMethod.HUMAN_VERIFIED,
+            assessor_identity=reviewer.strip(),
+        )
+        return self._save_quality_assessment(dataset, assessment)
+
+    def assess_candidate_semantically(
+        self,
+        dataset: AuthoringDataset,
+        *,
+        candidate_id: str,
+        provider: DiscoveryMethod = DiscoveryMethod.OLLAMA,
+        seed: int = 0,
+        remote_consent: bool = False,
+        timeout_seconds: float = 60.0,
+    ) -> CandidateQualityAssessment:
+        """Persist an LLM proposal that can never become release authority."""
+
+        candidate = self.get_candidate(dataset, candidate_id)
+        if candidate.answer_evidence is None:
+            raise AuthoringWorkflowError("candidate has no answer/evidence resolution")
+        if any(item.status == GateStatus.FAIL for item in candidate.gates):
+            raise AuthoringWorkflowError("structurally blocked candidates are not sent to semantic review")
+        binding = self._quality_input_binding(dataset, candidate)
+        alternatives = self.discover_alternative_evidence(
+            dataset, candidate_id=candidate_id
+        )
+        case_id = self.ledger.case_id_for_candidate(candidate.candidate_id)
+        gold = self.ledger.current_gold_for_case(dataset.authoring_dataset_id, case_id)
+        proposed_gold_ids = {
+            item.canonical_object_id for item in gold.payload.evidence
+        }
+        records = {
+            str(item["object_id"]): item
+            for item in self._records(dataset.authoring_dataset_id)
+        }
+        source_ids = sorted(
+            {
+                *candidate.source_object_ids,
+                *proposed_gold_ids,
+                *(item.canonical_object_id for item in alternatives),
+            }
+        )
+        source = [
+            {
+                "object_id": object_id,
+                "object_type": records[object_id].get("object_type"),
+                "canonical_value": records[object_id].get("canonical_value"),
+                "is_proposed_gold": object_id in proposed_gold_ids,
+                "is_alternative_candidate": object_id
+                in {item.canonical_object_id for item in alternatives},
+            }
+            for object_id in source_ids
+            if object_id in records
+        ]
+        duplicate_candidates = []
+        for peer in self.list_candidates(dataset):
+            if peer.candidate_id == candidate.candidate_id or peer.state in {
+                CandidateState.REJECTED,
+                CandidateState.BLOCKED,
+            }:
+                continue
+            peer_case_id = self.ledger.case_id_for_candidate(peer.candidate_id)
+            peer_gold = self.ledger.current_gold_for_case(
+                dataset.authoring_dataset_id, peer_case_id
+            )
+            duplicate_candidates.append(
+                {
+                    "candidate_id": peer.candidate_id,
+                    "question": peer.question,
+                    "expected_answer": peer_gold.payload.answer.model_dump(mode="json"),
+                    "required_evidence_capability": self._target(
+                        dataset, peer.target_id
+                    ).capability,
+                }
+            )
+        prompt = (
+            "Assess one proposed RAG benchmark Case. Return JSON with overall_reason, "
+            "gold_completeness, and findings. findings must be a JSON object with exactly "
+            "one property for each dimension: "
+            + ", ".join(item.value for item in REQUIRED_QUALITY_DIMENSIONS)
+            + ". Each property value must contain judgment (PASS|WARN|FAIL|REVIEW), "
+            "reason, confidence (HIGH|MEDIUM|LOW), and needs_human_review=true. "
+            "Judge question naturalness and scope, answer correctness/granularity, whether "
+            "Gold evidence supports and is appropriately scoped, evidence dependence, "
+            "capability consistency, duplicates, and whether the current single-path "
+            "evidence logic is representable. LLM output is advisory only. "
+            "Assess only SOURCE JSON current_candidate. The peer duplicate_candidates are "
+            "comparison inputs for duplicate_status only; never substitute a peer question, "
+            "answer, or evidence for the current candidate in any other finding. "
+            "A SEMANTIC_DUPLICATE exists only when question intent, expected answer, and "
+            "required evidence capability are all substantially the same; wording similarity "
+            "alone is not sufficient. For Gold completeness you may return only "
+            "LIKELY_INCOMPLETE or HUMAN_REVIEW_REQUIRED; never claim COMPLETE, "
+            "NO_ALTERNATIVE_FOUND, or CONFIRMED_INCOMPLETE."
+            " For every supplied alternative_candidates entry, return one "
+            "alternative_screenings property keyed by alternative_id. Its judgment may only "
+            "be POSSIBLY_SUPPORTS or UNCERTAIN; every screening remains pending human review."
+        )
+        configured, configured_method = self._configured_proposal_provider(
+            LLMStage.REVIEW_ASSIST,
+            requested=provider.value,
+            remote_consent=remote_consent,
+        )
+        if configured is not None:
+            selected = (
+                replace(configured, timeout_seconds=timeout_seconds)
+                if isinstance(
+                    configured, (LocalOllamaProvider, ConfiguredRemoteProvider)
+                )
+                else configured
+            )
+            method = DiscoveryMethod(configured_method)
+        elif provider == DiscoveryMethod.OLLAMA:
+            selected = LocalOllamaProvider(timeout_seconds=timeout_seconds)
+            method = provider
+        elif provider == DiscoveryMethod.REMOTE:
+            if not remote_consent:
+                raise AuthoringWorkflowError("remote quality assistance requires explicit UI consent")
+            selected = replace(
+                ConfiguredRemoteProvider.from_environment(),
+                timeout_seconds=timeout_seconds,
+            )
+            method = provider
+        else:
+            raise AuthoringWorkflowError("semantic quality assistance requires an LLM provider")
+        value = selected.propose(
+            task="candidate_quality_assessment",
+            source=[
+                {
+                    "current_candidate": {
+                        "candidate_id": candidate.candidate_id,
+                        "question": candidate.question,
+                        "answer_evidence": gold.payload.model_dump(mode="json"),
+                        "canonical_sources": source,
+                        "target_capability": self._target(
+                            dataset, candidate.target_id
+                        ).capability,
+                    },
+                    "duplicate_candidates": duplicate_candidates,
+                    "alternative_candidates": [
+                        item.model_dump(mode="json") for item in alternatives
+                    ],
+                }
+            ],
+            prompt=prompt,
+            seed=seed,
+        )
+        raw_findings = value.get("findings")
+        if isinstance(raw_findings, dict):
+            raw_findings = [
+                {**raw, "dimension": dimension}
+                for dimension, raw in raw_findings.items()
+                if isinstance(raw, dict)
+            ]
+        if not isinstance(raw_findings, list):
+            raise AuthoringWorkflowError("semantic quality proposal must contain findings")
+        by_dimension: dict[QualityDimension, QualityFinding] = {}
+        try:
+            for raw in raw_findings:
+                if not isinstance(raw, dict):
+                    continue
+                dimension = QualityDimension(str(raw.get("dimension")))
+                by_dimension[dimension] = QualityFinding(
+                    dimension=dimension,
+                    judgment=AssessmentResult(str(raw.get("judgment"))),
+                    reason=str(raw.get("reason") or "").strip(),
+                    confidence=AssessmentConfidence(str(raw.get("confidence"))),
+                    needs_human_review=True,
+                    audit_method=AuditMethod.LLM_ASSISTED_SEMANTIC,
+                )
+        except (TypeError, ValueError) as exc:
+            raise AuthoringWorkflowError(f"semantic quality proposal has invalid findings: {exc}") from exc
+        if set(by_dimension) != set(REQUIRED_QUALITY_DIMENSIONS):
+            raise AuthoringWorkflowError("semantic quality proposal omitted a required dimension")
+        raw_screenings = value.get("alternative_screenings")
+        if isinstance(raw_screenings, dict):
+            raw_screenings = [
+                {**raw, "alternative_id": alternative_id}
+                for alternative_id, raw in raw_screenings.items()
+                if isinstance(raw, dict)
+            ]
+        if not isinstance(raw_screenings, list):
+            raise AuthoringWorkflowError(
+                "semantic quality proposal must screen alternative evidence candidates"
+            )
+        try:
+            screenings = tuple(
+                AlternativeEvidenceScreening(
+                    alternative_id=str(raw.get("alternative_id")),
+                    judgment=str(raw.get("judgment")),
+                    reason=str(raw.get("reason") or "").strip(),
+                    confidence=AssessmentConfidence(str(raw.get("confidence"))),
+                    needs_human_review=True,
+                )
+                for raw in raw_screenings
+                if isinstance(raw, dict)
+            )
+        except (TypeError, ValueError) as exc:
+            raise AuthoringWorkflowError(
+                f"semantic quality proposal has invalid alternative screening: {exc}"
+            ) from exc
+        expected_alternatives = {item.alternative_id for item in alternatives}
+        if {item.alternative_id for item in screenings} != expected_alternatives:
+            raise AuthoringWorkflowError(
+                "semantic quality proposal omitted an alternative evidence screening"
+            )
+        try:
+            completeness = GoldCompletenessStatus(str(value.get("gold_completeness")))
+        except ValueError as exc:
+            raise AuthoringWorkflowError("semantic quality proposal has invalid Gold completeness") from exc
+        if completeness not in {
+            GoldCompletenessStatus.LIKELY_INCOMPLETE,
+            GoldCompletenessStatus.HUMAN_REVIEW_REQUIRED,
+        }:
+            completeness = GoldCompletenessStatus.HUMAN_REVIEW_REQUIRED
+        if any(item.judgment == "POSSIBLY_SUPPORTS" for item in screenings):
+            completeness = GoldCompletenessStatus.LIKELY_INCOMPLETE
+        findings = tuple(by_dimension[item] for item in REQUIRED_QUALITY_DIMENSIONS)
+        metadata = provider_metadata(selected, prompt=prompt, seed=seed)
+        assessment = CandidateQualityAssessment(
+            quality_schema_version="1.1",
+            assessment_id=f"quality-assessment-{uuid.uuid4().hex}",
+            candidate_id=candidate.candidate_id,
+            candidate_version=candidate.version,
+            question_type=self._target(dataset, candidate.target_id).capability,
+            binding=binding,
+            assessment_result=self._quality_result(findings),
+            overall_reason=str(value.get("overall_reason") or "").strip()
+            or "LLM-assisted semantic assessment requires human verification",
+            confidence=self._quality_confidence(findings),
+            needs_human_review=True,
+            findings=findings,
+            gold_completeness=completeness,
+            alternative_candidates=alternatives,
+            alternative_screenings=screenings,
+            audit_method=AuditMethod.LLM_ASSISTED_SEMANTIC,
+            assessor_identity=f"{metadata['provider']}:{metadata['model']}",
+            model_identity=str(metadata["model"]),
+            prompt_digest=str(metadata["prompt_digest"]),
+        )
+        return self._save_quality_assessment(dataset, assessment)
+
+    def create_quality_assessment_job(
+        self,
+        dataset: AuthoringDataset,
+        *,
+        candidate_ids: list[str],
+        provider: DiscoveryMethod = DiscoveryMethod.OLLAMA,
+        seed: int = 0,
+        remote_consent: bool = False,
+        timeout_seconds: float = 120.0,
+    ) -> AuthoringQualityAssessmentJob:
+        with self.store.mutation_lock:
+            return self._create_quality_assessment_job_locked(
+                dataset,
+                candidate_ids=candidate_ids,
+                provider=provider,
+                seed=seed,
+                remote_consent=remote_consent,
+                timeout_seconds=timeout_seconds,
+            )
+
+    def _create_quality_assessment_job_locked(
+        self,
+        dataset: AuthoringDataset,
+        *,
+        candidate_ids: list[str],
+        provider: DiscoveryMethod,
+        seed: int,
+        remote_consent: bool,
+        timeout_seconds: float,
+    ) -> AuthoringQualityAssessmentJob:
+        dataset = self.store.get(dataset.authoring_dataset_id)
+        self._require_analyzed(dataset)
+        unique = list(dict.fromkeys(candidate_ids))
+        if not unique:
+            raise AuthoringWorkflowError("at least one quality-assessment candidate is required")
+        for candidate_id in unique:
+            candidate = self.get_candidate(dataset, candidate_id)
+            if candidate.answer_evidence is None:
+                raise AuthoringWorkflowError(
+                    f"candidate {candidate_id} has no answer/evidence resolution"
+                )
+        active = [
+            item
+            for item in self.list_quality_assessment_jobs(dataset)
+            if item.state in {GenerationJobStatus.QUEUED, GenerationJobStatus.RUNNING}
+        ]
+        if active:
+            raise AuthoringJobConflictError(
+                f"quality assessment job {active[-1].job_id} is already running"
+            )
+        if timeout_seconds <= 0 or timeout_seconds > 3600:
+            raise AuthoringWorkflowError(
+                "quality assessment timeout must be between 0 and 3600 seconds"
+            )
+        job = AuthoringQualityAssessmentJob(
+            job_id=f"quality-job-{uuid.uuid4().hex}",
+            authoring_dataset_id=dataset.authoring_dataset_id,
+            provider=provider,
+            seed=seed,
+            remote_consent=remote_consent,
+            timeout_seconds=timeout_seconds,
+            items=[QualityAssessmentJobItem(candidate_id=item) for item in unique],
+            requested_at=datetime.now(UTC),
+        )
+        return self._save_quality_assessment_job(job)
+
+    def get_quality_assessment_job(
+        self, dataset: AuthoringDataset, *, job_id: str
+    ) -> AuthoringQualityAssessmentJob:
+        job = self.store.load_model(
+            self.store.quality_job_path(dataset.authoring_dataset_id, job_id),
+            AuthoringQualityAssessmentJob,
+        )
+        if job.authoring_dataset_id != dataset.authoring_dataset_id:
+            raise AuthoringWorkflowError("quality assessment job belongs to another dataset")
+        return job
+
+    def list_quality_assessment_jobs(
+        self, dataset: AuthoringDataset
+    ) -> list[AuthoringQualityAssessmentJob]:
+        values = [
+            self.store.load_model(path, AuthoringQualityAssessmentJob)
+            for path in sorted(
+                self.store.quality_jobs_root(dataset.authoring_dataset_id).glob("*.json")
+            )
+        ]
+        return sorted(values, key=lambda item: item.requested_at, reverse=True)
+
+    def _save_quality_assessment_job(
+        self, job: AuthoringQualityAssessmentJob
+    ) -> AuthoringQualityAssessmentJob:
+        self.store.save_model(
+            self.store.quality_job_path(job.authoring_dataset_id, job.job_id), job
+        )
+        return job
+
+    def cancel_quality_assessment_job(
+        self, dataset: AuthoringDataset, *, job_id: str
+    ) -> AuthoringQualityAssessmentJob:
+        job = self.get_quality_assessment_job(dataset, job_id=job_id)
+        if job.state in {
+            GenerationJobStatus.COMPLETED,
+            GenerationJobStatus.PARTIAL,
+            GenerationJobStatus.FAILED,
+            GenerationJobStatus.CANCELLED,
+        }:
+            return job
+        if job.state == GenerationJobStatus.QUEUED:
+            now = datetime.now(UTC)
+            return self._save_quality_assessment_job(
+                job.model_copy(
+                    update={
+                        "state": GenerationJobStatus.CANCELLED,
+                        "cancel_requested": True,
+                        "completed_at": now,
+                        "items": [
+                            item.model_copy(
+                                update={
+                                    "state": GenerationJobItemState.CANCELLED,
+                                    "completed_at": now,
+                                }
+                            )
+                            if item.state == GenerationJobItemState.PENDING
+                            else item
+                            for item in job.items
+                        ],
+                    }
+                )
+            )
+        return self._save_quality_assessment_job(
+            job.model_copy(update={"cancel_requested": True})
+        )
+
+    def retry_quality_assessment_job(
+        self,
+        dataset: AuthoringDataset,
+        *,
+        job_id: str,
+        candidate_ids: list[str] | None = None,
+        remote_consent: bool = False,
+    ) -> AuthoringQualityAssessmentJob:
+        lock = self._generation_job_lock(job_id)
+        if not lock.acquire(blocking=False):
+            raise AuthoringJobConflictError("quality assessment job is already running")
+        try:
+            return self._retry_quality_assessment_job_locked(
+                dataset,
+                job_id=job_id,
+                candidate_ids=candidate_ids,
+                remote_consent=remote_consent,
+            )
+        finally:
+            lock.release()
+
+    def _retry_quality_assessment_job_locked(
+        self,
+        dataset: AuthoringDataset,
+        *,
+        job_id: str,
+        candidate_ids: list[str] | None,
+        remote_consent: bool,
+    ) -> AuthoringQualityAssessmentJob:
+        job = self.get_quality_assessment_job(dataset, job_id=job_id)
+        if job.state in {GenerationJobStatus.QUEUED, GenerationJobStatus.RUNNING}:
+            raise AuthoringJobConflictError("quality assessment job is already running")
+        if job.provider == DiscoveryMethod.REMOTE and not remote_consent:
+            raise AuthoringWorkflowError(
+                "remote quality assessment retry requires fresh explicit consent"
+            )
+        selected = set(candidate_ids or [
+            item.candidate_id
+            for item in job.items
+            if item.state in {GenerationJobItemState.FAILED, GenerationJobItemState.CANCELLED}
+        ])
+        if not selected:
+            raise AuthoringWorkflowError("no failed or cancelled quality items are available")
+        known = {item.candidate_id for item in job.items}
+        if not selected.issubset(known):
+            raise AuthoringWorkflowError("quality retry references an unknown candidate")
+        items: list[QualityAssessmentJobItem] = []
+        for item in job.items:
+            if item.candidate_id not in selected:
+                items.append(item)
+                continue
+            if item.state not in {GenerationJobItemState.FAILED, GenerationJobItemState.CANCELLED}:
+                raise AuthoringWorkflowError(
+                    f"candidate {item.candidate_id} is not available for retry"
+                )
+            self.get_candidate(dataset, item.candidate_id)
+            items.append(
+                item.model_copy(
+                    update={
+                        "state": GenerationJobItemState.PENDING,
+                        "assessment_id": None,
+                        "error_code": None,
+                        "error_detail": None,
+                        "started_at": None,
+                        "completed_at": None,
+                    }
+                )
+            )
+        return self._save_quality_assessment_job(
+            job.model_copy(
+                update={
+                    "state": GenerationJobStatus.QUEUED,
+                    "items": items,
+                    "cancel_requested": False,
+                    "started_at": None,
+                    "completed_at": None,
+                    "remote_consent": (
+                        remote_consent
+                        if job.provider == DiscoveryMethod.REMOTE
+                        else job.remote_consent
+                    ),
+                }
+            )
+        )
+
+    def run_quality_assessment_job(
+        self, dataset: AuthoringDataset, *, job_id: str
+    ) -> AuthoringQualityAssessmentJob:
+        with self._generation_job_lock(job_id):
+            return self._run_quality_assessment_job_locked(dataset, job_id=job_id)
+
+    def _run_quality_assessment_job_locked(
+        self, dataset: AuthoringDataset, *, job_id: str
+    ) -> AuthoringQualityAssessmentJob:
+        job = self.get_quality_assessment_job(dataset, job_id=job_id)
+        if job.state in {
+            GenerationJobStatus.COMPLETED,
+            GenerationJobStatus.PARTIAL,
+            GenerationJobStatus.FAILED,
+            GenerationJobStatus.CANCELLED,
+        }:
+            return job
+        now = datetime.now(UTC)
+        # A persisted RUNNING item may already have reached the provider even
+        # when its result was not durably committed. Never replay such an item
+        # during startup recovery; make the uncertainty visible and require an
+        # explicit retry. Items still PENDING are known not to have started and
+        # may safely continue.
+        items = [
+            item.model_copy(
+                update={
+                    "state": GenerationJobItemState.FAILED,
+                    "error_code": "quality_assessment_interrupted_unknown_outcome",
+                    "error_detail": (
+                        "quality assessment was interrupted with an unknown provider outcome; "
+                        "explicit retry is required"
+                    ),
+                    "completed_at": now,
+                }
+            )
+            if item.state == GenerationJobItemState.RUNNING
+            else item
+            for item in job.items
+        ]
+        job = self._save_quality_assessment_job(
+            job.model_copy(
+                update={
+                    "state": GenerationJobStatus.RUNNING,
+                    "items": items,
+                    "started_at": job.started_at or now,
+                }
+            )
+        )
+        for index, item in enumerate(job.items):
+            job = self.get_quality_assessment_job(dataset, job_id=job_id)
+            if job.cancel_requested:
+                break
+            item = job.items[index]
+            if item.state != GenerationJobItemState.PENDING:
+                continue
+            running = item.model_copy(
+                update={
+                    "state": GenerationJobItemState.RUNNING,
+                    "attempts": item.attempts + 1,
+                    "started_at": datetime.now(UTC),
+                }
+            )
+            values = list(job.items)
+            values[index] = running
+            job = self._save_quality_assessment_job(job.model_copy(update={"items": values}))
+            try:
+                assessment = self.assess_candidate_semantically(
+                    self.store.get(dataset.authoring_dataset_id),
+                    candidate_id=item.candidate_id,
+                    provider=job.provider,
+                    seed=job.seed,
+                    remote_consent=job.remote_consent,
+                    timeout_seconds=job.timeout_seconds,
+                )
+                completed = running.model_copy(
+                    update={
+                        "state": GenerationJobItemState.SUCCEEDED,
+                        "assessment_id": assessment.assessment_id,
+                        "completed_at": datetime.now(UTC),
+                    }
+                )
+            except Exception as exc:  # durable diagnostic, as in generation jobs
+                code, detail = self._generation_failure(exc)
+                completed = running.model_copy(
+                    update={
+                        "state": GenerationJobItemState.FAILED,
+                        "error_code": code,
+                        "error_detail": detail,
+                        "completed_at": datetime.now(UTC),
+                    }
+                )
+            job = self.get_quality_assessment_job(dataset, job_id=job_id)
+            values = list(job.items)
+            values[index] = completed
+            self._save_quality_assessment_job(job.model_copy(update={"items": values}))
+        job = self.get_quality_assessment_job(dataset, job_id=job_id)
+        now = datetime.now(UTC)
+        if job.cancel_requested:
+            items = [
+                item.model_copy(
+                    update={
+                        "state": GenerationJobItemState.CANCELLED,
+                        "completed_at": now,
+                    }
+                )
+                if item.state == GenerationJobItemState.PENDING
+                else item
+                for item in job.items
+            ]
+            state = GenerationJobStatus.CANCELLED
+        else:
+            items = job.items
+            succeeded = sum(item.state == GenerationJobItemState.SUCCEEDED for item in items)
+            failed = sum(item.state == GenerationJobItemState.FAILED for item in items)
+            state = (
+                GenerationJobStatus.COMPLETED
+                if succeeded == len(items)
+                else GenerationJobStatus.PARTIAL
+                if succeeded and failed
+                else GenerationJobStatus.FAILED
+            )
+        return self._save_quality_assessment_job(
+            job.model_copy(update={"state": state, "items": items, "completed_at": now})
+        )
+
     def review(
         self,
         dataset: AuthoringDataset,
@@ -694,21 +2423,74 @@ class AuthoringWorkflow:
         note: str = "",
         edited_question: str | None = None,
         edited_resolution: AnswerEvidenceCandidate | None = None,
+        quality_decision: HumanQualityDecisionInput | None = None,
+        expected_candidate_version: int | None = None,
     ) -> QuestionCandidate:
+        """Apply one review decision against an explicitly read candidate version."""
+
+        with self._candidate_mutation_lock:
+            return self._review_locked(
+                dataset,
+                candidate_id=candidate_id,
+                decision=decision,
+                reviewer=reviewer,
+                note=note,
+                edited_question=edited_question,
+                edited_resolution=edited_resolution,
+                quality_decision=quality_decision,
+                expected_candidate_version=expected_candidate_version,
+            )
+
+    def _review_locked(
+        self,
+        dataset: AuthoringDataset,
+        *,
+        candidate_id: str,
+        decision: str,
+        reviewer: str,
+        note: str,
+        edited_question: str | None,
+        edited_resolution: AnswerEvidenceCandidate | None,
+        quality_decision: HumanQualityDecisionInput | None,
+        expected_candidate_version: int | None,
+    ) -> QuestionCandidate:
+        dataset = self.store.get(dataset.authoring_dataset_id)
         self._require_editable(dataset)
         candidate = self.get_candidate(dataset, candidate_id)
+        self._require_expected_candidate_version(candidate, expected_candidate_version)
         self._ensure_ledger_candidate(dataset, candidate)
         if decision not in {"accept", "edit", "reject"}:
             raise AuthoringWorkflowError("review decision must be accept, edit, or reject")
         if not reviewer.strip():
             raise AuthoringWorkflowError("reviewer is required")
         reviewer_identity = reviewer.strip()
-        if candidate.state == CandidateState.APPROVED and decision != "accept":
-            raise AuthoringWorkflowError("approved candidates are immutable; create a new candidate for a revision")
+        if candidate.state == CandidateState.APPROVED:
+            raise CandidateConflictError(
+                "approved candidates are immutable; create a new candidate for a revision"
+            )
+        if candidate.state == CandidateState.REJECTED:
+            raise CandidateConflictError(
+                "rejected candidates are immutable; create a new candidate for a revision"
+            )
+        if decision in {"accept", "edit"}:
+            # A terminal target correction supersedes the old target revision.
+            # Keep its candidate and review history available, but do not let a
+            # descendant of that historical revision advance toward a release.
+            self._require_generation_eligible_target(dataset, candidate.target_id)
         if decision == "accept":
             if candidate.state != CandidateState.REVIEW_REQUIRED:
                 raise AuthoringWorkflowError("only a gate-reviewed candidate can be accepted")
-            self._formal_accept(dataset, candidate, reviewer=reviewer_identity, note=note)
+            if quality_decision is None:
+                raise AuthoringWorkflowError(
+                    "candidate approval requires an exact-payload HUMAN_VERIFIED quality decision"
+                )
+            quality_assessment = self._formal_accept(
+                dataset,
+                candidate,
+                reviewer=reviewer_identity,
+                note=note,
+                quality_decision=quality_decision,
+            )
             approved = candidate.model_copy(update={"state": CandidateState.APPROVED})
             self._save_candidate(dataset, approved)
             approved_case = ApprovedCase(
@@ -723,11 +2505,13 @@ class AuthoringWorkflow:
             updated = approved
             self._advance_state(dataset, AuthoringState.APPROVED)
             edited_fields: list[str] = []
+            quality_assessment_id = quality_assessment.assessment_id
         elif decision == "reject":
             self._formal_reject(dataset, candidate, reviewer=reviewer_identity, note=note)
             updated = candidate.model_copy(update={"state": CandidateState.REJECTED})
             self._save_candidate(dataset, updated)
             edited_fields = []
+            quality_assessment_id = None
         else:
             if edited_question is None and edited_resolution is None:
                 raise AuthoringWorkflowError("an edit review needs an edited question or answer/evidence")
@@ -752,9 +2536,13 @@ class AuthoringWorkflow:
             if updated.answer_evidence is not None:
                 gates = self._run_gates(dataset, updated)
                 updated = updated.model_copy(update={"gates": gates, "state": CandidateState.BLOCKED if any(item.status == GateStatus.FAIL for item in gates) else CandidateState.REVIEW_REQUIRED})
-            self._save_candidate(dataset, updated)
+            # Commit the formal transition first.  In particular, a ledger
+            # lifecycle rejection must leave the candidate projection exactly
+            # as the caller read it rather than half-writing a revived edit.
             self._formal_edit(dataset, candidate, updated, reviewer=reviewer_identity, note=note)
+            self._save_candidate(dataset, updated)
             edited_fields = fields
+            quality_assessment_id = None
         review = ReviewRecord(
             review_id=f"review-{uuid.uuid4().hex}",
             candidate_id=candidate.candidate_id,
@@ -763,6 +2551,7 @@ class AuthoringWorkflow:
             reviewer=reviewer_identity,
             note=note,
             edited_fields=edited_fields,
+            quality_assessment_id=quality_assessment_id,
             created_at=datetime.now(UTC),
         )
         self.store.save_model(self.store.review_path(dataset.authoring_dataset_id, review.review_id), review)
@@ -804,6 +2593,7 @@ class AuthoringWorkflow:
         provider: DiscoveryMethod = DiscoveryMethod.OLLAMA,
         seed: int = 0,
         remote_consent: bool = False,
+        timeout_seconds: float = 120.0,
     ) -> AuthoringDiscoveryJob:
         """Persist target discovery before any potentially long model request.
 
@@ -813,6 +2603,25 @@ class AuthoringWorkflow:
         visible state.
         """
 
+        with self.store.mutation_lock:
+            return self._create_discovery_job_locked(
+                dataset,
+                provider=provider,
+                seed=seed,
+                remote_consent=remote_consent,
+                timeout_seconds=timeout_seconds,
+            )
+
+    def _create_discovery_job_locked(
+        self,
+        dataset: AuthoringDataset,
+        *,
+        provider: DiscoveryMethod,
+        seed: int,
+        remote_consent: bool,
+        timeout_seconds: float,
+    ) -> AuthoringDiscoveryJob:
+        dataset = self.store.get(dataset.authoring_dataset_id)
         self._require_analyzed(dataset)
         active = [
             item
@@ -820,8 +2629,12 @@ class AuthoringWorkflow:
             if item.state in {DiscoveryJobStatus.QUEUED, DiscoveryJobStatus.RUNNING}
         ]
         if active:
-            raise AuthoringWorkflowError(
+            raise AuthoringJobConflictError(
                 f"target discovery job {active[0].job_id} is already running; reopen it to view progress"
+            )
+        if timeout_seconds <= 0 or timeout_seconds > 3600:
+            raise AuthoringWorkflowError(
+                "target discovery timeout must be between 0 and 3600 seconds"
             )
         job = AuthoringDiscoveryJob(
             job_id=f"discovery-{uuid.uuid4().hex}",
@@ -829,6 +2642,7 @@ class AuthoringWorkflow:
             provider=provider,
             seed=seed,
             remote_consent=remote_consent,
+            timeout_seconds=timeout_seconds,
             requested_at=datetime.now(UTC),
         )
         return self._save_discovery_job(job)
@@ -855,11 +2669,38 @@ class AuthoringWorkflow:
         return sorted(values, key=lambda item: item.requested_at, reverse=True)
 
     def retry_discovery_job(
-        self, dataset: AuthoringDataset, *, job_id: str
+        self,
+        dataset: AuthoringDataset,
+        *,
+        job_id: str,
+        remote_consent: bool = False,
+    ) -> AuthoringDiscoveryJob:
+        lock = self._generation_job_lock(job_id)
+        if not lock.acquire(blocking=False):
+            raise AuthoringJobConflictError("target discovery job is already running")
+        try:
+            return self._retry_discovery_job_locked(
+                dataset,
+                job_id=job_id,
+                remote_consent=remote_consent,
+            )
+        finally:
+            lock.release()
+
+    def _retry_discovery_job_locked(
+        self,
+        dataset: AuthoringDataset,
+        *,
+        job_id: str,
+        remote_consent: bool,
     ) -> AuthoringDiscoveryJob:
         job = self.get_discovery_job(dataset, job_id)
         if job.state in {DiscoveryJobStatus.QUEUED, DiscoveryJobStatus.RUNNING}:
-            raise AuthoringWorkflowError("target discovery job is already running")
+            raise AuthoringJobConflictError("target discovery job is already running")
+        if job.provider == DiscoveryMethod.REMOTE and not remote_consent:
+            raise AuthoringWorkflowError(
+                "remote target discovery retry requires fresh explicit consent"
+            )
         return self._save_discovery_job(
             job.model_copy(
                 update={
@@ -874,6 +2715,46 @@ class AuthoringWorkflow:
                     "target_count": 0,
                     "error_code": None,
                     "error_detail": None,
+                    "cancel_requested": False,
+                    "remote_consent": (
+                        remote_consent
+                        if job.provider == DiscoveryMethod.REMOTE
+                        else job.remote_consent
+                    ),
+                }
+            )
+        )
+
+    def cancel_discovery_job(
+        self, dataset: AuthoringDataset, *, job_id: str
+    ) -> AuthoringDiscoveryJob:
+        """Request cancellation; an in-flight HTTP call ends at its finite timeout."""
+
+        job = self.get_discovery_job(dataset, job_id)
+        if job.state in {
+            DiscoveryJobStatus.COMPLETED,
+            DiscoveryJobStatus.FAILED,
+            DiscoveryJobStatus.CANCELLED,
+        }:
+            return job
+        if job.state == DiscoveryJobStatus.QUEUED:
+            now = datetime.now(UTC)
+            return self._save_discovery_job(
+                job.model_copy(
+                    update={
+                        "state": DiscoveryJobStatus.CANCELLED,
+                        "phase": DiscoveryJobPhase.CANCELLED,
+                        "phase_detail": "目标识别已取消。",
+                        "completed_at": now,
+                        "cancel_requested": True,
+                    }
+                )
+            )
+        return self._save_discovery_job(
+            job.model_copy(
+                update={
+                    "cancel_requested": True,
+                    "phase_detail": "已请求取消；将在当前模型请求结束后停止。",
                 }
             )
         )
@@ -881,17 +2762,51 @@ class AuthoringWorkflow:
     def run_discovery_job(
         self, dataset: AuthoringDataset, *, job_id: str
     ) -> AuthoringDiscoveryJob:
+        with self._generation_job_lock(job_id):
+            return self._run_discovery_job_locked(dataset, job_id=job_id)
+
+    def _run_discovery_job_locked(
+        self, dataset: AuthoringDataset, *, job_id: str
+    ) -> AuthoringDiscoveryJob:
         """Run a persisted target-discovery job for a background worker.
 
-        Only this job passes ``timeout=None`` to the local Ollama provider.
-        The HTTP API has already answered at this point, so a slow model no
-        longer blocks the browser request or turns into a misleading network
-        failure.
+        The model request has a persisted, finite timeout.  Cancellation is
+        cooperative while that request is in flight and becomes effective no
+        later than the configured timeout.
         """
 
         job = self.get_discovery_job(dataset, job_id)
-        if job.state in {DiscoveryJobStatus.COMPLETED, DiscoveryJobStatus.FAILED}:
+        if job.state in {
+            DiscoveryJobStatus.COMPLETED,
+            DiscoveryJobStatus.FAILED,
+            DiscoveryJobStatus.CANCELLED,
+        }:
             return job
+        # A RUNNING record means the previous process may have crossed the
+        # provider-call boundary. Replaying it automatically can duplicate a
+        # paid/remote model request and overwrite a completed target snapshot.
+        # Require an explicit retry, whose remote path also requires fresh
+        # consent.
+        if job.state == DiscoveryJobStatus.RUNNING:
+            return self._save_discovery_job(
+                job.model_copy(
+                    update={
+                        "state": DiscoveryJobStatus.FAILED,
+                        "phase": DiscoveryJobPhase.FAILED,
+                        "phase_detail": (
+                            "目标识别在模型调用期间中断；为避免重复调用，需要显式重试。"
+                        ),
+                        "completed_at": datetime.now(UTC),
+                        "error_code": "discovery_interrupted_unknown_outcome",
+                        "error_detail": (
+                            "discovery was interrupted with an unknown provider outcome; "
+                            "explicit retry is required"
+                        ),
+                    }
+                )
+            )
+        if job.cancel_requested:
+            return self.cancel_discovery_job(dataset, job_id=job_id)
         job = self._save_discovery_job(
             job.model_copy(
                 update={
@@ -910,6 +2825,8 @@ class AuthoringWorkflow:
             phase: DiscoveryJobPhase, detail: str, counts: dict[str, int]
         ) -> None:
             current = self.get_discovery_job(dataset, job_id)
+            if current.cancel_requested:
+                raise AuthoringWorkflowError("target discovery was cancelled")
             update: dict[str, Any] = {"phase": phase, "phase_detail": detail}
             update.update(counts)
             self._save_discovery_job(current.model_copy(update=update))
@@ -920,12 +2837,25 @@ class AuthoringWorkflow:
                 provider=job.provider,
                 seed=job.seed,
                 remote_consent=job.remote_consent,
-                # Unlike a synchronous browser request, a durable background
-                # job is allowed to wait for one slow local model response.
-                ollama_timeout_seconds=None,
+                ollama_timeout_seconds=job.timeout_seconds,
                 on_progress=report,
             )
         except Exception as exc:
+            current = self.get_discovery_job(dataset, job_id)
+            if current.cancel_requested:
+                completed_at = datetime.now(UTC)
+                return self._save_discovery_job(
+                    current.model_copy(
+                        update={
+                            "state": DiscoveryJobStatus.CANCELLED,
+                            "phase": DiscoveryJobPhase.CANCELLED,
+                            "phase_detail": "目标识别已取消；规则目标仍可继续使用。",
+                            "completed_at": completed_at,
+                            "error_code": None,
+                            "error_detail": None,
+                        }
+                    )
+                )
             detail = str(exc).strip() or exc.__class__.__name__
             code = (
                 "provider_unavailable"
@@ -944,7 +2874,20 @@ class AuthoringWorkflow:
             )
             return self._save_discovery_job(failed)
 
-        completed = self.get_discovery_job(dataset, job_id).model_copy(
+        current = self.get_discovery_job(dataset, job_id)
+        if current.cancel_requested:
+            completed_at = datetime.now(UTC)
+            return self._save_discovery_job(
+                current.model_copy(
+                    update={
+                        "state": DiscoveryJobStatus.CANCELLED,
+                        "phase": DiscoveryJobPhase.CANCELLED,
+                        "phase_detail": "目标识别已取消；规则目标仍可继续使用。",
+                        "completed_at": completed_at,
+                    }
+                )
+            )
+        completed = current.model_copy(
             update={
                 "state": DiscoveryJobStatus.COMPLETED,
                 "phase": DiscoveryJobPhase.COMPLETED,
@@ -969,6 +2912,7 @@ class AuthoringWorkflow:
         provider: DiscoveryMethod = DiscoveryMethod.OLLAMA,
         seed: int = 0,
         remote_consent: bool = False,
+        timeout_seconds: float = 120.0,
     ) -> AuthoringGenerationJob:
         """Persist a batch request before any model call begins.
 
@@ -976,29 +2920,77 @@ class AuthoringWorkflow:
         can reconnect to the same job and inspect every target's outcome.
         """
 
+        with self.store.mutation_lock:
+            return self._create_generation_job_locked(
+                dataset,
+                target_ids=target_ids,
+                provider=provider,
+                seed=seed,
+                remote_consent=remote_consent,
+                timeout_seconds=timeout_seconds,
+            )
+
+    def _create_generation_job_locked(
+        self,
+        dataset: AuthoringDataset,
+        *,
+        target_ids: list[str],
+        provider: DiscoveryMethod,
+        seed: int,
+        remote_consent: bool,
+        timeout_seconds: float,
+    ) -> AuthoringGenerationJob:
+        dataset = self.store.get(dataset.authoring_dataset_id)
         self._require_analyzed(dataset)
         unique_target_ids = list(dict.fromkeys(target_ids))
         if not unique_target_ids:
             raise AuthoringWorkflowError("at least one generation target is required")
+        ineligible: list[str] = []
         for target_id in unique_target_ids:
-            self._target(dataset, target_id)
+            try:
+                self._require_generation_eligible_target(dataset, target_id)
+            except AuthoringWorkflowError as exc:
+                ineligible.append(str(exc))
+        if ineligible:
+            raise AuthoringWorkflowError(
+                "generation request contains non-admitted target(s): " + "; ".join(ineligible)
+            )
         active = [
             item
             for item in self.list_generation_jobs(dataset)
             if item.state in {GenerationJobStatus.QUEUED, GenerationJobStatus.RUNNING}
         ]
         if active:
-            raise AuthoringWorkflowError(
+            raise AuthoringJobConflictError(
                 f"generation job {active[-1].job_id} is already running; reopen it to view progress"
             )
+        if timeout_seconds <= 0 or timeout_seconds > 3600:
+            raise AuthoringWorkflowError(
+                "generation timeout must be between 0 and 3600 seconds"
+            )
+        job_id = f"generation-{uuid.uuid4().hex}"
         job = AuthoringGenerationJob(
-            job_id=f"generation-{uuid.uuid4().hex}",
+            job_id=job_id,
             authoring_dataset_id=dataset.authoring_dataset_id,
             provider=provider,
             seed=seed,
             remote_consent=remote_consent,
+            timeout_seconds=timeout_seconds,
             requested_at=datetime.now(UTC),
-            items=[GenerationJobItem(target_id=target_id) for target_id in unique_target_ids],
+            items=[
+                GenerationJobItem(
+                    target_id=target_id,
+                    candidate_id=_stable_id(
+                        "candidate",
+                        {
+                            "authoring_dataset_id": dataset.authoring_dataset_id,
+                            "job_id": job_id,
+                            "target_id": target_id,
+                        },
+                    ),
+                )
+                for target_id in unique_target_ids
+            ],
         )
         return self._save_generation_job(job)
 
@@ -1064,12 +3056,38 @@ class AuthoringWorkflow:
         *,
         job_id: str,
         target_ids: list[str] | None = None,
+        remote_consent: bool = False,
     ) -> AuthoringGenerationJob:
         """Requeue failed/cancelled targets without regenerating successful work."""
 
+        lock = self._generation_job_lock(job_id)
+        if not lock.acquire(blocking=False):
+            raise AuthoringJobConflictError("generation job is already running")
+        try:
+            return self._retry_generation_job_locked(
+                dataset,
+                job_id=job_id,
+                target_ids=target_ids,
+                remote_consent=remote_consent,
+            )
+        finally:
+            lock.release()
+
+    def _retry_generation_job_locked(
+        self,
+        dataset: AuthoringDataset,
+        *,
+        job_id: str,
+        target_ids: list[str] | None,
+        remote_consent: bool,
+    ) -> AuthoringGenerationJob:
         job = self.get_generation_job(dataset, job_id)
         if job.state in {GenerationJobStatus.QUEUED, GenerationJobStatus.RUNNING}:
-            raise AuthoringWorkflowError("generation job is already running")
+            raise AuthoringJobConflictError("generation job is already running")
+        if job.provider == DiscoveryMethod.REMOTE and not remote_consent:
+            raise AuthoringWorkflowError(
+                "remote generation retry requires fresh explicit consent"
+            )
         selected = set(target_ids or [
             item.target_id
             for item in job.items
@@ -1081,6 +3099,8 @@ class AuthoringWorkflow:
         unknown = sorted(selected.difference(known))
         if unknown:
             raise AuthoringWorkflowError(f"generation retry references unknown target(s): {', '.join(unknown)}")
+        for target_id in sorted(selected):
+            self._require_generation_eligible_target(dataset, target_id)
         retried = False
         items: list[GenerationJobItem] = []
         for item in job.items:
@@ -1094,7 +3114,6 @@ class AuthoringWorkflow:
                     item.model_copy(
                         update={
                             "state": GenerationJobItemState.PENDING,
-                            "candidate_id": None,
                             "error_code": None,
                             "error_detail": None,
                             "started_at": None,
@@ -1114,11 +3133,22 @@ class AuthoringWorkflow:
                     "cancel_requested": False,
                     "started_at": None,
                     "completed_at": None,
+                    "remote_consent": (
+                        remote_consent
+                        if job.provider == DiscoveryMethod.REMOTE
+                        else job.remote_consent
+                    ),
                 }
             )
         )
 
     def run_generation_job(
+        self, dataset: AuthoringDataset, *, job_id: str
+    ) -> AuthoringGenerationJob:
+        with self._generation_job_lock(job_id):
+            return self._run_generation_job_locked(dataset, job_id=job_id)
+
+    def _run_generation_job_locked(
         self, dataset: AuthoringDataset, *, job_id: str
     ) -> AuthoringGenerationJob:
         """Run one persisted job synchronously for a background worker.
@@ -1138,25 +3168,49 @@ class AuthoringWorkflow:
             return job
         if job.cancel_requested:
             return self._cancel_remaining_generation_items(job)
-        # A process restart can leave the active item recorded as running.
-        # No model request survives that restart, so make that one item
-        # eligible for a clean retry before continuing the durable job.
+        # A restart can leave a provider call with an unknown outcome.  Never
+        # replay that call automatically.  Recover a fully persisted candidate
+        # as success; otherwise fail the item and require an explicit retry.
+        # This is deliberately at-most-once across automatic recovery.
         if any(item.state == GenerationJobItemState.RUNNING for item in job.items):
+            recovered_at = datetime.now(UTC)
+            recovered_items: list[GenerationJobItem] = []
+            for item in job.items:
+                if item.state != GenerationJobItemState.RUNNING:
+                    recovered_items.append(item)
+                    continue
+                candidate = self._generation_candidate_if_present(dataset, item)
+                if candidate is not None and candidate.answer_evidence is not None:
+                    recovered_items.append(
+                        item.model_copy(
+                            update={
+                                "state": GenerationJobItemState.SUCCEEDED,
+                                "candidate_id": candidate.candidate_id,
+                                "completed_at": recovered_at,
+                                "error_code": None,
+                                "error_detail": None,
+                            }
+                        )
+                    )
+                else:
+                    recovered_items.append(
+                        item.model_copy(
+                            update={
+                                "state": GenerationJobItemState.FAILED,
+                                "completed_at": recovered_at,
+                                "error_code": "generation_interrupted_unknown_outcome",
+                                "error_detail": (
+                                    "generation was interrupted during a provider call; "
+                                    "explicit retry is required to avoid automatic duplicate calls"
+                                ),
+                            }
+                        )
+                    )
             job = self._save_generation_job(
                 job.model_copy(
                     update={
                         "state": GenerationJobStatus.QUEUED,
-                        "items": [
-                            item.model_copy(
-                                update={
-                                    "state": GenerationJobItemState.PENDING,
-                                    "started_at": None,
-                                }
-                            )
-                            if item.state == GenerationJobItemState.RUNNING
-                            else item
-                            for item in job.items
-                        ],
+                        "items": recovered_items,
                     }
                 )
             )
@@ -1176,23 +3230,52 @@ class AuthoringWorkflow:
             if item.state != GenerationJobItemState.PENDING:
                 continue
             started_at = datetime.now(UTC)
+            candidate_id = item.candidate_id or _stable_id(
+                "candidate",
+                {
+                    "authoring_dataset_id": dataset.authoring_dataset_id,
+                    "job_id": job.job_id,
+                    "target_id": item.target_id,
+                },
+            )
             running = item.model_copy(
                 update={
                     "state": GenerationJobItemState.RUNNING,
                     "attempts": item.attempts + 1,
+                    "candidate_id": candidate_id,
                     "started_at": started_at,
                     "completed_at": None,
                 }
             )
             job = self._replace_generation_job_item(job, index, running)
             try:
-                candidate = self.generate_question_and_answer(
-                    self.store.get(dataset.authoring_dataset_id),
-                    target_id=running.target_id,
-                    provider=job.provider,
-                    seed=job.seed,
-                    remote_consent=job.remote_consent,
+                self._require_generation_eligible_target(
+                    self.store.get(dataset.authoring_dataset_id), running.target_id
                 )
+                current_dataset = self.store.get(dataset.authoring_dataset_id)
+                candidate = self._generation_candidate_if_present(
+                    current_dataset, running
+                )
+                if candidate is None:
+                    candidate = self.generate_question_and_answer(
+                        current_dataset,
+                        target_id=running.target_id,
+                        provider=job.provider,
+                        seed=job.seed,
+                        remote_consent=job.remote_consent,
+                        timeout_seconds=job.timeout_seconds,
+                        candidate_id=candidate_id,
+                    )
+                elif candidate.answer_evidence is None:
+                    candidate = self.generate_answer_evidence(
+                        current_dataset,
+                        candidate_id=candidate.candidate_id,
+                        provider=job.provider,
+                        seed=job.seed,
+                        remote_consent=job.remote_consent,
+                        timeout_seconds=job.timeout_seconds,
+                        expected_candidate_version=candidate.version,
+                    )
                 completed = running.model_copy(
                     update={
                         "state": GenerationJobItemState.SUCCEEDED,
@@ -1210,9 +3293,29 @@ class AuthoringWorkflow:
                         "completed_at": datetime.now(UTC),
                     }
                 )
-            self._replace_generation_job_item(job, index, completed)
+            # Reload after the provider call so a concurrent cancellation
+            # request is not overwritten by the stale pre-call job snapshot.
+            current = self.get_generation_job(dataset, job_id)
+            self._replace_generation_job_item(current, index, completed)
         job = self.get_generation_job(dataset, job_id)
         return self._complete_generation_job(job)
+
+    def _generation_candidate_if_present(
+        self, dataset: AuthoringDataset, item: GenerationJobItem
+    ) -> QuestionCandidate | None:
+        if item.candidate_id is None:
+            return None
+        path = self.store.candidate_path(
+            dataset.authoring_dataset_id, item.candidate_id
+        )
+        if not path.is_file():
+            return None
+        candidate = self.get_candidate(dataset, item.candidate_id)
+        if candidate.target_id != item.target_id:
+            raise AuthoringWorkflowError(
+                "generation item candidate belongs to a different target"
+            )
+        return candidate
 
     def _save_generation_job(self, job: AuthoringGenerationJob) -> AuthoringGenerationJob:
         self.store.save_model(
@@ -1276,6 +3379,8 @@ class AuthoringWorkflow:
         if isinstance(exc, ProposalProviderError):
             return "provider_unavailable", detail
         if isinstance(exc, AuthoringWorkflowError):
+            if "not generation-eligible" in detail:
+                return "target_not_generation_eligible", detail
             if "formal validation" in detail or "gate" in detail:
                 return "proposal_validation_failed", detail
             if "target" in detail:
@@ -1501,7 +3606,15 @@ class AuthoringWorkflow:
                 reason="propose Gold after answer/evidence gates",
             )
 
-    def _formal_accept(self, dataset: AuthoringDataset, candidate: QuestionCandidate, *, reviewer: str, note: str) -> None:
+    def _formal_accept(
+        self,
+        dataset: AuthoringDataset,
+        candidate: QuestionCandidate,
+        *,
+        reviewer: str,
+        note: str,
+        quality_decision: HumanQualityDecisionInput,
+    ) -> CandidateQualityAssessment:
         self._ensure_ledger_candidate(dataset, candidate)
         case_id = self.ledger.case_id_for_candidate(candidate.candidate_id)
         gold_id = self.ledger.gold_id_for_case(case_id)
@@ -1509,6 +3622,17 @@ class AuthoringWorkflow:
         gold = self.ledger.current_gold(dataset.authoring_dataset_id, gold_id)
         if reviewer in {case.actor, gold.actor}:
             raise AuthoringWorkflowError("author cannot approve their own Case or Gold")
+        quality_assessment = self.record_human_quality_assessment(
+            dataset,
+            candidate_id=candidate.candidate_id,
+            reviewer=reviewer,
+            decision=quality_decision,
+        )
+        if not quality_assessment.human_release_eligible:
+            raise AuthoringWorkflowError(
+                "candidate cannot be approved without HUMAN_VERIFIED PASS on every quality dimension"
+            )
+        by_dimension = {item.dimension: item for item in quality_assessment.findings}
         try:
             self.ledger.record_review(
                 dataset.authoring_dataset_id,
@@ -1516,8 +3640,15 @@ class AuthoringWorkflow:
                 reviewed_revision_id=case.case_revision_id,
                 reviewer=reviewer,
                 decision=ReviewDecision.APPROVE,
-                checklist={"source_grounded": True, "case_ready": True},
-                comments=note,
+                checklist={
+                    "question_natural": by_dimension[QualityDimension.QUESTION_NATURALNESS].judgment == AssessmentResult.PASS,
+                    "ambiguity_checked": by_dimension[QualityDimension.QUESTION_AMBIGUITY_SCOPE].judgment == AssessmentResult.PASS,
+                    "evidence_dependency_checked": by_dimension[QualityDimension.QUESTION_EVIDENCE_DEPENDENCY].judgment == AssessmentResult.PASS,
+                    "capability_matches_question": by_dimension[QualityDimension.CAPABILITY_QUESTION_TYPE].judgment == AssessmentResult.PASS,
+                    "case_ready": True,
+                },
+                quality_decision=quality_assessment,
+                comments="\n".join(item for item in (note, quality_assessment.overall_reason) if item),
             )
             self.ledger.record_review(
                 dataset.authoring_dataset_id,
@@ -1525,8 +3656,18 @@ class AuthoringWorkflow:
                 reviewed_revision_id=gold.gold_revision_id,
                 reviewer=reviewer,
                 decision=ReviewDecision.APPROVE,
-                checklist={"mses_checked": True, "answer_grounded": True},
-                comments=note,
+                checklist={
+                    "answer_correct": by_dimension[QualityDimension.ANSWER_CORRECTNESS].judgment == AssessmentResult.PASS,
+                    "answer_granularity_checked": by_dimension[QualityDimension.ANSWER_GRANULARITY].judgment == AssessmentResult.PASS,
+                    "evidence_support_checked": by_dimension[QualityDimension.EVIDENCE_SUPPORT].judgment == AssessmentResult.PASS,
+                    "evidence_granularity_checked": by_dimension[QualityDimension.EVIDENCE_GRANULARITY].judgment == AssessmentResult.PASS,
+                    "evidence_complete": quality_assessment.evidence_complete is True,
+                    "evidence_logic_checked": by_dimension[QualityDimension.EVIDENCE_LOGIC_REPRESENTABILITY].judgment == AssessmentResult.PASS,
+                    "mses_checked": True,
+                    "answer_grounded": True,
+                },
+                quality_decision=quality_assessment,
+                comments="\n".join(item for item in (note, quality_assessment.overall_reason) if item),
             )
             reviewed_case = self.ledger.mark_reviewed(
                 dataset,
@@ -1542,7 +3683,7 @@ class AuthoringWorkflow:
                 actor=gold.actor,
                 reason="reviewer accepted Gold",
             )
-            self.ledger.approve(
+            approved_case = self.ledger.approve(
                 dataset,
                 target_kind=TargetKind.CASE,
                 revision_id=reviewed_case.case_revision_id,  # type: ignore[union-attr]
@@ -1550,7 +3691,7 @@ class AuthoringWorkflow:
                 role=ActorRole.REVIEWER,
                 reason="reviewer approval after checklist review",
             )
-            self.ledger.approve(
+            approved_gold = self.ledger.approve(
                 dataset,
                 target_kind=TargetKind.GOLD,
                 revision_id=reviewed_gold.gold_revision_id,  # type: ignore[union-attr]
@@ -1558,8 +3699,50 @@ class AuthoringWorkflow:
                 role=ActorRole.REVIEWER,
                 reason="reviewer approval after checklist review",
             )
+            # Approval appends lifecycle revisions. Bind the release authority
+            # to those exact current revision IDs rather than merely reusing a
+            # decision made against the proposed parents.
+            quality_assessment = self.record_human_quality_assessment(
+                dataset,
+                candidate_id=candidate.candidate_id,
+                reviewer=reviewer,
+                decision=quality_decision,
+            )
+            self.ledger.record_review(
+                dataset.authoring_dataset_id,
+                target_kind=TargetKind.CASE,
+                reviewed_revision_id=approved_case.case_revision_id,  # type: ignore[union-attr]
+                reviewer=reviewer,
+                decision=ReviewDecision.APPROVE,
+                checklist={
+                    "exact_payload_quality_pass": quality_assessment.human_release_eligible,
+                    "question_natural": by_dimension[QualityDimension.QUESTION_NATURALNESS].judgment == AssessmentResult.PASS,
+                    "ambiguity_checked": by_dimension[QualityDimension.QUESTION_AMBIGUITY_SCOPE].judgment == AssessmentResult.PASS,
+                    "evidence_dependency_checked": by_dimension[QualityDimension.QUESTION_EVIDENCE_DEPENDENCY].judgment == AssessmentResult.PASS,
+                    "capability_matches_question": by_dimension[QualityDimension.CAPABILITY_QUESTION_TYPE].judgment == AssessmentResult.PASS,
+                },
+                quality_decision=quality_assessment,
+                comments="exact approved Case payload confirmation",
+            )
+            self.ledger.record_review(
+                dataset.authoring_dataset_id,
+                target_kind=TargetKind.GOLD,
+                reviewed_revision_id=approved_gold.gold_revision_id,  # type: ignore[union-attr]
+                reviewer=reviewer,
+                decision=ReviewDecision.APPROVE,
+                checklist={
+                    "exact_payload_quality_pass": quality_assessment.human_release_eligible,
+                    "answer_correct": by_dimension[QualityDimension.ANSWER_CORRECTNESS].judgment == AssessmentResult.PASS,
+                    "evidence_support_checked": by_dimension[QualityDimension.EVIDENCE_SUPPORT].judgment == AssessmentResult.PASS,
+                    "evidence_complete": quality_assessment.evidence_complete is True,
+                    "evidence_logic_checked": by_dimension[QualityDimension.EVIDENCE_LOGIC_REPRESENTABILITY].judgment == AssessmentResult.PASS,
+                },
+                quality_decision=quality_assessment,
+                comments="exact approved Gold payload confirmation",
+            )
         except ValueError as exc:
             raise AuthoringWorkflowError(f"formal ledger approval failed: {exc}") from exc
+        return quality_assessment
 
     def _formal_reject(self, dataset: AuthoringDataset, candidate: QuestionCandidate, *, reviewer: str, note: str) -> None:
         self._ensure_ledger_candidate(dataset, candidate)
@@ -1637,12 +3820,20 @@ class AuthoringWorkflow:
         digest = self._canonical_digest(dataset)
         by_id = {str(record["object_id"]): record for record in records}
         values: list[BenchmarkTargetCandidate] = []
-        blocks = [record for record in records if record.get("object_type") == "block" and record.get("canonical_value")]
+        # Preserve every proposal for diagnosis.  Structural blocks are
+        # classified as rejected by Target Admission instead of disappearing
+        # before the quality funnel can account for them.
+        blocks = [
+            record
+            for record in records
+            if record.get("object_type") == "block"
+            and str(record.get("canonical_value") or "").strip()
+        ]
         for record in blocks:
             flags: list[str] = [] if record.get("status") == "supported" else ["partial_source_representation"]
             capability = "single_document_retrieval"
             text = str(record["canonical_value"])
-            if re.search(r"版本|version|v\d|批准|发布|author", text, re.I):
+            if _VERSION_AUTHORITY_PATTERN.search(text):
                 capability = "version_or_authority_relation"
             values.append(self._target_value(dataset, digest=digest, capability=capability, source_ids=[str(record["object_id"])], route=["section", "text"], flags=flags, confidence=0.75, rationale="deterministic body-block discovery"))
         # Logical cells are the Platform's table-evidence atoms. Physical
@@ -1682,7 +3873,10 @@ class AuthoringWorkflow:
                     if self._cell_position(item)[0] == row
                     and min_column <= self._cell_position(item)[1] < column
                 ]
-                source_records = column_headers + row_headers + [cell]
+                # Carry only the nearest visible labels.  They disambiguate
+                # the value but are not themselves the answer/Gold atom.
+                context_records = column_headers[-2:] + row_headers[:1]
+                source_records = context_records + [cell]
                 source_ids = list(dict.fromkeys(str(item["object_id"]) for item in source_records))
                 flags = []
                 if any(item.get("status") != "supported" for item in source_records):
@@ -1690,9 +3884,9 @@ class AuthoringWorkflow:
                 elif any(item.get("gold_evidence_eligible") is False for item in source_records):
                     flags.append("gold_evidence_prohibited")
                 same_table = [str(other["object_id"]) for other in ordered_cells if str(other["object_id"]) not in source_ids]
-                values.append(self._target_value(dataset, digest=digest, capability="table_lookup", source_ids=source_ids, route=["table", "row", "cell"], distractors=same_table[:6], flags=flags, confidence=0.85, rationale="deterministic table data-cell discovery with visible header context"))
+                values.append(self._target_value(dataset, digest=digest, capability="table_lookup", source_ids=source_ids, primary_ids=[str(cell["object_id"])], context_ids=[str(item["object_id"]) for item in context_records], route=["table", "row", "cell"], distractors=same_table[:6], flags=flags, confidence=0.85, rationale="deterministic table data-cell discovery with visible header context"))
         token_occurrences: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        for block in blocks:
+        for block in (item for item in blocks if _eligible_rule_body_block(item)):
             for token in _tokens(str(block["canonical_value"])):
                 token_occurrences[token].append(block)
         for occurrences in token_occurrences.values():
@@ -1714,7 +3908,7 @@ class AuthoringWorkflow:
         records: list[dict[str, Any]],
         *,
         seed: int,
-        timeout_seconds: float | None = 60.0,
+        timeout_seconds: float = 60.0,
     ) -> list[BenchmarkTargetCandidate]:
         # Some DOCX cells and paragraphs are very large. Sending the first
         # 100 raw records can overflow a local model context window, which
@@ -1739,15 +3933,21 @@ class AuthoringWorkflow:
         )
         if provider is None:
             provider = LocalOllamaProvider(timeout_seconds=timeout_seconds)
-        elif isinstance(provider, LocalOllamaProvider):
+        elif isinstance(provider, (LocalOllamaProvider, ConfiguredRemoteProvider)):
             # Stage configuration supplies the endpoint/model.  Preserve that
-            # configuration while allowing the durable discovery worker to
-            # wait without an HTTP timeout.
+            # configuration while applying the job's finite timeout.
             provider = replace(provider, timeout_seconds=timeout_seconds)
         value = provider.propose(task="target_discovery", source=source, prompt=prompt, seed=seed)
         return self._proposal_targets(dataset, value, provider=DiscoveryMethod.OLLAMA, metadata=provider_metadata(provider, prompt=prompt, seed=seed))
 
-    def _remote_targets(self, dataset: AuthoringDataset, records: list[dict[str, Any]], *, seed: int) -> list[BenchmarkTargetCandidate]:
+    def _remote_targets(
+        self,
+        dataset: AuthoringDataset,
+        records: list[dict[str, Any]],
+        *,
+        seed: int,
+        timeout_seconds: float,
+    ) -> list[BenchmarkTargetCandidate]:
         source = self._source_subset(dataset, [str(record["object_id"]) for record in records if record.get("status") == "supported"][:100])
         prompt = "Propose only source-cited RAG benchmark targets as JSON {targets:[...]}; do not generate answers."
         provider, _method = self._configured_proposal_provider(
@@ -1757,6 +3957,8 @@ class AuthoringWorkflow:
         )
         if provider is None:
             provider = ConfiguredRemoteProvider.from_environment()
+        if isinstance(provider, ConfiguredRemoteProvider):
+            provider = replace(provider, timeout_seconds=timeout_seconds)
         value = provider.propose(task="target_discovery", source=source, prompt=prompt, seed=seed)
         return self._proposal_targets(dataset, value, provider=DiscoveryMethod.REMOTE, metadata=provider_metadata(provider, prompt=prompt, seed=seed))
 
@@ -1774,8 +3976,6 @@ class AuthoringWorkflow:
                 continue
             invalid = sorted(set(source_ids).difference(records))
             flags = ["invalid_model_citation"] if invalid else []
-            if invalid:
-                continue
             capability = raw.get("capability") if isinstance(raw.get("capability"), str) else "model_proposed"
             route = raw.get("retrieval_route") if isinstance(raw.get("retrieval_route"), list) else ["source"]
             distractors = raw.get("distractor_object_ids") if isinstance(raw.get("distractor_object_ids"), list) else []
@@ -1791,6 +3991,7 @@ class AuthoringWorkflow:
         seed: int,
         provider: DiscoveryMethod,
         remote_consent: bool,
+        timeout_seconds: float = 60.0,
     ) -> tuple[dict[str, Any], dict[str, Any], DiscoveryMethod]:
         stage = {
             "target_discovery": LLMStage.TARGET_DISCOVERY,
@@ -1804,15 +4005,24 @@ class AuthoringWorkflow:
                 remote_consent=remote_consent,
             )
             if configured is not None:
+                if isinstance(
+                    configured, (LocalOllamaProvider, ConfiguredRemoteProvider)
+                ):
+                    configured = replace(
+                        configured, timeout_seconds=timeout_seconds
+                    )
                 value = configured.propose(task=task, source=source, prompt=prompt, seed=seed)
                 return value, provider_metadata(configured, prompt=prompt, seed=seed), DiscoveryMethod(configured_method)
         if provider == DiscoveryMethod.OLLAMA:
-            selected = LocalOllamaProvider()
+            selected = LocalOllamaProvider(timeout_seconds=timeout_seconds)
             method = DiscoveryMethod.OLLAMA
         elif provider == DiscoveryMethod.REMOTE:
             if not remote_consent:
                 raise AuthoringWorkflowError("remote generation requires explicit UI consent")
-            selected = ConfiguredRemoteProvider.from_environment()
+            selected = replace(
+                ConfiguredRemoteProvider.from_environment(),
+                timeout_seconds=timeout_seconds,
+            )
             method = DiscoveryMethod.REMOTE
         else:
             raise AuthoringWorkflowError("model generation requires local Ollama or consented server-configured remote provider")
@@ -1842,9 +4052,467 @@ class AuthoringWorkflow:
             # successful-looking proposal.
             return None, requested
 
-    def _target_value(self, dataset: AuthoringDataset, *, digest: str, capability: str, source_ids: list[str], route: list[str], distractors: list[str] | None = None, flags: list[str] | None = None, confidence: float, rationale: str, method: DiscoveryMethod = DiscoveryMethod.RULE) -> BenchmarkTargetCandidate:
-        payload = {"capability": capability, "source": sorted(source_ids), "route": route, "method": method}
-        return BenchmarkTargetCandidate(target_id=_stable_id("target", payload), source_sha256=dataset.source.sha256, canonical_digest=digest, capability=capability, source_object_ids=sorted(set(source_ids)), retrieval_route=route, distractor_object_ids=sorted(set(distractors or [])), confidence=max(0, min(1, confidence)), discovery_method=method, flags=sorted(set(flags or [])), rationale=rationale)
+    def _target_value(
+        self,
+        dataset: AuthoringDataset,
+        *,
+        digest: str,
+        capability: str,
+        source_ids: list[str],
+        route: list[str],
+        distractors: list[str] | None = None,
+        flags: list[str] | None = None,
+        confidence: float,
+        rationale: str,
+        method: DiscoveryMethod = DiscoveryMethod.RULE,
+        primary_ids: list[str] | None = None,
+        context_ids: list[str] | None = None,
+    ) -> BenchmarkTargetCandidate:
+        primary = sorted(set(primary_ids if primary_ids is not None else source_ids))
+        context = sorted(set(context_ids or []).difference(primary))
+        source = sorted(set(primary + context))
+        identity = {
+            "source_sha256": dataset.source.sha256,
+            "canonical_digest": digest,
+            "capability": capability,
+            "primary": primary,
+            "context": context,
+            "route": route,
+            "method": method.value,
+            "policy_version": AUTHORING_QUALITY_POLICY_VERSION,
+        }
+        target_id = _stable_id("target", identity)
+        revision_payload = {
+            "target_id": target_id,
+            "source_sha256": dataset.source.sha256,
+            "canonical_digest": digest,
+            "capability": capability,
+            "primary_object_ids": primary,
+            "context_object_ids": context,
+            "retrieval_route": route,
+            "discovery_method": method.value,
+            "policy_version": AUTHORING_QUALITY_POLICY_VERSION,
+        }
+        return BenchmarkTargetCandidate(
+            target_id=target_id,
+            source_sha256=dataset.source.sha256,
+            canonical_digest=digest,
+            capability=capability,
+            source_object_ids=source,
+            primary_object_ids=primary,
+            context_object_ids=context,
+            retrieval_route=route,
+            distractor_object_ids=sorted(set(distractors or [])),
+            confidence=max(0, min(1, confidence)),
+            discovery_method=method,
+            flags=sorted(set(flags or [])),
+            rationale=rationale,
+            target_revision_digest=canonical_digest(revision_payload),
+        )
+
+    def _assess_target_snapshot(
+        self,
+        dataset: AuthoringDataset,
+        targets: list[BenchmarkTargetCandidate],
+        records: list[dict[str, Any]],
+    ) -> list[BenchmarkTargetCandidate]:
+        known = {str(record["object_id"]): record for record in records}
+        table_cells: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for record in records:
+            if record.get("object_type") == "logical_cell" and record.get("table_id"):
+                table_cells[str(record["table_id"])].append(record)
+        table_bounds = {
+            table_id: (
+                min(self._cell_position(item)[0] for item in values),
+                min(self._cell_position(item)[1] for item in values),
+                max(self._cell_position(item)[1] for item in values),
+            )
+            for table_id, values in table_cells.items()
+        }
+        return [
+            self._structural_target_assessment(
+                dataset, item, known, table_bounds=table_bounds
+            )
+            for item in targets
+        ]
+
+    def _structural_target_assessment(
+        self,
+        dataset: AuthoringDataset,
+        target: BenchmarkTargetCandidate,
+        records: dict[str, dict[str, Any]],
+        *,
+        table_bounds: dict[str, tuple[int, int, int]],
+    ) -> BenchmarkTargetCandidate:
+        if target.admission_assessments:
+            return target
+        if target.target_revision_digest is None:
+            return target
+
+        failures: set[str] = set()
+        reviews: set[str] = set()
+        primary = [records.get(item) for item in target.primary_object_ids]
+        context = [records.get(item) for item in target.context_object_ids]
+        missing_primary = [
+            object_id
+            for object_id, record in zip(target.primary_object_ids, primary)
+            if record is None
+        ]
+        if missing_primary or not primary:
+            failures.add("primary_object_missing")
+        for record in (item for item in primary if item is not None):
+            text = str(record.get("canonical_value") or record.get("witness") or "").strip()
+            if record.get("status") != "supported":
+                failures.add("primary_representation_not_supported")
+            if record.get("gold_evidence_eligible") is False:
+                failures.add("primary_gold_ineligible")
+            if not text:
+                failures.add("primary_value_empty")
+            if _normalize(text) in _PLACEHOLDER_VALUES:
+                failures.add("primary_placeholder")
+            if _SELF_REFERENCE_ONLY_PATTERN.fullmatch(text):
+                failures.add("primary_self_reference_label")
+            if record.get("object_type") == "block" and not _eligible_rule_body_block(record):
+                failures.add("primary_structural_block")
+
+        missing_context = any(item is None for item in context)
+        if missing_context or any(
+            item is not None and item.get("status") != "supported" for item in context
+        ):
+            reviews.add("context_representation_unverified")
+
+        if target.capability == "table_lookup":
+            table_primary = [
+                item
+                for item in primary
+                if item is not None and item.get("object_type") == "logical_cell"
+            ]
+            if len(table_primary) != 1 or len(primary) != 1:
+                failures.add("table_primary_not_single_data_cell")
+            elif table_primary:
+                cell = table_primary[0]
+                table_id = str(cell.get("table_id") or "")
+                row, column = self._cell_position(cell)
+                bounds = table_bounds.get(table_id)
+                if bounds is not None:
+                    min_row, min_column, max_column = bounds
+                    if row == min_row:
+                        failures.add("table_header_as_primary")
+                    if column == min_column and max_column > min_column:
+                        failures.add("table_row_label_as_primary")
+                labels = [
+                    str(item.get("canonical_value") or "").strip()
+                    for item in context
+                    if item is not None
+                ]
+                if not any(label and _normalize(label) not in _PLACEHOLDER_VALUES for label in labels):
+                    reviews.add("table_context_insufficient")
+        elif target.capability in {
+            "cross_section_relation",
+            "negative_candidate",
+        } or "multi_hop" in target.capability:
+            reviews.add("semantic_relation_requires_human")
+        elif target.capability.endswith("_diagnostic"):
+            reviews.add("rich_object_requires_human")
+        elif target.capability not in {
+            "single_document_retrieval",
+            "version_or_authority_relation",
+        }:
+            reviews.add("capability_not_structurally_proven")
+
+        if target.capability == "single_document_retrieval" and primary:
+            visible = " ".join(
+                str(item.get("canonical_value") or "")
+                for item in primary
+                if item is not None
+            )
+            meaningful = re.sub(r"[^A-Za-z0-9\u4e00-\u9fff]", "", visible)
+            if len(meaningful) < 8:
+                reviews.add("standalone_text_too_short")
+        if target.capability == "version_or_authority_relation" and primary:
+            visible = " ".join(
+                str(item.get("canonical_value") or "")
+                for item in primary
+                if item is not None
+            )
+            if not _VERSION_AUTHORITY_PATTERN.search(visible):
+                reviews.add("version_authority_relation_unproven")
+
+        if failures:
+            result = AssessmentResult.FAIL
+            codes = tuple(sorted(failures | reviews))
+            reason = "target failed deterministic admission: " + ", ".join(codes)
+            confidence = AssessmentConfidence.HIGH
+        elif reviews:
+            result = AssessmentResult.REVIEW
+            codes = tuple(sorted(reviews))
+            reason = "target needs semantic or human admission: " + ", ".join(codes)
+            confidence = AssessmentConfidence.MEDIUM
+        else:
+            result = AssessmentResult.PASS
+            codes = ()
+            reason = "target is a complete, Gold-eligible, structurally meaningful evidence atom"
+            confidence = AssessmentConfidence.HIGH
+        assessment = TargetAdmissionAssessment(
+            assessment_id=_stable_id(
+                "target-assessment",
+                {
+                    "target_revision_digest": target.target_revision_digest,
+                    "policy_version": AUTHORING_QUALITY_POLICY_VERSION,
+                    "result": result.value,
+                    "reason_codes": codes,
+                },
+            ),
+            target_revision_digest=target.target_revision_digest,
+            assessment_result=result,
+            reason_codes=codes,
+            reason=reason,
+            confidence=confidence,
+            needs_human_review=result in {AssessmentResult.WARN, AssessmentResult.REVIEW},
+            audit_method=AuditMethod.AUTOMATED_STRUCTURAL,
+            assessor_identity="target-admission-policy",
+        )
+        return target.model_copy(update={"admission_assessments": [assessment]})
+
+    def review_target_admission(
+        self,
+        dataset: AuthoringDataset,
+        *,
+        target_id: str,
+        decision: AssessmentResult,
+        reviewer: str,
+        reason: str,
+    ) -> BenchmarkTargetCandidate:
+        """Append an independent human decision for one pending target revision."""
+
+        with self._candidate_mutation_lock:
+            return self._review_target_admission_locked(
+                dataset,
+                target_id=target_id,
+                decision=decision,
+                reviewer=reviewer,
+                reason=reason,
+            )
+
+    def _review_target_admission_locked(
+        self,
+        dataset: AuthoringDataset,
+        *,
+        target_id: str,
+        decision: AssessmentResult,
+        reviewer: str,
+        reason: str,
+    ) -> BenchmarkTargetCandidate:
+        """Commit one target decision against the latest snapshot atomically."""
+
+        dataset = self.store.get(dataset.authoring_dataset_id)
+        self._require_editable(dataset)
+        if decision not in {AssessmentResult.PASS, AssessmentResult.FAIL}:
+            raise AuthoringWorkflowError("human target decision must be PASS or FAIL")
+        if not reviewer.strip() or not reason.strip():
+            raise AuthoringWorkflowError("target reviewer and reason are required")
+        target = self._target(dataset, target_id)
+        self._require_pending_current_target(target)
+        assessment = self._human_target_assessment(
+            target,
+            decision=decision,
+            reviewer=reviewer,
+            reason=reason,
+        )
+        updated = target.model_copy(
+            update={"admission_assessments": [*target.admission_assessments, assessment]}
+        )
+        targets = {
+            item.target_id: item for item in self.list_targets(dataset)
+        }
+        targets[target_id] = updated
+        self._save_target_snapshot(dataset, [targets[key] for key in sorted(targets)])
+        return updated
+
+    def batch_admit_targets(
+        self,
+        dataset: AuthoringDataset,
+        *,
+        target_ids: list[str],
+        reviewer: str,
+        reason: str,
+    ) -> list[BenchmarkTargetCandidate]:
+        """Atomically append explicit human PASS decisions to pending targets.
+
+        This is the Advanced-mode coverage operation. It does not make pending
+        targets generation-eligible by mode alone: every selected revision gets
+        its own durable HUMAN_VERIFIED assessment, and the whole batch is
+        preflighted before the authoritative snapshot is replaced.
+        """
+
+        with self._candidate_mutation_lock:
+            dataset = self.store.get(dataset.authoring_dataset_id)
+            self._require_editable(dataset)
+            normalized = [value.strip() for value in target_ids if value.strip()]
+            if not normalized:
+                raise AuthoringWorkflowError("at least one target is required")
+            if len(normalized) != len(set(normalized)):
+                raise AuthoringWorkflowError("target IDs must be unique")
+            if len(normalized) > 50:
+                raise AuthoringWorkflowError("at most 50 targets can be admitted at once")
+            if not reviewer.strip() or not reason.strip():
+                raise AuthoringWorkflowError("target reviewer and reason are required")
+
+            targets = {item.target_id: item for item in self.list_targets(dataset)}
+            selected: list[BenchmarkTargetCandidate] = []
+            for target_id in normalized:
+                target = targets.get(target_id)
+                if target is None:
+                    raise AuthoringWorkflowError(f"unknown target ID: {target_id}")
+                self._require_pending_current_target(target)
+                selected.append(target)
+
+            updated: list[BenchmarkTargetCandidate] = []
+            for target in selected:
+                assessment = self._human_target_assessment(
+                    target,
+                    decision=AssessmentResult.PASS,
+                    reviewer=reviewer,
+                    reason=reason,
+                )
+                replacement = target.model_copy(
+                    update={
+                        "admission_assessments": [
+                            *target.admission_assessments,
+                            assessment,
+                        ]
+                    }
+                )
+                targets[target.target_id] = replacement
+                updated.append(replacement)
+            self._save_target_snapshot(dataset, [targets[key] for key in sorted(targets)])
+            return updated
+
+    def create_target_revision(
+        self,
+        dataset: AuthoringDataset,
+        *,
+        target_id: str,
+        reviewer: str,
+        reason: str,
+    ) -> tuple[BenchmarkTargetCandidate, BenchmarkTargetCandidate]:
+        """Create a pending successor without rewriting terminal audit history."""
+
+        with self._candidate_mutation_lock:
+            dataset = self.store.get(dataset.authoring_dataset_id)
+            self._require_editable(dataset)
+            if not reviewer.strip() or not reason.strip():
+                raise AuthoringWorkflowError("revision reviewer and reason are required")
+            targets = {item.target_id: item for item in self.list_targets(dataset)}
+            original = targets.get(target_id)
+            if original is None:
+                raise AuthoringWorkflowError("unknown target ID")
+            if original.admission_state not in {
+                AdmissionState.ADMITTED,
+                AdmissionState.REJECTED,
+            }:
+                raise CandidateConflictError(
+                    "only a terminal target revision can be corrected"
+                )
+            if original.superseded_by_target_id is not None:
+                raise CandidateConflictError(
+                    "target revision already has a correction successor"
+                )
+            if original.target_revision_digest is None:
+                raise CandidateConflictError(
+                    "legacy target must be migrated before correction"
+                )
+
+            successor_id = f"target-revision-{uuid.uuid4().hex}"
+            family_id = original.revision_family_id or original.target_id
+            revision_number = original.revision_number + 1
+            revision_payload = {
+                "target_id": successor_id,
+                "source_sha256": original.source_sha256,
+                "canonical_digest": original.canonical_digest,
+                "capability": original.capability,
+                "primary_object_ids": sorted(set(original.primary_object_ids)),
+                "context_object_ids": sorted(set(original.context_object_ids)),
+                "retrieval_route": original.retrieval_route,
+                "discovery_method": original.discovery_method.value,
+                "policy_version": AUTHORING_QUALITY_POLICY_VERSION,
+                "revision_family_id": family_id,
+                "revision_number": revision_number,
+                "parent_target_id": original.target_id,
+            }
+            revision_digest = canonical_digest(revision_payload)
+            assessment = TargetAdmissionAssessment(
+                assessment_id=f"target-assessment-{uuid.uuid4().hex}",
+                target_revision_digest=revision_digest,
+                assessment_result=AssessmentResult.REVIEW,
+                reason_codes=("terminal_target_correction_requires_human_review",),
+                reason=(
+                    "terminal target correction requires an independent human "
+                    "decision on the successor revision"
+                ),
+                confidence=AssessmentConfidence.HIGH,
+                needs_human_review=True,
+                audit_method=AuditMethod.AUTOMATED_STRUCTURAL,
+                assessor_identity="target-revision-policy",
+            )
+            now = datetime.now(UTC)
+            successor_payload = original.model_dump(mode="python")
+            successor_payload.update(
+                {
+                    "target_id": successor_id,
+                    "target_revision_digest": revision_digest,
+                    "admission_assessments": [assessment],
+                    "revision_family_id": family_id,
+                    "revision_number": revision_number,
+                    "parent_target_id": original.target_id,
+                    "superseded_by_target_id": None,
+                    "revision_reason": reason.strip(),
+                    "revision_author": reviewer.strip(),
+                    "revised_at": now,
+                }
+            )
+            successor = BenchmarkTargetCandidate.model_validate(successor_payload)
+            superseded = original.model_copy(
+                update={"superseded_by_target_id": successor_id}
+            )
+            targets[original.target_id] = superseded
+            targets[successor_id] = successor
+            self._save_target_snapshot(dataset, [targets[key] for key in sorted(targets)])
+            return superseded, successor
+
+    @staticmethod
+    def _require_pending_current_target(target: BenchmarkTargetCandidate) -> None:
+        if target.superseded_by_target_id is not None:
+            raise CandidateConflictError("a superseded target revision cannot be reviewed")
+        if target.admission_state == AdmissionState.REJECTED:
+            raise CandidateConflictError(
+                "a rejected target revision cannot be reassessed in place"
+            )
+        if target.admission_state == AdmissionState.ADMITTED:
+            raise CandidateConflictError(
+                "an admitted target revision does not need another decision"
+            )
+
+    @staticmethod
+    def _human_target_assessment(
+        target: BenchmarkTargetCandidate,
+        *,
+        decision: AssessmentResult,
+        reviewer: str,
+        reason: str,
+    ) -> TargetAdmissionAssessment:
+        assert target.target_revision_digest is not None
+        return TargetAdmissionAssessment(
+            assessment_id=f"target-assessment-{uuid.uuid4().hex}",
+            target_revision_digest=target.target_revision_digest,
+            assessment_result=decision,
+            reason_codes=(),
+            reason=reason.strip(),
+            confidence=AssessmentConfidence.HIGH,
+            needs_human_review=False,
+            audit_method=AuditMethod.HUMAN_VERIFIED,
+            assessor_identity=reviewer.strip(),
+        )
 
     @staticmethod
     def _header_path(record: dict[str, Any]) -> list[str]:
@@ -1979,19 +4647,66 @@ class AuthoringWorkflow:
             gates.append(self._gate("answer_leakage", GateStatus.FAIL if leaked_answers else GateStatus.PASS, "question contains its proposed answer" if leaked_answers else "question does not contain proposed answer", {"matches": leaked_answers}))
         else:
             gates.append(self._gate("answer_leakage", GateStatus.PASS, "abstention has no proposed answer string"))
-        # Rejected and blocked candidates are historical review evidence, not
-        # active proposals. Regenerating a source must not fail solely because
-        # an author rejected an earlier version or a prior attempt was blocked
-        # before it became reviewable.
-        known_questions = [
+        all_questions = [
             item
             for item in self.list_candidates(dataset)
             if item.candidate_id != candidate.candidate_id
-            and item.state not in {CandidateState.REJECTED, CandidateState.BLOCKED}
+        ]
+        known_questions = [
+            item
+            for item in all_questions
+            if item.state not in {CandidateState.REJECTED, CandidateState.BLOCKED}
+        ]
+        duplicate_questions = [
+            item
+            for item in all_questions
+            if item.target_id != candidate.target_id
+            or item.state not in {CandidateState.REJECTED, CandidateState.BLOCKED}
+        ]
+        exact_duplicates = [
+            item.candidate_id
+            for item in duplicate_questions
+            if item.question == candidate.question
+        ]
+        normalized_duplicates = [
+            item.candidate_id
+            for item in duplicate_questions
+            if item.question != candidate.question
+            and _normalize_duplicate_question(item.question)
+            == _normalize_duplicate_question(candidate.question)
         ]
         overlap = max((self._question_overlap(candidate.question, item.question) for item in known_questions), default=0.0)
-        overlap_status = GateStatus.FAIL if overlap >= 0.98 else (GateStatus.FLAG if overlap >= 0.75 else GateStatus.PASS)
-        gates.append(self._gate("duplicate_template_overlap", overlap_status, "question overlaps an existing candidate" if overlap_status != GateStatus.PASS else "no material candidate overlap", {"max_overlap": overlap}))
+        overlap_status = (
+            GateStatus.FAIL
+            if exact_duplicates or normalized_duplicates or overlap >= 0.98
+            else GateStatus.FLAG
+            if overlap >= 0.75
+            else GateStatus.PASS
+        )
+        gates.append(
+            self._gate(
+                "duplicate_template_overlap",
+                overlap_status,
+                "question duplicates or overlaps an existing candidate"
+                if overlap_status != GateStatus.PASS
+                else "no material candidate overlap",
+                {
+                    "duplicate_type": (
+                        "EXACT_DUPLICATE"
+                        if exact_duplicates
+                        else "NORMALIZED_DUPLICATE"
+                        if normalized_duplicates
+                        else "SEMANTIC_REVIEW_CANDIDATE"
+                        if overlap_status == GateStatus.FLAG
+                        else None
+                    ),
+                    "duplicate_candidate_ids": sorted(
+                        set(exact_duplicates + normalized_duplicates)
+                    ),
+                    "max_overlap": overlap,
+                },
+            )
+        )
         evidence_records = [records.get(item.source_object_id) for item in answer.evidence]
         missing = [item.source_object_id for item, record in zip(answer.evidence, evidence_records) if record is None]
         unsupported = [
@@ -2005,14 +4720,51 @@ class AuthoringWorkflow:
         ]
         locator_status = GateStatus.FAIL if missing or unsupported else GateStatus.PASS
         gates.append(self._gate("locator_witness_round_trip", locator_status, "evidence has missing or non-observable representations" if locator_status == GateStatus.FAIL else "every evidence item has a supported canonical witness", {"missing": missing, "unsupported_or_partial": unsupported}))
+        target = self._target(dataset, candidate.target_id)
+        evidence_ids = {item.source_object_id for item in answer.evidence}
+        target_primary_ids = set(
+            target.primary_object_ids or target.source_object_ids
+        )
+        primary_evidence_aligned = (
+            answer.answer_kind == "abstain"
+            or bool(evidence_ids.intersection(target_primary_ids))
+        )
+        gates.append(
+            self._gate(
+                "target_primary_evidence_alignment",
+                GateStatus.PASS
+                if primary_evidence_aligned
+                else GateStatus.FAIL,
+                "Gold evidence includes the target's primary fact object"
+                if primary_evidence_aligned
+                else "positive Gold evidence omits every primary target object",
+                {
+                    "target_primary_object_ids": sorted(target_primary_ids),
+                    "evidence_object_ids": sorted(evidence_ids),
+                },
+            )
+        )
         cell_evidence = [record for record in evidence_records if record is not None and record.get("object_type") == "cell"]
         gates.append(self._gate("table_recomputation", GateStatus.FLAG if cell_evidence and answer.answer_kind in {"numeric", "formula"} else GateStatus.PASS, "numeric/formula table answer requires reviewer recomputation" if cell_evidence and answer.answer_kind in {"numeric", "formula"} else "not a table recomputation candidate"))
         if answer.answer_kind == "abstain":
-            negative_ok = bool(answer.negative_scope_object_ids and answer.negative_rationale and not answer.evidence)
-            gates.append(self._gate("negative_absence", GateStatus.FLAG if negative_ok else GateStatus.FAIL, "negative scope requires reviewer validation" if negative_ok else "abstention requires scope/rationale and no positive evidence"))
+            negative_target = target.capability.startswith("negative")
+            negative_ok = bool(
+                negative_target
+                and answer.negative_scope_object_ids
+                and answer.negative_rationale
+                and not answer.evidence
+            )
+            gates.append(
+                self._gate(
+                    "negative_absence",
+                    GateStatus.FLAG if negative_ok else GateStatus.FAIL,
+                    "negative scope requires reviewer validation"
+                    if negative_ok
+                    else "abstention is reviewable only for a negative target with scope/rationale and no positive evidence",
+                )
+            )
         else:
             gates.append(self._gate("negative_absence", GateStatus.PASS, "positive answer is not an abstention case"))
-        target = self._target(dataset, candidate.target_id)
         if "multi_hop" in target.capability or target.capability == "cross_section_relation":
             multi_source = len(set(candidate.source_object_ids)) >= 2 and len({item.source_object_id for item in answer.evidence}) >= 2
             gates.append(self._gate("single_block_shortcut", GateStatus.FAIL if not multi_source else GateStatus.PASS, "multi-hop claim has a single-block shortcut" if not multi_source else "multi-hop case uses separate source objects"))
@@ -2144,8 +4896,28 @@ class AuthoringWorkflow:
         if resolution.answer_kind == "abstain":
             if resolution.canonical_answer not in (None, "", []):
                 raise AuthoringWorkflowError("abstention cannot contain a canonical answer")
-        elif resolution.canonical_answer in (None, "", []):
-            raise AuthoringWorkflowError("non-abstain answer needs a canonical answer")
+        elif resolution.answer_kind == "set":
+            if not isinstance(resolution.canonical_answer, list):
+                raise AuthoringWorkflowError(
+                    "set answer canonical value must be a non-empty list"
+                )
+            normalized_members = [
+                item.strip()
+                for item in resolution.canonical_answer
+                if isinstance(item, str) and item.strip()
+            ]
+            if (
+                len(normalized_members) != len(resolution.canonical_answer)
+                or len(set(normalized_members)) != len(normalized_members)
+                or not normalized_members
+            ):
+                raise AuthoringWorkflowError(
+                    "set answer canonical values must be non-empty, unique strings"
+                )
+        elif not isinstance(resolution.canonical_answer, str) or not resolution.canonical_answer.strip():
+            raise AuthoringWorkflowError(
+                "text, numeric, and formula answers need a scalar canonical answer"
+            )
         if resolution.answer_kind != "numeric" and resolution.tolerance is not None:
             raise AuthoringWorkflowError("tolerance is valid only for numeric answers")
         records = {str(record["object_id"]): record for record in self._records(dataset.authoring_dataset_id)}
@@ -2178,6 +4950,34 @@ class AuthoringWorkflow:
         if not path.is_file():
             raise AuthoringWorkflowError("canonical evidence view is unavailable")
         return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def _canonical_relations(
+        self, dataset: AuthoringDataset
+    ) -> list[dict[str, Any]]:
+        view = dataset.analysis.get("canonical_view")
+        relative = (
+            view.get("canonical_contract_relations_path")
+            if isinstance(view, dict)
+            else None
+        )
+        if not isinstance(relative, str) or not relative:
+            return []
+        workspace = self.store.workspace(dataset.authoring_dataset_id).resolve()
+        path = (workspace / relative).resolve()
+        if workspace not in path.parents or not path.is_file():
+            raise AuthoringWorkflowError(
+                "canonical relation snapshot is unavailable or outside the workspace"
+            )
+        try:
+            return [
+                json.loads(line)
+                for line in path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+        except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            raise AuthoringWorkflowError(
+                f"canonical relation snapshot is invalid: {exc}"
+            ) from exc
 
     def _source_subset(
         self,
@@ -2265,6 +5065,20 @@ class AuthoringWorkflow:
                 return target
         raise AuthoringWorkflowError("unknown target ID")
 
+    def _require_generation_eligible_target(
+        self, dataset: AuthoringDataset, target_id: str
+    ) -> BenchmarkTargetCandidate:
+        target = self._target(dataset, target_id)
+        if target.generation_eligible:
+            return target
+        latest = target.admission_assessments[-1] if target.admission_assessments else None
+        result = latest.assessment_result.value if latest is not None else "UNASSESSED"
+        reasons = ",".join(latest.reason_codes) if latest is not None else "legacy_unassessed"
+        raise AuthoringWorkflowError(
+            f"target {target_id} is not generation-eligible "
+            f"(admission_state={target.admission_state.value}, assessment_result={result}, reasons={reasons})"
+        )
+
     @staticmethod
     def _canonical_digest(dataset: AuthoringDataset) -> str:
         if not dataset.canonical_digest:
@@ -2288,7 +5102,11 @@ class AuthoringWorkflow:
     def _require_editable(dataset: AuthoringDataset) -> None:
         if dataset.state == AuthoringState.FORMAL_RELEASED:
             raise AuthoringWorkflowError(
-                "formal dataset is already published; start a new authoring flow for changes"
+                "authoring dataset is already published and cannot be edited"
+            )
+        if dataset.state in {AuthoringState.ARCHIVED, AuthoringState.DELETED}:
+            raise AuthoringWorkflowError(
+                "authoring dataset is no longer editable; start a new authoring flow for changes"
             )
 
     def _advance_state(self, dataset: AuthoringDataset, state: AuthoringState) -> None:
@@ -2296,6 +5114,15 @@ class AuthoringWorkflow:
         if dataset.state not in allowed:
             return
         current = self.store.get(dataset.authoring_dataset_id)
+        # A background operation may have started with an older in-memory
+        # snapshot. Never let that stale snapshot resurrect a workspace after
+        # the user archives it or rewinds an immutable release.
+        if current.state in {
+            AuthoringState.ARCHIVED,
+            AuthoringState.DELETED,
+            AuthoringState.FORMAL_RELEASED,
+        }:
+            return
         # Never rewind a release merely because an earlier UI operation is retried.
         order = {item: index for index, item in enumerate((AuthoringState.ANALYZED, AuthoringState.TARGETS_READY, AuthoringState.CANDIDATES_READY, AuthoringState.REVIEW_REQUIRED, AuthoringState.APPROVED, AuthoringState.EXPORTED, AuthoringState.REGISTERED))}
         if current.state in order and state in order and order[current.state] > order[state]:

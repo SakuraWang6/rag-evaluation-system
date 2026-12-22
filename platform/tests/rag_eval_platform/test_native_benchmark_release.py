@@ -19,6 +19,7 @@ from rag_eval.contracts.benchmark import (
     native_benchmark_snapshot_digest,
 )
 from rag_eval.datasets.formal import FormalDatasetError
+from tests.rag_eval_platform.test_authoring import verified_quality_decision
 from tests.rag_eval_platform.test_formal_release_lineage import (
     _approve,
     _case_id,
@@ -227,12 +228,28 @@ def test_native_benchmark_preserves_every_abstention_scope_as_an_and_clause(
         actor="authoring-author",
         reason="reviewed abstention Gold",
     )
-    formal.ledger.approve(
+    approved = formal.ledger.approve(
         dataset,
         target_kind=TargetKind.GOLD,
         revision_id=reviewed.gold_revision_id,
         approver="fixture-reviewer",
         reason="approve abstention Gold",
+    )
+    quality_assessment = authoring.workflow.record_human_quality_assessment(
+        authoring.get(dataset.authoring_dataset_id),
+        candidate_id=candidate.candidate_id,
+        reviewer="fixture-reviewer",
+        decision=verified_quality_decision(
+            authoring, dataset, candidate.candidate_id
+        ),
+    )
+    formal.ledger.record_review(
+        dataset.authoring_dataset_id,
+        target_kind=TargetKind.GOLD,
+        reviewed_revision_id=approved.gold_revision_id,
+        reviewer="fixture-reviewer",
+        decision=ReviewDecision.APPROVE,
+        quality_decision=quality_assessment,
     )
     release = formal.freeze(
         dataset.authoring_dataset_id,

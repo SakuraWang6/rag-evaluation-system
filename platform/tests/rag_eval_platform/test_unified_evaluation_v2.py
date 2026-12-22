@@ -794,6 +794,76 @@ def test_corrupted_gold_mapping_fails_closed_even_with_a_positive_edge() -> None
     assert result.failure.kind == FailureKind.UNOBSERVABLE
 
 
+def test_unscoped_corruption_on_unrelated_chunk_does_not_poison_gold() -> None:
+    gold_chunk = _chunk("gold")
+    unrelated_chunk = _chunk("unrelated")
+    extent = _text_extent("gold-a")
+    edge = _edge(gold_chunk, "gold-a", extent, extent)
+    ranked_items = (
+        _item(gold_chunk, 1, (edge,)),
+        _item(unrelated_chunk, 2, ()),
+    )
+    trace = _trace(
+        chunks=(gold_chunk, unrelated_chunk),
+        edges=(edge,),
+        mapping_statuses={"gold-a": ReverseMappingStatus.COMPLETE},
+        candidate=ranked_items,
+        ranked=ranked_items,
+        context=ranked_items,
+        mapping_diagnostics=(
+            MappingDiagnostic(
+                native_chunk_id=unrelated_chunk.native_chunk_id,
+                status=MappingDiagnosticStatus.CORRUPTED,
+                reason_code="unrelated_chunk_corruption",
+            ),
+        ),
+    )
+
+    result = evaluate_unified_trace(
+        _gold(("gold-a",)), trace, profile=_profile(1)
+    )
+
+    assert (
+        _metric(result, "ranked_evidence_coverage@3").status
+        == EvaluationMetricStatus.OBSERVED
+    )
+    assert _metric(result, "ranked_evidence_coverage@3").value == 1
+    assert result.failure is None
+
+
+def test_unscoped_corruption_on_gold_native_chunk_fails_closed() -> None:
+    chunk = _chunk("gold")
+    extent = _text_extent("gold-a")
+    edge = _edge(chunk, "gold-a", extent, extent)
+    item = _item(chunk, 1, (edge,))
+    trace = _trace(
+        chunks=(chunk,),
+        edges=(edge,),
+        mapping_statuses={"gold-a": ReverseMappingStatus.COMPLETE},
+        candidate=(item,),
+        ranked=(item,),
+        context=(item,),
+        mapping_diagnostics=(
+            MappingDiagnostic(
+                native_chunk_id=chunk.native_chunk_id,
+                status=MappingDiagnosticStatus.CORRUPTED,
+                reason_code="chunk_corruption",
+            ),
+        ),
+    )
+
+    result = evaluate_unified_trace(
+        _gold(("gold-a",)), trace, profile=_profile(1)
+    )
+
+    assert (
+        _metric(result, "ranked_evidence_coverage@1").status
+        == EvaluationMetricStatus.UNAVAILABLE
+    )
+    assert result.failure is not None
+    assert result.failure.kind == FailureKind.UNOBSERVABLE
+
+
 def test_pipeline_loss_requires_a_proved_transition() -> None:
     chunks = (_chunk("lost"), _chunk("retained"))
     extent_a = _text_extent("gold-a")

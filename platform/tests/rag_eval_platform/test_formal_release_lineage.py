@@ -25,7 +25,7 @@ from rag_eval.datasets.formal import (
     RuleResult,
     RuleSeverity,
 )
-from tests.rag_eval_platform.test_authoring import mini_docx
+from tests.rag_eval_platform.test_authoring import mini_docx, verified_quality_decision
 
 
 def _workflow(tmp_path: Path, *, question: str = "延迟指标对应的数值是多少？"):
@@ -36,7 +36,7 @@ def _workflow(tmp_path: Path, *, question: str = "延迟指标对应的数值是
     target = next(
         item
         for item in authoring.workflow.discover_targets(dataset, provider=DiscoveryMethod.RULE)
-        if item.capability == "table_lookup" and not item.flags
+        if item.capability == "table_lookup" and item.generation_eligible
     )
     candidate = authoring.workflow.create_question(
         authoring.get(dataset.authoring_dataset_id),
@@ -49,7 +49,7 @@ def _workflow(tmp_path: Path, *, question: str = "延迟指标对应的数值是
         resolution=AnswerEvidenceCandidate(
             answer_kind="text",
             canonical_answer="42 ms",
-            evidence=[CandidateEvidence(source_object_id=target.source_object_ids[0])],
+            evidence=[CandidateEvidence(source_object_id=target.primary_object_ids[0])],
         ),
     )
     formal = FormalDatasetReleaseService(
@@ -100,6 +100,9 @@ def _approve(authoring: AuthoringService, dataset, candidate) -> None:
         candidate_id=candidate.candidate_id,
         decision="accept",
         reviewer="fixture-reviewer",
+        quality_decision=verified_quality_decision(
+            authoring, dataset, candidate.candidate_id
+        ),
     )
 
 
@@ -202,6 +205,22 @@ def test_rich_gold_is_preserved_without_a_lossy_runtime_projection(
         approver="fixture-reviewer",
         reason="approve rich Gold",
     )
+    quality_assessment = authoring.workflow.record_human_quality_assessment(
+        authoring.get(dataset.authoring_dataset_id),
+        candidate_id=candidate.candidate_id,
+        reviewer="fixture-reviewer",
+        decision=verified_quality_decision(
+            authoring, dataset, candidate.candidate_id
+        ),
+    )
+    formal.ledger.record_review(
+        dataset.authoring_dataset_id,
+        target_kind=TargetKind.GOLD,
+        reviewed_revision_id=approved.gold_revision_id,
+        reviewer="fixture-reviewer",
+        decision=ReviewDecision.APPROVE,
+        quality_decision=quality_assessment,
+    )
     report = formal.validate(
         dataset.authoring_dataset_id,
         case_revision_ids=(case.case_revision_id,),
@@ -275,12 +294,36 @@ def test_immutable_release_parent_successor_lineage_and_deterministic_rebuild(tm
         actor="correcting-author",
         reason="review successor",
     )
-    formal.ledger.approve(
+    successor = formal.ledger.approve(
         dataset,
         target_kind=TargetKind.GOLD,
         revision_id=successor.gold_revision_id,
         approver="successor-reviewer",
         reason="approve successor",
+    )
+    with pytest.raises(FormalDatasetError, match="formal validation failed"):
+        formal.freeze(
+            dataset.authoring_dataset_id,
+            release_version="1.1.0-before-exact-quality-pass",
+            case_ids=(case_id,),
+            actor="release-manager",
+            parent_release_id=first.release_id,
+        )
+    successor_quality = authoring.workflow.record_human_quality_assessment(
+        authoring.get(dataset.authoring_dataset_id),
+        candidate_id=candidate.candidate_id,
+        reviewer="successor-reviewer",
+        decision=verified_quality_decision(
+            authoring, dataset, candidate.candidate_id
+        ),
+    )
+    formal.ledger.record_review(
+        dataset.authoring_dataset_id,
+        target_kind=TargetKind.GOLD,
+        reviewed_revision_id=successor.gold_revision_id,
+        reviewer="successor-reviewer",
+        decision=ReviewDecision.APPROVE,
+        quality_decision=successor_quality,
     )
     second = formal.freeze(
         dataset.authoring_dataset_id,

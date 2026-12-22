@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import shutil
+import threading
 import uuid
 import zipfile
 from datetime import UTC, datetime
@@ -35,6 +36,7 @@ MAX_DOCX_UNCOMPRESSED_BYTES = 512 * 1024 * 1024
 WORKSPACE_DIRECTORIES = (
     "source",
     "canonical",
+    "analysis-jobs",
     "targets",
     "candidates",
     "reviews",
@@ -43,6 +45,8 @@ WORKSPACE_DIRECTORIES = (
     "diagnostics",
     "generation-jobs",
     "discovery-jobs",
+    "quality-assessments",
+    "quality-jobs",
 )
 
 
@@ -119,6 +123,12 @@ class AuthoringWorkspaceStore:
     def __init__(self, root: Path) -> None:
         self.root = root
         self.root.mkdir(parents=True, exist_ok=True)
+        # Authoring deliberately spans several immutable-ledger and mutable
+        # projection files.  A single process-local transaction boundary keeps
+        # review/publication decisions from interleaving those writes.  The
+        # lock lives on the shared store so AuthoringService, Workflow, and the
+        # publication route all coordinate on the same boundary.
+        self.mutation_lock = threading.RLock()
 
     def workspace(self, authoring_dataset_id: str) -> Path:
         identifier = safe_id(authoring_dataset_id)
@@ -232,6 +242,16 @@ class AuthoringWorkspaceStore:
     def source_path(self, authoring_dataset_id: str) -> Path:
         return self.workspace(authoring_dataset_id) / "source" / "original.docx"
 
+    def analysis_jobs_root(self, authoring_dataset_id: str) -> Path:
+        root = self.workspace(authoring_dataset_id) / "analysis-jobs"
+        # Workspaces created before analysis jobs were introduced are upgraded
+        # lazily without rewriting their source or canonical artifacts.
+        root.mkdir(exist_ok=True)
+        return root
+
+    def analysis_job_path(self, authoring_dataset_id: str, job_id: str) -> Path:
+        return self.analysis_jobs_root(authoring_dataset_id) / f"{safe_id(job_id)}.json"
+
     def generation_jobs_root(self, authoring_dataset_id: str) -> Path:
         return self.workspace(authoring_dataset_id) / "generation-jobs"
 
@@ -243,6 +263,24 @@ class AuthoringWorkspaceStore:
 
     def discovery_job_path(self, authoring_dataset_id: str, job_id: str) -> Path:
         return self.discovery_jobs_root(authoring_dataset_id) / f"{safe_id(job_id)}.json"
+
+    def quality_assessments_root(self, authoring_dataset_id: str) -> Path:
+        root = self.workspace(authoring_dataset_id) / "quality-assessments"
+        root.mkdir(exist_ok=True)
+        return root
+
+    def quality_assessment_path(
+        self, authoring_dataset_id: str, assessment_id: str
+    ) -> Path:
+        return self.quality_assessments_root(authoring_dataset_id) / f"{safe_id(assessment_id)}.json"
+
+    def quality_jobs_root(self, authoring_dataset_id: str) -> Path:
+        root = self.workspace(authoring_dataset_id) / "quality-jobs"
+        root.mkdir(exist_ok=True)
+        return root
+
+    def quality_job_path(self, authoring_dataset_id: str, job_id: str) -> Path:
+        return self.quality_jobs_root(authoring_dataset_id) / f"{safe_id(job_id)}.json"
 
     def canonical_path(self, authoring_dataset_id: str, name: str) -> Path:
         return self.workspace(authoring_dataset_id) / "canonical" / safe_id(name)

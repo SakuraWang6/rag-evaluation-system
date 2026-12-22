@@ -78,16 +78,26 @@ class JobStore:
         self.root.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
 
+    @staticmethod
+    def idempotent_job_id(idempotency_key: str) -> str:
+        """Derive the stable Job identity owned by one product submission."""
+
+        return uuid.uuid5(
+            uuid.NAMESPACE_URL,
+            f"rag-eval/evaluation-submission/{idempotency_key}",
+        ).hex
+
     def create(
         self,
         experiment: ExperimentSpec,
         *,
         resolved_plan: ResolvedRunPlanReferenceV2,
         execution_provider: str,
+        job_id: str | None = None,
     ) -> JobRecord:
         now = datetime.now(UTC)
         record = JobRecord(
-            job_id=uuid.uuid4().hex,
+            job_id=job_id or uuid.uuid4().hex,
             status=JobStatus.QUEUED,
             experiment=experiment,
             resolved_plan_path=resolved_plan.path,
@@ -99,6 +109,72 @@ class JobStore:
         with self._lock:
             self._write(record)
         return record
+
+    def create_or_get_active(
+        self,
+        experiment: ExperimentSpec,
+        *,
+        resolved_plan: ResolvedRunPlanReferenceV2,
+        execution_provider: str,
+        idempotency_key: str | None = None,
+    ) -> JobRecord:
+        """Atomically deduplicate retries while one Experiment job is active.
+
+        Browser retries and double submissions must not launch the same frozen
+        Experiment twice.  Generic callers may rerun after a terminal job;
+        callers that supply a durable submission key always recover the exact
+        original Job, including its terminal result.
+        """
+
+        with self._lock:
+            durable_job_id = (
+                self.idempotent_job_id(idempotency_key)
+                if idempotency_key is not None
+                else None
+            )
+            if durable_job_id is not None:
+                path = self.root / f"{safe_id(durable_job_id)}.json"
+                if path.is_file():
+                    existing = self.get(durable_job_id)
+                    if (
+                        existing.experiment != experiment
+                        or existing.resolved_plan_path != resolved_plan.path
+                        or existing.resolved_plan_digest != resolved_plan.digest
+                        or existing.execution_provider != execution_provider
+                    ):
+                        raise ValueError(
+                            "job idempotency key is already bound to different immutable inputs"
+                        )
+                    # Submission retries return their original Job even after
+                    # it reached a terminal state.  Only an explicit new
+                    # submission may request a rerun.
+                    return existing
+            for current in self.list():
+                if (
+                    current.experiment.experiment_id != experiment.experiment_id
+                    or current.status in TERMINAL_JOB_STATUSES
+                ):
+                    continue
+                if (
+                    current.experiment != experiment
+                    or current.resolved_plan_path != resolved_plan.path
+                    or current.resolved_plan_digest != resolved_plan.digest
+                    or current.execution_provider != execution_provider
+                ):
+                    raise ValueError(
+                        "active job for Experiment has different immutable inputs"
+                    )
+                if durable_job_id is not None and current.job_id != durable_job_id:
+                    raise ValueError(
+                        "an equivalent Experiment is already active under another submission"
+                    )
+                return current
+            return self.create(
+                experiment,
+                resolved_plan=resolved_plan,
+                execution_provider=execution_provider,
+                job_id=durable_job_id,
+            )
 
     def get(self, job_id: str) -> JobRecord:
         path = self.root / f"{safe_id(job_id)}.json"

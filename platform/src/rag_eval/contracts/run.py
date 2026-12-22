@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -27,6 +27,30 @@ class ComparisonTier(StrEnum):
     EXPLORATORY = "exploratory"
 
 
+class RuntimeModelBinding(ContractModel):
+    """Secret-free identity of one product-selected runtime model route.
+
+    ``logical_endpoint_ref`` is intentionally retained instead of the physical
+    URL.  The current provider configuration is resolved only when a Worker is
+    launched, and ``provider_config_digest`` makes that resolution fail closed
+    if the endpoint or secret binding changed after admission.
+    """
+
+    provider_id: str = Field(pattern=r"^[a-z][a-z0-9_-]{1,63}$")
+    provider_kind: Literal["ollama", "openai_compatible"]
+    logical_endpoint_ref: str = Field(pattern=r"^llm-provider\.[a-z][a-z0-9_-]{1,63}$")
+    model: str = Field(min_length=1, max_length=200)
+    provider_config_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    api_key_configured: bool = False
+
+
+class RuntimeModelSelection(ContractModel):
+    """Provider-aware generation and embedding choices for one Experiment."""
+
+    generation: RuntimeModelBinding
+    embedding: RuntimeModelBinding
+
+
 class ExperimentSpec(ContractModel):
     experiment_id: str = Field(min_length=1)
     # A human-facing label is frozen with newly created experiments but never
@@ -38,6 +62,17 @@ class ExperimentSpec(ContractModel):
     adapter_config: dict[str, Any] = Field(default_factory=dict)
     query_config: dict[str, Any] = Field(default_factory=dict)
     metric_config: dict[str, Any] = Field(default_factory=dict)
+    # Product-created evaluations freeze provider-aware model routing here.
+    # Older/advanced research Specs may omit it and retain their established
+    # system-owned runtime environment.
+    # Do not serialize the field for legacy Specs that pre-date provider-aware
+    # routing.  Immutable plan digests are calculated from ``model_dump``;
+    # emitting a newly introduced ``null`` would otherwise invalidate every
+    # queued/pre-existing ExperimentSpec after an in-place Platform upgrade.
+    runtime_model_selection: RuntimeModelSelection | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
     case_ids: list[str] | None = None
     case_selection_id: str = Field(min_length=1)
     seed: int = 0

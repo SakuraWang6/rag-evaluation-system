@@ -1,6 +1,6 @@
 {
   "additionalProperties": false,
-  "description": "Content-addressed proof that prepare indexed the declared DOCX once.",
+  "description": "Content-addressed record of managed ingestion or an explicit no-ingest bridge.",
   "properties": {
     "schema_version": {
       "const": "2.0",
@@ -19,8 +19,11 @@
       "type": "string"
     },
     "ingested_documents": {
-      "const": 1,
       "default": 1,
+      "enum": [
+        0,
+        1
+      ],
       "title": "Ingested Documents",
       "type": "integer"
     },

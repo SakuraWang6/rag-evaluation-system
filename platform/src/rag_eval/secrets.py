@@ -7,8 +7,9 @@ import json
 import os
 import secrets
 import stat
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Callable, Protocol, TypeVar
 
 SAFE_ENVIRONMENT_KEYS = {
     "EMBEDDING_BINDING",
@@ -34,6 +35,107 @@ class SecretStore(Protocol):
     def set(self, value: str) -> str: ...
     def get(self, reference: str) -> str: ...
     def delete(self, reference: str) -> None: ...
+
+
+@dataclass(slots=True)
+class StagedSecretRotation:
+    """Allocated replacement references awaiting a durable config write."""
+
+    store: SecretStore
+    bindings: dict[str, str]
+    created_references: tuple[str, ...]
+    replaced_references: tuple[str, ...]
+    _finished: bool = False
+    cleanup_failures: tuple[str, ...] = ()
+
+    def commit(self) -> None:
+        if self._finished:
+            return
+        self._finished = True
+        failures: list[str] = []
+        for reference in self.replaced_references:
+            try:
+                self.store.delete(reference)
+            except Exception as exc:
+                failures.append(f"{reference}: {exc}")
+        self.cleanup_failures = tuple(failures)
+
+    def rollback(self) -> None:
+        if self._finished:
+            return
+        self._finished = True
+        failures: list[str] = []
+        for reference in self.created_references:
+            try:
+                self.store.delete(reference)
+            except Exception as exc:
+                failures.append(f"{reference}: {exc}")
+        self.cleanup_failures = tuple(failures)
+
+
+def stage_secret_rotation(
+    store: SecretStore,
+    existing_bindings: dict[str, str],
+    replacements: dict[str, str],
+) -> StagedSecretRotation:
+    """Allocate replacements without deleting any live reference.
+
+    Callers must validate their non-secret candidate first, persist a copy
+    carrying ``rotation.bindings``, then ``commit``.  On any persistence error
+    they call ``rollback`` so the former configuration remains usable and no
+    new secret is orphaned.
+    """
+
+    empty = sorted(key for key, value in replacements.items() if not value)
+    if empty:
+        raise ValueError(f"secret values cannot be empty: {empty}")
+    bindings = dict(existing_bindings)
+    created: list[str] = []
+    replaced: list[str] = []
+    try:
+        for key, value in sorted(replacements.items()):
+            previous = bindings.get(key)
+            reference = store.set(value)
+            created.append(reference)
+            bindings[key] = reference
+            if previous is not None and previous != reference:
+                replaced.append(previous)
+    except Exception:
+        for reference in created:
+            try:
+                store.delete(reference)
+            except Exception:
+                # Preserve the allocation failure as the authoritative error;
+                # best-effort cleanup must never mask it.
+                pass
+        raise
+    return StagedSecretRotation(
+        store=store,
+        bindings=bindings,
+        created_references=tuple(created),
+        replaced_references=tuple(sorted(set(replaced))),
+    )
+
+
+_Persisted = TypeVar("_Persisted")
+
+
+def persist_with_secret_rotation(
+    store: SecretStore,
+    existing_bindings: dict[str, str],
+    replacements: dict[str, str],
+    persist: Callable[[dict[str, str]], _Persisted],
+) -> _Persisted:
+    """Commit config and credential rotation as one recoverable operation."""
+
+    rotation = stage_secret_rotation(store, existing_bindings, replacements)
+    try:
+        persisted = persist(rotation.bindings)
+    except Exception:
+        rotation.rollback()
+        raise
+    rotation.commit()
+    return persisted
 
 
 class DeferredSecretStore:

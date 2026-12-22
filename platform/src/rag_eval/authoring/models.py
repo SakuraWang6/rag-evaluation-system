@@ -7,7 +7,15 @@ from enum import StrEnum
 from decimal import Decimal
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from rag_eval.authoring.quality import (
+    AUTHORING_QUALITY_POLICY_VERSION,
+    AdmissionState,
+    TargetAdmissionAssessment,
+    canonical_digest,
+    target_admission_state,
+)
 
 
 class AuthoringModel(BaseModel):
@@ -142,12 +150,91 @@ class BenchmarkTargetCandidate(AuthoringModel):
     canonical_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
     capability: str = Field(min_length=1)
     source_object_ids: list[str] = Field(min_length=1)
+    # New snapshots distinguish the fact to be answered from context used
+    # only for disambiguation.  Empty values mean a legacy, unassessed target.
+    primary_object_ids: list[str] = Field(default_factory=list)
+    context_object_ids: list[str] = Field(default_factory=list)
     retrieval_route: list[str] = Field(min_length=1)
     distractor_object_ids: list[str] = Field(default_factory=list)
     confidence: float = Field(ge=0, le=1)
     discovery_method: DiscoveryMethod
     flags: list[str] = Field(default_factory=list)
     rationale: str = ""
+    target_revision_digest: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{64}$"
+    )
+    admission_assessments: list[TargetAdmissionAssessment] = Field(default_factory=list)
+    # A terminal admission decision is immutable. Corrections therefore create
+    # a successor revision and retain the superseded revision (and every audit
+    # record bound to it) in the same source-frozen snapshot.
+    revision_family_id: str | None = Field(
+        default=None, pattern=r"^[A-Za-z0-9_-]+$"
+    )
+    revision_number: int = Field(default=1, ge=1)
+    parent_target_id: str | None = Field(
+        default=None, pattern=r"^[A-Za-z0-9_-]+$"
+    )
+    superseded_by_target_id: str | None = Field(
+        default=None, pattern=r"^[A-Za-z0-9_-]+$"
+    )
+    revision_reason: str | None = None
+    revision_author: str | None = None
+    revised_at: datetime | None = None
+
+    @model_validator(mode="after")
+    def _target_revision_and_assessments(self) -> "BenchmarkTargetCandidate":
+        has_explicit_roles = bool(self.primary_object_ids or self.context_object_ids)
+        if has_explicit_roles:
+            if not self.primary_object_ids:
+                raise ValueError("new target revisions require at least one primary object")
+            union = sorted(set(self.primary_object_ids + self.context_object_ids))
+            if union != sorted(set(self.source_object_ids)):
+                raise ValueError("target source objects must equal primary/context union")
+            payload = {
+                "target_id": self.target_id,
+                "source_sha256": self.source_sha256,
+                "canonical_digest": self.canonical_digest,
+                "capability": self.capability,
+                "primary_object_ids": sorted(set(self.primary_object_ids)),
+                "context_object_ids": sorted(set(self.context_object_ids)),
+                "retrieval_route": self.retrieval_route,
+                "discovery_method": self.discovery_method.value,
+                "policy_version": (
+                    self.admission_assessments[0].policy_version
+                    if self.admission_assessments
+                    else AUTHORING_QUALITY_POLICY_VERSION
+                ),
+            }
+            if self.revision_number > 1:
+                if self.revision_family_id is None or self.parent_target_id is None:
+                    raise ValueError(
+                        "successor target revisions require family and parent IDs"
+                    )
+                payload["revision_family_id"] = self.revision_family_id
+                payload["revision_number"] = self.revision_number
+                payload["parent_target_id"] = self.parent_target_id
+            expected = canonical_digest(payload)
+            if self.target_revision_digest != expected:
+                raise ValueError("target revision digest does not match target content")
+        elif self.target_revision_digest is not None or self.admission_assessments:
+            raise ValueError("legacy targets cannot claim a revision digest or assessment")
+        for index, assessment in enumerate(self.admission_assessments):
+            if assessment.target_revision_digest != self.target_revision_digest:
+                raise ValueError("target assessment is bound to another revision")
+            if assessment.assessment_result == "FAIL" and index != len(self.admission_assessments) - 1:
+                raise ValueError("a rejected target revision cannot be reassessed in place")
+        return self
+
+    @property
+    def admission_state(self) -> AdmissionState:
+        return target_admission_state(tuple(self.admission_assessments))
+
+    @property
+    def generation_eligible(self) -> bool:
+        return (
+            self.superseded_by_target_id is None
+            and self.admission_state == AdmissionState.ADMITTED
+        )
 
 
 class CandidateEvidence(AuthoringModel):
@@ -228,12 +315,53 @@ class AuthoringGenerationJob(AuthoringModel):
     provider: DiscoveryMethod = DiscoveryMethod.OLLAMA
     seed: int = 0
     remote_consent: bool = False
+    timeout_seconds: float = Field(default=120.0, gt=0, le=3600)
     state: GenerationJobStatus = GenerationJobStatus.QUEUED
     items: list[GenerationJobItem] = Field(min_length=1)
     requested_at: datetime
     started_at: datetime | None = None
     completed_at: datetime | None = None
     cancel_requested: bool = False
+
+
+class AnalysisJobStatus(StrEnum):
+    """Lifecycle of a durable, deterministic DOCX analysis request."""
+
+    QUEUED = "queued"
+    RUNNING = "running"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+class AnalysisJobPhase(StrEnum):
+    """Coarse checkpoints that remain observable while a large DOCX is parsed."""
+
+    QUEUED = "queued"
+    CANONICALIZING = "canonicalizing"
+    VALIDATING = "validating"
+    SAVING = "saving"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+class AuthoringAnalysisJob(AuthoringModel):
+    """One restart-safe analysis operation; it never performs model discovery."""
+
+    job_id: str = Field(pattern=r"^[A-Za-z0-9_-]+$")
+    authoring_dataset_id: str = Field(pattern=r"^[A-Za-z0-9_-]+$")
+    state: AnalysisJobStatus = AnalysisJobStatus.QUEUED
+    phase: AnalysisJobPhase = AnalysisJobPhase.QUEUED
+    phase_detail: str = "文档解析任务已排队。"
+    requested_at: datetime
+    phase_updated_at: datetime
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
+    attempts: int = Field(default=0, ge=0)
+    cancel_requested: bool = False
+    error_code: str | None = None
+    error_detail: str | None = None
 
 
 class DiscoveryJobStatus(StrEnum):
@@ -243,6 +371,7 @@ class DiscoveryJobStatus(StrEnum):
     RUNNING = "running"
     COMPLETED = "completed"
     FAILED = "failed"
+    CANCELLED = "cancelled"
 
 
 class DiscoveryJobPhase(StrEnum):
@@ -254,6 +383,7 @@ class DiscoveryJobPhase(StrEnum):
     SAVING_RESULTS = "saving_results"
     COMPLETED = "completed"
     FAILED = "failed"
+    CANCELLED = "cancelled"
 
 
 class AuthoringDiscoveryJob(AuthoringModel):
@@ -270,12 +400,40 @@ class AuthoringDiscoveryJob(AuthoringModel):
     requested_at: datetime
     started_at: datetime | None = None
     completed_at: datetime | None = None
+    timeout_seconds: float = Field(default=120.0, gt=0, le=3600)
+    cancel_requested: bool = False
     total_source_records: int = Field(default=0, ge=0)
     model_source_records: int = Field(default=0, ge=0)
     rule_target_count: int = Field(default=0, ge=0)
     target_count: int = Field(default=0, ge=0)
     error_code: str | None = None
     error_detail: str | None = None
+
+
+class QualityAssessmentJobItem(AuthoringModel):
+    candidate_id: str = Field(pattern=r"^[A-Za-z0-9_-]+$")
+    state: GenerationJobItemState = GenerationJobItemState.PENDING
+    attempts: int = Field(default=0, ge=0)
+    assessment_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]+$")
+    error_code: str | None = None
+    error_detail: str | None = None
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
+
+
+class AuthoringQualityAssessmentJob(AuthoringModel):
+    job_id: str = Field(pattern=r"^[A-Za-z0-9_-]+$")
+    authoring_dataset_id: str = Field(pattern=r"^[A-Za-z0-9_-]+$")
+    provider: DiscoveryMethod = DiscoveryMethod.OLLAMA
+    seed: int = 0
+    remote_consent: bool = False
+    timeout_seconds: float = Field(default=120.0, gt=0, le=3600)
+    state: GenerationJobStatus = GenerationJobStatus.QUEUED
+    items: list[QualityAssessmentJobItem] = Field(min_length=1)
+    requested_at: datetime
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
+    cancel_requested: bool = False
 
 
 class ReviewRecord(AuthoringModel):
@@ -286,6 +444,9 @@ class ReviewRecord(AuthoringModel):
     reviewer: str = Field(min_length=1)
     note: str = ""
     edited_fields: list[str] = Field(default_factory=list)
+    quality_assessment_id: str | None = Field(
+        default=None, pattern=r"^[A-Za-z0-9_-]+$"
+    )
     created_at: datetime
 
 

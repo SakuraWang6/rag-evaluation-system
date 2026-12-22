@@ -15,6 +15,7 @@ from rag_eval.contracts.benchmark import (
     BenchmarkMsesClauseV2,
     BenchmarkMsesPathV2,
 )
+from rag_eval.contracts.native import IngestionReceiptV2
 from rag_eval.contracts.research import (
     AnalysisContract,
     ComparisonSpec,
@@ -36,6 +37,20 @@ from tests.rag_eval_platform.test_run_artifact_v2 import (
 from tests.rag_eval_platform.test_unified_evaluation_v2 import _gold
 
 EXAMPLES_ROOT = Path(__file__).resolve().parents[2] / "examples"
+
+
+def test_ingestion_receipt_cannot_mislabel_external_index_as_managed_ingestion() -> None:
+    with pytest.raises(ValidationError, match="external no-ingest policy"):
+        IngestionReceiptV2.build(
+            document_id="doc-1",
+            source_sha256="a" * 64,
+            index_fingerprint="external-index",
+            ingested_documents=1,
+            details={
+                "ingestion_performed": False,
+                "external_preexisting_index": True,
+            },
+        )
 
 
 def test_evidence_groups_are_non_empty_and_reference_known_ids() -> None:
@@ -83,6 +98,22 @@ def test_gold_evidence_rejects_blank_witnesses() -> None:
 def test_non_abstain_answer_requires_canonical_value() -> None:
     with pytest.raises(ValidationError, match="canonical"):
         BenchmarkAnswerV2(kind=BenchmarkAnswerKindV2.TEXT)
+
+
+def test_answer_kind_and_canonical_shape_cannot_diverge() -> None:
+    with pytest.raises(ValidationError, match="non-empty canonical tuple"):
+        BenchmarkAnswerV2(kind=BenchmarkAnswerKindV2.SET, canonical="甲；乙")
+    with pytest.raises(ValidationError, match="scalar canonical answer"):
+        BenchmarkAnswerV2(
+            kind=BenchmarkAnswerKindV2.TEXT,
+            canonical=("甲", "乙"),
+        )
+
+    answer = BenchmarkAnswerV2(
+        kind=BenchmarkAnswerKindV2.SET,
+        canonical=("甲", "乙"),
+    )
+    assert answer.canonical == ("甲", "乙")
 
 
 def test_all_public_contracts_emit_json_schema() -> None:

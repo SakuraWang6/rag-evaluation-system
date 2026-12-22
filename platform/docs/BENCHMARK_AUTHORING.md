@@ -43,6 +43,72 @@ Retrieval difficulty describes source-side location and competition. Reasoning
 difficulty describes the operation after evidence is available. A failure by
 one reference RAG does not define either label.
 
+### Target admission precedes generation
+
+Discovery persists every structurally formed proposal, including proposals
+with invalid Canonical citations, as a rejected target with diagnostic
+provenance. A target revision separates the fact-bearing
+`primary_object_ids` from disambiguating `context_object_ids`; the compatibility
+`source_object_ids` is their union. Its revision digest binds those roles,
+capability, route, source/Canonical identity and admission-policy version.
+
+Assessment and workflow state are separate contracts:
+
+```text
+assessment_result: null | PASS | WARN | FAIL | REVIEW
+admission_state:   PENDING | ADMITTED | REJECTED   (policy-derived)
+```
+
+Only a low-risk `AUTOMATED_STRUCTURAL PASS` or an exact-revision
+`HUMAN_VERIFIED PASS` is generation-eligible. LLM-assisted PASS remains
+pending. A terminal admitted or rejected revision is never edited in place. A
+correction creates a pending successor revision, links the old revision through
+`superseded_by_target_id`, permanently retains all old admission assessments,
+and removes the superseded revision from the generation pool.
+
+Strict admission is the default product mode: pending targets can be reviewed
+one at a time but never enter generation. Advanced coverage may atomically
+append explicit `HUMAN_VERIFIED PASS` assessments to a reviewer-selected batch
+of pending current revisions (maximum 50). It does not admit targets merely by
+changing modes, and it cannot override rejected or superseded revisions.
+
+`GET .../targets` retains the complete census. Generation clients may request
+`?generation_eligible=true`, but every synchronous, batch, retry and worker
+entry point independently enforces admission before any model call.
+
+### Candidate semantic admission and Gold completeness
+
+Structural checks create an append-only assessment, then Review Assist may
+create an `LLM_ASSISTED_SEMANTIC` proposal. Neither can approve a Case. The
+human decision must cover every quality dimension and every discovered
+alternative-evidence candidate. `NO_ALTERNATIVE_FOUND` means only that search
+found no candidate; it is never proof that Gold is complete.
+
+Alternative discovery combines normalized witness/answer matching, stable
+BM25 ordering, adjacent prose, same-row/same-column/effective-header table
+structure, and Canonical relations. These are recall-oriented nominations,
+not completeness proof. Review Assist records `POSSIBLY_SUPPORTS` or
+`UNCERTAIN` for every candidate and may report only `LIKELY_INCOMPLETE` or
+`HUMAN_REVIEW_REQUIRED`; only deterministic exact-witness proof can emit
+`CONFIRMED_INCOMPLETE`, and only a human can confirm completeness.
+
+Each human decision binds the exact question, answer, Gold/MSES/dependency
+semantics, target revision, Canonical document and policy version through a
+canonical-JSON SHA-256 digest. Any edit makes the previous assessment stale.
+Formal Freeze recomputes the binding and requires an independent
+`HUMAN_VERIFIED PASS` with `evidence_complete=true`; WARN/REVIEW waivers are not
+accepted. Difficulty is recorded as `NOT_APPLICABLE_NO_LABEL` until a formal
+difficulty field exists, while question type is the reviewed target capability.
+
+For the successor pilot, use the explicit `successor_pilot` release quality
+profile. It additionally requires at least eight Human PASS Cases, with at
+least four prose and four table Cases, and no known P0 regression. Stable pilot
+selection uses `target_id + policy_version`, requests 12 prose and 12 table
+targets, and reports a shortfall rather than manufacturing quota fill.
+The answer-correctness Judge change is deliberately deferred until such a
+successor passes these gates, so first-phase quality changes remain attributable
+to Target Admission and Candidate/Gold admission rather than scorer changes.
+
 ## 3. Separate responsibilities
 
 - Models may propose candidate questions, rewrites, answers, evidence and

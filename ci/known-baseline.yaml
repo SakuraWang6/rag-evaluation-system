@@ -1,5 +1,5 @@
 schema_version: 2
-captured_at: "2026-09-10T00:00:00+08:00"
+captured_at: "2026-09-12T00:00:00+08:00"
 
 adapter_pytest:
   python: "3.11.15"
@@ -12,7 +12,7 @@ adapter_pytest:
   test_paths:
     - tests/rag_eval_adapters/test_canonical_provenance.py
     - tests/rag_eval_adapters/test_lightrag_adapter.py
-  expected_passed: 20
+  expected_passed: 22
   exact_failed_node_ids: []
   required_passed_node_ids:
     - tests/rag_eval_adapters/test_canonical_provenance.py::test_structure_bridge_preserves_hierarchy_table_topology_and_round_trips
@@ -37,13 +37,15 @@ lightrag_native_pytest:
     - adapters/lightrag/tests/test_native_input_contract.py
     - adapters/lightrag/tests/test_native_unified_trace.py
     - adapters/lightrag/tests/test_runtime_docx_and_trace.py
-  expected_passed: 18
+  expected_passed: 20
   exact_failed_node_ids: []
   required_passed_node_ids:
     - adapters/lightrag/tests/test_native_unified_trace.py::test_native_snapshot_projects_one_chunk_to_paragraph_and_text_span
     - adapters/lightrag/tests/test_native_unified_trace.py::test_split_merged_table_chunks_union_to_complete_logical_evidence
     - adapters/lightrag/tests/test_native_unified_trace.py::test_run_result_v2_observes_same_native_stage_items_without_second_execution
     - adapters/lightrag/tests/test_runtime_docx_and_trace.py::test_query_retains_native_trace_and_exposes_rendered_prompt
+    - adapters/lightrag/tests/test_runtime_docx_and_trace.py::test_direct_service_is_answer_only_and_never_ingests_or_stops_service
+    - adapters/lightrag/tests/test_runtime_docx_and_trace.py::test_direct_service_health_does_not_report_unhealthy_payload_as_ready
     - adapters/lightrag/tests/test_native_input_contract.py::test_lightrag_native_input_contract_rejects_non_docx_source
 
 rag_anything_pytest:
@@ -79,7 +81,7 @@ platform_pytest:
   pytest: "9.1.1"
   test_paths:
     - platform/tests
-  expected_collected: 330
+  expected_collected: 489
   required_passed_node_ids:
     - platform/tests/rag_eval_platform/test_adapter_observation_tck.py::test_shared_tck_accepts_verified_derivation_and_truncated_prefix
     - platform/tests/rag_eval_platform/test_adapter_observation_tck.py::test_shared_tck_accepts_observed_partial_stages_with_rank_gaps
@@ -88,6 +90,7 @@ platform_pytest:
     - platform/tests/rag_eval_platform/test_adapter_observation_tck.py::test_shared_tck_rejects_missing_transformation_receipt
     - platform/tests/rag_eval_platform/test_adapter_observation_tck.py::test_shared_tck_rejects_false_output_coverage_proof
     - platform/tests/rag_eval_platform/test_contracts.py::test_checked_in_research_examples_match_current_contracts
+    - platform/tests/rag_eval_platform/test_contracts.py::test_ingestion_receipt_cannot_mislabel_external_index_as_managed_ingestion
     - platform/tests/rag_eval_platform/test_wire_v2_contract.py::test_runtime_catalog_provenance_and_reverse_map_round_trip
     - platform/tests/rag_eval_platform/test_unified_evaluation_v2.py::test_logical_table_cell_is_one_atom_proved_by_multiple_physical_cells
     - platform/tests/rag_eval_platform/test_unified_evaluation_v2.py::test_failure_attribution_is_proof_gated_through_generation
@@ -103,6 +106,10 @@ platform_pytest:
     - platform/tests/rag_eval_platform/test_native_benchmark_release.py::test_native_benchmark_preserves_every_abstention_scope_as_an_and_clause
     - platform/tests/rag_eval_platform/test_native_benchmark_release.py::test_native_benchmark_digest_covers_source_case_and_gold_content
     - platform/tests/rag_eval_platform/test_product_layer.py::test_wizard_draft_uses_a_lossless_formal_release_without_an_authoring_workspace
+    - platform/tests/rag_eval_platform/test_authoring_quality_gate.py::test_terminal_target_correction_creates_pending_successor_and_keeps_audit
+    - platform/tests/rag_eval_platform/test_authoring_quality_gate.py::test_advanced_batch_admission_is_atomic_and_human_verified
+    - platform/tests/rag_eval_platform/test_system_routing_and_readiness.py::test_direct_lightrag_connection_is_query_only_and_strips_model_claims
+    - platform/tests/rag_eval_platform/test_system_routing_and_readiness.py::test_direct_system_api_exposes_boundary_and_rejects_platform_models
     - platform/tests/rag_eval_platform/test_native_formal_cutover.py::test_formal_release_preview_and_staging_use_only_the_original_docx
     - platform/tests/rag_eval_platform/test_native_formal_cutover.py::test_public_experiment_rejects_presegmented_configuration_without_persisting
     - platform/tests/rag_eval_platform/test_native_formal_cutover.py::test_invalid_release_state_cannot_create_a_job[missing_payload]

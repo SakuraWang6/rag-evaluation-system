@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
+from urllib.parse import urlsplit, urlunsplit
 
 from rag_eval.contracts.native import ResolvedAdapterConfigV2
 from rag_eval.storage.atomic import atomic_write_json
@@ -115,6 +116,38 @@ def runtime_endpoint(logical_ref: str, provider_name: str) -> tuple[str, dict[st
         "resolver_strategy": strategy,
         "effective_endpoint_identity_digest": "sha256:" + hashlib.sha256(endpoint.encode("utf-8")).hexdigest(),
     }
+
+
+def runtime_service_endpoint(endpoint: str, provider_name: str) -> str:
+    """Translate a configured service URL into the selected Worker network.
+
+    Product LLM providers are configured from the host UI.  A loopback URL is
+    still correct for a local Worker, but from an isolated Docker Worker it
+    must address the host bridge.  No request is performed here.
+    """
+
+    if provider_name != "docker":
+        return endpoint
+    parsed = urlsplit(endpoint)
+    host = parsed.hostname.casefold().rstrip(".") if parsed.hostname else ""
+    if host not in {"127.0.0.1", "localhost", "::1"}:
+        return endpoint
+    port = f":{parsed.port}" if parsed.port is not None else ""
+    userinfo = ""
+    if parsed.username is not None:
+        userinfo = parsed.username
+        if parsed.password is not None:
+            userinfo += f":{parsed.password}"
+        userinfo += "@"
+    return urlunsplit(
+        (
+            parsed.scheme,
+            f"{userinfo}host.docker.internal{port}",
+            parsed.path,
+            parsed.query,
+            parsed.fragment,
+        )
+    )
 
 
 @dataclass(slots=True)

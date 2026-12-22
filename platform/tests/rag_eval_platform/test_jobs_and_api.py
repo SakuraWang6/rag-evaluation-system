@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from rag_eval.contracts.run import ExperimentSpec
@@ -50,6 +51,39 @@ def test_job_state_machine_cancel_and_restart_recovery(tmp_path: Path) -> None:
     recovered = store.recover()
     assert recovered[0].status == JobStatus.INTERRUPTED
     assert "restarted" in (recovered[0].error or "")
+
+
+def test_active_experiment_job_creation_is_atomic_and_retry_safe(
+    tmp_path: Path,
+) -> None:
+    store = JobStore(tmp_path / "jobs")
+    spec = experiment("release")
+    reference = ResolvedRunPlanReferenceV2(
+        path="resolved-run-plans/experiment-1.json",
+        digest="sha256:" + "a" * 64,
+    )
+
+    def submit() -> str:
+        return store.create_or_get_active(
+            spec,
+            resolved_plan=reference,
+            execution_provider="local",
+        ).job_id
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        job_ids = list(pool.map(lambda _index: submit(), range(24)))
+
+    assert len(set(job_ids)) == 1
+    assert len(store.list()) == 1
+
+    store.request_cancel(job_ids[0])
+    rerun = store.create_or_get_active(
+        spec,
+        resolved_plan=reference,
+        execution_provider="local",
+    )
+    assert rerun.job_id != job_ids[0]
+    assert len(store.list()) == 2
 
 
 def test_api_keeps_system_registration_local_and_retired_routes_out(

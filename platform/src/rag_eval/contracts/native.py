@@ -111,12 +111,12 @@ class ResolvedAdapterConfigV2(NativeContractModel):
 
 
 class IngestionReceiptV2(NativeContractModel):
-    """Content-addressed proof that prepare indexed the declared DOCX once."""
+    """Content-addressed record of managed ingestion or an explicit no-ingest bridge."""
 
     schema_version: Literal["2.0"] = NATIVE_ADAPTER_PROTOCOL_VERSION
     document_id: str = Field(min_length=1)
     source_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-    ingested_documents: Literal[1] = 1
+    ingested_documents: Literal[0, 1] = 1
     failed_documents: Literal[0] = 0
     index_fingerprint: str = Field(min_length=1)
     index_artifact_digest: str | None = Field(
@@ -128,6 +128,20 @@ class IngestionReceiptV2(NativeContractModel):
 
     @model_validator(mode="after")
     def validate_receipt(self) -> IngestionReceiptV2:
+        if self.ingested_documents == 0 and not (
+            self.details.get("ingestion_performed") is False
+            and self.details.get("external_preexisting_index") is True
+        ):
+            raise ValueError(
+                "a zero-ingestion receipt must identify an external pre-existing index"
+            )
+        if self.ingested_documents == 1 and (
+            self.details.get("ingestion_performed") is False
+            or self.details.get("external_preexisting_index") is True
+        ):
+            raise ValueError(
+                "a managed-ingestion receipt cannot claim an external no-ingest policy"
+            )
         payload = self.model_dump(
             mode="json",
             exclude={"receipt_digest"},
@@ -146,12 +160,13 @@ class IngestionReceiptV2(NativeContractModel):
         index_fingerprint: str,
         index_artifact_digest: str | None = None,
         details: dict[str, Any] | None = None,
+        ingested_documents: Literal[0, 1] = 1,
     ) -> IngestionReceiptV2:
         payload = {
             "schema_version": NATIVE_ADAPTER_PROTOCOL_VERSION,
             "document_id": document_id,
             "source_sha256": source_sha256,
-            "ingested_documents": 1,
+            "ingested_documents": ingested_documents,
             "failed_documents": 0,
             "index_fingerprint": index_fingerprint,
             "details": dict(details or {}),
@@ -162,7 +177,7 @@ class IngestionReceiptV2(NativeContractModel):
 
 
 class PreparedSystemV2(NativeContractModel):
-    """Immutable handle and identities for one successfully ingested system."""
+    """Immutable handle and identities for one prepared native runtime."""
 
     protocol_version: Literal["2.0"] = NATIVE_ADAPTER_PROTOCOL_VERSION
     prepared_system_id: str = Field(pattern=r"^prepared:sha256:[0-9a-f]{64}$")

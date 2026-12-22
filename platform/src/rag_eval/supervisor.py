@@ -98,11 +98,13 @@ class JobSupervisor:
             resolved = self.systems.resolve(
                 job.experiment.system_id,
                 provider=job.execution_provider,
+                runtime_model_selection=job.experiment.runtime_model_selection,
             )
             current_system_identity = self.systems.plan_identity(
                 job.experiment.system_id,
                 expected_adapter_id=job.experiment.adapter_id,
                 provider=job.execution_provider,
+                runtime_model_selection=job.experiment.runtime_model_selection,
             )
             if current_system_identity != plan.system:
                 raise ValueError(

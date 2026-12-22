@@ -1,8 +1,8 @@
-import { useEffect } from 'react'
+import { useEffect, useId, useRef } from 'react'
 import type { ButtonHTMLAttributes, HTMLAttributes, ReactNode } from 'react'
 import { AlertTriangle, Check, CircleDashed, Minus, X } from 'lucide-react'
 import { localizeEnumKey } from '../i18n'
-import { useLocale } from '../i18n/LocaleProvider'
+import { useLocale } from '../i18n/context'
 
 export function Button({ className = '', variant = 'secondary', children, ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { variant?: 'primary' | 'secondary' | 'quiet' }) {
   return <button className={`button button--${variant} ${className}`.trim()} {...props}>{children}</button>
@@ -22,11 +22,11 @@ type StatusTone = 'success' | 'warning' | 'error' | 'review' | 'unavailable' | '
 
 const toneForStatus = (value: string): StatusTone => {
   const normalized = value.toLowerCase()
-  if (['completed', 'observed', 'ok', 'passed', 'healthy', 'comparable', 'complete', 'reachable', 'approved', 'reviewed', 'frozen'].includes(normalized)) return 'success'
-  if (['timeout', 'interrupted', 'cancelling', 'not_tested', 'not_checked', 'partial', 'draft', 'proposed'].includes(normalized)) return 'warning'
-  if (['failed', 'connection_error', 'error', 'system_error', 'unreachable', 'rejected', 'invalidated', 'invalid'].includes(normalized)) return 'error'
+  if (['completed', 'observed', 'ok', 'passed', 'healthy', 'comparable', 'complete', 'correct', 'supported', 'reachable', 'approved', 'reviewed', 'frozen'].includes(normalized)) return 'success'
+  if (['timeout', 'interrupted', 'cancelling', 'not_tested', 'not_checked', 'partial', 'truncated', 'draft', 'proposed', 'completed_with_errors'].includes(normalized)) return 'warning'
+  if (['failed', 'incorrect', 'connection_error', 'error', 'system_error', 'unreachable', 'rejected', 'invalidated', 'invalid', 'parser_index_loss', 'retrieval_loss', 'ranking_loss', 'context_loss', 'generation_failure'].includes(normalized)) return 'error'
   if (normalized === 'needs_review') return 'review'
-  if (['unavailable', 'not_applicable', 'unsupported', 'missing', 'superseded', 'model_unavailable'].includes(normalized)) return 'unavailable'
+  if (['unavailable', 'not_applicable', 'unsupported', 'missing', 'superseded', 'model_unavailable', 'unobserved', 'corrupted', 'not_configured', 'unobservable'].includes(normalized)) return 'unavailable'
   return 'neutral'
 }
 
@@ -51,26 +51,87 @@ export function Surface({ children, className = '', tone = 'grouped' }: HTMLAttr
   return <section className={`surface surface--${tone} ${className}`.trim()}>{children}</section>
 }
 
+const modalStack: HTMLElement[] = []
+let modalBodyOverflow: string | null = null
+
 export function Modal({ title, eyebrow, closeLabel, onClose, children, className = '' }: { title: string; eyebrow?: string; closeLabel: string; onClose: () => void; children: ReactNode; className?: string }) {
+  const titleId = useId()
+  const dialogRef = useRef<HTMLElement>(null)
+  const onCloseRef = useRef(onClose)
+
+  useEffect(() => { onCloseRef.current = onClose }, [onClose])
   useEffect(() => {
-    const previousOverflow = document.body.style.overflow
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose()
+    const dialog = dialogRef.current
+    if (!dialog) return
+    const returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    const obscured: Array<{ element: HTMLElement; hadInert: boolean; ariaHidden: string | null }> = []
+    let branch: HTMLElement | null = dialog.parentElement
+    while (branch?.parentElement) {
+      const parent = branch.parentElement
+      for (const sibling of Array.from(parent.children)) {
+        if (sibling === branch || !(sibling instanceof HTMLElement)) continue
+        obscured.push({ element: sibling, hadInert: sibling.hasAttribute('inert'), ariaHidden: sibling.getAttribute('aria-hidden') })
+        sibling.setAttribute('inert', '')
+        sibling.setAttribute('aria-hidden', 'true')
+      }
+      branch = parent === document.body ? null : parent
     }
+    const focusableElements = () => Array.from(dialog.querySelectorAll<HTMLElement>('a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])'))
+      .filter((element) => !element.hidden && element.getAttribute('aria-hidden') !== 'true')
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (modalStack[modalStack.length - 1] !== dialog) return
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        onCloseRef.current()
+        return
+      }
+      if (event.key !== 'Tab') return
+      const focusable = focusableElements()
+      if (!focusable.length) {
+        event.preventDefault()
+        dialog.focus()
+        return
+      }
+      const first = focusable[0]
+      const last = focusable[focusable.length - 1]
+      if (event.shiftKey && (document.activeElement === first || !dialog.contains(document.activeElement))) {
+        event.preventDefault()
+        last.focus()
+      } else if (!event.shiftKey && (document.activeElement === last || !dialog.contains(document.activeElement))) {
+        event.preventDefault()
+        first.focus()
+      }
+    }
+    if (modalStack.length === 0) modalBodyOverflow = document.body.style.overflow
+    modalStack.push(dialog)
     document.body.style.overflow = 'hidden'
     document.addEventListener('keydown', handleKeyDown)
+    ;(focusableElements()[0] ?? dialog).focus({ preventScroll: true })
     return () => {
-      document.body.style.overflow = previousOverflow
+      const stackIndex = modalStack.lastIndexOf(dialog)
+      if (stackIndex >= 0) modalStack.splice(stackIndex, 1)
+      if (modalStack.length === 0) {
+        document.body.style.overflow = modalBodyOverflow ?? ''
+        modalBodyOverflow = null
+      } else {
+        document.body.style.overflow = 'hidden'
+      }
       document.removeEventListener('keydown', handleKeyDown)
+      for (const { element, hadInert, ariaHidden } of obscured.reverse()) {
+        if (!hadInert) element.removeAttribute('inert')
+        if (ariaHidden === null) element.removeAttribute('aria-hidden')
+        else element.setAttribute('aria-hidden', ariaHidden)
+      }
+      if (returnFocus?.isConnected) returnFocus.focus({ preventScroll: true })
     }
-  }, [onClose])
+  }, [])
 
   return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose() }}>
-    <section className={`modal ${className}`.trim()} role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <section ref={dialogRef} tabIndex={-1} className={`modal ${className}`.trim()} role="dialog" aria-modal="true" aria-labelledby={titleId}>
       <header className="modal__header">
         <div className="modal__heading">
           {eyebrow && <span className="modal__eyebrow">{eyebrow}</span>}
-          <h2 id="modal-title">{title}</h2>
+          <h2 id={titleId}>{title}</h2>
         </div>
         <IconButton label={closeLabel} onClick={onClose}><X size={16} /></IconButton>
       </header>

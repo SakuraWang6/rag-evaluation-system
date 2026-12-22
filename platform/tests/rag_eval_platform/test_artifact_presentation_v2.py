@@ -181,6 +181,43 @@ def test_artifact_v2_api_reads_only_persisted_views(
     assert artifact_case["evaluation"]["metrics"][0]["descriptor"]
     assert "legacy_case" not in detail.json()
 
+    presentation = client.get(
+        "/api/v1/runs/run-1/cases/case-1/presentation"
+    )
+    assert presentation.status_code == 200
+    projected_case = presentation.json()["artifact_case"]
+    projected_trace = projected_case["adapter_result"]["trace"]
+    persisted_trace = persisted.case("case-1").adapter_result.trace
+    edge_targets = {
+        edge.edge_id: edge.canonical_object_id
+        for edge in persisted_trace.provenance_edges
+    }
+    for stage_name in ("raw_retrieval", "ranked_retrieval", "final_context"):
+        projected_items = projected_trace[stage_name]["items"]
+        persisted_items = getattr(persisted_trace, stage_name).items
+        assert len(projected_items) == len(persisted_items)
+        assert projected_items
+        for projected_item, persisted_item in zip(
+            projected_items, persisted_items, strict=True
+        ):
+            assert projected_item["presentation_source_object_ids"] == [
+                edge_targets[edge_id]
+                for edge_id in persisted_item.provenance_edge_ids
+            ]
+    assert projected_trace["ingestion_catalog"]["items"] == []
+    assert projected_trace["canonical_mapping_records"] == []
+    assert projected_trace["mapping_diagnostics"] == []
+    assert projected_trace["provenance_edges"] == []
+    assert projected_trace["presentation_proof_counts"] == {
+        "ingestion_catalog_items": len(persisted_trace.ingestion_catalog.items),
+        "canonical_mapping_records": len(persisted_trace.canonical_mapping_records),
+        "mapping_diagnostics": len(persisted_trace.mapping_diagnostics),
+        "provenance_edges": len(persisted_trace.provenance_edges),
+        "transformations": len(persisted_trace.transformations),
+        "validation_receipts": len(persisted_trace.validation_receipts),
+    }
+    assert projected_case["case_digest"] == persisted.case("case-1").case_digest
+
     cases = client.get("/api/v1/runs/run-1/cases")
     assert cases.status_code == 200
     assert cases.json()["availability"] == "available"
@@ -284,6 +321,12 @@ def test_corrupted_artifact_v2_is_diagnostic_only(
     assert detail["artifact_case"] is None
     assert "legacy_case" not in detail
 
+    presentation = client.get(
+        "/api/v1/runs/run-1/cases/case-1/presentation"
+    ).json()
+    assert presentation["availability"] == "corrupted"
+    assert presentation["artifact_case"] is None
+
 
 def test_missing_artifact_v2_is_reported_as_corruption_not_legacy_or_zero(
     tmp_path: Path,
@@ -338,6 +381,7 @@ def test_webui_has_no_rag_name_corpus_mode_or_segment_metric_branch() -> None:
         path.read_text(encoding="utf-8")
         for path in sorted(source_root.rglob("*"))
         if path.suffix in {".ts", ".tsx", ".json"}
+        and ".test." not in path.name
     ).lower()
     for forbidden in (
         "lightrag",

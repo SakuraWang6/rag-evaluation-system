@@ -21,6 +21,7 @@ from rag_eval.service import PlatformService
 from rag_eval.systems import SystemRegistration
 from rag_eval.worker.process import WorkerCommand
 from tests.rag_eval_platform.test_native_formal_cutover import (
+    _mark_connection_ready,
     _native_draft,
     _native_product_service,
 )
@@ -205,6 +206,7 @@ def test_builtin_rag_anything_low_depth_profile_is_a_valid_plan(
             python_executable=sys.executable,
         )
     )
+    _mark_connection_ready(service, profile.system_id)
     payload = _native_draft(release_id)
     payload.update(
         {

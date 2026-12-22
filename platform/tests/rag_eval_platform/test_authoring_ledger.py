@@ -25,7 +25,7 @@ from rag_eval.authoring.ledger import (
 )
 from rag_eval.authoring.models import AnswerEvidenceCandidate, CandidateEvidence, CandidateState, DiscoveryMethod
 from rag_eval.authoring.service import AuthoringService
-from tests.rag_eval_platform.test_authoring import mini_docx
+from tests.rag_eval_platform.test_authoring import mini_docx, verified_quality_decision
 
 
 def _dataset(tmp_path: Path):
@@ -347,7 +347,7 @@ def test_docx_authoring_freezes_the_native_benchmark_ledger(tmp_path: Path) -> N
     target = next(
         item
         for item in service.workflow.discover_targets(dataset, provider=DiscoveryMethod.RULE)
-        if item.capability == "table_lookup" and not item.flags
+        if item.capability == "table_lookup" and item.generation_eligible
     )
     candidate = service.workflow.create_question(
         service.get(dataset.authoring_dataset_id),
@@ -360,7 +360,7 @@ def test_docx_authoring_freezes_the_native_benchmark_ledger(tmp_path: Path) -> N
         resolution=AnswerEvidenceCandidate(
             answer_kind="text",
             canonical_answer="42 ms",
-            evidence=[CandidateEvidence(source_object_id=target.source_object_ids[0])],
+            evidence=[CandidateEvidence(source_object_id=target.primary_object_ids[0])],
         ),
     )
     assert resolved.state == CandidateState.REVIEW_REQUIRED
@@ -369,6 +369,9 @@ def test_docx_authoring_freezes_the_native_benchmark_ledger(tmp_path: Path) -> N
         candidate_id=candidate.candidate_id,
         decision="accept",
         reviewer="fixture-reviewer",
+        quality_decision=verified_quality_decision(
+            service, dataset, candidate.candidate_id
+        ),
     )
     case_id = ledger.case_id_for_candidate(candidate.candidate_id)
     frozen = ledger.freeze_release(

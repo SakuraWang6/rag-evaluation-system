@@ -241,13 +241,17 @@ def _evidence_proof(
         return _unknown_evidence(
             evidence, object_id, "provenance expected extents disagree"
         )
+    object_native_chunks = {
+        *record.native_chunk_ids,
+        *(edge.native_chunk_id for edge in all_edges),
+    }
     object_corrupted = any(
         diagnostic.status == MappingDiagnosticStatus.CORRUPTED
         and (
             diagnostic.canonical_object_id == object_id
             or (
                 diagnostic.canonical_object_id is None
-                and diagnostic.native_chunk_id in selected_chunks
+                and diagnostic.native_chunk_id in object_native_chunks
             )
         )
         for diagnostic in trace.mapping_diagnostics

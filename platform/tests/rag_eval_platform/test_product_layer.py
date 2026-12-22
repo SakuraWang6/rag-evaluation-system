@@ -8,12 +8,22 @@ import pytest
 from fastapi.testclient import TestClient
 
 from rag_eval.api import create_app
-from rag_eval.products import EvaluationDraft, SystemConnection, canonical_experiment
+from rag_eval.products import (
+    LIGHTRAG_CONCISE_RESPONSE_TYPE,
+    LIGHTRAG_CONCISE_USER_PROMPT,
+    LIGHTRAG_DEFAULT_PROFILE_VERSION,
+    EvaluationDraft,
+    SystemConnection,
+    canonical_experiment,
+)
 from rag_eval.service import PlatformService
 from rag_eval.storage.layout import PlatformPaths
-from rag_eval.systems import SystemRegistration
+from rag_eval.systems import SystemRegistration, _local_standard_runtime_sources
 from rag_eval.secrets import safe_environment
 from rag_eval.secrets import EncryptedDevFileSecretStore
+from tests.rag_eval_platform.test_native_formal_cutover import (
+    _mark_connection_ready,
+)
 
 
 def test_versioned_profile_defaults_are_expanded_not_runtime_lookups(tmp_path: Path) -> None:
@@ -49,6 +59,96 @@ def test_versioned_profile_defaults_are_expanded_not_runtime_lookups(tmp_path: P
         "llm_model": "qwen3:4b-instruct",
         "embedding_model": "bge-m3:latest",
     }
+
+
+def test_concise_lightrag_profile_freezes_generation_policy_in_experiment(
+    tmp_path: Path,
+) -> None:
+    service = PlatformService(PlatformPaths(tmp_path / "platform"), product_enabled=True)
+    assert service.products is not None
+    legacy = service.products.profiles.get("lightrag", "1.0.1")
+    concise = service.products.profiles.get(
+        "lightrag", LIGHTRAG_DEFAULT_PROFILE_VERSION
+    )
+    legacy_connection = SystemConnection(
+        system_id="lightrag",
+        display_name="LightRAG",
+        profile_id="lightrag",
+        profile_version="1.0.1",
+        python_executable=sys.executable,
+    )
+    concise_connection = legacy_connection.model_copy(
+        update={"profile_version": LIGHTRAG_DEFAULT_PROFILE_VERSION}
+    )
+    base = {
+        "dataset_release_id": "release-1",
+        "system_id": "lightrag",
+        "profile_id": "lightrag",
+        "display_name": "same-visible-name",
+    }
+
+    legacy_spec = canonical_experiment(
+        EvaluationDraft(profile_version="1.0.1", **base),
+        legacy_connection,
+        legacy,
+        case_ids=["case-1"],
+    )
+    concise_spec = canonical_experiment(
+        EvaluationDraft(profile_version=LIGHTRAG_DEFAULT_PROFILE_VERSION, **base),
+        concise_connection,
+        concise,
+        case_ids=["case-1"],
+    )
+
+    assert concise_spec.adapter_config["generation"] == {
+        "user_prompt": LIGHTRAG_CONCISE_USER_PROMPT,
+        "response_type": LIGHTRAG_CONCISE_RESPONSE_TYPE,
+    }
+    assert concise_spec.experiment_id != legacy_spec.experiment_id
+
+
+def test_bootstrap_uses_concise_profile_without_mutating_a_saved_connection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("RAG_EVAL_BOOTSTRAP_LOCAL_SYSTEM", "1")
+    paths = PlatformPaths(tmp_path / "platform")
+    first = PlatformService(paths, product_enabled=True)
+    assert first.products is not None
+    assert (
+        first.products.get_connection("lightrag").profile_version
+        == LIGHTRAG_DEFAULT_PROFILE_VERSION
+    )
+
+    first.products.save_connection(
+        SystemConnection(
+            system_id="lightrag",
+            display_name="LightRAG (local)",
+            profile_id="lightrag",
+            profile_version="1.0.1",
+            python_executable=sys.executable,
+            request_timeout_seconds=600.0,
+        )
+    )
+    preserved_default = PlatformService(paths, product_enabled=True)
+    assert preserved_default.products is not None
+    assert (
+        preserved_default.products.get_connection("lightrag").profile_version
+        == "1.0.1"
+    )
+
+    preserved_default.products.save_connection(
+        SystemConnection(
+            system_id="lightrag",
+            display_name="LightRAG (local)",
+            profile_id="lightrag",
+            profile_version="1.0.1",
+            python_executable=sys.executable,
+            query_overrides={"generation_options": {"user_prompt": "custom"}},
+        )
+    )
+    preserved_custom = PlatformService(paths, product_enabled=True)
+    assert preserved_custom.products is not None
+    assert preserved_custom.products.get_connection("lightrag").profile_version == "1.0.1"
 
 
 def test_legacy_profile_without_model_identity_fails_before_execution(tmp_path: Path) -> None:
@@ -183,6 +283,90 @@ def test_experiment_id_includes_the_effective_model_and_run_configuration(tmp_pa
     assert second.adapter_config["model"]["llm_model"] == "qwen3:8b"
 
 
+def test_experiment_id_includes_the_resolved_system_configuration(tmp_path: Path) -> None:
+    service = PlatformService(PlatformPaths(tmp_path / "platform"), product_enabled=True)
+    assert service.products is not None
+    profile = service.products.profiles.get("lightrag", "1.0.1")
+    connection = SystemConnection(
+        system_id="lightrag",
+        display_name="LightRAG",
+        profile_id="lightrag",
+        profile_version="1.0.1",
+        python_executable=sys.executable,
+    )
+    draft = EvaluationDraft(
+        dataset_release_id="release-1",
+        system_id="lightrag",
+        profile_id="lightrag",
+        profile_version="1.0.1",
+        adapter_overrides={
+            "model": {
+                "llm_model": "qwen3:4b-instruct",
+                "embedding_model": "bge-m3:latest",
+            }
+        },
+    )
+
+    first = canonical_experiment(
+        draft,
+        connection,
+        profile,
+        case_ids=["case-1"],
+        system_config_digest="sha256:first-runtime",
+    )
+    second = canonical_experiment(
+        draft,
+        connection,
+        profile,
+        case_ids=["case-1"],
+        system_config_digest="sha256:repaired-runtime",
+    )
+
+    assert first.experiment_id != second.experiment_id
+
+
+def test_experiment_id_includes_the_scorer_identity(tmp_path: Path) -> None:
+    service = PlatformService(PlatformPaths(tmp_path / "platform"), product_enabled=True)
+    assert service.products is not None
+    profile = service.products.profiles.get("lightrag", "1.0.1")
+    connection = SystemConnection(
+        system_id="lightrag",
+        display_name="LightRAG",
+        profile_id="lightrag",
+        profile_version="1.0.1",
+        python_executable=sys.executable,
+    )
+    draft = EvaluationDraft(
+        dataset_release_id="release-1",
+        system_id="lightrag",
+        profile_id="lightrag",
+        profile_version="1.0.1",
+        adapter_overrides={
+            "model": {
+                "llm_model": "qwen3:4b-instruct",
+                "embedding_model": "bge-m3:latest",
+            }
+        },
+    )
+
+    first = canonical_experiment(
+        draft,
+        connection,
+        profile,
+        case_ids=["case-1"],
+        scorer_digest="sha256:first-scorer",
+    )
+    second = canonical_experiment(
+        draft,
+        connection,
+        profile,
+        case_ids=["case-1"],
+        scorer_digest="sha256:repaired-scorer",
+    )
+
+    assert first.experiment_id != second.experiment_id
+
+
 def test_text_safe_rag_anything_profile_is_versioned_and_fully_expanded(tmp_path: Path) -> None:
     service = PlatformService(PlatformPaths(tmp_path / "platform"), product_enabled=True)
     assert service.products is not None
@@ -238,6 +422,18 @@ def test_basic_system_uses_profile_runtime_configuration_without_exposing_a_path
     assert service.products.get_connection("lightrag").python_executable == "/managed/lightrag/python"
 
 
+def test_local_lightrag_runtime_prefers_an_explicit_source_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    checkout = tmp_path / "LightRAG"
+    (checkout / "lightrag").mkdir(parents=True)
+    monkeypatch.setenv("RAG_EVAL_LIGHTRAG_SOURCE", str(checkout))
+
+    sources = _local_standard_runtime_sources("lightrag")
+
+    assert sources[-1] == str(checkout.resolve())
+
+
 def test_product_disabled_does_not_restore_retired_dataset_routes(tmp_path: Path) -> None:
     service = PlatformService(PlatformPaths(tmp_path / "platform"), product_enabled=False)
     assert not service.paths.product.exists()
@@ -291,11 +487,11 @@ def test_retired_upload_route_is_absent_and_system_api_never_returns_secrets(
                 "profile_version": "1.0.1",
                 "python_executable": sys.executable,
             },
-            "secrets": {"API_TOKEN": "super-secret"},
+            "secrets": {"QUERY_LLM_BINDING_API_KEY": "super-secret"},
         },
     )
     assert response.status_code == 200
-    assert response.json()["secret_keys"] == ["API_TOKEN"]
+    assert response.json()["secret_keys"] == ["QUERY_LLM_BINDING_API_KEY"]
     assert response.json()["connection_test_status"] == "not_tested"
     assert "super-secret" not in response.text
     assert "super-secret" not in client.get("/api/v1/product/systems").text
@@ -328,14 +524,17 @@ def test_product_secret_rotation_and_removal_keep_values_out_of_api(tmp_path: Pa
         "profile_version": "1.0.1",
         "python_executable": sys.executable,
     }
-    first = client.post("/api/v1/product/systems", json={"connection": connection, "secrets": {"API_TOKEN": "first-value"}})
+    first = client.post("/api/v1/product/systems", json={"connection": connection, "secrets": {"QUERY_LLM_BINDING_API_KEY": "first-value"}})
     assert first.status_code == 200
-    rotated = client.post("/api/v1/product/systems", json={"connection": connection, "secrets": {"API_TOKEN": "second-value"}})
+    rotated = client.post("/api/v1/product/systems", json={"connection": connection, "secrets": {"QUERY_LLM_BINDING_API_KEY": "second-value"}, "expected_updated_at": first.json()["updated_at"]})
     assert rotated.status_code == 200
-    assert rotated.json()["secret_keys"] == ["API_TOKEN"]
+    assert rotated.json()["secret_keys"] == ["QUERY_LLM_BINDING_API_KEY"]
     assert "first-value" not in rotated.text and "second-value" not in rotated.text
     assert secrets.removed == ["secret://local/ref-1"]
-    removed = client.delete("/api/v1/product/systems/lightrag/secrets/API_TOKEN")
+    removed = client.delete(
+        "/api/v1/product/systems/lightrag/secrets/QUERY_LLM_BINDING_API_KEY",
+        params={"expected_updated_at": rotated.json()["updated_at"]},
+    )
     assert removed.status_code == 200
     assert removed.json()["secret_keys"] == []
     assert secrets.removed == ["secret://local/ref-1", "secret://local/ref-2"]
@@ -352,7 +551,7 @@ def test_product_system_provider_is_single_record_and_can_be_deleted(tmp_path: P
         "python_executable": sys.executable,
     }
     local = client.post("/api/v1/product/systems", json={"connection": {**base, "execution_provider": "local"}})
-    docker = client.post("/api/v1/product/systems", json={"connection": {**base, "execution_provider": "docker"}})
+    docker = client.post("/api/v1/product/systems", json={"connection": {**base, "execution_provider": "docker"}, "expected_updated_at": local.json()["updated_at"]})
     assert local.status_code == 200
     assert docker.status_code == 200
     systems = client.get("/api/v1/product/systems")
@@ -360,11 +559,17 @@ def test_product_system_provider_is_single_record_and_can_be_deleted(tmp_path: P
     assert len(systems.json()) == 1
     assert systems.json()[0]["execution_provider"] == "docker"
 
-    removed = client.delete("/api/v1/product/systems/lightrag")
+    removed = client.delete(
+        "/api/v1/product/systems/lightrag",
+        params={"expected_updated_at": docker.json()["updated_at"]},
+    )
     assert removed.status_code == 200
     assert removed.json()["deleted"] is True
     assert client.get("/api/v1/product/systems").json() == []
-    assert client.delete("/api/v1/product/systems/lightrag").status_code == 404
+    assert client.delete(
+        "/api/v1/product/systems/lightrag",
+        params={"expected_updated_at": docker.json()["updated_at"]},
+    ).status_code == 404
 
 
 def test_runtime_endpoint_is_not_serialized_by_reproducibility_environment() -> None:
@@ -442,8 +647,17 @@ def test_wizard_draft_uses_a_lossless_formal_release_without_an_authoring_worksp
         },
     )
     assert connection.status_code == 200
+    _mark_connection_ready(service, "lightrag")
 
+    # The global catalog is a navigation/status read.  It must not rebuild the
+    # document-scale Canonical graph on every poll; preview/finalize remains
+    # the authoritative full-resolution gate.
+    original_resolve = formal.resolve_native_benchmark
+    formal.resolve_native_benchmark = lambda *args, **kwargs: (_ for _ in ()).throw(
+        AssertionError("catalog performed a full Native benchmark resolution")
+    )
     catalog = client.get("/api/v1/product/formal-datasets")
+    formal.resolve_native_benchmark = original_resolve
     listed = next(item for item in catalog.json()["releases"] if item["release_id"] == release.release_id)
     assert listed["runnable"] is True
 

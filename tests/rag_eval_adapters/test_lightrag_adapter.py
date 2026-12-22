@@ -13,6 +13,7 @@ from rag_eval_lightrag_adapter.adapter import (
     build_server_environment,
     exact_ollama_model_digest,
     exception_diagnostic,
+    generation_payload,
     ingestion_identity,
     normalize_ollama_digest,
     redact_runtime_endpoints_in_logs,
@@ -37,6 +38,26 @@ class CapturingClient:
     async def post(self, path: str, **kwargs):
         self.requests.append({"path": path, **kwargs})
         return FakeResponse()
+
+
+@pytest.mark.asyncio
+async def test_health_fails_closed_when_lightrag_server_dependency_is_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        adapter_module.subprocess,
+        "run",
+        lambda *_args, **_kwargs: Mock(returncode=1),
+    )
+
+    report = await LightRAGAdapter().health()
+
+    assert report.status == "missing_dependency"
+    assert report.ready is False
+    assert report.details == {
+        "prepared": False,
+        "required_module": "lightrag.api.lightrag_server",
+    }
 
 
 def test_ollama_bare_digest_is_normalized_for_formal_model_lock() -> None:
@@ -89,6 +110,27 @@ def test_query_deadline_is_shared_with_lightrag_query_llm(tmp_path) -> None:
 
     assert config.query_timeout_seconds == 360
     assert environment["QUERY_LLM_TIMEOUT"] == "360"
+
+
+def test_generation_payload_applies_frozen_concise_answer_instructions() -> None:
+    user_prompt = (
+        "Answer directly in at most one or two concise sentences and do not add "
+        "unrelated details."
+    )
+    response_type = "A direct short answer"
+    config = resolve_config(
+        {
+            "generation": {
+                "user_prompt": user_prompt,
+                "response_type": response_type,
+            }
+        }
+    )
+
+    assert generation_payload(config, {}) == {
+        "user_prompt": user_prompt,
+        "response_type": response_type,
+    }
 
 
 @pytest.mark.asyncio
@@ -231,7 +273,7 @@ def test_runtime_endpoint_is_redacted_from_persisted_server_log(tmp_path) -> Non
 
     text = log.read_text(encoding="utf-8")
     assert endpoint not in text
-    assert "[redacted endpoint sha256:" in text
+    assert "[redacted runtime value]" in text
     assert endpoint not in secondary_log.read_text(encoding="utf-8")
 
 

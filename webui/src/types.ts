@@ -43,6 +43,63 @@ export interface AnswerSupportReview {
   history: AnswerSupportReviewDecision[]
 }
 
+export interface SemanticReviewBatchStatus {
+  schema_version: number
+  run_id: string
+  state: 'not_started' | 'not_configured' | 'queued' | 'running' | 'cancelling' | 'cancelled' | 'completed' | 'completed_with_errors' | 'skipped'
+  cancel_requested: boolean
+  candidate_count: number
+  processed_count: number
+  adjudicated_count: number
+  needs_human_count: number
+  error_count: number
+  detail: string | null
+  started_at: string | null
+  completed_at: string | null
+}
+
+export interface CaseReviewOverlay {
+  schema_version: 'case-review-overlay/1'
+  run_id: string
+  case_id: string
+  repetition: number
+  artifact_case_digest: string
+  answer_correctness: {
+    rule_judgment: ArtifactJudgmentV2
+    review: CaseReview
+    batch_status: SemanticReviewBatchStatus
+  }
+  answer_support: {
+    review: AnswerSupportReview
+    batch_status: SemanticReviewBatchStatus
+  }
+}
+
+export interface RunReviewSummaryCase {
+  case_id: string
+  repetition: number
+  artifact_case_digest: string
+  effective_verdict: string
+  effective_source: 'human' | 'llm' | 'rule' | 'none'
+  review_revision: number | null
+}
+
+export interface RunReviewSummary {
+  schema_version: 'run-review-summary/1'
+  run_id: string
+  raw_artifact_metrics_immutable: true
+  correctness: {
+    counts: Record<string, number>
+    cases: RunReviewSummaryCase[]
+    batch_status: SemanticReviewBatchStatus
+  }
+  answer_support: {
+    counts: Record<string, number>
+    cases: RunReviewSummaryCase[]
+    batch_status: SemanticReviewBatchStatus
+  }
+}
+
 export interface RunRecordViewV2 {
   schema_version: '2.0'
   run_id: string
@@ -240,6 +297,9 @@ export interface SystemProfile {
   docker_available: boolean
   query_modes: string[]
   query_timeout_min_seconds: number | null
+  direct_service_supported?: boolean
+  direct_service_credential_key?: string | null
+  is_latest?: boolean
 }
 
 export type ArtifactViewAvailability = 'available' | 'corrupted'
@@ -314,6 +374,8 @@ export interface ObservedStageItemV2 {
   content_sha256: string
   content: string | null
   provenance_edge_ids: string[]
+  /** Compact receipt-backed links retained by the presentation projection. */
+  presentation_source_object_ids?: string[]
   metadata: Record<string, unknown>
 }
 
@@ -389,6 +451,14 @@ export interface RunArtifactCaseV2 {
       answer: ContentObservationV2
       transformations: unknown[]
       mapping_diagnostics: unknown[]
+      presentation_proof_counts?: {
+        ingestion_catalog_items: number
+        canonical_mapping_records: number
+        mapping_diagnostics: number
+        provenance_edges: number
+        transformations: number
+        validation_receipts: number
+      }
       trace_digest: string
     }
   } | null
@@ -474,11 +544,22 @@ export interface ProductSystemSummary {
   profile_id: string
   profile_version: string
   execution_provider: 'local' | 'docker'
+  connection_mode?: 'managed_worker' | 'direct_service'
+  service_url?: string | null
+  provenance_capability?: 'canonical' | 'answer_only'
   logical_endpoint_ref: string
+  configuration_digest: string
   secret_keys: string[]
   configured: boolean
+  profile_available: boolean
   connection_test_status: 'not_tested' | 'passed' | 'failed'
   last_connection_tested_at: string | null
+  connection_test_config_digest: string | null
+  worker_test_status: 'not_tested' | 'passed' | 'failed'
+  generation_model_test_status: 'not_tested' | 'passed' | 'failed'
+  embedding_model_test_status: 'not_tested' | 'passed' | 'failed'
+  connection_test_messages: Partial<Record<'worker' | 'generation_model' | 'embedding_model', string>>
+  readiness_current: boolean
   updated_at: string
 }
 
@@ -534,6 +615,8 @@ export interface SystemConnectionPayload {
   profile_id: string
   profile_version: string
   execution_provider: 'local' | 'docker'
+  connection_mode?: 'managed_worker' | 'direct_service'
+  service_url?: string | null
   logical_endpoint_ref: string
   python_executable?: string
   non_secret_environment?: Record<string, string>
@@ -562,12 +645,52 @@ export interface AuthoringTarget {
   target_id: string
   capability: string
   source_object_ids: string[]
+  primary_object_ids: string[]
+  context_object_ids: string[]
   retrieval_route: string[]
   distractor_object_ids: string[]
   confidence: number
   discovery_method: string
   flags: string[]
   rationale: string
+  target_revision_digest: string | null
+  assessment_result: AssessmentResult | null
+  admission_state: AdmissionState
+  generation_eligible: boolean
+  migration_required?: boolean
+  admission_assessments: TargetAdmissionAssessment[]
+  revision_family_id?: string | null
+  revision_number?: number
+  parent_target_id?: string | null
+  superseded_by_target_id?: string | null
+  revision_reason?: string | null
+  revision_author?: string | null
+  revised_at?: string | null
+}
+
+export interface AuthoringTargetRevisionResponse {
+  superseded: AuthoringTarget
+  successor: AuthoringTarget
+}
+
+export type AssessmentResult = 'PASS' | 'WARN' | 'FAIL' | 'REVIEW'
+export type AssessmentConfidence = 'HIGH' | 'MEDIUM' | 'LOW'
+export type AdmissionState = 'PENDING' | 'ADMITTED' | 'REJECTED'
+export type AuditMethod = 'AUTOMATED_STRUCTURAL' | 'LLM_ASSISTED_SEMANTIC' | 'HUMAN_VERIFIED'
+export type GoldCompletenessStatus = 'CONFIRMED_INCOMPLETE' | 'LIKELY_INCOMPLETE' | 'NO_ALTERNATIVE_FOUND' | 'HUMAN_REVIEW_REQUIRED'
+
+export interface TargetAdmissionAssessment {
+  assessment_id: string
+  target_revision_digest: string
+  assessment_result: AssessmentResult
+  reason_codes: string[]
+  reason: string
+  confidence: AssessmentConfidence
+  needs_human_review: boolean
+  audit_method: AuditMethod
+  policy_version: string
+  assessor_identity: string
+  created_at: string
 }
 
 export interface AuthoringTargetPreviewItem {
@@ -608,6 +731,74 @@ export interface AuthoringResolution {
   provider_metadata?: Record<string, unknown>
 }
 
+export type QualityDimension =
+  | 'question_naturalness'
+  | 'question_ambiguity_scope'
+  | 'question_evidence_dependency'
+  | 'capability_question_type'
+  | 'answer_correctness'
+  | 'answer_granularity'
+  | 'evidence_support'
+  | 'evidence_granularity'
+  | 'gold_completeness'
+  | 'evidence_logic_representability'
+  | 'duplicate_status'
+
+export interface QualityFinding {
+  dimension: QualityDimension
+  judgment: AssessmentResult
+  reason: string
+  confidence: AssessmentConfidence
+  needs_human_review: boolean
+  audit_method: AuditMethod
+}
+
+export interface AlternativeEvidenceCandidate {
+  alternative_id: string
+  canonical_object_id: string
+  discovery_methods: string[]
+  score: number
+  rationale: string
+  exact_normalized_witness: boolean
+}
+
+export interface AlternativeEvidenceReview {
+  alternative_id: string
+  decision: 'equivalent' | 'not_equivalent' | 'supporting_only'
+  reason: string
+}
+
+export interface HumanQualityDecision {
+  findings: QualityFinding[]
+  gold_completeness: GoldCompletenessStatus
+  alternative_reviews: AlternativeEvidenceReview[]
+  evidence_complete: boolean
+  completeness_reason: string
+  overall_reason: string
+}
+
+export interface CandidateQualityAssessment {
+  quality_schema_version: '1.0' | '1.1'
+  assessment_id: string
+  candidate_id: string
+  candidate_version: number
+  question_type: string
+  assessment_result: AssessmentResult
+  overall_reason: string
+  confidence: AssessmentConfidence
+  needs_human_review: boolean
+  findings: QualityFinding[]
+  gold_completeness: GoldCompletenessStatus
+  alternative_candidates: AlternativeEvidenceCandidate[]
+  alternative_reviews: AlternativeEvidenceReview[]
+  evidence_complete: boolean | null
+  completeness_reason: string | null
+  audit_method: AuditMethod
+  assessor_identity: string
+  created_at: string
+  stale: boolean
+}
+
 export interface AuthoringCandidate {
   candidate_id: string
   target_id: string
@@ -618,7 +809,7 @@ export interface AuthoringCandidate {
   source_object_ids: string[]
   generation_method: string
   answer_evidence: AuthoringResolution | null
-  gates: Array<{ gate_id: string; status: 'PASS' | 'FLAG' | 'FAIL'; message: string }>
+  gates: Array<{ gate_id: string; status: 'PASS' | 'FLAG' | 'FAIL'; message: string; details?: Record<string, unknown> }>
 }
 
 export type AuthoringGenerationJobState = 'queued' | 'running' | 'completed' | 'partial' | 'failed' | 'cancelled'
@@ -649,7 +840,66 @@ export interface AuthoringGenerationJob {
   cancel_requested: boolean
 }
 
-export type AuthoringDiscoveryJobState = 'queued' | 'running' | 'completed' | 'failed'
+export type AuthoringAnalysisJobState = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
+
+export interface AuthoringAnalysisJob {
+  job_id: string
+  authoring_dataset_id: string
+  state: AuthoringAnalysisJobState
+  phase: string
+  phase_detail: string
+  phase_updated_at?: string | null
+  attempts?: number
+  elapsed_seconds?: number
+  processed_records?: number
+  total_records?: number | null
+  progress_percent?: number | null
+  requested_at: string
+  started_at: string | null
+  completed_at: string | null
+  cancel_requested: boolean
+  error_code: string | null
+  error_detail: string | null
+}
+
+export interface AuthoringTargetReassessment {
+  summary: {
+    target_count: number
+    migrated_count: number
+    reassessed_count: number
+    admitted_count: number
+    pending_count: number
+    rejected_count: number
+  }
+  targets: AuthoringTarget[]
+}
+
+export interface AuthoringQualityJobItem {
+  candidate_id: string
+  state: AuthoringGenerationItemState
+  attempts: number
+  assessment_id: string | null
+  error_code: string | null
+  error_detail: string | null
+  started_at: string | null
+  completed_at: string | null
+}
+
+export interface AuthoringQualityJob {
+  job_id: string
+  authoring_dataset_id: string
+  provider: string
+  seed: number
+  remote_consent: boolean
+  state: AuthoringGenerationJobState
+  items: AuthoringQualityJobItem[]
+  requested_at: string
+  started_at: string | null
+  completed_at: string | null
+  cancel_requested: boolean
+}
+
+export type AuthoringDiscoveryJobState = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
 export type AuthoringDiscoveryJobPhase = 'queued' | 'building_rule_targets' | 'awaiting_model' | 'saving_results' | 'completed' | 'failed'
 
 export interface AuthoringDiscoveryJob {
@@ -664,6 +914,7 @@ export interface AuthoringDiscoveryJob {
   requested_at: string
   started_at: string | null
   completed_at: string | null
+  cancel_requested: boolean
   total_source_records: number
   model_source_records: number
   rule_target_count: number
@@ -674,18 +925,45 @@ export interface AuthoringDiscoveryJob {
 
 export interface EvaluationDraft {
   draft_id?: string
+  created_at?: string
+  updated_at?: string
   mode: 'basic' | 'advanced'
   dataset_release_id: string
   system_id: string
   profile_id: string
   profile_version: string
   display_name: string
+  generation_provider_id?: string
+  generation_model?: string
+  embedding_provider_id?: string
+  embedding_model?: string
+  runtime_model_selection?: {
+    generation: { provider_id: string; provider_kind: LLMProviderKind; logical_endpoint_ref: string; model: string; provider_config_digest: string; api_key_configured: boolean }
+    embedding: { provider_id: string; provider_kind: LLMProviderKind; logical_endpoint_ref: string; model: string; provider_config_digest: string; api_key_configured: boolean }
+  } | null
   adapter_overrides: Record<string, unknown>
   query_overrides: Record<string, unknown>
   metric_overrides: Record<string, unknown>
   case_ids: string[] | null
   seed: number
   repetitions: number
+}
+
+export type EvaluationDraftRequest = EvaluationDraft
+
+export interface ProductSystemDraftTestResult {
+  status: 'not_tested' | 'passed' | 'failed'
+  config_digest: string
+  effective_endpoint_identity_digest: string
+  tested_at: string
+  worker: { status: 'not_tested' | 'passed' | 'failed'; message: string | null }
+  model: { status: 'not_tested' | 'passed' | 'failed'; message: string | null }
+  embedding: { status: 'not_tested' | 'passed' | 'failed'; message: string | null }
+  system_id: string
+  adapter_id: string
+  execution_provider: 'local' | 'docker'
+  checks: Array<{ check_id: 'worker' | 'generation_model' | 'embedding_model'; status: 'not_tested' | 'passed' | 'failed'; detail: string | null }>
+  detail: string | null
 }
 
 export interface SystemSummary {

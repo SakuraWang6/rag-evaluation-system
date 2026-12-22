@@ -39,15 +39,17 @@ pinned repositories and Worker images independently of this repository.
 
 ## Required checks
 
-The maintained local baseline is Python 3.11.15 from the Conda environment
-`lightrag-memory-eval` and Node 24.12.0 selected through NVM. The required
-workflow pins those exact language-runtime versions and tests Platform,
-Adapter conformance, Schema 2.0 export, package installation, both model-free
-Worker lifecycles, Ruff differential policy, and the WebUI.
+The required workflow pins Python 3.11.15 and Node 24.12.0 for CI. It tests
+Platform, Adapter conformance, Schema 2.0 export, package installation, both
+model-free Worker lifecycles, Ruff differential policy, and the WebUI.
+
+The local Platform workspace uses its existing uv environment with Python
+3.12.12. The independent LightRAG fork worker uses Python 3.11.15, and mise
+selects Node 24.12.0. Check the local workspace runtimes with:
 
 ```bash
-conda activate lightrag-memory-eval
-nvm use 24.12.0
+./.venv/bin/python --version
+mise exec -- node --version
 ```
 
 Start with the [operator quick start](platform/docs/QUICK_START.md).

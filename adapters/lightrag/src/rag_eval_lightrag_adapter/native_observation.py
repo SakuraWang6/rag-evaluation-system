@@ -276,6 +276,34 @@ def _runtime_span(record: Mapping[str, Any]) -> NativeSpan | None:
 
 
 def _runtime_capabilities(runtime_config: Mapping[str, Any]) -> AdapterCapabilitiesV2:
+    if runtime_config.get("connection_mode") == "direct_service":
+        # A generic LightRAG URL can return an answer, but without a verified
+        # canonical trace contract Platform cannot claim retrieval stages,
+        # ingestion catalog, prompt lineage, or source provenance.
+        return AdapterCapabilitiesV2(
+            ingestion_catalog=False,
+            candidate_retrieval=False,
+            ranked_retrieval=False,
+            final_context=False,
+            prompt_trace=False,
+            answer=True,
+            provenance=False,
+            transformation_lineage=False,
+            latency_breakdown=True,
+            token_usage=False,
+            transitions=(
+                StageTransitionDeclaration(
+                    source_stage=StageName.CANDIDATE,
+                    target_stage=StageName.RANKED,
+                    mode=StageTransitionMode.UNOBSERVABLE,
+                ),
+                StageTransitionDeclaration(
+                    source_stage=StageName.RANKED,
+                    target_stage=StageName.CONTEXT,
+                    mode=StageTransitionMode.UNOBSERVABLE,
+                ),
+            ),
+        )
     candidate_transition = StageTransitionMode.IDENTITY_SUBSET
     if (
         runtime_config.get("ranking_strategy") != "none"
@@ -332,7 +360,8 @@ def build_prepared_identities(
     runtime_profile = RuntimeProfileIdentity(
         profile_id=(
             f"lightrag:{runtime_config.get('query_mode', 'naive')}:"
-            f"{runtime_config.get('profile', 'legacy')}:native-docx"
+            f"{runtime_config.get('profile', 'legacy')}:"
+            f"{'external-answer-only' if runtime_config.get('connection_mode') == 'direct_service' else 'native-docx'}"
         ),
         system_id=ADAPTER_ID,
         system_version=system_version,
@@ -344,7 +373,11 @@ def build_prepared_identities(
         ),
     )
     observation_profile = ObservationProfileIdentity.build(
-        profile_id="lightrag-native-docx-observation/2.0",
+        profile_id=(
+            "lightrag-external-answer-only/2.0"
+            if runtime_config.get("connection_mode") == "direct_service"
+            else "lightrag-native-docx-observation/2.0"
+        ),
         adapter_id=ADAPTER_ID,
         adapter_version=adapter_version,
         capabilities=_runtime_capabilities(runtime_config),

@@ -18,13 +18,9 @@ from rag_eval.runs.models import (
     RunArtifactCaseV2,
     RunArtifactManifestV2,
     RunArtifactSummaryV2,
-    descriptor_digest,
 )
 from rag_eval.runs.plans import ResolvedRunPlanV2
-from rag_eval.runs.records import (
-    RunRecordStateV2,
-    artifact_plan_binding_errors,
-)
+from rag_eval.runs.records import RunRecordStateV2
 
 ARTIFACT_PRESENTATION_SCHEMA_VERSION = "2.0"
 CORRUPTED_REASON = (
@@ -162,20 +158,26 @@ class ArtifactPresentationReader:
         if state == ArtifactViewAvailability.CORRUPTED:
             return RunArtifactOverviewView(**self._envelope(state, verification))
         reader = ArtifactV2Reader(self.artifact_root)
-        cases = reader.cases()
+        summary = reader.summary()
         bindings: dict[tuple[str, str], MetricDescriptorBindingView] = {}
-        for case in cases:
-            for metric in case.evaluation.metrics:
-                digest = descriptor_digest(metric)
+        if self.expected_plan is not None:
+            descriptors = {
+                item.metric_id: item for item in self.expected_plan.metric_descriptors
+            }
+            for metric in summary.metrics:
+                descriptor = descriptors.get(metric.metric_id)
+                if descriptor is None or len(metric.descriptor_digests) != 1:
+                    continue
+                digest = metric.descriptor_digests[0]
                 bindings[(metric.metric_id, digest)] = MetricDescriptorBindingView(
                     metric_id=metric.metric_id,
                     descriptor_digest=digest,
-                    descriptor=metric.descriptor,
+                    descriptor=descriptor,
                 )
         return RunArtifactOverviewView(
             **self._envelope(state, verification),
             manifest=reader.manifest(),
-            summary=reader.summary(),
+            summary=summary,
             metric_descriptors=tuple(bindings[key] for key in sorted(bindings)),
         )
 
@@ -212,6 +214,97 @@ class ArtifactPresentationReader:
                 case_id, repetition=repetition
             ),
         )
+
+    def case_presentation(
+        self, case_id: str, *, repetition: int = 1
+    ) -> dict[str, Any]:
+        """Return the UI projection while retaining full proofs on disk."""
+
+        state, verification = self._state()
+        envelope = {
+            "schema_version": ARTIFACT_PRESENTATION_SCHEMA_VERSION,
+            "artifact_contract_version": "2.0",
+            **self._envelope(state, verification),
+        }
+        if state == ArtifactViewAvailability.CORRUPTED:
+            return {**envelope, "artifact_case": None}
+        payload = ArtifactV2Reader(self.artifact_root).raw_case(
+            case_id, repetition=repetition
+        )
+        adapter_result = payload.get("adapter_result")
+        if isinstance(adapter_result, dict):
+            trace = adapter_result.get("trace")
+            if isinstance(trace, dict):
+                # Keep only the already-persisted source-object links needed by
+                # the UI reader before removing the much larger proof graph.
+                # This is a projection of receipt-backed edges, never a fresh
+                # provenance mapping or scoring pass.
+                raw_edges = trace.get("provenance_edges")
+                edge_targets: dict[str, tuple[str, str]] = {}
+                if isinstance(raw_edges, list):
+                    for edge in raw_edges:
+                        if not isinstance(edge, dict):
+                            continue
+                        edge_id = edge.get("edge_id")
+                        native_chunk_id = edge.get("native_chunk_id")
+                        canonical_object_id = edge.get("canonical_object_id")
+                        if all(
+                            isinstance(value, str) and value
+                            for value in (edge_id, native_chunk_id, canonical_object_id)
+                        ):
+                            edge_targets[edge_id] = (
+                                native_chunk_id,
+                                canonical_object_id,
+                            )
+                for stage_name in (
+                    "raw_retrieval",
+                    "ranked_retrieval",
+                    "final_context",
+                ):
+                    observation = trace.get(stage_name)
+                    if not isinstance(observation, dict):
+                        continue
+                    stage_items = observation.get("items")
+                    if not isinstance(stage_items, list):
+                        continue
+                    for item in stage_items:
+                        if not isinstance(item, dict):
+                            continue
+                        native_chunk_id = item.get("native_chunk_id")
+                        provenance_edge_ids = item.get("provenance_edge_ids")
+                        source_object_ids: list[str] = []
+                        if isinstance(provenance_edge_ids, list):
+                            for edge_id in provenance_edge_ids:
+                                target = edge_targets.get(edge_id)
+                                if (
+                                    target is not None
+                                    and target[0] == native_chunk_id
+                                    and target[1] not in source_object_ids
+                                ):
+                                    source_object_ids.append(target[1])
+                        item["presentation_source_object_ids"] = source_object_ids
+                ingestion_catalog = trace.get("ingestion_catalog")
+                ingestion_item_count = 0
+                if isinstance(ingestion_catalog, dict):
+                    items = ingestion_catalog.get("items")
+                    ingestion_item_count = len(items) if isinstance(items, list) else 0
+                    ingestion_catalog["items"] = []
+                counts = {}
+                for field in (
+                    "canonical_mapping_records",
+                    "mapping_diagnostics",
+                    "provenance_edges",
+                    "transformations",
+                    "validation_receipts",
+                ):
+                    items = trace.get(field)
+                    counts[field] = len(items) if isinstance(items, list) else 0
+                    trace[field] = []
+                trace["presentation_proof_counts"] = {
+                    "ingestion_catalog_items": ingestion_item_count,
+                    **counts,
+                }
+        return {**envelope, "artifact_case": payload}
 
     def case_model(self, case_id: str, *, repetition: int = 1) -> RunArtifactCaseV2:
         state, _verification = self._state()
@@ -266,7 +359,7 @@ class ArtifactPresentationReader:
         self,
     ) -> tuple[ArtifactViewAvailability, ArtifactVerificationView]:
         reader = ArtifactV2Reader(self.artifact_root)
-        verification = reader.verify()
+        verification = reader.verify_integrity()
         invalid_models = list(verification.invalid_models)
         if verification.valid:
             manifest = reader.manifest()
@@ -301,9 +394,39 @@ class ArtifactPresentationReader:
             ):
                 invalid_models.append("resolved-plan:case-selection-id")
             if self.expected_plan is not None:
-                invalid_models.extend(
-                    artifact_plan_binding_errors(reader, self.expected_plan)
-                )
+                plan = self.expected_plan
+                source = benchmark.source_identity
+                if (
+                    source.document_id != plan.original_document.document_id
+                    or source.source_sha256
+                    != plan.original_document.source_sha256
+                    or source.canonical_digest
+                    != plan.original_document.canonical_digest
+                    or source.canonical_catalog_sha256
+                    != plan.original_document.canonical_catalog_sha256
+                    or source.media_type != plan.original_document.mime_type
+                ):
+                    invalid_models.append("resolved-plan:original-document")
+                expected_case_keys = {
+                    (case_id, repetition)
+                    for case_id in plan.case_ids
+                    for repetition in range(1, plan.repetitions + 1)
+                }
+                observed_case_keys = {
+                    (item.case_id, item.repetition) for item in manifest.cases
+                }
+                if observed_case_keys != expected_case_keys:
+                    invalid_models.append("resolved-plan:case-executions")
+                if any(
+                    item.adapter_id != plan.system.adapter_id
+                    for item in manifest.observation_profiles
+                ):
+                    invalid_models.append("resolved-plan:adapter-identity")
+                if any(
+                    item.system_id != plan.system.system_id
+                    for item in manifest.runtime_profiles
+                ):
+                    invalid_models.append("resolved-plan:system-identity")
         if invalid_models:
             verification = ArtifactV2Verification(
                 valid=False,

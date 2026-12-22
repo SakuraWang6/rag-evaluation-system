@@ -79,7 +79,12 @@ from rag_eval.contracts.observation import (
     UnifiedTrace,
     ValidationReceipt,
 )
-from rag_eval.contracts.run import ComparisonTier, ExperimentSpec
+from rag_eval.contracts.run import (
+    ComparisonTier,
+    ExperimentSpec,
+    RuntimeModelBinding,
+    RuntimeModelSelection,
+)
 from rag_eval.contracts.wire import (
     WireError,
     WireRequestV2,
@@ -155,6 +160,8 @@ __all__ = [
     "ProvenanceCoverageStatus",
     "ProvenanceEdge",
     "ReceiptStatus",
+    "RuntimeModelBinding",
+    "RuntimeModelSelection",
     "RepresentationStatus",
     "ResolvedAdapterConfigV2",
     "ReverseMappingStatus",

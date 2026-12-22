@@ -23,7 +23,7 @@ from rag_eval.datasets.portfolio import (
 )
 from rag_eval.service import PlatformService
 from rag_eval.storage.layout import PlatformPaths
-from tests.rag_eval_platform.test_authoring import mini_docx
+from tests.rag_eval_platform.test_authoring import mini_docx, verified_quality_decision
 
 
 def _service(tmp_path: Path, **kwargs: object) -> BenchmarkPortfolioService:
@@ -188,7 +188,7 @@ def test_authoring_and_release_links_gate_completed_coverage_and_invalidation(tm
     target = next(
         item
         for item in authoring.workflow.discover_targets(dataset, provider=DiscoveryMethod.RULE)
-        if item.capability == "table_lookup" and not item.flags
+        if item.capability == "table_lookup" and item.generation_eligible
     )
     candidate = authoring.workflow.create_question(
         authoring.get(dataset.authoring_dataset_id),
@@ -219,7 +219,7 @@ def test_authoring_and_release_links_gate_completed_coverage_and_invalidation(tm
         resolution=AnswerEvidenceCandidate(
             answer_kind="text",
             canonical_answer="42 ms",
-            evidence=[CandidateEvidence(source_object_id=target.source_object_ids[0])],
+            evidence=[CandidateEvidence(source_object_id=target.primary_object_ids[0])],
         ),
     )
     authoring.workflow.review(
@@ -227,6 +227,9 @@ def test_authoring_and_release_links_gate_completed_coverage_and_invalidation(tm
         candidate_id=candidate.candidate_id,
         decision="accept",
         reviewer="independent-reviewer",
+        quality_decision=verified_quality_decision(
+            authoring, dataset, candidate.candidate_id
+        ),
     )
     reviewed_case = next(
         item

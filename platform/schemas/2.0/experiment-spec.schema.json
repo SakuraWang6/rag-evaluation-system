@@ -314,6 +314,73 @@
       ],
       "title": "ModelArtifactIdentity",
       "type": "object"
+    },
+    "RuntimeModelBinding": {
+      "additionalProperties": false,
+      "description": "Secret-free identity of one product-selected runtime model route.\n\n``logical_endpoint_ref`` is intentionally retained instead of the physical\nURL.  The current provider configuration is resolved only when a Worker is\nlaunched, and ``provider_config_digest`` makes that resolution fail closed\nif the endpoint or secret binding changed after admission.",
+      "properties": {
+        "provider_id": {
+          "pattern": "^[a-z][a-z0-9_-]{1,63}$",
+          "title": "Provider Id",
+          "type": "string"
+        },
+        "provider_kind": {
+          "enum": [
+            "ollama",
+            "openai_compatible"
+          ],
+          "title": "Provider Kind",
+          "type": "string"
+        },
+        "logical_endpoint_ref": {
+          "pattern": "^llm-provider\\.[a-z][a-z0-9_-]{1,63}$",
+          "title": "Logical Endpoint Ref",
+          "type": "string"
+        },
+        "model": {
+          "maxLength": 200,
+          "minLength": 1,
+          "title": "Model",
+          "type": "string"
+        },
+        "provider_config_digest": {
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "title": "Provider Config Digest",
+          "type": "string"
+        },
+        "api_key_configured": {
+          "default": false,
+          "title": "Api Key Configured",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "provider_id",
+        "provider_kind",
+        "logical_endpoint_ref",
+        "model",
+        "provider_config_digest"
+      ],
+      "title": "RuntimeModelBinding",
+      "type": "object"
+    },
+    "RuntimeModelSelection": {
+      "additionalProperties": false,
+      "description": "Provider-aware generation and embedding choices for one Experiment.",
+      "properties": {
+        "generation": {
+          "$ref": "#/$defs/RuntimeModelBinding"
+        },
+        "embedding": {
+          "$ref": "#/$defs/RuntimeModelBinding"
+        }
+      },
+      "required": [
+        "generation",
+        "embedding"
+      ],
+      "title": "RuntimeModelSelection",
+      "type": "object"
     }
   },
   "additionalProperties": false,
@@ -365,6 +432,17 @@
       "additionalProperties": true,
       "title": "Metric Config",
       "type": "object"
+    },
+    "runtime_model_selection": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RuntimeModelSelection"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
     },
     "case_ids": {
       "anyOf": [

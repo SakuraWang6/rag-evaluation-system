@@ -265,6 +265,76 @@ class ArtifactV2Reader:
             (self.root / "summary.json").read_text(encoding="utf-8")
         )
 
+    def raw_case(self, case_id: str, *, repetition: int = 1) -> dict[str, object]:
+        """Read one checksum-protected case without validating unrelated cases."""
+
+        manifest = self.manifest()
+        reference = next(
+            (
+                item
+                for item in manifest.cases
+                if item.case_id == case_id and item.repetition == repetition
+            ),
+            None,
+        )
+        if reference is None:
+            raise FileNotFoundError(case_id)
+        path = Path(reference.path)
+        if path.is_absolute() or ".." in path.parts:
+            raise ValueError("unsafe Artifact 2.0 case reference")
+        payload = json.loads((self.root / path).read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError("Artifact 2.0 case is not an object")
+        return payload
+
+    def verify_integrity(self) -> ArtifactV2Verification:
+        """Verify immutable member bytes without reparsing every large case.
+
+        Full model and cross-member validation is the publication/completion
+        gate. Presentation reads can safely use the manifest bound into the
+        completed RunRecord plus this checksum pass: any changed member is
+        rejected, while a changed manifest no longer matches the RunRecord's
+        frozen artifact digest.
+        """
+
+        try:
+            manifest = self.manifest()
+        except (OSError, ValueError, ValidationError, json.JSONDecodeError):
+            return ArtifactV2Verification(
+                valid=False,
+                missing=(ARTIFACT_V2_MANIFEST,)
+                if not (self.root / ARTIFACT_V2_MANIFEST).is_file()
+                else (),
+                invalid_models=(ARTIFACT_V2_MANIFEST,),
+            )
+        expected = {
+            item.path: item.sha256 for item in manifest.checksum_graph.nodes
+        }
+        try:
+            actual_all = _directory_hashes(self.root)
+        except OSError:
+            return ArtifactV2Verification(valid=False, missing=tuple(sorted(expected)))
+        actual = {
+            path: digest
+            for path, digest in actual_all.items()
+            if path != ARTIFACT_V2_MANIFEST
+        }
+        missing = tuple(sorted(set(expected) - set(actual)))
+        unexpected = tuple(sorted(set(actual) - set(expected)))
+        mismatched = tuple(
+            sorted(
+                path
+                for path in set(expected).intersection(actual)
+                if expected[path] != actual[path]
+            )
+        )
+        return ArtifactV2Verification(
+            valid=not missing and not unexpected and not mismatched,
+            missing=missing,
+            unexpected=unexpected,
+            mismatched=mismatched,
+        )
+
     def verify(self) -> ArtifactV2Verification:
         invalid_models: list[str] = []
         try:

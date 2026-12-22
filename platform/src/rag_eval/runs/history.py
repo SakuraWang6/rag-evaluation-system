@@ -138,6 +138,13 @@ class RunArtifactHistory:
             case_id, repetition=repetition
         )
 
+    def artifact_case_presentation(
+        self, run_id: str, case_id: str, *, repetition: int = 1
+    ) -> dict[str, object]:
+        return self.artifact_presentation(run_id).case_presentation(
+            case_id, repetition=repetition
+        )
+
     def artifact_case_model(
         self, run_id: str, case_id: str, *, repetition: int = 1
     ) -> RunArtifactCaseV2:

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import threading
+from math import isfinite
 
 from rag_eval.authoring import AuthoringService
 from rag_eval.contracts.run import ExperimentSpec
@@ -13,7 +15,11 @@ from rag_eval.execution import RunExecutor
 from rag_eval.execution_provider import ExecutionProviderRegistry
 from rag_eval.jobs import JobRecord, JobStore
 from rag_eval.llm import LLMConfigurationService
-from rag_eval.products import ProductResources, SystemConnection
+from rag_eval.products import (
+    LIGHTRAG_DEFAULT_PROFILE_VERSION,
+    ProductResources,
+    SystemConnection,
+)
 from rag_eval.reviews import (
     AnswerSupportReviewStore,
     CaseReviewStore,
@@ -41,12 +47,39 @@ from rag_eval.systems import SystemRegistry, SystemResolver
 
 
 class PlatformService:
-    def __init__(self, paths: PlatformPaths, *, product_enabled: bool | None = None) -> None:
+    def __init__(
+        self,
+        paths: PlatformPaths,
+        *,
+        product_enabled: bool | None = None,
+        automatic_semantic_reviews: bool | None = None,
+        semantic_review_timeout_seconds: float | None = None,
+    ) -> None:
         self.product_enabled = (
             os.environ.get("RAG_EVAL_PRODUCT_LAYER_ENABLED", "1") != "0"
             if product_enabled is None
             else product_enabled
         )
+        self.automatic_semantic_reviews_enabled = (
+            os.environ.get("RAG_EVAL_AUTOMATIC_SEMANTIC_REVIEWS", "0").strip().lower()
+            in {"1", "true", "yes", "on"}
+            if automatic_semantic_reviews is None
+            else automatic_semantic_reviews
+        )
+        review_timeout = (
+            float(os.environ.get("RAG_EVAL_SEMANTIC_REVIEW_TIMEOUT_SECONDS", "120"))
+            if semantic_review_timeout_seconds is None
+            else semantic_review_timeout_seconds
+        )
+        if (
+            not isfinite(review_timeout)
+            or review_timeout <= 0
+            or review_timeout > 3600
+        ):
+            raise ValueError(
+                "semantic-review timeout must be between 0 and 3600 seconds"
+            )
+        self.semantic_review_timeout_seconds = review_timeout
         paths.initialize(product_enabled=self.product_enabled)
         self.paths = paths
         self.case_reviews = CaseReviewStore(paths.case_reviews) if self.product_enabled else None
@@ -61,6 +94,10 @@ class PlatformService:
             else None
         )
         self.jobs = JobStore(paths.jobs)
+        # Admission and editable runtime configuration share this lock.  It
+        # closes the race where a save observes no active Job while a queue
+        # operation is simultaneously freezing the prior System/LLM route.
+        self.configuration_mutation_lock = threading.RLock()
         self.experiments = ExperimentStore(paths.experiments)
         self.resolved_run_plans = ResolvedRunPlanStore(paths.resolved_run_plans)
         self.run_records = RunRecordStoreV2(
@@ -71,12 +108,20 @@ class PlatformService:
         self.providers = ExecutionProviderRegistry()
         self.llm = LLMConfigurationService(paths.llm_configuration) if self.product_enabled else None
         self.semantic_reviewer = (
-            SemanticAnswerReviewer(self.case_reviews, self.llm)
+            SemanticAnswerReviewer(
+                self.case_reviews,
+                self.llm,
+                timeout_seconds=review_timeout,
+            )
             if self.case_reviews is not None
             else None
         )
         self.semantic_support_reviewer = (
-            SemanticAnswerSupportReviewer(self.answer_support_reviews, self.llm)
+            SemanticAnswerSupportReviewer(
+                self.answer_support_reviews,
+                self.llm,
+                timeout_seconds=review_timeout,
+            )
             if self.answer_support_reviews is not None
             else None
         )
@@ -88,6 +133,7 @@ class PlatformService:
         self.products = ProductResources(
             drafts=paths.evaluation_drafts,
             connections=paths.system_connections,
+            submissions=paths.evaluation_submissions,
         ) if self.product_enabled else None
         if self.products is not None and os.environ.get("RAG_EVAL_BOOTSTRAP_LOCAL_SYSTEM") == "1":
             self._bootstrap_local_system()
@@ -156,7 +202,12 @@ class PlatformService:
             if self.semantic_support_reviewer is not None
             else None
         )
-        self.system_resolver = SystemResolver(self.systems, self.products, self.secrets)
+        self.system_resolver = SystemResolver(
+            self.systems,
+            self.products,
+            self.secrets,
+            self.llm,
+        )
         self.supervisor = JobSupervisor(
             self.jobs,
             self.resolved_run_plans,
@@ -166,8 +217,11 @@ class PlatformService:
             self.providers,
             on_run_completed=(
                 self._schedule_post_run_reviews
-                if self.semantic_review_coordinator is not None
-                or self.semantic_support_review_coordinator is not None
+                if self.automatic_semantic_reviews_enabled
+                and (
+                    self.semantic_review_coordinator is not None
+                    or self.semantic_support_review_coordinator is not None
+                )
                 else None
             ),
         )
@@ -211,6 +265,7 @@ class PlatformService:
             system_identity = self.system_resolver.plan_identity(
                 experiment.system_id,
                 expected_adapter_id=experiment.adapter_id,
+                runtime_model_selection=experiment.runtime_model_selection,
             )
         except (KeyError, OSError, RuntimeError, ValueError) as exc:
             raise NewRunAdmissionError(
@@ -225,16 +280,20 @@ class PlatformService:
     def queue_new_public_experiment(
         self,
         experiment: ExperimentSpec,
+        *,
+        submission_id: str | None = None,
     ) -> JobRecord:
         """Freeze and attach the exact plan before a Job becomes queued."""
 
-        reference = self.admit_new_public_experiment(experiment)
-        plan = self.resolved_run_plans.get(reference)
-        return self.jobs.create(
-            experiment,
-            resolved_plan=reference,
-            execution_provider=plan.system.execution_provider,
-        )
+        with self.configuration_mutation_lock:
+            reference = self.admit_new_public_experiment(experiment)
+            plan = self.resolved_run_plans.get(reference)
+            return self.jobs.create_or_get_active(
+                experiment,
+                resolved_plan=reference,
+                execution_provider=plan.system.execution_provider,
+                idempotency_key=submission_id,
+            )
 
     def _schedule_post_run_reviews(self, run_id: str) -> None:
         """Start independent answer-equivalence and answer-support proposals."""
@@ -258,11 +317,17 @@ class PlatformService:
         """
         assert self.products is not None
         try:
-            self.products.get_connection("lightrag")
-            return
+            connection = self.products.get_connection("lightrag")
         except FileNotFoundError:
-            pass
-        profile = self.products.profiles.get("lightrag", "1.0.1")
+            connection = None
+        if connection is not None:
+            # A saved connection is explicitly pinned to its immutable profile
+            # version.  Startup never rewrites it; the UI can identify and
+            # offer the registry's latest version as an intentional upgrade.
+            return
+        profile = self.products.profiles.get(
+            "lightrag", LIGHTRAG_DEFAULT_PROFILE_VERSION
+        )
         self.products.save_connection(
             SystemConnection(
                 system_id=profile.system_id,
