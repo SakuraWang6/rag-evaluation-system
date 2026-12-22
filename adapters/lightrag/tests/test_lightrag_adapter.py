@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -238,6 +239,22 @@ def test_server_environment_ignores_unregistered_experimental_shell_state(
     assert environment["ENABLE_LLM_CACHE"] == "0"
 
 
+def test_tokenizer_cache_follows_the_worker_checkout_and_honors_overrides(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    checkout = tmp_path / "custom runtime"
+    spec = SimpleNamespace(origin=str(checkout / "lightrag" / "__init__.py"))
+    monkeypatch.setattr(adapter_module.importlib.util, "find_spec", lambda name: spec)
+    monkeypatch.delenv("TIKTOKEN_CACHE_DIR", raising=False)
+    config = resolve_config({})
+    cache = checkout / "var" / "tiktoken-cache"
+    assert "TIKTOKEN_CACHE_DIR" not in build_server_environment(config, tmp_path)
+    cache.mkdir(parents=True)
+    assert build_server_environment(config, tmp_path)["TIKTOKEN_CACHE_DIR"] == str(cache)
+    monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(tmp_path))
+    assert build_server_environment(config, tmp_path)["TIKTOKEN_CACHE_DIR"] == str(tmp_path)
+
+
 def test_rerank_requires_an_explicit_model_and_never_uses_shell_state(
     monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:
@@ -318,7 +335,7 @@ async def test_naive_document_upload_skips_unneeded_kg_extraction() -> None:
     client = CapturingClient()
     adapter._client = client  # type: ignore[assignment]
 
-    fixture = Path(__file__).parents[1] / "fixtures" / "canonical_naive_minimal.md"
+    fixture = Path(__file__).parent / "fixtures" / "canonical_naive_minimal.md"
     result = await adapter._post_document(
         "synthetic-source.txt", fixture.read_bytes(), "text/markdown"
     )

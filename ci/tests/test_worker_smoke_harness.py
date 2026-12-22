@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+import tomllib
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
+from packaging.requirements import Requirement
 
 SCRIPT = Path(__file__).resolve().parents[1] / "run_worker_smoke.py"
 SPEC = importlib.util.spec_from_file_location("run_worker_smoke", SCRIPT)
@@ -98,6 +100,19 @@ def test_runtime_lock_uses_full_source_and_image_pins(
     assert spec.image_platform == "linux/arm64"
     assert spec.source_repository.startswith("https://github.com/")
     assert spec.source_tag
+
+
+@pytest.mark.parametrize("worker", ["lightrag", "rag-anything"])
+def test_adapter_can_be_installed_with_locked_runtime(lock_path: Path, worker: str) -> None:
+    source = yaml.safe_load(lock_path.read_text())["workers"][worker]["source"]
+    project = lock_path.parents[1] / "adapters" / worker / "pyproject.toml"
+    requirements = [
+        Requirement(item)
+        for item in tomllib.loads(project.read_text())["project"]["dependencies"]
+    ]
+    runtime = Requirement(source["expected_package"])
+    dependency = next(item for item in requirements if item.name == runtime.name)
+    assert source["package_version"] in dependency.specifier
 
 
 def test_mutable_image_reference_is_rejected(tmp_path: Path, lock_path: Path) -> None:

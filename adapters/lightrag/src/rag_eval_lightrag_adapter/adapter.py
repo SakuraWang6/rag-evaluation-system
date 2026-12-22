@@ -1031,6 +1031,7 @@ def build_server_environment(
         in {
             "PATH",
             "PYTHONPATH",
+            "TIKTOKEN_CACHE_DIR",
             "VIRTUAL_ENV",
             "CONDA_PREFIX",
             "SSL_CERT_FILE",
@@ -1097,16 +1098,14 @@ def build_server_environment(
             "QUERY_LLM_TIMEOUT": str(config.query_timeout_seconds),
         }
     )
-    # A local LightRAG checkout keeps its tokenizer assets in a project-owned
-    # offline cache.  Isolated Workers must not depend on a developer shell
-    # having exported this path, otherwise a harmless first ingest can try to
-    # fetch tokenizer data from the network and fail before any evaluation
-    # work begins.  An explicitly configured cache always remains sovereign.
-    if not environment.get("TIKTOKEN_CACHE_DIR"):
-        workspace = Path(__file__).resolve().parents[4]
-        local_cache = workspace / "LightRAG" / "var" / "tiktoken-cache"
-        if local_cache.is_dir():
-            environment["TIKTOKEN_CACHE_DIR"] = str(local_cache)
+    # Discover the cache next to the runtime selected on this Worker's import
+    # path. An explicit cache (including an empty override) takes precedence.
+    if "TIKTOKEN_CACHE_DIR" not in environment:
+        spec = importlib.util.find_spec("lightrag")
+        if spec and spec.origin:
+            local_cache = Path(spec.origin).resolve().parent.parent / "var" / "tiktoken-cache"
+            if local_cache.is_dir():
+                environment["TIKTOKEN_CACHE_DIR"] = str(local_cache)
     apply_model_environment(environment, config.model)
     apply_generation_environment(environment, config)
     return environment

@@ -35,9 +35,17 @@ writer consume every conforming result.
 - [LightRAG](lightrag/README.md)
 - [RAG-Anything](rag-anything/README.md)
 
-Each package has its own dependency environment. Cross-package contract tests
-live under `tests/rag_eval_adapters/`; native implementation tests live beside
-the corresponding Adapter.
+Each Adapter owns its contract tests, native observation tests and synthetic
+fixtures. From the repository root, run either suite with the workspace Python:
+
+```bash
+.venv/bin/python -m pytest -q adapters/lightrag/tests
+.venv/bin/python -m pytest -q adapters/rag-anything/tests
+```
+
+The [shared conformance checks](../platform/src/rag_eval/adapters/observation_tck.py)
+are part of the Platform. [CI](../ci/known-baseline.yaml) selects the required
+tests for each Worker environment.
 
 Adding another RAG should change only its Adapter package, system profile,
 Worker lifecycle configuration and TCK fixtures. It must not add a Dataset,
