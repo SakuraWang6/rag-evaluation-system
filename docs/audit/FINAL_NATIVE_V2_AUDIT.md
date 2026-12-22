@@ -299,13 +299,8 @@ Independent post-check results:
 
 The inventory contained no `MIGRATE_ARTIFACT2_RUN` target, so no valid Artifact 2.0 Run existed to migrate or preserve. This makes the no-loss condition explicit rather than inferred.
 
-The private source document remains intact:
-
-```text
-path: data/sources/private/XXX网站系统（S2A2G2）_V2.0.docx
-size: 620650 bytes
-sha256: 7d50899d15356000782b292bb84e135e4f1ebe20672ba9799939a6a1e2861755
-```
+The private source document passed its integrity check. The local workspace
+lock retains the original filename, byte count and digest.
 
 One inert pre-cutover dataset-registry JSON record and an empty historical directory may exist under the user home. Current product code has no store, route, import, schema, or command capable of reading them; they are not Runs, Artifacts, jobs, reviews, or supported formats and do not form a compatibility path.
 

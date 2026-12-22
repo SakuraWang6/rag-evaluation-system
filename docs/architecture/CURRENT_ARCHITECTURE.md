@@ -78,8 +78,12 @@ prepare(original_docx, resolved_config) -> PreparedSystemV2
 query(prepared_system, NativeQueryV2)    -> AdapterRunResultV2
 ```
 
-`prepare` performs native ingestion and returns source, runtime, observation
-and ingestion-receipt identities. `query` executes the native RAG request once.
+`prepare` performs native ingestion for a managed Worker and returns source,
+runtime, observation and ingestion-receipt identities. A direct LightRAG
+connection declares an external pre-existing index and skips ingestion.
+Its answer can be reviewed, but index identity, model identity and retrieval
+provenance remain unverified. Both modes use the same contracts.
+`query` executes the native RAG request once.
 The query contains no Gold or scorer policy.
 
 An Adapter may instrument its own runtime to observe catalog, candidate,
@@ -107,9 +111,10 @@ unavailable metrics when a complete valid Artifact can still be constructed.
 Artifact construction or verification failure makes the Run fail.
 
 `RunRecordV2` contains only orchestration identity, state, timestamps, error
-and the verified Artifact reference. Artifact 2.0 is the only source for Gold,
-trace, localization, metrics, judgments, failure attribution and leaderboard
-eligibility.
+and the verified Artifact reference. Artifact 2.0 is the source for Gold,
+trace, localization, metrics, judgments at execution time, failure
+attribution and leaderboard eligibility. Later
+reviews are stored as separate case-bound records in the product layer.
 
 ## Read authority
 

@@ -7,10 +7,16 @@ factory as:
 rag_eval_lightrag_adapter:create_worker_definition
 ```
 
-`prepare` uploads the checksum-pinned Original DOCX to a run-scoped LightRAG
+For a managed Worker, `prepare` uploads the checksum-pinned Original DOCX to a run-scoped LightRAG
 runtime, waits for native ingestion, validates the persisted chunk catalog and
 returns `PreparedSystemV2`. `query` calls the native query path once and
 returns `AdapterRunResultV2` with the answer and `UnifiedTrace`.
+
+With `connection_mode=direct_service`, the Worker checks the existing
+service and queries its existing index. It never ingests the document or
+controls that service's lifecycle. Only the answer is available for evaluation.
+The evidence observations below apply to managed ingestion. Both connection
+modes use the local environment described in the [setup guide](../../platform/docs/QUICK_START.md).
 
 The Adapter observes exact native chunk IDs, rank, content, score, source
 identity and lineage. It maps runtime content to the adjacent Canonical

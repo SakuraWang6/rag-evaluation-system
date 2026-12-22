@@ -1,6 +1,6 @@
 # RAG Evaluation Platform
 
-`rag_eval_platform` is the RAG-neutral owner of Benchmark authoring,
+The `rag-eval-platform` distribution (Python package `rag_eval`) owns Benchmark authoring,
 Canonical evidence, native-run admission, Unified Evaluation, immutable Run
 artifacts, comparison, review overlays, reports and the Platform API.
 
@@ -61,7 +61,7 @@ The CLI exposes the same native admission and Artifact authority as the API:
 ```bash
 rag-eval --home /path/to/platform-home --help
 rag-eval --home /path/to/platform-home verify-run RUN_ID
-rag-eval --home /path/to/platform-home compare strict_controlled RUN_A RUN_B
+rag-eval --home /path/to/platform-home compare strict_controlled RUN_A RUN_B --spec comparison.json
 rag-eval --home /path/to/platform-home export-schemas /path/to/schema-output
 ```
 

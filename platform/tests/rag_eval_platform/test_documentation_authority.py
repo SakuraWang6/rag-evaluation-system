@@ -30,6 +30,7 @@ ENTRY_DOCUMENTS = {
     Path("adapters/lightrag/README.md"),
     Path("adapters/rag-anything/README.md"),
     Path("webui/README.md"),
+    Path("docs/research/lightrag.md"),
 }
 MARKDOWN_LINK = re.compile(r"(?<!!)\[[^\]]+\]\(([^)]+)\)")
 
