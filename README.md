@@ -2,7 +2,7 @@
 
 一个独立的 RAG 评测平台。用同一份文档、同一组问题和同一套参考证据，比较不同系统或同一系统的不同版本。除了回答是否正确，还能检查证据在哪一步丢失，以及哪些结论有足够的观测数据支持。
 
-[快速开始](platform/docs/QUICK_START.md) · [编制基准](platform/docs/BENCHMARK_AUTHORING.md) · [接入新系统](adapters/README.md) · [架构与协议](docs/architecture/README.md) · [评分规则](docs/architecture/UNIFIED_EVALUATION_V2.md)
+[快速开始](platform/docs/QUICK_START.md) · [编制基准](platform/docs/BENCHMARK_AUTHORING.md) · [接入新系统](adapters/README.md) · [架构与协议](docs/architecture/README.md) · [评分规则](docs/architecture/UNIFIED_EVALUATION_V2.md) · [两周计划与 Issue](docs/ROADMAP.md)
 
 **平台负责测量，目标仓库负责改进。** 平台管理基准、任务、评分、复核和对比。每个被测系统由适配器接入，在独立的 Worker 进程或容器中执行。平台可以单独安装、启动和测试，无需克隆任何被测项目。
 
