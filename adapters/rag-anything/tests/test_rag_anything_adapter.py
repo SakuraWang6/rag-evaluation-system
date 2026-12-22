@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
+from importlib import metadata
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import rag_eval_rag_anything_adapter.adapter as adapter_module
@@ -145,6 +148,23 @@ async def prepare_with_fake(
     assert prepared.runtime_profile.system_version == "1.3.1"
     assert prepared.effective_config["runtime"]["lightrag_version"] == "1.4.9"
     return adapter, runtime, prepare_context, prepared
+
+
+def test_worker_binds_managed_profile_and_installed_revision(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert resolve_config({"connection_mode": "managed_worker"}).connection_mode == "managed_worker"
+    with pytest.raises(ValueError, match="connection_mode"):
+        resolve_config({"connection_mode": "direct_service"})
+    commit = "ab" * 20
+    package = SimpleNamespace(
+        version="1.3.1",
+        read_text=lambda _: json.dumps({"vcs_info": {"vcs": "git", "commit_id": commit}}),
+    )
+    monkeypatch.setattr(metadata, "distribution", lambda name: package)
+    worker = adapter_module.create_worker_definition()
+    assert worker.identity.system_version == f"1.3.1+git.{commit}"
+    assert adapter_module.code_identity()["raganything"]["git_commit"] == commit
 
 
 def test_config_is_strict_and_model_identity_is_explicit() -> None:

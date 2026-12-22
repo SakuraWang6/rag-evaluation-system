@@ -69,6 +69,27 @@ Gold. It has no runtime manifest, runtime question export or runtime loader.
 Admission, execution, public schemas and Run summaries do not import or refer
 to Bundle 3; a formal Run always resolves the immutable Release directly.
 
+## Adapter discovery and runtime isolation
+
+The [profile registry](../../platform/src/rag_eval/adapters/profiles.py) reads
+packaged JSON manifests and, optionally, an operator-controlled directory at
+startup. It supplies the same versioned defaults, connection capabilities and
+image references to the API, resolver and Docker provider. New installations
+start with no connections. A saved connection pins an explicit profile version.
+No RAG package is imported to list the profiles.
+
+A local Worker uses the configured Python interpreter and installed packages.
+It receives an explicit connection mode and credentials for that mode only.
+The Platform never discovers a target checkout, reads its Git state or adds
+a sibling directory to the import path. The Worker reports the installed
+runtime version, including the resolved commit when distribution metadata
+provides one. This identity is separate from the adapter and profile versions.
+A direct-service adapter owns its health protocol and index access. Its
+readiness cannot certify the remote model or index version.
+
+See the [integration guide](../../adapters/README.md) for the manifest
+contract and a model-free example.
+
 ## Worker execution
 
 The Platform invokes an isolated Worker through one direct protocol:
@@ -79,7 +100,7 @@ query(prepared_system, NativeQueryV2)    -> AdapterRunResultV2
 ```
 
 `prepare` performs native ingestion for a managed Worker and returns source,
-runtime, observation and ingestion-receipt identities. A direct LightRAG
+runtime, observation and ingestion-receipt identities. A direct service
 connection declares an external pre-existing index and skips ingestion.
 Its answer can be reviewed, but index identity, model identity and retrieval
 provenance remain unverified. Both modes use the same contracts.
@@ -142,7 +163,7 @@ The required CI workflow proves:
 - shared and implementation-specific Adapter conformance;
 - checked-in Schema 2.0 equality;
 - package build and clean installation;
-- model-free LightRAG and RAG-Anything Worker lifecycle;
+- model-free lifecycle checks for each supported Worker and the demo manifest;
 - persisted-only WebUI tests and production build on Node 24.12.0.
 
 These are the maintained local/CI baselines, not an implicit compatibility

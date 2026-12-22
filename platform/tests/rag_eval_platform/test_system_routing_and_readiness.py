@@ -3,6 +3,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 from threading import Event, Thread
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -36,7 +37,6 @@ from rag_eval.systems import (
     ModelReadinessRequirement,
     SystemRegistry,
     SystemResolver,
-    probe_external_lightrag_service,
     probe_model_requirement,
 )
 
@@ -712,8 +712,9 @@ def test_direct_lightrag_connection_is_query_only_and_strips_model_claims(
     assert resolved.execution_metadata["provenance_capability"] == "answer_only"
     assert "OLLAMA_HOST" not in resolved.command.environment
     requirements = service.system_resolver.readiness_requirements(direct)
-    assert requirements.generation.endpoint == direct.service_url
-    assert requirements.generation.model == "service_managed_unverified"
+    assert requirements.generation is None and requirements.embedding is None
+    assert resolved.command.environment["RAG_EVAL_SERVICE_URL"] == direct.service_url
+    assert resolved.command.environment["RAG_EVAL_CONNECTION_MODE"] == "direct_service"
 
     profile = service.products.profiles.get("lightrag", "1.0.2")
     spec = canonical_experiment(
@@ -746,45 +747,49 @@ def test_direct_lightrag_connection_is_query_only_and_strips_model_claims(
         )
 
 
-def test_external_lightrag_readiness_uses_health_only(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("ready", [True, False])
+def test_direct_service_readiness_is_owned_by_the_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ready: bool
 ) -> None:
-    calls: list[tuple[str, dict[str, object]]] = []
+    service = PlatformService(PlatformPaths(tmp_path))
+    calls = []
+    identity = SimpleNamespace(system_id="lightrag", adapter_id="lightrag")
 
-    class Response:
-        def raise_for_status(self) -> None:
-            return None
-
-        def json(self) -> dict[str, str]:
-            return {"status": "healthy"}
-
-    def get(url: str, **kwargs: object) -> Response:
-        calls.append((url, kwargs))
-        return Response()
-
-    monkeypatch.setattr("rag_eval.systems.httpx.get", get)
-    status, message = probe_external_lightrag_service(
-        ModelReadinessRequirement(
-            role="external_lightrag",
-            binding="external_lightrag",
-            model="service_managed_unverified",
-            endpoint="http://127.0.0.1:49153",
-            api_key="test-key",
+    def start(request):
+        calls.append(request.command.environment)
+        return SimpleNamespace(
+            client=SimpleNamespace(health=lambda: SimpleNamespace(identity=identity, ready=ready)),
+            stop=lambda: calls.append("stopped"),
         )
-    )
 
-    assert status == ConnectionComponentStatus.PASSED
-    assert "unverified" in message
-    assert calls == [
-        (
-            "http://127.0.0.1:49153/health",
-            {
-                "headers": {"X-API-Key": "test-key"},
-                "timeout": 8.0,
-                "follow_redirects": False,
-                "trust_env": False,
+    monkeypatch.setattr(service.providers.get("local"), "start", start)
+    monkeypatch.setattr("rag_eval.api.probe_model_requirement", lambda *_: pytest.fail("model probe"))
+    monkeypatch.setattr("rag_eval.systems.httpx.get", lambda *_a, **_k: pytest.fail("service probe"))
+    client = TestClient(create_app(service, start_supervisor=False))
+    url = "http://127.0.0.1:49153"
+    response = client.post(
+        "/api/v1/product/systems/test-draft",
+        json={
+            "connection": {
+                **connection().model_dump(mode="json"),
+                "connection_mode": "direct_service",
+                "service_url": url,
             },
-        )
+            "secrets": {"LIGHTRAG_API_KEY": "test-key"},
+        },
+    )
+    assert response.status_code == 200
+    assert response.json()["status"] == ("passed" if ready else "failed")
+    assert "test-key" not in response.text
+    if ready:
+        assert "unverified" in response.json()["model"]["message"]
+    assert calls == [
+        {
+            "RAG_EVAL_CONNECTION_MODE": "direct_service",
+            "RAG_EVAL_SERVICE_URL": url,
+            "LIGHTRAG_API_KEY": "test-key",
+        },
+        "stopped",
     ]
 
 

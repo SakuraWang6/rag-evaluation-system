@@ -4,6 +4,16 @@ The `rag-eval-platform` distribution (Python package `rag_eval`) owns Benchmark 
 Canonical evidence, native-run admission, Unified Evaluation, immutable Run
 artifacts, comparison, review overlays, reports and the Platform API.
 
+## Adapter boundary
+
+The Platform wheel includes the [profile registry](src/rag_eval/adapters/profiles.py),
+[model binding rules](src/rag_eval/adapters/model_binding.py) and declarative
+[manifests](src/rag_eval/adapters/manifests/). It can start with no engines
+installed and no connections. The API lists supported capabilities from the
+registry. The selected Worker loads the actual adapter package and reports
+its tested system version. See the [integration guide](../adapters/README.md)
+for loading additional manifests and running the synthetic example.
+
 ## Supported runtime
 
 Every new evaluation starts from one immutable Benchmark Release containing

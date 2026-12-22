@@ -160,6 +160,8 @@ jobs:
         run: |
           uv venv "${RUNNER_TEMP}/package-smoke" --python "${PYTHON_BASELINE}"
           uv pip install --python "${RUNNER_TEMP}/package-smoke/bin/python" dist/platform/*.whl
+          "${RUNNER_TEMP}/package-smoke/bin/python" -c \
+            "from rag_eval.adapters.profiles import SystemProfileRegistry; assert SystemProfileRegistry().list()"
           uv pip install --python "${RUNNER_TEMP}/package-smoke/bin/python" --no-deps \
             dist/lightrag/*.whl dist/rag-anything/*.whl
           "${RUNNER_TEMP}/package-smoke/bin/python" -c \

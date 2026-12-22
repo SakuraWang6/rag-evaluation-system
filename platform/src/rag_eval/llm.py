@@ -1,7 +1,7 @@
 """Versioned, local LLM provider and stage-binding configuration.
 
 This module belongs to the editable product layer.  It deliberately does not
-change the Evaluation Core, LightRAG adapter, scorer, or metric contracts.
+change the Evaluation Core, Worker adapters, scorer, or metric contracts.
 Provider configuration is server-owned; API keys are represented only by
 secret references and are never serialized in a response or configuration
 digest.

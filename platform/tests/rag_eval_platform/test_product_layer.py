@@ -9,18 +9,14 @@ from fastapi.testclient import TestClient
 
 from rag_eval.api import create_app
 from rag_eval.products import (
-    LIGHTRAG_CONCISE_RESPONSE_TYPE,
-    LIGHTRAG_CONCISE_USER_PROMPT,
-    LIGHTRAG_DEFAULT_PROFILE_VERSION,
     EvaluationDraft,
     SystemConnection,
     canonical_experiment,
 )
+from rag_eval.secrets import EncryptedDevFileSecretStore, safe_environment
 from rag_eval.service import PlatformService
 from rag_eval.storage.layout import PlatformPaths
-from rag_eval.systems import SystemRegistration, _local_standard_runtime_sources
-from rag_eval.secrets import safe_environment
-from rag_eval.secrets import EncryptedDevFileSecretStore
+from rag_eval.systems import SystemRegistration
 from tests.rag_eval_platform.test_native_formal_cutover import (
     _mark_connection_ready,
 )
@@ -67,9 +63,7 @@ def test_concise_lightrag_profile_freezes_generation_policy_in_experiment(
     service = PlatformService(PlatformPaths(tmp_path / "platform"), product_enabled=True)
     assert service.products is not None
     legacy = service.products.profiles.get("lightrag", "1.0.1")
-    concise = service.products.profiles.get(
-        "lightrag", LIGHTRAG_DEFAULT_PROFILE_VERSION
-    )
+    concise = service.products.profiles.get("lightrag", "1.0.2")
     legacy_connection = SystemConnection(
         system_id="lightrag",
         display_name="LightRAG",
@@ -78,7 +72,7 @@ def test_concise_lightrag_profile_freezes_generation_policy_in_experiment(
         python_executable=sys.executable,
     )
     concise_connection = legacy_connection.model_copy(
-        update={"profile_version": LIGHTRAG_DEFAULT_PROFILE_VERSION}
+        update={"profile_version": "1.0.2"}
     )
     base = {
         "dataset_release_id": "release-1",
@@ -94,61 +88,54 @@ def test_concise_lightrag_profile_freezes_generation_policy_in_experiment(
         case_ids=["case-1"],
     )
     concise_spec = canonical_experiment(
-        EvaluationDraft(profile_version=LIGHTRAG_DEFAULT_PROFILE_VERSION, **base),
+        EvaluationDraft(profile_version="1.0.2", **base),
         concise_connection,
         concise,
         case_ids=["case-1"],
     )
 
     assert concise_spec.adapter_config["generation"] == {
-        "user_prompt": LIGHTRAG_CONCISE_USER_PROMPT,
-        "response_type": LIGHTRAG_CONCISE_RESPONSE_TYPE,
+        "user_prompt": (
+            "When a short label, value, or phrase fully answers the question, output only "
+            "that answer. Otherwise answer directly in at most one or two concise sentences, "
+            "using only facts supported by the provided context. Do not restate the question "
+            "or add introductions, background, speculation, headings, bullet lists, a "
+            "references section, or unrelated details."
+        ),
+        "response_type": (
+            "A direct short answer: one value or phrase, or at most two concise sentences"
+        ),
     }
     assert concise_spec.experiment_id != legacy_spec.experiment_id
 
 
-def test_bootstrap_uses_concise_profile_without_mutating_a_saved_connection(
+def test_startup_preserves_saved_connections_and_respects_deletion(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("RAG_EVAL_BOOTSTRAP_LOCAL_SYSTEM", "1")
     paths = PlatformPaths(tmp_path / "platform")
-    first = PlatformService(paths, product_enabled=True)
-    assert first.products is not None
-    assert (
-        first.products.get_connection("lightrag").profile_version
-        == LIGHTRAG_DEFAULT_PROFILE_VERSION
-    )
-
-    first.products.save_connection(
+    initial = PlatformService(paths, product_enabled=True)
+    assert initial.products is not None
+    saved = initial.products.save_connection(
         SystemConnection(
             system_id="lightrag",
-            display_name="LightRAG (local)",
-            profile_id="lightrag",
-            profile_version="1.0.1",
-            python_executable=sys.executable,
-            request_timeout_seconds=600.0,
-        )
-    )
-    preserved_default = PlatformService(paths, product_enabled=True)
-    assert preserved_default.products is not None
-    assert (
-        preserved_default.products.get_connection("lightrag").profile_version
-        == "1.0.1"
-    )
-
-    preserved_default.products.save_connection(
-        SystemConnection(
-            system_id="lightrag",
-            display_name="LightRAG (local)",
+            display_name="Existing connection",
             profile_id="lightrag",
             profile_version="1.0.1",
             python_executable=sys.executable,
             query_overrides={"generation_options": {"user_prompt": "custom"}},
         )
     )
-    preserved_custom = PlatformService(paths, product_enabled=True)
-    assert preserved_custom.products is not None
-    assert preserved_custom.products.get_connection("lightrag").profile_version == "1.0.1"
+
+    monkeypatch.setenv("RAG_EVAL_LIGHTRAG_WORKER_PYTHON", "/other/venv/bin/python")
+    reopened = PlatformService(paths, product_enabled=True)
+    assert reopened.products is not None
+    assert reopened.products.connections.list() == [saved]
+
+    reopened.products.delete_connection(saved.system_id)
+    restarted = PlatformService(paths, product_enabled=True)
+    assert restarted.products is not None
+    assert restarted.products.connections.list() == []
 
 
 def test_legacy_profile_without_model_identity_fails_before_execution(tmp_path: Path) -> None:
@@ -422,16 +409,32 @@ def test_basic_system_uses_profile_runtime_configuration_without_exposing_a_path
     assert service.products.get_connection("lightrag").python_executable == "/managed/lightrag/python"
 
 
-def test_local_lightrag_runtime_prefers_an_explicit_source_checkout(
+def test_local_worker_uses_installed_packages_even_with_a_legacy_source_override(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     checkout = tmp_path / "LightRAG"
     (checkout / "lightrag").mkdir(parents=True)
+    monkeypatch.delenv("RAG_EVAL_LIGHTRAG_SOURCE", raising=False)
+    service = PlatformService(PlatformPaths(tmp_path / "platform"), product_enabled=True)
+    assert service.products is not None
+    connection = service.products.save_connection(
+        SystemConnection(
+            system_id="lightrag",
+            display_name="Isolated worker",
+            profile_id="lightrag",
+            profile_version="1.0.2",
+            python_executable="/worker/venv/bin/python",
+        )
+    )
+    resolver = service.system_resolver
+    before = resolver.plan_identity(connection.system_id, expected_adapter_id="lightrag")
     monkeypatch.setenv("RAG_EVAL_LIGHTRAG_SOURCE", str(checkout))
+    resolved = resolver.resolve_candidate(connection)
+    after = resolver.plan_identity(connection.system_id, expected_adapter_id="lightrag")
 
-    sources = _local_standard_runtime_sources("lightrag")
-
-    assert sources[-1] == str(checkout.resolve())
+    assert before == after
+    assert resolved.command.python_executable == connection.python_executable
+    assert "PYTHONPATH" not in resolved.command.environment
 
 
 def test_product_disabled_does_not_restore_retired_dataset_routes(tmp_path: Path) -> None:

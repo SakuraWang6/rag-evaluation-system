@@ -21,12 +21,33 @@ npm run dev -- --host 127.0.0.1 --port 4178 --strictPort
 
 默认 API 地址为 `http://127.0.0.1:8765/api/v1`。如需连接其他地址，在启动 Vite 或构建前设置 `VITE_RAG_EVAL_API`，保留末尾的 `/api/v1`。浏览器能读取 Vite 暴露的变量，请勿把凭据写入这些变量。
 
+## 连接被测系统
+
+首次启动时“已配置系统”可以为空。界面从 `GET /api/v1/product/profiles` 读取已注册的适配器和版本，从 `GET /api/v1/product/systems` 读取已保存的连接。前端只访问评测平台 API。新增被测系统可按[适配器说明](../adapters/README.md)注册，前端会显示其声明的查询模式、连接方式、凭据用途和模型要求。
+
+如需在没有模型服务的环境中体验连接流程，可在本目录启动前设置以下变量。示例目录只包含[合成 Worker 配置](../platform/examples/adapters/fake.json)。运行环境应只加载可信的适配器配置。
+
+```bash
+export RAG_EVAL_ADAPTER_MANIFEST_DIR="$(cd ../platform/examples/adapters && pwd)"
+../platform/scripts/start-local.sh
+```
+
+进入“系统”，选择 **Demo · Synthetic Worker**，点击“保存系统”，再点击“测试已保存连接”。草稿测试不会更新已保存的就绪状态。该 Worker 可检查评测链路，无需选择模型。使用模型自动制题仍需单独配置制题服务。
+
+| 适配器声明或连接方式 | 运行时选项 |
+| --- | --- |
+| `independent` | 分别选择已检测到的生成模型和嵌入模型 |
+| `shared_ollama` | 选择同时提供两种模型的 Ollama 服务，嵌入模型列表随生成模型的服务变化 |
+| `worker_managed` | Worker 自行管理运行环境，表单省略模型选择 |
+| 直连已有服务 | 由适配器桥接用户填写的 URL。只评测答案，服务端模型和索引身份未经平台验证 |
+
 ## 从文档到评测结果
 
 1. 在数据集页面上传 DOCX，检查解析结果、制题目标和候选题。审核答案、证据与替代证据，发布不可变的基准版本。
-2. 添加系统并测试连接。平台托管模式需要配置模型和 Worker。直连已有服务时，由已有服务管理索引和模型。
+2. 保存被测系统连接并测试。升级适配器配置版本后，重新测试已保存的连接。
 3. 在新建评测页面选择已发布版本和系统，确认配置后运行。
-4. 在运行详情和案例中查看指标、证据流与审核记录。存在可验证的原文映射时，可从证据跳到对应段落或表格单元格。
+4. 在运行详情中核对“被测系统版本”。这里显示运行时实际报告的版本，包括可用的完整 Git 提交标识。未验证的版本会保留原始标记。
+5. 在运行详情和案例中查看指标、证据流与审核记录。存在可验证的原文映射时，可从证据跳到对应段落或表格单元格。
 
 评测使用 RAG 自身的解析、切分和索引流程。结果界面读取平台提供的 [Artifact 2.0 视图](../docs/architecture/ARTIFACT_V2_PRESENTATION.md)。`observed` 且数值为 0 表示已确认的零分，`unavailable` 表示当前观测不足以确定数值。评分、证据溯源和比较资格均由平台确定，后续审核记录独立保存。
 
@@ -38,14 +59,15 @@ npm run dev -- --host 127.0.0.1 --port 4178 --strictPort
 | DOCX 制题、后台任务、目标准入和审核表单 | [authoring/](src/authoring/) |
 | 运行详情、案例、指标和对比 | [artifacts/](src/artifacts/) |
 | 制题与结果共用的原文定位、分页、下载和预览 | [documents/](src/documents/) |
-| 系统连接、模型配置、评测向导和选择规则 | [ProductPages.tsx](src/components/ProductPages.tsx)、[productFlow.ts](src/productFlow.ts) |
+| 被测系统、适配器能力、凭据和就绪检查 | [systems/](src/systems/) |
+| 模型配置、评测向导和草稿恢复 | [ProductPages.tsx](src/components/ProductPages.tsx)、[productFlow.ts](src/productFlow.ts) |
 | 页面框架、控件和错误提示 | [AppShell.tsx](src/components/AppShell.tsx)、[primitives.tsx](src/components/primitives.tsx)、[feedback.tsx](src/components/feedback.tsx) |
 | API 请求与类型 | [api.ts](src/api.ts)、[types.ts](src/types.ts)、[前后端共享契约](../contracts/webui-critical-api.json) |
 | 中文和英文文案 | [i18n/](src/i18n/) |
 
 ## 验证
 
-在本目录执行以下命令。测试与对应模块放在一起，可用 `npm test -- src/documents` 单独检查文档阅读器。
+在本目录执行以下命令。测试与对应模块放在一起，可用 `npm test -- src/systems src/productFlow.test.ts` 单独检查适配器能力、凭据和草稿恢复。
 
 ```bash
 npm test

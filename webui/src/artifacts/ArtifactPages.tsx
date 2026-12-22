@@ -158,6 +158,25 @@ function PipelineSummary({ localizations, deltas, technical }: { localizations: 
   </details>
 }
 
+export function RunSystemVersions({ profiles }: {
+  profiles: NonNullable<ArtifactOverviewV2['manifest']>['runtime_profiles']
+}) {
+  const { t } = useLocale()
+  // Multiple runtime configurations can refer to one tested revision.
+  const versions = new Map(profiles.map((profile) => [
+    JSON.stringify([profile.system_id, profile.system_version]), profile,
+  ]))
+  return <section className="run-system-versions">
+    <h3>{t('artifact.run.systemVersions')}</h3>
+    {versions.size ? <dl>
+      {Array.from(versions, ([key, profile]) => <div key={key}>
+        <dt>{profile.system_id}</dt>
+        <dd><code>{profile.system_version}</code></dd>
+      </div>)}
+    </dl> : <p>{t('artifact.run.systemVersionMissing')}</p>}
+  </section>
+}
+
 export function ArtifactRunDetailPage({ runId, runs, go, onChanged }: { runId: string; runs: RunRecordViewV2[]; go: Go; onChanged?: () => Promise<unknown> | void }) {
   const { t, formatDate } = useLocale()
   const [overview, setOverview] = useState<ArtifactOverviewV2 | null>(null)
@@ -232,6 +251,8 @@ export function ArtifactRunDetailPage({ runId, runs, go, onChanged }: { runId: s
       <details className="run-name-editor"><summary>{t('artifact.run.rename')}</summary><div><input value={nameDraft} maxLength={160} onChange={(event) => setNameDraft(event.target.value)} /><Button disabled={nameBusy || !nameDraft.trim()} onClick={() => void saveName()}>{nameBusy ? t('artifact.run.saving') : t('artifact.run.saveName')}</Button></div></details>
       {overview && <AvailabilityNotice value={overview} />}
       <div className="run-detail-facts"><span><small>{t('artifact.run.system')}</small><b>{run.system_id}</b></span><span><small>{t('artifact.run.benchmarkRelease')}</small><b>{overview?.manifest?.benchmark_identity.release_id ?? run.benchmark_release_id}</b></span><span><small>{t('artifact.run.created')}</small><b>{formatDate(run.created_at)}</b></span><span><small>{t('artifact.run.contract')}</small><b>{overview?.artifact_contract_version ?? '—'}</b></span></div>
+      {overview?.run_id === run.run_id && overview.availability === 'available' &&
+        <RunSystemVersions profiles={overview.manifest?.runtime_profiles ?? []} />}
       {summary && <section className="run-judgment-summary"><div><span>{t('artifact.run.leaderboard')}</span><b>{summary.leaderboard_eligibility.eligible ? t('artifact.run.eligible') : t('artifact.run.ineligible')}</b>{summary.leaderboard_eligibility.eligible ? <small>{t('artifact.run.eligibleReason')}</small> : <><small>{t('artifact.run.ineligibleReasonCount', { count: eligibilityReasons.length })}</small><details className="leaderboard-reasons"><summary>{t('artifact.run.showIneligibleReasons')}</summary><ul>{eligibilityReasons.map((reason) => <li key={reason}>{reason}</li>)}</ul></details></>}</div><div><span>{t('artifact.run.caseCount')}</span><b>{summary.case_count}</b><small>{Object.entries(summary.execution_status_counts).map(([status, count]) => `${enumLabel(status, t)} ${count}`).join(' · ')}</small></div><div><span>{t('artifact.run.coreMetrics')}</span><b>{coreMetrics.filter((metric) => metric.status === 'observed').length}/{coreMetrics.length}</b><small>{t('artifact.run.requiredMetrics')}</small></div></section>}
       {reviewSummary && <section className="run-effective-reviews"><header><div><h3>{t('artifact.review.effectiveSummary')}</h3><p>{t('artifact.review.effectiveSummaryHint')}</p></div><StatusBadge state={reviewSummary.raw_artifact_metrics_immutable ? 'immutable' : 'warning'} /></header><div><article><b>{t('artifact.review.correctnessTitle')}</b><p>{Object.entries(reviewSummary.correctness.counts).map(([verdict, count]) => `${enumLabel(verdict, t)} ${count}`).join(' · ')}</p><small>{t('artifact.review.effectiveSources', { sources: Object.entries(correctnessSources).map(([source, count]) => `${enumLabel(source, t)} ${count}`).join(' · ') })}</small></article><article><b>{t('artifact.review.supportTitle')}</b><p>{Object.entries(reviewSummary.answer_support.counts).map(([verdict, count]) => `${enumLabel(verdict, t)} ${count}`).join(' · ')}</p><small>{t('artifact.review.effectiveSources', { sources: Object.entries(supportSources).map(([source, count]) => `${enumLabel(source, t)} ${count}`).join(' · ') })}</small></article></div></section>}
       {reviewSummaryError && <p className="artifact-unavailable-note">{t('artifact.review.summaryUnavailable')}</p>}

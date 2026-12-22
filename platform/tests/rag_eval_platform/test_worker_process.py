@@ -37,17 +37,18 @@ def _assert_worker_resources_cleared(worker: WorkerProcess) -> None:
     assert worker._log_file is None
 
 
-def test_fake_adapter_runs_over_real_loopback_process(tmp_path: Path) -> None:
+def test_fake_adapter_runs_over_real_loopback_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A launcher run from an unrelated checkout must not load shadow modules.
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "rag_eval.py").write_text("raise RuntimeError('shadow module')")
     platform_src = Path(__file__).resolve().parents[2] / "src"
-    inherited_pythonpath = os.environ.get("PYTHONPATH", "")
-    pythonpath = str(platform_src)
-    if inherited_pythonpath:
-        pythonpath = os.pathsep.join([pythonpath, inherited_pythonpath])
     command = WorkerCommand(
         adapter_id="fake",
         adapter_factory="rag_eval.adapters.fake:create_worker_definition",
         python_executable=sys.executable,
-        environment={"PYTHONPATH": pythonpath},
+        environment={"PYTHONPATH": str(platform_src)},
     )
     try:
         process = WorkerProcess(
@@ -112,6 +113,22 @@ def test_worker_prepends_selected_python_bin_to_path(
     monkeypatch.setattr(
         "rag_eval.worker.process.terminate_process_group", lambda *_args, **_kwargs: True
     )
+    # Use a synthetic environment so assertion failures cannot print real values.
+    monkeypatch.setattr(os, "environ", {"PATH": "/usr/bin"})
+    platform_only = {
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "RAG_EVAL_SECRET_STORE_KEY",
+        "RAG_EVAL_AUTHORING_REMOTE_AUTH",
+        "RAG_EVAL_WORKER_ALLOW_CONTAINER_BIND",
+        "RAG_EVAL_OTHER_SOURCE",
+        "OTHER_API_KEY",
+        "OTHER_AUTH_TOKEN",
+    }
+    for key in platform_only:
+        monkeypatch.setenv(key, "must-not-inherit")
+    monkeypatch.setenv("LLM_BINDING_API_KEY", "from-parent")
+    monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(tmp_path / "cache"))
     executable = tmp_path / "venv" / "bin" / "python"
     executable.parent.mkdir(parents=True)
     executable.write_text("")
@@ -120,6 +137,7 @@ def test_worker_prepends_selected_python_bin_to_path(
             adapter_id="fake",
             adapter_factory="rag_eval.adapters.fake:create_worker_definition",
             python_executable=str(executable),
+            environment={"LLM_BINDING_API_KEY": "from-connection"},
         ),
         run_id="run-path",
         log_path=tmp_path / "worker.log",
@@ -130,6 +148,10 @@ def test_worker_prepends_selected_python_bin_to_path(
     environment = captured["env"]
     assert isinstance(environment, dict)
     assert environment["PATH"].split(os.pathsep)[0] == str(executable.parent)
+    assert platform_only.isdisjoint(environment)
+    assert environment["RAG_EVAL_WORKER_TOKEN"] == process.token
+    assert environment["LLM_BINDING_API_KEY"] == "from-connection"
+    assert environment["TIKTOKEN_CACHE_DIR"] == str(tmp_path / "cache")
     assert process.cancel()
     _assert_worker_resources_cleared(process)
 

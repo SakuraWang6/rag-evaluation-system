@@ -22,10 +22,13 @@ from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from rag_eval.adapters.model_binding import bind_adapter_models
+from rag_eval.adapters.profiles import SystemProfile, SystemProfileRegistry
 from rag_eval.contracts.benchmark import benchmark_case_selection_id
 from rag_eval.contracts.run import ExperimentSpec, RuntimeModelSelection
 from rag_eval.evaluation.unified.scorer import scorer_source_digest
 from rag_eval.runtime_admission import require_no_public_corpus_selector
+from rag_eval.secrets import SAFE_ENVIRONMENT_KEYS
 from rag_eval.storage.atomic import atomic_write_json
 from rag_eval.storage.ids import safe_id
 
@@ -39,40 +42,6 @@ class ProductMode(StrEnum):
     ADVANCED = "advanced"
 
 
-LIGHTRAG_DEFAULT_PROFILE_VERSION = "1.0.2"
-LIGHTRAG_CONCISE_RESPONSE_TYPE = (
-    "A direct short answer: one value or phrase, or at most two concise sentences"
-)
-LIGHTRAG_CONCISE_USER_PROMPT = (
-    "When a short label, value, or phrase fully answers the question, output only "
-    "that answer. Otherwise answer directly in at most one or two concise sentences, "
-    "using only facts supported by the provided context. Do not restate the question "
-    "or add introductions, background, speculation, headings, bullet lists, a "
-    "references section, or unrelated details."
-)
-
-# Product System connections are launch recipes for trusted Standard Profiles,
-# not an arbitrary process-environment editor.  Physical hosts are resolved
-# from ``logical_endpoint_ref`` and credentials use the separate secret store.
-PRODUCT_NON_SECRET_ENVIRONMENT_KEYS = frozenset(
-    {
-        "EMBEDDING_BINDING",
-        "EMBEDDING_MODEL",
-        "LLM_BINDING",
-        "LLM_MODEL",
-        "QUERY_LLM_BINDING",
-        "QUERY_LLM_MODEL",
-        "RAG_EVAL_SEED",
-    }
-)
-PRODUCT_SECRET_ENVIRONMENT_KEYS = frozenset(
-    {
-        "EMBEDDING_BINDING_API_KEY",
-        "LIGHTRAG_API_KEY",
-        "LLM_BINDING_API_KEY",
-        "QUERY_LLM_BINDING_API_KEY",
-    }
-)
 _FORBIDDEN_ADAPTER_ROUTE_KEYS = frozenset(
     {
         "api_key",
@@ -87,265 +56,6 @@ _FORBIDDEN_ADAPTER_ROUTE_KEYS = frozenset(
         "query_llm_host",
     }
 )
-
-
-class SystemProfile(ProductModel):
-    """An immutable, versioned set of fully declarative product defaults."""
-
-    profile_id: str = Field(pattern=r"^[a-z][a-z0-9_-]*$")
-    profile_version: str = Field(pattern=r"^[0-9]+\.[0-9]+\.[0-9]+$")
-    display_name: str = Field(min_length=1)
-    system_id: str = Field(min_length=1)
-    adapter_id: str = Field(min_length=1)
-    adapter_factory: str = Field(pattern=r"^[A-Za-z_][\w.]*:[A-Za-z_]\w*$")
-    defaults: dict[str, dict[str, Any]]
-    default_logical_endpoint: str = "ollama.local"
-    docker_image: str | None = None
-    query_modes: tuple[str, ...] = Field(min_length=1)
-    query_timeout_min_seconds: int | None = Field(default=None, ge=1)
-
-    @model_validator(mode="after")
-    def validate_defaults(self) -> SystemProfile:
-        if set(self.defaults) != {"adapter_config", "query_config", "metric_config"}:
-            raise ValueError("profile defaults must contain adapter_config, query_config, metric_config")
-        return self
-
-
-def builtin_profiles() -> tuple[SystemProfile, ...]:
-    """Stable profile versions. Changing defaults requires a new version entry."""
-    common_metrics = {"k_values": [1, 3, 5]}
-    return (
-        SystemProfile(
-            profile_id="lightrag",
-            profile_version="1.0.0",
-            display_name="LightRAG",
-            system_id="lightrag",
-            adapter_id="lightrag",
-            adapter_factory="rag_eval_lightrag_adapter.adapter:create_worker_definition",
-            defaults={
-                "adapter_config": {
-                    "profile": "legacy",
-                    "query_mode": "naive",
-                    "retrieval_candidate_k": 20,
-                    "final_context_k": 5,
-                    "max_context_tokens": 12000,
-                    "model": {"llm_binding": "ollama", "embedding_binding": "ollama"},
-                    "generation": {},
-                },
-                "query_config": {
-                    "generate_answer": True,
-                    "retrieval_candidate_k": 20,
-                    "final_context_k": 5,
-                    "max_context_tokens": 12000,
-                    "generation_options": {},
-                },
-                "metric_config": common_metrics,
-            },
-            docker_image="rag-eval-adapter-lightrag:0.1.0",
-            query_modes=("naive", "local", "global", "hybrid", "mix"),
-            query_timeout_min_seconds=30,
-        ),
-        # Retain 1.0.0 for already-saved connections and drafts.  New Basic
-        # configurations bind model identities through this immutable profile
-        # rather than allowing an upstream LightRAG default to leak in.
-        SystemProfile(
-            profile_id="lightrag",
-            profile_version="1.0.1",
-            display_name="LightRAG",
-            system_id="lightrag",
-            adapter_id="lightrag",
-            adapter_factory="rag_eval_lightrag_adapter.adapter:create_worker_definition",
-            defaults={
-                "adapter_config": {
-                    "profile": "legacy",
-                    "query_mode": "naive",
-                    "retrieval_candidate_k": 20,
-                    "final_context_k": 5,
-                    "max_context_tokens": 12000,
-                    "model": {
-                        "llm_binding": "ollama",
-                        "embedding_binding": "ollama",
-                        "llm_model": "qwen3:4b-instruct",
-                        "embedding_model": "bge-m3:latest",
-                    },
-                    "generation": {},
-                },
-                "query_config": {
-                    "generate_answer": True,
-                    "retrieval_candidate_k": 20,
-                    "final_context_k": 5,
-                    "max_context_tokens": 12000,
-                    "generation_options": {},
-                },
-                "metric_config": common_metrics,
-            },
-            docker_image="rag-eval-adapter-lightrag:0.1.0",
-            query_modes=("naive", "local", "global", "hybrid", "mix"),
-            query_timeout_min_seconds=30,
-        ),
-        # Keep 1.0.1 immutable for existing experiments.  The new profile
-        # freezes answer brevity in the ExperimentSpec instead of inheriting
-        # LightRAG's upstream "Multiple Paragraphs" response default.
-        SystemProfile(
-            profile_id="lightrag",
-            profile_version=LIGHTRAG_DEFAULT_PROFILE_VERSION,
-            display_name="LightRAG",
-            system_id="lightrag",
-            adapter_id="lightrag",
-            adapter_factory="rag_eval_lightrag_adapter.adapter:create_worker_definition",
-            defaults={
-                "adapter_config": {
-                    "profile": "legacy",
-                    "query_mode": "naive",
-                    "retrieval_candidate_k": 20,
-                    "final_context_k": 5,
-                    "max_context_tokens": 12000,
-                    "model": {
-                        "llm_binding": "ollama",
-                        "embedding_binding": "ollama",
-                        "llm_model": "qwen3:4b-instruct",
-                        "embedding_model": "bge-m3:latest",
-                    },
-                    "generation": {
-                        "user_prompt": LIGHTRAG_CONCISE_USER_PROMPT,
-                        "response_type": LIGHTRAG_CONCISE_RESPONSE_TYPE,
-                    },
-                },
-                "query_config": {
-                    "generate_answer": True,
-                    "retrieval_candidate_k": 20,
-                    "final_context_k": 5,
-                    "max_context_tokens": 12000,
-                    "generation_options": {},
-                },
-                "metric_config": common_metrics,
-            },
-            docker_image="rag-eval-adapter-lightrag:0.1.0",
-            query_modes=("naive", "local", "global", "hybrid", "mix"),
-            query_timeout_min_seconds=30,
-        ),
-        SystemProfile(
-            profile_id="rag-anything",
-            profile_version="1.0.0",
-            display_name="RAG-Anything",
-            system_id="rag-anything",
-            adapter_id="rag-anything",
-            adapter_factory="rag_eval_rag_anything_adapter.adapter:create_worker_definition",
-            defaults={
-                "adapter_config": {
-                    "parser": "mineru",
-                    "parse_method": "txt",
-                    "query_mode": "mix",
-                    "chunk_top_k": 20,
-                    "max_context_tokens": 12000,
-                    "model": {
-                        "binding": "ollama",
-                        "llm_model": "qwen3:4b-instruct",
-                        "embedding_model": "bge-m3:latest",
-                    },
-                    "generation": {},
-                },
-                "query_config": {
-                    "generate_answer": True,
-                    "retrieval_candidate_k": 20,
-                    "final_context_k": 5,
-                    "max_context_tokens": 12000,
-                    "generation_options": {},
-                },
-                "metric_config": common_metrics,
-            },
-            docker_image="rag-eval-adapter-rag-anything:0.1.0",
-            query_modes=("naive", "mix"),
-        ),
-        # The product dataset authoring path is UTF-8 text/Markdown only in
-        # this release.  Keep the historical multimedia-capable profile, and
-        # add a separate text-safe version instead of silently changing it.
-        SystemProfile(
-            profile_id="rag-anything",
-            profile_version="1.0.1",
-            display_name="RAG-Anything",
-            system_id="rag-anything",
-            adapter_id="rag-anything",
-            adapter_factory="rag_eval_rag_anything_adapter.adapter:create_worker_definition",
-            defaults={
-                "adapter_config": {
-                    "parser": "mineru",
-                    "parse_method": "txt",
-                    "query_mode": "naive",
-                    "chunking": {
-                        "chunk_token_size": 120,
-                        "chunk_overlap_token_size": 20,
-                    },
-                    "top_k": 3,
-                    "chunk_top_k": 1,
-                    "max_context_tokens": 2000,
-                    "enable_image_processing": False,
-                    "enable_table_processing": False,
-                    "enable_equation_processing": False,
-                    "model": {
-                        "binding": "ollama",
-                        "llm_model": "qwen3:4b-instruct",
-                        "embedding_model": "bge-m3:latest",
-                    },
-                    "generation": {},
-                },
-                "query_config": {
-                    "generate_answer": True,
-                    "retrieval_candidate_k": 3,
-                    "final_context_k": 1,
-                    "max_context_tokens": 2000,
-                    "generation_options": {},
-                },
-                "metric_config": common_metrics,
-            },
-            docker_image="rag-eval-adapter-rag-anything:0.1.0",
-            query_modes=("naive", "mix"),
-        ),
-    )
-
-
-class SystemProfileRegistry:
-    def __init__(self) -> None:
-        self._profiles = {(item.profile_id, item.profile_version): item for item in builtin_profiles()}
-
-    def list(self) -> list[SystemProfile]:
-        # New configuration surfaces may safely use the first version for a
-        # profile, while saved connections remain pinned to their exact
-        # immutable version.
-        return list(
-            sorted(
-                self._profiles.values(),
-                key=lambda item: (
-                    item.display_name.casefold(),
-                    tuple(-part for part in _semantic_version(item.profile_version)),
-                ),
-            )
-        )
-
-    def get(self, profile_id: str, profile_version: str) -> SystemProfile:
-        try:
-            return self._profiles[(profile_id, profile_version)]
-        except KeyError as exc:
-            raise FileNotFoundError(f"unknown system profile {profile_id}@{profile_version}") from exc
-
-    def latest(self, profile_id: str) -> SystemProfile:
-        candidates = [
-            item for item in self._profiles.values() if item.profile_id == profile_id
-        ]
-        if not candidates:
-            raise FileNotFoundError(f"unknown system profile {profile_id}")
-        return max(
-            candidates,
-            key=lambda item: _semantic_version(item.profile_version),
-        )
-
-    def is_latest(self, profile_id: str, profile_version: str) -> bool:
-        return self.latest(profile_id).profile_version == profile_version
-
-
-def _semantic_version(value: str) -> tuple[int, int, int]:
-    major, minor, patch = value.split(".")
-    return int(major), int(minor), int(patch)
 
 
 class ConnectionComponentStatus(StrEnum):
@@ -448,14 +158,12 @@ class SystemConnection(ProductModel):
     @model_validator(mode="after")
     def validate_connection_mode(self) -> SystemConnection:
         if self.connection_mode == "direct_service":
-            if self.system_id != "lightrag" or self.profile_id != "lightrag":
-                raise ValueError("direct service mode is supported only for LightRAG")
             if self.execution_provider != "local":
                 raise ValueError(
-                    "direct LightRAG service mode requires the local Worker provider"
+                    "direct service mode requires the local Worker provider"
                 )
             if self.service_url is None:
-                raise ValueError("direct LightRAG service URL is required")
+                raise ValueError("direct service URL is required")
             self.service_url = normalize_direct_service_url(self.service_url)
         elif self.service_url is not None:
             raise ValueError("managed Worker mode must not set a direct service URL")
@@ -567,17 +275,17 @@ def normalize_direct_service_url(value: str) -> str:
     candidate = value.strip()
     parsed = urlsplit(candidate)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-        raise ValueError("direct LightRAG service URL must be absolute HTTP(S)")
+        raise ValueError("direct service URL must be absolute HTTP(S)")
     if parsed.username is not None or parsed.password is not None:
-        raise ValueError("direct LightRAG service URL must not contain credentials")
+        raise ValueError("direct service URL must not contain credentials")
     if parsed.query or parsed.fragment:
-        raise ValueError("direct LightRAG service URL must not contain query or fragment")
+        raise ValueError("direct service URL must not contain query or fragment")
     try:
         _ = parsed.port  # urlsplit defers range validation until this property is read.
     except ValueError as exc:
-        raise ValueError("direct LightRAG service URL has an invalid port") from exc
+        raise ValueError("direct service URL has an invalid port") from exc
     if parsed.path not in {"", "/"}:
-        raise ValueError("direct LightRAG service URL must not contain a path")
+        raise ValueError("direct service URL must not contain a path")
     return urlunsplit((parsed.scheme.lower(), parsed.netloc, "", "", ""))
 
 
@@ -666,34 +374,22 @@ def canonical_experiment(
         raise ValueError("evaluation draft and system connection profile versions differ")
     if connection.system_id != profile.system_id or connection.profile_id != profile.profile_id:
         raise ValueError("system connection does not match selected profile")
+    profile.validate_mode(connection.connection_mode, connection.execution_provider)
     if draft.formal:
         raise ValueError("formal experiments must be created in Advanced with frozen research artifacts")
     adapter = deep_merge(profile.defaults["adapter_config"], connection.adapter_overrides)
     adapter = deep_merge(adapter, draft.adapter_overrides)
+    if "query_mode" in adapter and adapter["query_mode"] not in profile.query_modes:
+        raise ValueError("query mode is not supported by the selected adapter")
     adapter["connection_mode"] = connection.connection_mode
+    bind_adapter_models(adapter, profile, connection.connection_mode, draft.runtime_model_selection)
     if connection.connection_mode == "direct_service":
-        if draft.runtime_model_selection is not None:
-            raise ValueError(
-                "direct LightRAG service mode cannot claim Platform-owned runtime models"
-            )
-        # The external service owns its index and model configuration. Remove
-        # profile model defaults so the frozen Experiment cannot imply that
-        # Platform launched or verified those models.
-        adapter.pop("model", None)
         adapter["service_url"] = connection.service_url
     require_no_public_corpus_selector(adapter)
     query = deep_merge(profile.defaults["query_config"], connection.query_overrides)
     query = deep_merge(query, draft.query_overrides)
     metrics = deep_merge(profile.defaults["metric_config"], connection.metric_overrides)
     metrics = deep_merge(metrics, draft.metric_overrides)
-    if draft.runtime_model_selection is not None:
-        adapter = _apply_runtime_model_selection(
-            adapter,
-            adapter_id=profile.adapter_id,
-            selection=draft.runtime_model_selection,
-        )
-    if connection.connection_mode == "managed_worker":
-        _require_explicit_model_identities(adapter)
     selected_case_ids = None if draft.case_ids is None else sorted(draft.case_ids)
     selected = sorted(case_ids if selected_case_ids is None else selected_case_ids)
     policy = "all" if draft.case_ids is None else "explicit"
@@ -757,77 +453,6 @@ def canonical_experiment(
         seed=draft.seed,
         repetitions=draft.repetitions,
     )
-
-
-def _apply_runtime_model_selection(
-    adapter_config: dict[str, Any],
-    *,
-    adapter_id: str,
-    selection: RuntimeModelSelection,
-) -> dict[str, Any]:
-    """Compile provider-aware choices without persisting physical endpoints."""
-
-    result = json.loads(json.dumps(adapter_config))
-    model = dict(result.get("model") or {})
-    generation_binding = (
-        "ollama"
-        if selection.generation.provider_kind == "ollama"
-        else "openai"
-    )
-    embedding_binding = (
-        "ollama"
-        if selection.embedding.provider_kind == "ollama"
-        else "openai"
-    )
-    if adapter_id == "lightrag":
-        model.update(
-            {
-                "llm_binding": generation_binding,
-                "llm_model": selection.generation.model,
-                "query_llm_binding": generation_binding,
-                "query_llm_model": selection.generation.model,
-                "embedding_binding": embedding_binding,
-                "embedding_model": selection.embedding.model,
-            }
-        )
-    elif adapter_id == "rag-anything":
-        if (
-            selection.generation.provider_kind != "ollama"
-            or selection.embedding.provider_kind != "ollama"
-            or selection.generation.provider_id != selection.embedding.provider_id
-        ):
-            raise ValueError(
-                "RAG-Anything requires generation and embedding from one Ollama provider"
-            )
-        model.update(
-            {
-                "binding": "ollama",
-                "llm_model": selection.generation.model,
-                "embedding_model": selection.embedding.model,
-            }
-        )
-    else:
-        raise ValueError(
-            f"runtime model selection is unsupported for adapter {adapter_id!r}"
-        )
-    # Hosts and credentials stay out of ExperimentSpec.  SystemResolver adds
-    # them only to the launch environment after verifying provider digests.
-    result["model"] = model
-    return result
-
-
-def _require_explicit_model_identities(adapter_config: dict[str, Any]) -> None:
-    """Reject product drafts that would otherwise use an upstream model default."""
-    model = adapter_config.get("model")
-    if not isinstance(model, dict):
-        raise ValueError("generation model and embedding model are required")
-    missing = [
-        label
-        for key, label in (("llm_model", "generation model"), ("embedding_model", "embedding model"))
-        if not isinstance(model.get(key), str) or not model[key].strip()
-    ]
-    if missing:
-        raise ValueError(f"missing required {', '.join(missing)}")
 
 
 class JsonProductStore:
@@ -1024,6 +649,9 @@ class ProductResources:
         )
         if connection.system_id != profile.system_id:
             raise ValueError("system connection does not match selected profile")
+        profile.validate_mode(connection.connection_mode, connection.execution_provider)
+        if (profile.model_binding == "worker_managed") != (connection.logical_endpoint_ref == "worker.managed"):
+            raise ValueError("model endpoint does not match the selected profile")
         executable = Path(connection.python_executable)
         if (
             not executable.is_absolute()
@@ -1034,7 +662,7 @@ class ProductResources:
             )
         unknown_environment = sorted(
             set(connection.non_secret_environment).difference(
-                PRODUCT_NON_SECRET_ENVIRONMENT_KEYS
+                SAFE_ENVIRONMENT_KEYS
             )
         )
         if unknown_environment:
@@ -1044,7 +672,7 @@ class ProductResources:
             )
         unknown_secrets = sorted(
             set(connection.secret_bindings).difference(
-                PRODUCT_SECRET_ENVIRONMENT_KEYS
+                profile.all_credential_keys
             )
         )
         if unknown_secrets:

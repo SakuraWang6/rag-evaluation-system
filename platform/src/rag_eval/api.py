@@ -109,7 +109,7 @@ from rag_eval.runtime_admission import NewRunAdmissionError
 from rag_eval.secrets import persist_with_secret_rotation
 from rag_eval.service import PlatformService
 from rag_eval.storage.ids import safe_id
-from rag_eval.systems import probe_external_lightrag_service, probe_model_requirement
+from rag_eval.systems import probe_model_requirement
 
 # Keep existing imports from rag_eval.api valid for all request types.
 __all__ = [
@@ -148,18 +148,15 @@ __all__ = [
 _LOGGER = logging.getLogger(__name__)
 
 
-_PRODUCT_SYSTEM_SECRET_KEYS = frozenset(
-    {
-        "LLM_BINDING_API_KEY",
-        "QUERY_LLM_BINDING_API_KEY",
-        "EMBEDDING_BINDING_API_KEY",
-        "LIGHTRAG_API_KEY",
-    }
-)
-
-
-def _validated_product_system_secrets(values: dict[str, str]) -> dict[str, str]:
-    unknown = sorted(set(values).difference(_PRODUCT_SYSTEM_SECRET_KEYS))
+def _validated_product_system_secrets(
+    service: PlatformService,
+    connection: SystemConnection,
+    values: dict[str, str],
+) -> dict[str, str]:
+    assert service.products is not None
+    profile = service.products.profiles.get(connection.profile_id, connection.profile_version)
+    allowed = profile.credential_keys(connection.connection_mode)
+    unknown = sorted(set(values).difference(allowed))
     if unknown:
         raise ValueError(
             "unsupported system credential environment key(s): "
@@ -288,7 +285,10 @@ def _run_product_system_readiness(
                 work_dir=work,
             )
         )
-        identity = handle.client.health().identity
+        health = handle.client.health()
+        if not health.ready:
+            raise ValueError("Worker health check failed")
+        identity = health.identity
         if identity.system_id != connection.system_id:
             raise ValueError(
                 "Worker health identity does not match the selected system"
@@ -307,22 +307,23 @@ def _run_product_system_readiness(
             with suppress(Exception):
                 handle.stop()
 
-    if connection.connection_mode == "direct_service":
-        service_status, service_message = probe_external_lightrag_service(
-            requirements.generation
-        )
-        generation_status = embedding_status = service_status
-        generation_message = (
-            service_message
-            if service_status == ConnectionComponentStatus.FAILED
-            else "external LightRAG health passed; answer execution is available, but model identity is service-owned and unverified"
-        )
-        embedding_message = (
-            service_message
-            if service_status == ConnectionComponentStatus.FAILED
-            else "external index is service-owned; Platform ingestion, retrieval trace, and canonical provenance are unavailable"
-        )
+    if requirements.generation is None:
+        # Only the adapter knows how to probe a service-owned index. The
+        # existing three-component API reports availability, never model proof.
+        generation_status = embedding_status = worker_status
+        if connection.connection_mode == "direct_service":
+            generation_message = worker_message or (
+                "external service health passed; model identity is service-owned and unverified"
+            )
+            embedding_message = worker_message or (
+                "external index is service-owned; retrieval trace and canonical provenance are unavailable"
+            )
+        else:
+            generation_message = embedding_message = worker_message or (
+                "Worker manages its own models; no separate model probe was performed"
+            )
     else:
+        assert requirements.embedding is not None
         generation_status, generation_message = probe_model_requirement(
             requirements.generation
         )
@@ -418,7 +419,7 @@ def _managed_product_connection_candidate(
             "logical endpoint must match the selected standard profile"
         )
     unknown_existing = sorted(
-        set(existing_secret_bindings).difference(_PRODUCT_SYSTEM_SECRET_KEYS)
+        set(existing_secret_bindings).difference(profile.all_credential_keys)
     )
     if unknown_existing:
         raise ValueError(
@@ -2625,10 +2626,10 @@ def create_app(
                 "docker_available": item.docker_image is not None,
                 "query_modes": item.query_modes,
                 "query_timeout_min_seconds": item.query_timeout_min_seconds,
-                "direct_service_supported": item.adapter_id == "lightrag",
-                "direct_service_credential_key": (
-                    "LIGHTRAG_API_KEY" if item.adapter_id == "lightrag" else None
-                ),
+                "direct_service_supported": item.direct_service_supported,
+                "direct_service_credential_key": item.direct_service_credential_key,
+                "managed_credential_keys": item.managed_credential_keys,
+                "model_binding": item.model_binding,
                 "is_latest": service.products.profiles.is_latest(
                     item.profile_id, item.profile_version
                 ),
@@ -2679,7 +2680,7 @@ def create_app(
                 # server-owned. A browser may rotate plaintext values, but
                 # cannot inject references or claim a successful test.
                 replacements = _validated_product_system_secrets(
-                    request.secrets
+                    service, connection, request.secrets
                 )
                 candidate = _managed_product_connection_candidate(
                     service,
@@ -2870,7 +2871,7 @@ def create_app(
         # server-owned bindings for an edited connection, then overlay only
         # this request's unsaved plaintext values in the ephemeral Worker env.
         try:
-            transient_secrets = _validated_product_system_secrets(request.secrets)
+            transient_secrets = _validated_product_system_secrets(service, connection, request.secrets)
             connection = _managed_product_connection_candidate(
                 service,
                 connection,
@@ -2941,18 +2942,21 @@ def create_app(
             draft_connection = service.products.get_connection(draft.system_id)
         except FileNotFoundError:
             draft_connection = None
-        if (
-            draft_connection is not None
-            and draft_connection.connection_mode == "direct_service"
-            and draft.generation_provider_id is not None
-        ):
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    "direct LightRAG service mode owns its model configuration; "
-                    "Platform runtime model selections must be omitted"
-                ),
-            )
+        if draft_connection is not None and draft.generation_provider_id is not None:
+            try:
+                profile = service.products.profiles.get(
+                    draft_connection.profile_id, draft_connection.profile_version
+                )
+            except FileNotFoundError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            if not profile.uses_platform_models(draft_connection.connection_mode):
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "the selected system owns its model configuration; "
+                        "Platform runtime model selections must be omitted"
+                    ),
+                )
         runtime_model_selection: RuntimeModelSelection | None = None
         if draft.generation_provider_id is not None:
             if service.llm is None:

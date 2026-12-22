@@ -1,3 +1,4 @@
+import { configuredProfile, runtimeModelOwner, type ModelOwner } from './systems/profiles'
 import type {
   EvaluationDraft,
   FormalDatasetReleaseSummary,
@@ -6,53 +7,6 @@ import type {
   SystemProfile,
 } from './types'
 import type { MessageKey } from './i18n'
-
-function versionParts(value: string): Array<number | string> {
-  return value.replace(/^v/i, '').split(/[.+-]/).map((part) => /^\d+$/.test(part) ? Number(part) : part.toLocaleLowerCase())
-}
-
-export function compareProfileVersions(left: string, right: string): number {
-  const a = versionParts(left)
-  const b = versionParts(right)
-  for (let index = 0; index < Math.max(a.length, b.length); index += 1) {
-    const av = a[index] ?? 0
-    const bv = b[index] ?? 0
-    if (av === bv) continue
-    if (typeof av === 'number' && typeof bv === 'number') return av - bv
-    if (typeof av === 'number') return 1
-    if (typeof bv === 'number') return -1
-    return av.localeCompare(bv)
-  }
-  return 0
-}
-
-/** Prefer the exact version already configured; otherwise choose the newest registered profile. */
-export function defaultSystemProfileKey(profiles: SystemProfile[], systems: ProductSystemSummary[]): string {
-  const configured = [...systems].sort((left, right) => right.updated_at.localeCompare(left.updated_at))
-  for (const system of configured) {
-    const exact = profiles.find((profile) => profile.profile_id === system.profile_id && profile.profile_version === system.profile_version)
-    if (exact) return `${exact.profile_id}@${exact.profile_version}`
-  }
-  const latest = [...profiles].sort((left, right) => compareProfileVersions(right.profile_version, left.profile_version))[0]
-  return latest ? `${latest.profile_id}@${latest.profile_version}` : ''
-}
-
-export const productSystemCredentialEnvironmentKeys = [
-  'LLM_BINDING_API_KEY',
-  'QUERY_LLM_BINDING_API_KEY',
-  'EMBEDDING_BINDING_API_KEY',
-] as const
-
-export type ProductSystemCredentialPurpose = 'service_access' | 'generation' | 'query_generation' | 'embedding' | 'other'
-
-/** Convert server-owned environment identifiers into safe, user-facing purposes. */
-export function productSystemCredentialPurpose(environmentKey: string): ProductSystemCredentialPurpose {
-  if (environmentKey === 'LLM_BINDING_API_KEY') return 'generation'
-  if (environmentKey === 'QUERY_LLM_BINDING_API_KEY') return 'query_generation'
-  if (environmentKey === 'EMBEDDING_BINDING_API_KEY') return 'embedding'
-  if (environmentKey.endsWith('_API_KEY')) return 'service_access'
-  return 'other'
-}
 
 export type EvaluationModelUse = 'chat' | 'embedding'
 export type EvaluationModelChoice = {
@@ -85,29 +39,61 @@ export function evaluationModelChoices(providers: LLMProviderConfig[], use: Eval
   })
 }
 
+export function draftModelSelection(
+  owner: ModelOwner | null,
+  generation: EvaluationModelChoice | undefined,
+  embedding: EvaluationModelChoice | undefined,
+) {
+  if (owner === 'worker' || owner === 'service') return {}
+  if (!owner || !generation || !embedding) return null
+  return {
+    generation_provider_id: generation.provider_id,
+    generation_model: generation.model,
+    embedding_provider_id: embedding.provider_id,
+    embedding_model: embedding.model,
+  }
+}
+
+/** A shared runtime can use only one provider that offers both model roles. */
+export function compatibleModelChoices(
+  profile: SystemProfile | undefined,
+  models: EvaluationModelChoice[],
+  embeddings: EvaluationModelChoice[],
+  generationValue?: string,
+) {
+  if (!profile || profile.model_binding === 'worker_managed') return { models: [], embeddings: [] }
+  if (profile.model_binding !== 'shared_ollama') return { models, embeddings }
+  const localEmbeddings = embeddings.filter((choice) => choice.provider_kind === 'ollama')
+  const providers = new Set(localEmbeddings.map((choice) => choice.provider_id))
+  const compatible = models.filter((choice) => choice.provider_kind === 'ollama' && providers.has(choice.provider_id))
+  // Omit generationValue for the first load. A deliberate blank selection stays blank.
+  const generation = generationValue === undefined
+    ? compatible[0]
+    : compatible.find((choice) => choice.value === generationValue)
+  return {
+    models: compatible,
+    embeddings: localEmbeddings.filter((choice) => choice.provider_id === generation?.provider_id),
+  }
+}
+
+/** Early UI drafts mirrored retrieval controls into adapter overrides. The query owns them. */
+export function draftRetrievalSettings(draft: EvaluationDraft) {
+  function value(key: string) {
+    const numeric = draft.query_overrides[key] ?? draft.adapter_overrides[key]
+    return typeof numeric === 'number' && Number.isFinite(numeric) ? String(numeric) : ''
+  }
+  return {
+    candidateK: value('retrieval_candidate_k'),
+    contextK: value('final_context_k'),
+    tokenBudget: value('max_context_tokens'),
+  }
+}
+
 export function productSystemUnavailabilityMessageKey(system: ProductSystemSummary): MessageKey | null {
-  if (system.readiness_current) return null
+  if (system.profile_available && system.readiness_current) return null
   return system.profile_available
     ? 'product.wizard.systemNeedsCheck'
     : 'product.wizard.systemProfileUnavailable'
-}
-
-export type ProductSystemCheckId = 'worker' | 'generation_model' | 'embedding_model'
-export type ProductSystemCheckStatus = 'not_tested' | 'passed' | 'failed'
-
-/**
- * Localize stable direct-mode capability statements without hiding an
- * arbitrary failure detail returned by the Worker or external service.
- */
-export function productSystemCheckMessageKey(
-  connectionMode: ProductSystemSummary['connection_mode'],
-  checkId: ProductSystemCheckId,
-  status: ProductSystemCheckStatus,
-): MessageKey | null {
-  if (connectionMode !== 'direct_service' || status !== 'passed') return null
-  if (checkId === 'worker') return 'product.systems.directBridgeReady'
-  if (checkId === 'generation_model') return 'product.systems.directServiceHealthPassed'
-  return 'product.systems.directProvenanceUnavailable'
 }
 
 export function isEvaluationDraftRestorable(
@@ -116,26 +102,27 @@ export function isEvaluationDraftRestorable(
   systems: ProductSystemSummary[],
   generationChoices: EvaluationModelChoice[],
   embeddingChoices: EvaluationModelChoice[],
+  profiles: SystemProfile[],
 ): boolean {
   const release = releases.find((candidate) => candidate.release_id === draft.dataset_release_id)
   const readySystem = systems.find((candidate) => (
     candidate.system_id === draft.system_id
     && candidate.profile_id === draft.profile_id
     && candidate.profile_version === draft.profile_version
-    && candidate.readiness_current
+    && !productSystemUnavailabilityMessageKey(candidate)
   ))
-  if (readySystem?.connection_mode === 'direct_service') {
-    return Boolean(release?.runnable && !draft.runtime_model_selection)
-  }
+  const profile = configuredProfile(profiles, readySystem)
+  if (!profile || !readySystem || !release?.runnable) return false
+  const mode = draft.adapter_overrides.query_mode
+  if (typeof mode === 'string' && mode && !profile.query_modes.includes(mode)) return false
+  if (readySystem.connection_mode === 'direct_service' && !profile.direct_service_supported) return false
+  if (runtimeModelOwner(profile, readySystem.connection_mode) !== 'platform') return !draft.runtime_model_selection
   const generation = draft.runtime_model_selection?.generation
   const embedding = draft.runtime_model_selection?.embedding
   if (!generation || !embedding) return false
   const generationValue = `${generation.provider_id}\u001f${generation.model}`
   const embeddingValue = `${embedding.provider_id}\u001f${embedding.model}`
-  return Boolean(
-    release?.runnable
-    && readySystem
-    && generationChoices.some((choice) => choice.value === generationValue)
-    && embeddingChoices.some((choice) => choice.value === embeddingValue)
-  )
+  const options = compatibleModelChoices(profile, generationChoices, embeddingChoices, generationValue)
+  return options.models.some((choice) => choice.value === generationValue)
+    && options.embeddings.some((choice) => choice.value === embeddingValue)
 }

@@ -386,6 +386,10 @@ def _validate_health(spec: WorkerSpec, health: Mapping[str, Any]) -> None:
     }
     for field, wanted in expected.items():
         actual = health.get(field) if field == "protocol_version" else identity.get(field)
+        # Published base images built from a local source snapshot report
+        # only the package version. PEP 610 installs also attest a revision.
+        if field == "system_version" and actual == f"{wanted}+git.{spec.source_revision}":
+            continue
         if actual != wanted:
             raise SmokeError(
                 f"health {field} mismatch: expected {wanted!r}, found {actual!r}"
@@ -456,7 +460,7 @@ def run_smoke(
 
 def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--worker", required=True, choices=("lightrag", "rag-anything"))
+    parser.add_argument("--worker", required=True, help="Worker key in the runtime lock")
     parser.add_argument(
         "--lock",
         type=Path,

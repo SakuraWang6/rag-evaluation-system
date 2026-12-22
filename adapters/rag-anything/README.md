@@ -1,32 +1,37 @@
-# RAG-Anything Evaluation Adapter
+# RAG-Anything 适配器
 
-This package runs RAG-Anything in a dedicated Worker environment. Register its
-factory as:
+[系统配置](../../platform/src/rag_eval/adapters/manifests/rag-anything.json)声明可用的查询模式和模型绑定。平台通过 Worker 2.0 调用 `rag_eval_rag_anything_adapter.adapter:create_worker_definition`。该适配器支持托管运行，生成模型和嵌入模型共用 Ollama 服务。
 
-```text
-rag_eval_rag_anything_adapter:create_worker_definition
+## 安装本地 Worker
+
+在评测平台仓库根目录执行。需要 Git、uv 和可从运行环境访问的 LibreOffice 命令 `soffice`。原生 DOCX 路径先转换为 PDF，再交给 MinerU。另行准备解析模型和系统依赖，首次解析可能访问网络。
+
+```bash
+uv venv --python 3.12.12 .workspace/workers/rag-anything
+export RAG_EVAL_RAG_ANYTHING_WORKER_PYTHON="$PWD/.workspace/workers/rag-anything/bin/python"
+uv pip install --python "$RAG_EVAL_RAG_ANYTHING_WORKER_PYTHON" \
+  ./platform ./adapters/rag-anything -r adapters/rag-anything/requirements-worker.txt
+"$RAG_EVAL_RAG_ANYTHING_WORKER_PYTHON" -c \
+  'from rag_eval_rag_anything_adapter import create_worker_definition; print(create_worker_definition().identity.system_version)'
 ```
 
-`prepare` gives the checksum-pinned Original DOCX to the native RAG-Anything
-ingestion path in a run-scoped work directory and returns
-`PreparedSystemV2`. `query` executes `RAGAnything.aquery` once and returns the
-answer plus an `AdapterRunResultV2` observation of the same execution.
+[安装清单](requirements-worker.txt)固定了 RAG-Anything 1.3.1、其依赖的 LightRAG 1.4.16、MinerU 和 Ollama 客户端版本。CI 核对[目标版本锁](../../ci/worker-runtime-lock.yaml)。Git 安装的目标版本预期为 `1.3.1+git.698e4f178883e68baf6e566d0473e90f5e50daf5`。使用独立环境可以同时测试不同依赖组合。
 
-For the admitted `naive`, non-VLM, no-rerank profile, task-local hooks observe
-the actual chunk-vector return and structured final context without replaying
-retrieval or generation. The Adapter snapshots the native chunk store and
-publishes exact IDs, content hashes, ranks, cutoffs and receipts.
+在同一终端[启动平台](../../platform/docs/QUICK_START.md)，添加或重新保存连接并测试。修改平台或适配器后，重新安装对应包。比较两个目标提交时，在目标仓库提交改动，分别用完整提交号安装到独立环境。可以将安装清单复制到本机 `.workspace/` 后替换目标版本，调整上述虚拟环境目录和 `-r` 路径。每次切换都重新启动平台、保存并测试连接，核对运行记录中的身份并复用同一基准和配置。
 
-RAG-Anything does not currently expose OOXML structural lineage through its
-text chunks. Canonical mapping therefore uses only exact, unique parser-stream
-witnesses for supported paragraph and text-span objects. Duplicate text fails
-closed; split intervals may union; table/cell topology remains unsupported
-until the runtime exposes sufficient structural lineage.
+## 观测边界
 
-Other modes may still answer successfully while affected observations are
-`unsupported`, `unobserved`, `partial` or `corrupted`. Metric availability is
-then decided by Unified Evaluation; the Adapter never substitutes a zero or
-filters Benchmark Gold.
+`prepare` 验证原始 DOCX，交给被测系统自己的解析和索引流程。`query` 执行一次 `RAGAnything.aquery`。在 `naive`、禁用视觉语言模型和重排的配置下，适配器记录同次查询的向量候选、最终上下文和答案，不重复检索或生成。
 
-See the [RAG-Anything observation proof boundary](../../docs/architecture/RAG_ANYTHING_NATIVE_OBSERVATION.md)
-and the [shared Adapter contract](../README.md).
+文本切片缺少原始 Office 结构链路。只有解析流中可唯一定位的段落和文本区间可以映射，多个切片可以联合覆盖原文。无法唯一定位的重复文本、表格拓扑和单元格证据受限。其他模式仍可能生成答案，无法核验的阶段按实际可观测性标注，由统一评分器判断指标是否可用。
+
+## 构建托管镜像
+
+```bash
+docker build -f adapters/rag-anything/Dockerfile -t rag-eval-adapter-rag-anything:0.1.0 .
+uv run ci/run_worker_smoke.py --worker rag-anything --image rag-eval-adapter-rag-anything:0.1.0 --pull never
+```
+
+镜像从评测仓库根目录构建，使用同一份安装清单。冒烟测试验证启动、身份、已退役接口和关闭流程，不运行文档转换或调用模型。正式对照应记录实际镜像摘要。
+
+[观测边界](docs/observation.md) · [适配器协议](../README.md)

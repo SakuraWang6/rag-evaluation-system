@@ -1,0 +1,19 @@
+# Worker builds need only the selected package, platform and install recipe.
+**
+!platform/
+!platform/pyproject.toml
+!platform/README.md
+!platform/LICENSE
+!platform/src/
+!platform/src/**
+!adapters/
+!adapters/*/
+!adapters/*/pyproject.toml
+!adapters/*/README.md
+!adapters/*/requirements-worker.txt
+!adapters/*/src/
+!adapters/*/src/**
+**/__pycache__/
+**/*.py[cod]
+**/.env*
+**/.DS_Store

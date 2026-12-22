@@ -1,11 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { api } from './api'
+import { runtimeModelOwner } from './systems/profiles'
 import { detectedProviderModelCounts, llmProviderDraftHasChanges } from './components/ProductPages'
 import {
-  defaultSystemProfileKey,
+  compatibleModelChoices,
+  draftModelSelection,
+  draftRetrievalSettings,
   evaluationModelChoices,
   isEvaluationDraftRestorable,
-  productSystemCheckMessageKey,
   productSystemUnavailabilityMessageKey,
 } from './productFlow'
 import type {
@@ -40,9 +42,9 @@ const provider = (patch: Partial<LLMProviderConfig>): LLMProviderConfig => ({
 })
 
 const productSystem = (patch: Partial<ProductSystemSummary> = {}): ProductSystemSummary => ({
-  system_id: 'lightrag',
-  display_name: 'LightRAG',
-  profile_id: 'lightrag',
+  system_id: 'sample',
+  display_name: 'Sample',
+  profile_id: 'sample',
   profile_version: '1.0.2',
   execution_provider: 'local',
   logical_endpoint_ref: 'ollama.local',
@@ -61,6 +63,13 @@ const productSystem = (patch: Partial<ProductSystemSummary> = {}): ProductSystem
   updated_at: '2026-09-12T00:00:00Z',
   ...patch,
 })
+
+const profile: SystemProfile = {
+  profile_id: 'sample', profile_version: '1.0.2', display_name: 'Sample',
+  system_id: 'sample', adapter_id: 'sample', default_logical_endpoint: 'ollama.local',
+  docker_available: true, query_modes: ['reranked'], query_timeout_min_seconds: 30,
+  direct_service_supported: true, managed_credential_keys: [], model_binding: 'independent', is_latest: true,
+}
 
 describe('system and runtime model selection', () => {
   it('treats the untouched provider defaults as pristine and prompts only for real edits', () => {
@@ -84,14 +93,43 @@ describe('system and runtime model selection', () => {
     }))).toEqual({ total: 2, chat: 2, embedding: 0 })
   })
 
-  it('keeps the exact configured profile, otherwise defaults to the newest version', () => {
-    const profiles: SystemProfile[] = [
-      { profile_id: 'lightrag', profile_version: '1.0.0', display_name: 'LightRAG', system_id: 'lightrag', adapter_id: 'lightrag', default_logical_endpoint: 'ollama.local', docker_available: true, query_modes: ['naive'], query_timeout_min_seconds: 30 },
-      { profile_id: 'lightrag', profile_version: '1.0.2', display_name: 'LightRAG', system_id: 'lightrag', adapter_id: 'lightrag', default_logical_endpoint: 'ollama.local', docker_available: true, query_modes: ['naive'], query_timeout_min_seconds: 30 },
+  it('filters both model roles by binding capability for a third-party profile', () => {
+    const providers = [
+      provider({ provider_id: 'remote', kind: 'openai_compatible' }),
+      provider({ provider_id: 'chat-only', available_embedding_models: [] }),
+      provider({ provider_id: 'a' }),
+      provider({ provider_id: 'b' }),
     ]
-    expect(defaultSystemProfileKey(profiles, [])).toBe('lightrag@1.0.2')
-    const configured: ProductSystemSummary = { system_id: 'lightrag', display_name: 'Existing', profile_id: 'lightrag', profile_version: '1.0.0', execution_provider: 'local', logical_endpoint_ref: 'ollama.local', configuration_digest: 'sha256:configuration', secret_keys: [], configured: true, profile_available: true, connection_test_status: 'not_tested', last_connection_tested_at: null, connection_test_config_digest: null, worker_test_status: 'not_tested', generation_model_test_status: 'not_tested', embedding_model_test_status: 'not_tested', connection_test_messages: {}, readiness_current: false, updated_at: '2026-09-12T00:00:00Z' }
-    expect(defaultSystemProfileKey(profiles, [configured])).toBe('lightrag@1.0.0')
+    const models = evaluationModelChoices(providers, 'chat')
+    const embeddings = evaluationModelChoices(providers, 'embedding')
+    expect(compatibleModelChoices(undefined, models, embeddings)).toEqual({ models: [], embeddings: [] })
+    expect(compatibleModelChoices(profile, models, embeddings)).toEqual({ models, embeddings })
+
+    const shared = { ...profile, model_binding: 'shared_ollama' as const }
+    const first = compatibleModelChoices(shared, models, embeddings)
+    expect(first.models.map((item) => item.provider_id)).toEqual(['a', 'b'])
+    expect(first.embeddings.map((item) => item.provider_id)).toEqual(['a'])
+    expect(compatibleModelChoices(shared, models, embeddings, first.models[1].value).embeddings)
+      .toEqual(embeddings.filter((item) => item.provider_id === 'b'))
+    expect(compatibleModelChoices(shared, models, embeddings, '').embeddings).toEqual([])
+    expect(compatibleModelChoices(shared, models, embeddings, models[0].value).embeddings).toEqual([])
+  })
+
+  it('sends only platform-owned generation and embedding choices, even after switching profiles', () => {
+    const managed = { ...profile, model_binding: 'worker_managed' as const }
+    const models = evaluationModelChoices([provider({})], 'chat')
+    const embeddings = evaluationModelChoices([provider({})], 'embedding')
+    expect(compatibleModelChoices(managed, models, embeddings)).toEqual({ models: [], embeddings: [] })
+    const owner = runtimeModelOwner(managed, 'managed_worker')
+    expect(owner).toEqual('worker')
+    expect(draftModelSelection(owner, undefined, undefined)).toEqual({})
+    expect(draftModelSelection(owner, models[0], embeddings[0])).toEqual({})
+    expect(draftModelSelection('service', models[0], embeddings[0])).toEqual({})
+    expect(draftModelSelection('platform', undefined, undefined)).toBeNull()
+    expect(draftModelSelection('platform', models[0], embeddings[0])).toEqual({
+      generation_provider_id: 'local-a', generation_model: 'same-model',
+      embedding_provider_id: 'local-a', embedding_model: 'same-embedding',
+    })
   })
 
   it('keeps unavailable systems visible and restores drafts only against runnable current resources', () => {
@@ -117,10 +155,30 @@ describe('system and runtime model selection', () => {
     }
     const generationChoices = evaluationModelChoices([provider({})], 'chat')
     const embeddingChoices = evaluationModelChoices([provider({})], 'embedding')
-    expect(isEvaluationDraftRestorable(draft, [release], [readySystem], generationChoices, embeddingChoices)).toBe(true)
-    expect(isEvaluationDraftRestorable(draft, [release], [productSystem({ profile_available: false, readiness_current: false })], generationChoices, embeddingChoices)).toBe(false)
-    expect(isEvaluationDraftRestorable(draft, [{ ...release, runnable: false }], [readySystem], generationChoices, embeddingChoices)).toBe(false)
-    expect(isEvaluationDraftRestorable(draft, [release], [readySystem], [], embeddingChoices)).toBe(false)
+    expect(isEvaluationDraftRestorable(draft, [release], [readySystem], generationChoices, embeddingChoices, [profile])).toBe(true)
+    expect(isEvaluationDraftRestorable(draft, [release], [productSystem({ profile_available: false, readiness_current: false })], generationChoices, embeddingChoices, [profile])).toBe(false)
+    expect(isEvaluationDraftRestorable(draft, [{ ...release, runnable: false }], [readySystem], generationChoices, embeddingChoices, [profile])).toBe(false)
+    expect(isEvaluationDraftRestorable(draft, [release], [readySystem], [], embeddingChoices, [profile])).toBe(false)
+    expect(isEvaluationDraftRestorable(draft, [release], [readySystem], generationChoices, embeddingChoices, [])).toBe(false)
+    const oldMode = { ...draft, adapter_overrides: { query_mode: 'retired' } }
+    expect(isEvaluationDraftRestorable(oldMode, [release], [readySystem], generationChoices, embeddingChoices, [profile])).toBe(false)
+    const crossProvider = {
+      ...draft,
+      runtime_model_selection: {
+        generation: draft.runtime_model_selection!.generation,
+        embedding: { ...draft.runtime_model_selection!.embedding, provider_id: 'other' },
+      },
+    }
+    const otherEmbeddings = evaluationModelChoices([provider({ provider_id: 'other' }), provider({})], 'embedding')
+    expect(isEvaluationDraftRestorable(crossProvider, [release], [readySystem], generationChoices, otherEmbeddings, [profile])).toBe(true)
+    expect(isEvaluationDraftRestorable(crossProvider, [release], [readySystem], generationChoices, otherEmbeddings, [
+      { ...profile, model_binding: 'shared_ollama' },
+    ])).toBe(false)
+    expect(draftRetrievalSettings({
+      ...draft,
+      adapter_overrides: { retrieval_candidate_k: 10, final_context_k: 3 },
+      query_overrides: { retrieval_candidate_k: 15, max_context_tokens: 2000 },
+    })).toEqual({ candidateK: '15', contextK: '3', tokenBudget: '2000' })
     const directSystem = productSystem({
       connection_mode: 'direct_service',
       service_url: 'http://127.0.0.1:49153',
@@ -130,16 +188,11 @@ describe('system and runtime model selection', () => {
       ...draft,
       runtime_model_selection: null,
     }
-    expect(isEvaluationDraftRestorable(directDraft, [release], [directSystem], [], [])).toBe(true)
-    expect(isEvaluationDraftRestorable(draft, [release], [directSystem], generationChoices, embeddingChoices)).toBe(false)
-  })
-
-  it('localizes stable direct-mode readiness statements but preserves failure diagnostics', () => {
-    expect(productSystemCheckMessageKey('direct_service', 'worker', 'passed')).toBe('product.systems.directBridgeReady')
-    expect(productSystemCheckMessageKey('direct_service', 'generation_model', 'passed')).toBe('product.systems.directServiceHealthPassed')
-    expect(productSystemCheckMessageKey('direct_service', 'embedding_model', 'passed')).toBe('product.systems.directProvenanceUnavailable')
-    expect(productSystemCheckMessageKey('direct_service', 'generation_model', 'failed')).toBeNull()
-    expect(productSystemCheckMessageKey('managed_worker', 'generation_model', 'passed')).toBeNull()
+    const workerProfile = { ...profile, model_binding: 'worker_managed' as const }
+    expect(isEvaluationDraftRestorable(directDraft, [release], [readySystem], [], [], [workerProfile])).toBe(true)
+    expect(isEvaluationDraftRestorable(draft, [release], [readySystem], generationChoices, embeddingChoices, [workerProfile])).toBe(false)
+    expect(isEvaluationDraftRestorable(directDraft, [release], [directSystem], [], [], [profile])).toBe(true)
+    expect(isEvaluationDraftRestorable(draft, [release], [directSystem], generationChoices, embeddingChoices, [profile])).toBe(false)
   })
 
   it('excludes unchecked/disabled providers and retains provider identity for same-named models', () => {
@@ -157,7 +210,7 @@ describe('system and runtime model selection', () => {
   it('draft-tests a system without saving it first and carries unsaved credentials', async () => {
     const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response(JSON.stringify({ status: 'passed', config_digest: 'sha256:draft', tested_at: '2026-09-12T00:00:00Z', worker: { status: 'passed', message: 'ready' }, model: { status: 'passed', message: 'ready' }, embedding: { status: 'passed', message: 'ready' } }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
     vi.stubGlobal('fetch', fetchMock)
-    await api.testProductSystemDraft({ system_id: 'lightrag', display_name: 'Draft', profile_id: 'lightrag', profile_version: '1.0.2', execution_provider: 'local', logical_endpoint_ref: 'ollama.local' }, { LLM_BINDING_API_KEY: 'secret' })
+    await api.testProductSystemDraft({ system_id: 'sample', display_name: 'Draft', profile_id: 'sample', profile_version: '1.0.2', execution_provider: 'local', logical_endpoint_ref: 'ollama.local' }, { LLM_BINDING_API_KEY: 'secret' })
     expect(fetchMock).toHaveBeenCalledOnce()
     const [url, init] = fetchMock.mock.calls[0]
     expect(new URL(String(url)).pathname).toBe('/api/v1/product/systems/test-draft')
@@ -171,13 +224,13 @@ describe('system and runtime model selection', () => {
     const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response(JSON.stringify({ draft_id: 'draft-a' }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
     vi.stubGlobal('fetch', fetchMock)
     await api.saveEvaluationDraft({
-      mode: 'basic', dataset_release_id: 'release-a', system_id: 'lightrag', profile_id: 'lightrag', profile_version: '1.0.2', display_name: '',
+      mode: 'basic', dataset_release_id: 'release-a', system_id: 'sample', profile_id: 'sample', profile_version: '1.0.2', display_name: '',
       generation_provider_id: 'provider-a', generation_model: 'shared-name', embedding_provider_id: 'provider-b', embedding_model: 'embed-a',
-      adapter_overrides: { query_mode: 'hybrid' }, query_overrides: {}, metric_overrides: {}, case_ids: null, seed: 0, repetitions: 1,
+      adapter_overrides: { query_mode: 'reranked' }, query_overrides: {}, metric_overrides: {}, case_ids: null, seed: 0, repetitions: 1,
     })
     const body = JSON.parse(String(fetchMock.mock.calls[0][1]?.body))
     expect(body).toMatchObject({ generation_provider_id: 'provider-a', generation_model: 'shared-name', embedding_provider_id: 'provider-b', embedding_model: 'embed-a' })
-    expect(body.adapter_overrides).toEqual({ query_mode: 'hybrid' })
+    expect(body.adapter_overrides).toEqual({ query_mode: 'reranked' })
     expect(body.adapter_overrides).not.toHaveProperty('model')
   })
 })

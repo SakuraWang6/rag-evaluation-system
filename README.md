@@ -1,117 +1,117 @@
 # RAG Evaluation System
 
-用同一份 DOCX、同一组问题和同一套参考证据，比较 **LightRAG** 与 **RAG-Anything** 的原生问答流程。除了检查答案，平台还会记录证据从候选召回、排序到最终上下文的变化，帮助判断问题出在检索、上下文组织还是回答生成。
+一个独立的 RAG 评测平台。用同一份文档、同一组问题和同一套参考证据，比较不同系统或同一系统的不同版本。除了回答是否正确，还能检查证据在哪一步丢失，以及哪些结论有足够的观测数据支持。
 
-[快速开始](platform/docs/QUICK_START.md) · [编制基准](platform/docs/BENCHMARK_AUTHORING.md) · [架构与协议](docs/architecture/README.md) · [LightRAG 优化实验](docs/research/lightrag.md)
+[快速开始](platform/docs/QUICK_START.md) · [编制基准](platform/docs/BENCHMARK_AUTHORING.md) · [接入新系统](adapters/README.md) · [架构与协议](docs/architecture/README.md) · [评分规则](docs/architecture/UNIFIED_EVALUATION_V2.md)
 
-项目起初用于横向比较两套 RAG，后续重点研究 LightRAG 的重排、知识图谱和原文保留策略。仓库提供评测平台、适配器、合成测试和实验汇总。正式评测使用自己的原始文档和模型服务。
+**平台负责测量，目标仓库负责改进。** 平台管理基准、任务、评分、复核和对比。每个被测系统由适配器接入，在独立的 Worker 进程或容器中执行。平台可以单独安装、启动和测试，无需克隆任何被测项目。
 
-## 快速体验
+## 先跑一次完整评测
 
-### 先跑一次无需模型的评测
-
-准备 Git、[uv](https://docs.astral.sh/uv/) 和可用的本机回环端口。以下命令适用于 Bash 或 zsh。已有本分支的工作副本时，直接从仓库根目录运行安装命令。
+需要 Git、[uv](https://docs.astral.sh/uv/) 和可用的本机回环端口。在 Bash 或 zsh 中运行下面的命令。已有工作副本可以直接从安装步骤开始。
 
 ```bash
 git clone --branch codex/organize-rag-evaluation https://github.com/SakuraWang6/rag-evaluation-system.git
 cd rag-evaluation-system
-
 uv sync --locked --python 3.12.12 --package rag-eval-platform --extra test
-.venv/bin/python -m pytest -q -rs platform/tests/rag_eval_platform/test_executor_integration.py
+
+.venv/bin/python -m pytest -q -rs \
+  platform/tests/rag_eval_platform/test_adapter_manifests.py::test_demo_manifest_runs_through_product_api_without_model_or_engine
 ```
 
-预期为 `2 passed`。[这两个用例](platform/tests/rag_eval_platform/test_executor_integration.py)在临时目录创建合成基准，启动独立的模拟 Worker，检查运行记录、结果校验和协议错误处理。它们不调用模型，也不需要私有题库。若显示 `skipped`，请检查运行环境能否绑定 `127.0.0.1`。
+预期为 `1 passed`。测试在临时目录生成合成基准，通过 API 保存并测试连接、创建评测、启动 Worker，最后校验 Artifact。它使用[演示适配器](platform/src/rag_eval/adapters/fake.py)，不调用模型，不读取私有材料。演示结果只用于验证评测流程。若显示 `skipped`，请检查运行环境是否允许绑定 `127.0.0.1`。
 
-### 启动 WebUI 和 API
+### 启动界面
 
-本地开发使用 Python 3.12.12、Node.js 24.12.0 和 npm。以下命令安装三个 Python 包和前端依赖。第一次同步会下载 RAG 与文档解析依赖，耗时比上面的合成测试长。
+安装 Node.js 24.12.0 和 npm，在同一目录执行以下命令。
 
 ```bash
-uv sync --locked --python 3.12.12 --all-packages --extra test
 npm ci --prefix webui
-export RAG_EVAL_HOME="$HOME/.rag_eval_platform"
+export RAG_EVAL_ADAPTER_MANIFEST_DIR="$PWD/platform/examples/adapters"
 ./platform/scripts/start-local.sh
 ```
 
-打开 [WebUI](http://127.0.0.1:4178)、[API 文档](http://127.0.0.1:8765/docs) 或 [健康检查](http://127.0.0.1:8765/api/v1/health)。启动成功时健康检查返回 `"status":"ok"`。按 Ctrl+C 关闭前后端。已有外层工作区时，保留它设置的 `RAG_EVAL_HOME` 即可。
+打开 [WebUI](http://127.0.0.1:4178) 或 [API 文档](http://127.0.0.1:8765/docs)。在系统连接页选择 **Demo · Synthetic Worker**，保存并测试。首次启动没有已配置的连接。示例测试的数据不会写进日常工作区，界面中执行评测需要先发布自己的基准。按 Ctrl+C 停止前后端。
 
-## 用自己的文档做评测
+演示选项来自一份[外部声明](platform/examples/adapters/fake.json)。执行 `unset RAG_EVAL_ADAPTER_MANIFEST_DIR` 后重启即可取消加载。正式接入请按[操作指南](platform/docs/QUICK_START.md)为所选系统准备 Worker。平台本身不需要安装全部适配器。
 
-1. **准备 Worker 和模型。** 按[安装指南](platform/docs/QUICK_START.md)选择下面的接入方式。配置生成模型和嵌入模型，确认服务可用。对外发送文档内容前，核对服务地址及材料的使用权限。
-2. **编制基准。** 上传一份 DOCX，检查平台识别的段落和表格。选择已准入的目标生成问题，核对参考答案、可接受的别名和所有能独立支持答案的证据。人工审核通过后发布不可变的 Benchmark Release。
-3. **在同一基准上运行。** 添加并测试系统连接，选择已发布版本、题目范围和查询参数。确认设置后运行。比较两个系统时复用同一版本、题集、种子和重复次数。
-4. **从案例定位差异。** 先看指标是否可用，再看候选、排序、最终上下文和回答。能验证来源的条目可以跳回原文。人工与模型复核单独保存，保留原始运行结果。
+## 如何比较改进前后的版本
 
-| 接入方式 | 适合回答的问题 | 观测边界 |
-| --- | --- | --- |
-| [LightRAG 托管 Worker](adapters/lightrag/README.md) | 原文是否进入索引，证据在哪个阶段丢失 | 独立环境使用固定的 1.5.7 源码，当前适配器校验 `naive` 模式。可验证段落、文本区间及具备结构信息的表格证据 |
-| LightRAG 已有服务 | 已部署的索引能否答对问题 | 本地桥接已有服务，测试只访问外部 `/health`。评测不上传文档或改写索引，只按答案级结果解读 |
-| [RAG-Anything Worker](adapters/rag-anything/README.md) | 原生 Office 解析与问答效果如何 | 1.3.1 使用 LibreOffice 和 MinerU 处理 DOCX。`naive`、非 VLM、关闭重排时可观测文本检索，表格拓扑及重复文本的映射受限 |
+1. **固定基准。** 上传一份 DOCX，核对段落、表格和证据位置。审核问题、可接受答案和各条充分证据路径，发布不可变的 Benchmark Release。
+2. **建立基线。** 为目标仓库的提交 A 准备独立环境或镜像。保存连接并测试，执行评测，记录 Run ID，核对结果中的运行时版本。
+3. **定位问题。** 从失败案例回看候选、排序、最终上下文和回答。先排除观测缺失，再决定应调整检索、上下文组织还是生成逻辑。
+4. **在目标仓库改进。** 将改动提交为 B，在另一个环境安装 B。保持平台、适配器、基准和无关参数一致。切换解释器后重启平台，重新保存和测试连接，再创建新评测。
+5. **按题复测。** 复用原题集、种子、重复次数和模型配置。检查运行时身份与指标可用性，比较同题得失。用独立的保留文档验证收益，避免把针对已知题库的调优当成普遍改善。
 
-共享开发环境锁定的 `lightrag-hku` 为 1.4.16。**LightRAG 托管及本地桥接需要独立的 Worker 环境**，其中应包含原生 DOCX 解析器。设置 `RAG_EVAL_LIGHTRAG_WORKER_PYTHON` 后重新启动平台，保存连接并重新测试。详见[版本锁](ci/worker-runtime-lock.yaml)和[环境配置](platform/docs/QUICK_START.md)。
+两个内置适配器会在安装包提供 Git 提交元数据时记录完整提交号。普通发行包可能只有版本号，已有服务的远端版本和索引也可能无法核实。请保留部署记录、镜像摘要或安装清单。平台不会扫描目标仓库的分支、工作树或未提交修改。详见[版本复测指南](platform/docs/QUICK_START.md#按提交复测)。
 
-## 架构与数据流
-
-平台为原文建立稳定的证据坐标（Canonical），用于标注和核验。各 RAG 仍自行解析原始文档、切分、建索引和检索。参考答案与标准证据（Gold）只参与平台侧的评估。
+## 架构与边界
 
 ```mermaid
 flowchart TD
-    D[原始 DOCX] --> B[规范坐标、制题、证据审核]
-    B --> R[不可变 Benchmark Release]
-    R --> P[运行计划与任务调度]
-    P -->|原文、查询、运行配置| W{独立 Worker}
-    W --> L[LightRAG]
-    W --> A[RAG-Anything]
-    L --> T[回答与 UnifiedTrace]
-    A --> T
-    R -->|Gold| E[证据核验与统一评分]
-    T --> E
+    D[原始 DOCX] --> C[原文坐标与制题审核]
+    C --> B[不可变 Benchmark Release]
+    B --> P[运行计划与任务队列]
+    M[适配器声明和已保存连接] --> P
+    P -->|原文、查询与运行配置| W[独立 Worker]
+    W --> A[适配器]
+    A <-->|原生接口| T[被测系统或已有服务]
+    A --> R[回答与 UnifiedTrace]
+    B -->|标准答案和证据| E[证据核验与统一评分]
+    R --> E
     E --> F[Artifact 2.0]
-    F --> V[FastAPI 结果视图]
-    V --> U[React WebUI]
+    F --> V[结果查看、复核与比较]
 ```
 
-图中展示托管流程。直连 LightRAG 使用已有索引。平台将运行参数冻结为 `ResolvedRunPlanV2`，通过 Direct Worker 2.0 的 `prepare` 和 `query` 调用适配器。适配器记录同次执行的观测结果。`RunRecordV2` 保存运行状态和结果引用，校验通过的 Artifact 2.0 保存证据、指标和归因。界面读取已保存的结果。详见[当前架构](docs/architecture/CURRENT_ARCHITECTURE.md)和[协议决策](docs/decisions/0004-native-v2-only-convergence.md)。
+| 边界 | 负责的内容 |
+| --- | --- |
+| 基准 | Canonical 为原文建立稳定的证据坐标，Gold 保存参考答案与标准证据。Gold 只在平台侧使用 |
+| 调度 | 冻结 `ResolvedRunPlanV2`，启动 Worker，校验系统身份和协议。运行状态由 `RunRecordV2` 保存 |
+| 执行 | 适配器实现 `prepare` 与 `query`。托管系统自行解析、切分、建索引、检索和生成。直连已有服务只查询已有索引 |
+| 观测 | `AdapterRunResultV2` 记录同次执行的回答与 `UnifiedTrace`，明确阶段缺失和来源映射限制 |
+| 评分与结果 | 统一评分器核验来源和证据，发布带完整性校验的 Artifact 2.0。人工与模型复核单独保存，保留原始结果 |
+
+当前正式评测以**单份原始 DOCX** 为输入。平台支持接入遵循 Direct Worker 2.0 的系统。普通 HTTP 问答接口也需要适配器，把请求、身份和可观测范围转换为统一协议。
+
+### 已有适配器
+
+| 适配器 | 接入方式 | 观测边界 |
+| --- | --- | --- |
+| [LightRAG](adapters/lightrag/README.md) | 托管 Worker，或本地桥接已有服务 | 托管模式支持 `naive` 和原生证据映射。直连模式只评回答，无法证明索引与参考文档一致 |
+| [RAG-Anything](adapters/rag-anything/README.md) | 托管 Worker | 原生 Office 解析依赖 LibreOffice 和 MinerU。文本检索观测受查询模式、视觉处理和重排配置限制 |
+| [演示适配器](platform/examples/adapters/fake.json) | 显式加载的本地 Worker | 无需模型，用于检验接入流程和结果完整性 |
 
 ### 如何读分数
 
-假设一道题需要“适用对象”和“有效期限”两条等权证据。第一名覆盖对象，第二名重复了这段原文，第三名补齐期限。若来源映射完整，Top-1 的覆盖率为 0.5，Top-3 的完整证据召回为 1，首个完整证据集合的倒数排名为 1/3。重复的原文只计算一次。
+假设一道题需要“适用对象”和“有效期限”两条等权证据。第 1 项覆盖对象，第 2 项重复同一段原文，第 3 项补齐期限。若来源映射完整，Top-1 覆盖率为 0.5，Top-3 完整证据召回为 1，首次凑齐证据的倒数排名为 1/3。重复原文只计算一次。
 
-| 核心指标 | 解释 |
+| 核心指标 | 回答的问题 |
 | --- | --- |
-| `ranked_evidence_coverage@1/3/5` | 前 K 项覆盖了多少标准证据 |
-| `ranked_complete_evidence_recall@1/3/5` | 前 K 项能否凑齐至少一条充分证据路径 |
-| `ranked_complete_evidence_mrr@5` | 前五项首次凑齐完整路径的倒数排名，跨题取均值 |
+| `ranked_evidence_coverage@1/3/5` | 前 K 项覆盖了多少标准证据？ |
+| `ranked_complete_evidence_recall@1/3/5` | 前 K 项是否凑齐至少一条充分证据路径？ |
+| `ranked_complete_evidence_mrr@5` | 前五项首次凑齐完整路径的倒数排名，跨题平均是多少？ |
 
-`observed = 0` 表示可确认的零分。`unavailable` 表示现有观测不足以确定结果。检查阶段状态、排名前缀与来源映射后再做归因。例如，只有确定最终上下文已覆盖完整证据，才可以把回答错误归为生成失败。所有案例的核心指标都可观测且定义一致，运行才有排行榜资格。详见[评分规则](docs/architecture/UNIFIED_EVALUATION_V2.md)。
-
-## LightRAG 优化实验
-
-早期调参同时改变了检索模式和图谱开关，难以确定收益来自哪里。后续实验固定检索条件，交叉比较三种索引和两种回答模型，再加入两组“原文保护”对照。该策略先保留纯文本检索得到的原文，再在剩余预算内加入图谱内容。
-
-单文档的 42 道可回答题中，与同一构图模型的原生 Mix 相比，两个回答模型的通过题数分别从 **37 增至 40**、从 **38 增至 41**。两组均分差的 95% 配对区间都包含零。样本来自已知题库，尚不能据此推断跨文档的稳定收益。
-
-[实验记录](docs/research/lightrag.md)列出八组结果、评分口径、配对区间和复验步骤。原文保护与历史答案复评在平台外完成。正式适配器保持原生执行，WebUI 没有这两个开关。
+**零分与不可用要分开看。** `observed` 且值为 0 表示可以确认未命中。`unavailable` 表示观测不足，无法认定命中或未命中。只有能证明完整证据已进入最终上下文，才有依据将错误回答归为生成失败。比较前先检查指标定义和覆盖范围。
 
 ## 代码导航
 
-| 任务 | 入口 |
+| 目录 | 修改入口 |
 | --- | --- |
-| 修改解析、制题、审核或发布规则 | [authoring](platform/src/rag_eval/authoring/)、[canonical](platform/src/rag_eval/canonical/)、[datasets](platform/src/rag_eval/datasets/) |
-| 修改任务调度、运行计划与结果存储 | [execution.py](platform/src/rag_eval/execution.py)、[runs](platform/src/rag_eval/runs/)、[storage](platform/src/rag_eval/storage/) |
-| 修改评分或证据可用性规则 | [evaluation/unified](platform/src/rag_eval/evaluation/unified/)、[统一评估测试](platform/tests/rag_eval_platform/test_unified_evaluation_v2.py) |
-| 修改 HTTP 输入、路由或跨端契约 | [api_requests.py](platform/src/rag_eval/api_requests.py)、[api.py](platform/src/rag_eval/api.py)、[关键接口清单](contracts/webui-critical-api.json) |
-| 修改 Worker 或增加 RAG | [适配器说明](adapters/README.md)、[标准配置](platform/src/rag_eval/products.py)、[Worker 协议](platform/src/rag_eval/worker/)、[一致性检查](platform/src/rag_eval/adapters/observation_tck.py) |
-| 修改页面或交互 | [WebUI 导航](webui/README.md)、[制题](webui/src/authoring/)、[文档阅读](webui/src/documents/)、[结果](webui/src/artifacts/) |
-| 查阅配置样例、格式和 CI | [examples](platform/examples/)、[Schema 2.0](platform/schemas/2.0/)、[CI 检查](.github/workflows/required.yml) |
+| [platform/](platform/README.md) | Python 包、FastAPI、CLI、任务调度、存储与平台测试 |
+| [authoring/](platform/src/rag_eval/authoring/) · [canonical/](platform/src/rag_eval/canonical/) · [datasets/](platform/src/rag_eval/datasets/) | 制题、证据坐标、基准准入与发布 |
+| [adapters/](adapters/README.md) | 各被测系统的适配器包、独立安装清单、镜像、观测说明和测试 |
+| [平台侧适配器契约](platform/src/rag_eval/adapters/) · [worker/](platform/src/rag_eval/worker/) | 声明注册、协议一致性检查、演示实现和进程通信 |
+| [execution.py](platform/src/rag_eval/execution.py) · [runs/](platform/src/rag_eval/runs/) · [evaluation/unified/](platform/src/rag_eval/evaluation/unified/) | 执行、运行计划、统一评分与结果发布 |
+| [webui/](webui/README.md) | React 界面、系统连接、基准编制、文档阅读和结果分析 |
+| [contracts/](contracts/) · [schemas/](platform/schemas/2.0/) | WebUI 关键 API 清单和可导出的数据契约 |
+| [docs/architecture/](docs/architecture/README.md) · [docs/decisions/](docs/decisions/) | 当前架构与设计决策 |
+| [ci/](ci/) · [工作流](.github/workflows/required.yml) | 必过用例、打包检查与 Worker 生命周期验证 |
 
-接入新 RAG 时，在 `adapters/` 下创建独立包和测试，实现 Worker 工厂与原生观测协议，登记系统配置和运行时版本，验证证据映射及不可观测路径。评分器保持与具体 RAG 解耦。
+## 数据和命令行
 
-## 结果存储与命令行
+默认数据目录为 `~/.rag_eval_platform`。可在启动前用 `RAG_EVAL_HOME` 指定其他目录。UI 和 CLI 要使用同一个数据目录。原文、题库、提示、回答和日志可能包含私有内容，请保存在仓库外。升级已有安装时请先阅读[数据目录说明](platform/docs/QUICK_START.md#数据目录与升级)。
 
-启动器和 CLI 共用 `RAG_EVAL_HOME`。`product/` 保存制题工作区、发布版本、配置及审核记录，`jobs/` 保存任务，`resolved-run-plans/` 保存运行计划，`runs/<run_id>/artifact-v2/` 保存运行结果。原文、题库、提示、回答和日志都可能包含私有内容，请在仓库外存储并按需备份。
-
-从相同的环境运行以下命令，将示例 ID 替换为实际值。
+将下方的运行 ID 和文件名替换为实际值。
 
 ```bash
 .venv/bin/rag-eval --help
@@ -120,23 +120,28 @@ flowchart TD
 .venv/bin/rag-eval compare strict_controlled RUN_A RUN_B --spec comparison.json
 ```
 
-严格对照需预先登记实验 ID、控制因素、处理因素、主指标和协议摘要。[ComparisonSpec 示例](platform/examples/comparison-spec.strict.example.json)使用占位值，实际比较需提供真实的冻结配置。指标描述符不同的结果不能直接排名。
+`task_comparable` 检查基准、题集、种子和重复次数等任务条件。严格对照另需预先登记实验 ID、控制因素、处理因素、主指标和协议摘要。[ComparisonSpec 示例](platform/examples/comparison-spec.strict.example.json)含占位值。比较工具检查已冻结的字段，仍需人工核对两套运行环境实际改变了什么。
 
 ## 开发与验证
 
-装好完整开发环境后，在仓库根目录执行。Python 测试会启动本机子进程，需要可用的回环端口。
+只开发平台时，使用开头的安装命令即可。运行两个适配器的测试时才需要同步完整工作区。以下命令从仓库根目录执行。
 
 ```bash
 uv lock --check
-.venv/bin/python -m pytest -q -rs
+.venv/bin/python -m pytest -q -rs platform/tests
 npm test --prefix webui
 npm run build --prefix webui
 
+# 同步适配器开发依赖，执行全仓库测试
+uv sync --locked --python 3.12.12 --all-packages --extra test
+.venv/bin/python -m pytest -q -rs
+
+# 检查公开 Schema
 check_dir="$(mktemp -d)"
 .venv/bin/rag-eval --home "$check_dir/home" export-schemas "$check_dir/schemas"
 diff -ru platform/schemas/2.0 "$check_dir/schemas"
 ```
 
-[CI](.github/workflows/required.yml) 使用 Python 3.11.15 和 Node.js 24.12.0，另检验指定测试集合、Ruff 增量、安装包和两个 Linux ARM64 Worker 的无模型生命周期。[检查基线](ci/known-baseline.yaml)记录必要用例。[排错指南](platform/docs/QUICK_START.md)覆盖端口冲突、连接失败和指标不可用。
+共享开发环境服务于测试。正式 Worker 各自安装指定的目标版本。CI 使用 Python 3.11.15 和 Node.js 24.12.0，另检查 Ruff 增量、独立安装包和 Linux ARM64 Worker。详见[检查基线](ci/known-baseline.yaml)。
 
-平台、适配器和 WebUI 各自的许可见 [Platform LICENSE](platform/LICENSE)、[Adapters LICENSE](adapters/LICENSE) 和 [WebUI LICENSE](webui/LICENSE)。第三方运行时、解析器和模型沿用各自的许可。
+许可见 [Platform LICENSE](platform/LICENSE)、[Adapters LICENSE](adapters/LICENSE) 和 [WebUI LICENSE](webui/LICENSE)。第三方运行时、解析器和模型分别遵循各自的许可。

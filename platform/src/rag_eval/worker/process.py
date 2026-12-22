@@ -57,7 +57,15 @@ class WorkerProcess:
             try:
                 self.log_path.parent.mkdir(parents=True, exist_ok=True)
                 self._log_file = self.log_path.open("a", encoding="utf-8")
-                environment = os.environ.copy()
+                # Only the chosen runtime and explicit launch configuration
+                # may supply import paths, platform options and API credentials.
+                environment = {
+                    key: value
+                    for key, value in os.environ.items()
+                    if key not in {"PYTHONPATH", "PYTHONHOME"}
+                    and not key.startswith("RAG_EVAL_")
+                    and not key.endswith(("_API_KEY", "_AUTH_TOKEN", "_API_TOKEN", "_ACCESS_TOKEN"))
+                }
                 environment.update(self.command.environment)
                 executable_bin = str(Path(self.command.python_executable).parent)
                 inherited_path = environment.get("PATH", "")
@@ -67,6 +75,7 @@ class WorkerProcess:
                 environment["RAG_EVAL_WORKER_TOKEN"] = self.token
                 argv = [
                     self.command.python_executable,
+                    "-P",  # Do not add the launcher's working directory to sys.path.
                     "-m",
                     "rag_eval.worker.main",
                     "--adapter-factory",

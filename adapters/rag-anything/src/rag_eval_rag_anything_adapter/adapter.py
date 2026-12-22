@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import copy
 import hashlib
-import importlib.metadata
 import importlib.util
 import json
 import os
@@ -19,10 +18,10 @@ from pathlib import Path
 from threading import RLock
 from time import monotonic
 from typing import Any, Literal, Protocol
-from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
+from rag_eval.adapters.installed import installed_identity, installed_version
 from rag_eval.adapters.native_observation import unavailable_native_result
 from rag_eval.contracts.native import (
     IngestionReceiptV2,
@@ -112,6 +111,7 @@ class NativeLivenessConfig(BaseModel):
 class RAGAnythingAdapterConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    connection_mode: Literal["managed_worker"] = "managed_worker"
     parser: Literal["mineru", "docling", "paddleocr"] = "mineru"
     parse_method: Literal["auto", "ocr", "txt"] = "auto"
     query_mode: Literal["local", "global", "hybrid", "naive", "mix"] = "mix"
@@ -1340,10 +1340,10 @@ def force_run_scoped_environment(work_dir: Path) -> None:
 
 
 def distribution_version(name: str) -> str:
-    try:
-        return importlib.metadata.version(name)
-    except importlib.metadata.PackageNotFoundError as exc:
-        raise RuntimeError(f"required distribution is not installed: {name}") from exc
+    version = installed_version(name)
+    if not version:
+        raise RuntimeError(f"required distribution is not installed: {name}")
+    return version
 
 
 async def ollama_model_digests(config: OllamaModelConfig) -> dict[str, str]:
@@ -1446,76 +1446,10 @@ def directory_digest(root: Path) -> str:
 
 def code_identity() -> dict[str, dict[str, str | None]]:
     return {
-        "adapter": source_identity("rag_eval_rag_anything_adapter"),
-        "raganything": source_identity("raganything"),
-        "lightrag": source_identity("lightrag"),
+        "adapter": installed_identity("rag-eval-adapter-rag-anything"),
+        "raganything": installed_identity("raganything"),
+        "lightrag": installed_identity("lightrag-hku"),
     }
-
-
-def source_identity(package: str) -> dict[str, str | None]:
-    spec = importlib.util.find_spec(package)
-    source = Path(spec.origin).parent if spec and spec.origin else None
-    root = find_git_root(source) if source else None
-    return {
-        "package_version": distribution_version_or_none(package),
-        "git_commit": git_output(root, ["rev-parse", "HEAD"]) if root else None,
-        "dirty_patch_digest": dirty_digest(root),
-        "direct_url": direct_url(package),
-    }
-
-
-def find_git_root(path: Path) -> Path | None:
-    for candidate in (path, *path.parents):
-        if (candidate / ".git").exists():
-            return candidate
-    return None
-
-
-def git_output(root: Path, arguments: list[str]) -> str | None:
-    result = subprocess.run(
-        ["git", "-C", str(root), *arguments], capture_output=True, text=True, check=False
-    )
-    return (result.stdout.strip() or None) if result.returncode == 0 else None
-
-
-def dirty_digest(root: Path | None) -> str | None:
-    if root is None:
-        return None
-    status = git_output(root, ["status", "--porcelain=v1", "--untracked-files=all"])
-    if not status:
-        return None
-    patch = git_output(root, ["diff", "--binary", "HEAD", "--"]) or ""
-    return hashlib.sha256(f"{status}\0{patch}".encode()).hexdigest()
-
-
-def direct_url(distribution: str) -> str | None:
-    try:
-        raw = importlib.metadata.distribution(distribution).read_text("direct_url.json")
-    except importlib.metadata.PackageNotFoundError:
-        return None
-    if not raw:
-        return None
-    try:
-        value = json.loads(raw).get("url")
-        return safe_direct_url(value) if isinstance(value, str) else None
-    except (TypeError, ValueError):
-        return None
-
-
-def distribution_version_or_none(distribution: str) -> str | None:
-    try:
-        return importlib.metadata.version(distribution)
-    except importlib.metadata.PackageNotFoundError:
-        return None
-
-
-def safe_direct_url(value: str) -> str:
-    parsed = urlsplit(value)
-    if not parsed.scheme:
-        return value
-    hostname = parsed.hostname or ""
-    port = f":{parsed.port}" if parsed.port else ""
-    return urlunsplit((parsed.scheme, hostname + port, parsed.path, "", ""))
 
 
 def identity_digest(binding: str, model: str) -> str:

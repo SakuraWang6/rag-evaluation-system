@@ -25,7 +25,8 @@ import {
   ArtifactRunDetailPage as RunDetailPage,
 } from './artifacts/ArtifactPages'
 import { Button, IconButton, SegmentedControl, StatusBadge, Surface } from './components/primitives'
-import { LLMConfigurationPage, NewEvaluationPage, OverviewPage, ProductSystemsPage } from './components/ProductPages'
+import { LLMConfigurationPage, NewEvaluationPage, OverviewPage } from './components/ProductPages'
+import { ProductSystemsPage } from './systems/SystemsPage'
 import { localizeEnumKey, type MessageKey } from './i18n'
 import { useLocale } from './i18n/context'
 import { confirmNavigation } from './navigationGuard'

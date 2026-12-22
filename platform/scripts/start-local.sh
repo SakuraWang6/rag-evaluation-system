@@ -3,17 +3,15 @@
 #
 # Adapter Workers remain run-scoped: the Platform starts them when an
 # evaluation is queued and persists the resulting run in the standard Runs
-# store. This launcher does not start a second, detached LightRAG service.
+# store. Connections are configured explicitly by the operator.
 
 set -Eeuo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PLATFORM_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 MONOREPO_ROOT="$(cd "$PLATFORM_ROOT/.." && pwd)"
-WORKSPACE_ROOT="$(cd "$MONOREPO_ROOT/.." && pwd)"
 
 WEBUI_ROOT="${RAG_EVAL_WEBUI_DIR:-$MONOREPO_ROOT/webui}"
-PLATFORM_HOME="${RAG_EVAL_HOME:-$WORKSPACE_ROOT/data/evaluation-system/platform-home}"
 API_PORT="${RAG_EVAL_API_PORT:-8765}"
 WEBUI_PORT="${RAG_EVAL_WEBUI_PORT:-4178}"
 API_URL="http://127.0.0.1:${API_PORT}/api/v1"
@@ -115,9 +113,9 @@ trap cleanup EXIT INT TERM
 echo "Starting RAG Evaluation Platform"
 echo "  API:    $API_URL"
 echo "  WebUI:  http://127.0.0.1:${WEBUI_PORT}"
-echo "  Home:   $PLATFORM_HOME"
+echo "  Home:   ${RAG_EVAL_HOME:-$HOME/.rag_eval_platform}"
 
-"${RAG_EVAL_COMMAND[@]}" --home "$PLATFORM_HOME" serve --host 127.0.0.1 --port "$API_PORT" &
+"${RAG_EVAL_COMMAND[@]}" serve --host 127.0.0.1 --port "$API_PORT" &
 API_PID=$!
 
 for _attempt in $(seq 1 50); do

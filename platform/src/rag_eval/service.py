@@ -15,11 +15,7 @@ from rag_eval.execution import RunExecutor
 from rag_eval.execution_provider import ExecutionProviderRegistry
 from rag_eval.jobs import JobRecord, JobStore
 from rag_eval.llm import LLMConfigurationService
-from rag_eval.products import (
-    LIGHTRAG_DEFAULT_PROFILE_VERSION,
-    ProductResources,
-    SystemConnection,
-)
+from rag_eval.products import ProductResources
 from rag_eval.reviews import (
     AnswerSupportReviewStore,
     CaseReviewStore,
@@ -105,7 +101,6 @@ class PlatformService:
             self.resolved_run_plans,
         )
         self.systems = SystemRegistry(paths.systems)
-        self.providers = ExecutionProviderRegistry()
         self.llm = LLMConfigurationService(paths.llm_configuration) if self.product_enabled else None
         self.semantic_reviewer = (
             SemanticAnswerReviewer(
@@ -135,8 +130,9 @@ class PlatformService:
             connections=paths.system_connections,
             submissions=paths.evaluation_submissions,
         ) if self.product_enabled else None
-        if self.products is not None and os.environ.get("RAG_EVAL_BOOTSTRAP_LOCAL_SYSTEM") == "1":
-            self._bootstrap_local_system()
+        self.providers = ExecutionProviderRegistry(
+            profiles=self.products.profiles if self.products is not None else None,
+        )
         self.authoring = (
             AuthoringService(
                 paths.authoring_datasets,
@@ -307,36 +303,3 @@ class PlatformService:
         """Resolve a local standard-adapter runtime without exposing it in Basic UI."""
         environment_key = "RAG_EVAL_" + profile_id.upper().replace("-", "_") + "_WORKER_PYTHON"
         return os.environ.get(environment_key, fallback)
-
-    def _bootstrap_local_system(self) -> None:
-        """Create the local LightRAG connection once for the bundled launcher.
-
-        This is configuration only: no Worker is launched during Platform
-        startup.  The regular supervisor owns each Worker for one queued run
-        and publishes the resulting RunRecordV2 and Artifact 2.0.
-        """
-        assert self.products is not None
-        try:
-            connection = self.products.get_connection("lightrag")
-        except FileNotFoundError:
-            connection = None
-        if connection is not None:
-            # A saved connection is explicitly pinned to its immutable profile
-            # version.  Startup never rewrites it; the UI can identify and
-            # offer the registry's latest version as an intentional upgrade.
-            return
-        profile = self.products.profiles.get(
-            "lightrag", LIGHTRAG_DEFAULT_PROFILE_VERSION
-        )
-        self.products.save_connection(
-            SystemConnection(
-                system_id=profile.system_id,
-                display_name="LightRAG (local)",
-                profile_id=profile.profile_id,
-                profile_version=profile.profile_version,
-                execution_provider="local",
-                logical_endpoint_ref="ollama.local",
-                python_executable=self.standard_worker_python(profile.profile_id, os.sys.executable),
-                request_timeout_seconds=600.0,
-            )
-        )

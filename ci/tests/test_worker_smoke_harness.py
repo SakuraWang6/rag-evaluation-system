@@ -115,6 +115,45 @@ def test_adapter_can_be_installed_with_locked_runtime(lock_path: Path, worker: s
     assert source["package_version"] in dependency.specifier
 
 
+def test_worker_installs_and_publish_matrix_match_runtime_lock(lock_path: Path) -> None:
+    root = lock_path.parents[1]
+    workflow = root / ".github" / "workflows" / "publish-worker-images.yml"
+    publish = yaml.safe_load(workflow.read_text())["jobs"]["publish"]
+    images = {
+        row["worker"]: row["image"] for row in publish["strategy"]["matrix"]["include"]
+    }
+    workers = yaml.safe_load(lock_path.read_text())["workers"]
+    assert images == {key: value["image"]["repository"] for key, value in workers.items()}
+    for name, worker in workers.items():
+        spec = MODULE.load_worker_spec(lock_path, name)
+        runtime = Requirement(worker["source"]["expected_package"])
+        adapter = root / "adapters" / name
+        pins = [
+            Requirement(line)
+            for line in (adapter / "requirements-worker.txt").read_text().splitlines()
+            if line.strip() and not line.startswith("#")
+        ]
+        target = next(pin for pin in pins if pin.name == runtime.name)
+        assert target.url == f"git+{spec.source_repository}@{spec.source_revision}"
+        assert spec.system_version in runtime.specifier
+        assert (adapter / "Dockerfile").resolve() == (root / worker["image"]["build_source"]).resolve()
+        assert "adapter/requirements-worker.txt" in (adapter / "Dockerfile").read_text()
+
+
+def test_worker_provenance_accepts_only_the_locked_git_commit(lock_path: Path) -> None:
+    spec = MODULE.load_worker_spec(lock_path, "lightrag")
+    for revision in (spec.source_revision, "0" * 40):
+        client = FakeClient(
+            spec,
+            identity_override={"system_version": f"{spec.system_version}+git.{revision}"},
+        )
+        if revision == spec.source_revision:
+            MODULE._validate_health(spec, client.health())
+        else:
+            with pytest.raises(MODULE.SmokeError, match="system_version mismatch"):
+                MODULE._validate_health(spec, client.health())
+
+
 def test_mutable_image_reference_is_rejected(tmp_path: Path, lock_path: Path) -> None:
     value = yaml.safe_load(lock_path.read_text(encoding="utf-8"))
     value["workers"]["lightrag"]["image"]["repository"] += ":latest"

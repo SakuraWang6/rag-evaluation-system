@@ -16,8 +16,7 @@ superseded.
 | [Unified Evaluation](UNIFIED_EVALUATION_V2.md) | Evidence aggregation, metric availability and proof-gated failure attribution |
 | [Run / Artifact 2.0](RUN_ARTIFACT_V2.md) | Resolved plan, orchestration state, publication and integrity |
 | [Artifact Presentation](ARTIFACT_V2_PRESENTATION.md) | Persisted-only result API, report, comparison, review and WebUI |
-| [LightRAG Observation](LIGHTRAG_NATIVE_OBSERVATION.md) | LightRAG-specific runtime observation proof boundary |
-| [RAG-Anything Observation](RAG_ANYTHING_NATIVE_OBSERVATION.md) | RAG-Anything-specific runtime observation proof boundary |
+| [Adapter manifests and Worker integration](../../adapters/README.md) | Registration, credentials, model ownership and adapter-specific observation limits |
 
 Benchmark authoring and operation are documented separately in the
 [Benchmark Authoring Guide](../../platform/docs/BENCHMARK_AUTHORING.md) and

@@ -1,77 +1,85 @@
-# Native v2 快速开始
+# 从安装到版本复测
 
-以下命令都从评测平台仓库根目录执行，即同时包含 `platform/`、`adapters/`、`webui/` 和 `uv.lock` 的目录。使用 Bash 或 zsh，准备 Git、uv、Node.js 24.12.0、npm 和 curl。
+所有命令都在评测平台仓库根目录执行。该目录包含 `platform/`、`adapters/`、`webui/` 和 `uv.lock`。使用 Bash 或 zsh，准备 uv、Node.js 24.12.0、npm 和 curl。
 
-## 1. 安装并启动
+## 数据目录与升级
+
+启动脚本和 CLI 都读取 `RAG_EVAL_HOME`，未设置时使用 `~/.rag_eval_platform`。以前只通过启动脚本使用旧工作区默认目录的用户，请在启动前设置 `RAG_EVAL_HOME` 为原有的 `data/evaluation-system/platform-home` 绝对路径。已有显式设置可以沿用。平台不会搜索、移动或删除旧数据。
+
+| 目录 | 内容 |
+| --- | --- |
+| `product/` | 编制工作区、正式发布版本、系统连接、模型配置和复核记录 |
+| `experiments/`、`jobs/` | 冻结的评测配置和调度状态 |
+| `resolved-run-plans/` | 运行计划与身份摘要 |
+| `runs/<run_id>/artifact-v2/` | 可校验的案例、指标与观测结果 |
+
+已有连接继续使用保存的解释器和配置版本。若原先通过源码目录运行，请先按适配器指南安装独立 Worker，设置解释器变量，重启后重新保存并测试连接。旧的源码路径变量、父目录推断和自动创建连接选项已停用。更新代码前让已有任务结束，升级后对新评测创建新草稿，保留已完成的运行记录。
+
+## 单独启动平台
 
 ```bash
-uv sync --locked --python 3.12.12 --all-packages --extra test
+uv sync --locked --python 3.12.12 --package rag-eval-platform --extra test
 npm ci --prefix webui
-
-# 独立克隆时显式设置数据目录，后续使用 CLI 时也沿用此值。
-export RAG_EVAL_HOME="$HOME/.rag_eval_platform"
 ./platform/scripts/start-local.sh
 ```
 
-启动脚本在前台运行，按 Ctrl+C 同时关闭前后端。打开 [WebUI](http://127.0.0.1:4178) 或 [API 文档](http://127.0.0.1:8765/docs)。另开终端执行以下命令，预期返回 `"status":"ok"` 和 `"schema_version":2`。
+打开 [WebUI](http://127.0.0.1:4178) 和 [API 文档](http://127.0.0.1:8765/docs)。按 Ctrl+C 同时停止前后端。另开一个终端检查服务。
 
 ```bash
 curl --noproxy '*' -fsS http://127.0.0.1:8765/api/v1/health
+curl --noproxy '*' -fsS http://127.0.0.1:8765/api/v1/product/profiles
+curl --noproxy '*' -fsS http://127.0.0.1:8765/api/v1/product/systems
 ```
 
-已有外层工作区时可先执行该工作区的 `source ./scripts/workspace-env` 并沿用它设置的 `RAG_EVAL_HOME`。未指定变量时启动脚本使用仓库上一级的 `data/evaluation-system/platform-home`，单独运行 CLI 默认使用 `~/.rag_eval_platform`。两者须指向同一目录才能看到同一批运行记录。
+健康检查应返回 `"status":"ok"`。第二个接口列出适配器支持的配置版本，第三个接口只列出你保存的连接。全新数据目录下，第三个接口应返回 `[]`。
 
-## 2. 选择 Worker
+## 选择一个 Worker
 
-打开界面、查看已有结果和运行合成测试无需模型。真实评测需要对应 Worker 和模型服务。Python 解释器由平台进程选择。先设置环境变量，再启动或重启平台，**重新保存连接并测试**。已有连接保留保存时的配置。请使用虚拟环境中的 Python 路径，避免把符号链接展开到基础解释器。
+先停止启动器。按下表准备需要的环境，再从同一终端重启。选择系统配置、保存并测试连接。界面只提供适配器声明的模式和凭据输入。不要把 API 密钥放在服务地址、适配器配置、Git 地址或版本清单中。
 
-### LightRAG
+| 场景 | 准备方法 |
+| --- | --- |
+| 测试平台本身 | 设置 `export RAG_EVAL_ADAPTER_MANIFEST_DIR="$PWD/platform/examples/adapters"`，选择 Demo · Synthetic Worker。它把整篇合成文本作为回答，不需要模型 |
+| 安装已有适配器 | 选择 [LightRAG](../../adapters/lightrag/README.md) 或 [RAG-Anything](../../adapters/rag-anything/README.md)，只安装所需的 Worker。按各自的指南准备依赖及模型服务 |
+| 评估已有索引 | 选支持直连的配置，并准备对应的本地桥接 Worker。输入服务根地址，凭据另填。确认索引对应的材料与基准一致。此模式只评估回答 |
+| 增加一个系统 | 参考[适配器接口](../../adapters/README.md)，配置受信任的声明文件目录和专用 Worker 解释器。启动平台无需导入被测系统 |
 
-[Worker 版本锁](../../ci/worker-runtime-lock.yaml) 固定了包含原生 DOCX 解析器的 LightRAG 1.5.7 源码快照，提交为 `6eff00641f2b4a1b6cfcecb85d7f35d6f79cb339`。开发环境中的 PyPI 1.4.x 还要供 RAG-Anything 使用。为 LightRAG 单独建环境，避免覆盖开发环境。
+本地 Worker 解释器变量名为 `RAG_EVAL_<PROFILE_ID>_WORKER_PYTHON`，将配置 ID 转为大写并把连字符换成下划线。未设置时使用平台解释器。请填写虚拟环境中 `bin/python` 的绝对路径，保留符号链接。Docker 模式使用声明中的镜像，先按适配器说明在本机构建或准备相同引用的镜像。
 
-以下示例适用于全新安装。已有匹配的源码和工作环境时，跳过克隆与安装，直接设置两个变量。已有 `../rags/LightRAG` 时先用 `git -C ../rags/LightRAG rev-parse HEAD` 核对版本，不要覆盖本地工作。
+运行完整的无模型演示可使用[首页测试命令](../../README.md#先跑一次完整评测)。测试自动创建临时基准。演示 Worker 不需要推理服务，编制自己的基准时使用的模型辅助功能仍需单独配置。
+
+## 用自己的文档评测
+
+1. **准备模型。** 连接平台管理的模型时，在界面配置 Ollama 或 OpenAI 兼容端点，检查可用模型和阶段绑定。连接检查可能发出少量计费请求。由 Worker 或外部服务管理的模型只检查适配器报告的服务健康状态。
+2. **制作基准。** 上传有权使用的 DOCX，核对段落、表格和证据位置。审核候选制题目标，通过后生成问题。在把内容发送给外部服务前确认材料许可与服务地址。
+3. **发布。** 核对问题、答案、别名和全部最小充分证据路径。审核通过后发布不可变版本。详见[编制规范](BENCHMARK_AUTHORING.md)。
+4. **运行。** 选择通过连接测试的系统和正式基准，核对题目范围、检索深度、上下文预算、模型、种子与重复次数。预览配置后提交任务。
+5. **判读。** 先核对运行时身份和数据完整性，再比较证据覆盖、完整路径召回与回答。不可观测的检索阶段不能据此判为零分。后续复核记录与原始结果分开保存。
+
+## 按提交复测
+
+一次只改变计划研究的因素。假设基线 A 和候选 B 已在**目标 RAG 自己的仓库**完成提交，可以按下面的顺序验证一次改进。
+
+1. 在目标仓库记录两个完整提交号，确保安装工具能访问这两个提交。若只发布镜像则记录镜像摘要。
+2. 在本机为 A、B 分别准备独立的 Worker 环境。可将适配器的 `requirements-worker.txt` 复制到已忽略的 `.workspace/`，分别替换目标的 Git 地址及提交号，再按适配器指南安装。两个环境使用同一版平台和适配器。无需修改平台跟踪的标准版本锁。
+3. 先指定 A 的 Worker 解释器，重启并保存、测试连接，完成基线运行。再切换到 B，重复上述操作。每个系统 ID 当前只保存一条连接，之前完成的运行仍可读取。已有运行不会自动改用新解释器重跑。
+4. 在运行详情的“被测系统版本”核对目标版本，数据来自结果清单中的 `runtime_profiles[].system_version`。内置适配器从安装包的 PEP 610 元数据读取已解析的 Git 提交。缺少元数据时只报告可确认的版本。不要根据平台 Git 分支推断被测版本。
+5. 在相同基准和配置下逐题检查退化与改善，区分证据缺失、上下文裁剪和生成错误。需要严格对照时预先冻结 [ComparisonSpec](../examples/comparison-spec.strict.example.json)。示例使用了可从[运行计划](../src/rag_eval/comparison.py)读取的字段。系统配置摘要可能同时受解释器、路由和凭据等因素影响，应另行核对变更范围。
 
 ```bash
-git clone --branch rag-eval-worker-runtime-6eff0064 --depth 1 \
-  https://github.com/SakuraWang6/LightRAG.git ../rags/LightRAG
-export RAG_EVAL_LIGHTRAG_SOURCE="$(cd ../rags/LightRAG && pwd)"
-export RAG_EVAL_LIGHTRAG_WORKER_PYTHON="$RAG_EVAL_LIGHTRAG_SOURCE/.venv/bin/python"
-uv venv --python 3.11.15 "$RAG_EVAL_LIGHTRAG_SOURCE/.venv"
-uv pip install --python "$RAG_EVAL_LIGHTRAG_WORKER_PYTHON" \
-  ./platform ./adapters/lightrag "${RAG_EVAL_LIGHTRAG_SOURCE}[api]" 'ollama>=0.4,<1'
+.venv/bin/rag-eval verify-run RUN_A
+.venv/bin/rag-eval verify-run RUN_B
+.venv/bin/rag-eval compare task_comparable RUN_A RUN_B
 ```
 
-需要可选的 `smart_heading` 时，按该版本的 `requirements-offline-smart-heading.txt` 安装语言模型。分词器首次使用可能需要下载资源，也可以预先设置 `TIKTOKEN_CACHE_DIR`。
-
-- **平台托管**会为该次运行启动独立服务并导入原始 DOCX。适配器使用 `naive` 模式。要分析证据在哪一步丢失，优先使用这一方式。
-- **直连已有服务**也需要本地 Worker 桥接。填写 HTTP(S) 服务根地址，如 `http://127.0.0.1:9621`，凭据另填。连接测试对外部服务只调用 `GET /health`。运行时查询已有索引，平台不上传文档或重启服务。操作者需自行确认索引对应的材料。检索证据、模型身份与索引来源未经验证，按答案级结果解读。
-
-### RAG-Anything
-
-本地可以使用第一步创建的环境。默认解析链路需要可执行的 LibreOffice（`soffice`）将 DOCX 转为 PDF，再交给 MinerU。另行准备系统依赖和解析模型。首次解析可能访问网络。
-
-```bash
-export RAG_EVAL_RAG_ANYTHING_WORKER_PYTHON="$PWD/.venv/bin/python"
-```
-
-用 `naive`、关闭视觉语言模型和重排时，适配器可以观测原生检索和最终上下文。重复的文本、表格拓扑或未暴露的阶段可能无法证明，详见 [RAG-Anything 观测范围](../../docs/architecture/RAG_ANYTHING_NATIVE_OBSERVATION.md)。
-
-## 3. 完成一次评测
-
-1. 在模型配置中添加可用的 Ollama 或 OpenAI 兼容端点，检查模型清单和阶段绑定。托管评测需要可用的生成与嵌入模型，具体支持范围取决于适配器。连接检查可能发出少量计费请求。
-2. 上传一份有使用权限的 DOCX，检查段落、表格与定位结果。发现制题目标，核对准入状态。只对已准入目标生成问题。
-3. 审核问题、答案和最小充分证据，逐项处理替代证据。人工确认当前版本后发布不可变的 Benchmark Release。修改草稿后要重新审核。详见[制题与发布规范](BENCHMARK_AUTHORING.md)。
-4. 添加系统，选择 Worker 和连接方式，保存并测试。新建评测时选择刚发布的版本和系统，核对检索深度、上下文预算和模型配置。直连服务自行管理模型。
-5. 确认运行。查看案例的候选、排序、最终上下文、回答和证据定位。确认结果完整性，再比较同一版本、同一题集且指标定义相同的运行。
-
-## 4. 排查问题
+## 排查问题
 
 | 现象 | 检查方法 |
 | --- | --- |
-| 启动时端口冲突 | 同时设置两个不同的空闲端口，如 `RAG_EVAL_API_PORT=8876 RAG_EVAL_WEBUI_PORT=4278 ./platform/scripts/start-local.sh` |
-| Worker 未就绪 | 核对平台启动前的两个解释器配置、源码版本和解析依赖。LightRAG 的健康检查会导入 API 和原生 DOCX 解析器 |
-| 模型身份无法确认 | 检查服务实际返回的版本或摘要。仅有可变标签不足以证明模型身份 |
-| 指标显示不可用 | 检查观测阶段、已验证的排名前缀和证据映射。只有可证明的零值才显示为 0 |
-| 结果损坏或 CLI 找不到运行 | 核对 `RAG_EVAL_HOME`，执行 `.venv/bin/rag-eval verify-run RUN_ID`。保留原结果排查原因，修复后另建运行 |
+| 启动端口冲突 | 指定不同端口，例如 `RAG_EVAL_API_PORT=8876 RAG_EVAL_WEBUI_PORT=4278 ./platform/scripts/start-local.sh` |
+| 看不到新适配器 | 目录变量应指向只存放声明 JSON 的绝对路径。确认 ID 唯一、文件可读，重启平台 |
+| 连接测试失败 | 核对实际 Worker 解释器中是否安装了平台和该适配器，检查原生依赖与模型服务。更换解释器后重新保存连接 |
+| 切换系统后找不到旧数据 | 核对启动器与 CLI 使用的 `RAG_EVAL_HOME`，不要覆盖原目录 |
+| 结果损坏或指标不可用 | 先运行 `verify-run`。完整性通过后，再检查排名前缀、来源映射和阶段状态。保留原结果，修复后另建运行 |
 
 [返回项目说明](../../README.md) · [系统架构](../../docs/architecture/CURRENT_ARCHITECTURE.md)

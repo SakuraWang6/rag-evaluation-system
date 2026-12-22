@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import importlib.metadata
 import importlib.util
 import json
 import os
@@ -21,6 +20,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from rag_eval.adapters.installed import installed_identity, installed_version
 from rag_eval.adapters.native_observation import unavailable_native_result
 from rag_eval.contracts.native import (
     IngestionReceiptV2,
@@ -54,6 +54,7 @@ ADAPTER_VERSION = "0.1.0"
 # experiment contract; this short, non-configurable allowance is only for the
 # loopback server to serialize and return that result without racing httpx.
 QUERY_RESPONSE_GRACE_SECONDS = 15.0
+DIRECT_SERVICE_VERSION = "external-lightrag-unverified"
 DIRECT_SERVICE_READY_STATUSES = frozenset({"healthy", "ready", "ok", "running"})
 
 
@@ -63,6 +64,7 @@ def lightrag_server_available() -> bool:
         result = subprocess.run(
             [
                 sys.executable,
+                "-P",
                 "-c",
                 (
                     "import lightrag.api.lightrag_server; "
@@ -209,7 +211,11 @@ def resolve_config(raw: dict[str, Any]) -> LightRAGAdapterConfig:
 
 
 class LightRAGAdapter:
-    def __init__(self) -> None:
+    def __init__(
+        self, *, connection_mode: str | None = None, service_url: str | None = None
+    ) -> None:
+        self._connection_mode = connection_mode
+        self._service_url = service_url
         self._config: LightRAGAdapterConfig | None = None
         self._resolved_config: ResolvedAdapterConfigV2 | None = None
         self._server: subprocess.Popen[str] | None = None
@@ -289,7 +295,14 @@ class LightRAGAdapter:
             raise RuntimeError("adapter is closed")
         if self._config is not None:
             raise RuntimeError("adapter is already prepared")
+        if self._connection_mode == "direct_service":
+            config = {"service_url": self._service_url, **config}
         effective = resolve_config(config)
+        if self._connection_mode and (
+            self._connection_mode != effective.connection_mode
+            or self._service_url != effective.service_url
+        ):
+            raise ValueError("connection differs from Worker launch configuration")
         work_dir = Path(resolved_config.work_dir).resolve()
         if work_dir.exists() and any(work_dir.iterdir()):
             raise RuntimeError(
@@ -309,7 +322,7 @@ class LightRAGAdapter:
             ).hexdigest()
             return _RuntimePreparation(
                 effective_config={
-                    **effective.model_dump(mode="json", exclude={"model"}),
+                    **effective.model_dump(mode="json", exclude={"model", "service_url"}),
                     "ingestion_policy": {
                         "ingestion_performed": False,
                         "external_preexisting_index": True,
@@ -327,9 +340,9 @@ class LightRAGAdapter:
                     "cache_policy": {"answer": "external_service_owned"},
                     "isolation": "external_preexisting_service",
                     "provenance_capability": "answer_only",
-                    "code_identity": code_identity(),
+                    "code_identity": {"adapter": installed_identity("rag-eval-adapter-lightrag")},
                 },
-                system_version="external-lightrag-unverified",
+                system_version=DIRECT_SERVICE_VERSION,
             )
         await self._start_server(work_dir)
         runtime_identity = safe_runtime_identity(build_server_environment(effective, work_dir))
@@ -358,12 +371,18 @@ class LightRAGAdapter:
     async def health(self) -> NativeHealthReportV2:
         if self._closed:
             return NativeHealthReportV2(status="closed", ready=False)
-        if self._config is not None and self._config.connection_mode == "direct_service":
+        if self._connection_mode == "direct_service" or (
+            self._config is not None and self._config.connection_mode == "direct_service"
+        ):
             try:
+                if self._client is None:
+                    self._open_direct_client(self._service_url)
                 payload = await self._get_json("/health", timeout=2.0)
-            except Exception as exc:  # noqa: BLE001
+            except (httpx.HTTPError, TypeError, ValueError, RuntimeError):
                 return NativeHealthReportV2(
-                    status="failed", ready=False, details={"reason": str(exc)}
+                    status="failed",
+                    ready=False,
+                    details={"reason": "external service health request failed"},
                 )
             observed_status = str(payload.get("status") or "unknown")
             ready = observed_status.casefold() in DIRECT_SERVICE_READY_STATUSES
@@ -737,6 +756,7 @@ class LightRAGAdapter:
         self._server_log_redactions = runtime_log_redactions(environment)
         command = [
             sys.executable,
+            "-P",
             "-m",
             "lightrag.api.lightrag_server",
             "--host",
@@ -787,19 +807,25 @@ class LightRAGAdapter:
         self._redact_server_logs()
         raise TimeoutError("managed LightRAG server did not become healthy")
 
-    async def _connect_direct_service(
-        self, config: LightRAGAdapterConfig
-    ) -> dict[str, Any]:
-        self._endpoint = config.service_url
+    def _open_direct_client(self, service_url: str | None) -> None:
+        if not service_url:
+            raise ValueError("direct service URL is required")
+        self._endpoint = service_url
         api_key = os.getenv("LIGHTRAG_API_KEY", "").strip()
         headers = {"X-API-Key": api_key} if api_key else None
         self._client = httpx.AsyncClient(
-            base_url=self._endpoint or "",
+            base_url=self._endpoint,
             headers=headers,
             timeout=180.0,
             trust_env=False,
             follow_redirects=False,
         )
+
+    async def _connect_direct_service(
+        self, config: LightRAGAdapterConfig
+    ) -> dict[str, Any]:
+        if self._client is None:
+            self._open_direct_client(config.service_url)
         payload = await self._get_json("/health", timeout=5.0)
         status = str(payload.get("status") or "").casefold()
         if status not in DIRECT_SERVICE_READY_STATUSES:
@@ -1030,7 +1056,6 @@ def build_server_environment(
         if key
         in {
             "PATH",
-            "PYTHONPATH",
             "TIKTOKEN_CACHE_DIR",
             "VIRTUAL_ENV",
             "CONDA_PREFIX",
@@ -1098,14 +1123,6 @@ def build_server_environment(
             "QUERY_LLM_TIMEOUT": str(config.query_timeout_seconds),
         }
     )
-    # Discover the cache next to the runtime selected on this Worker's import
-    # path. An explicit cache (including an empty override) takes precedence.
-    if "TIKTOKEN_CACHE_DIR" not in environment:
-        spec = importlib.util.find_spec("lightrag")
-        if spec and spec.origin:
-            local_cache = Path(spec.origin).resolve().parent.parent / "var" / "tiktoken-cache"
-            if local_cache.is_dir():
-                environment["TIKTOKEN_CACHE_DIR"] = str(local_cache)
     apply_model_environment(environment, config.model)
     apply_generation_environment(environment, config)
     return environment
@@ -1352,73 +1369,9 @@ def directory_digest(root: Path) -> str:
 
 def code_identity() -> dict[str, dict[str, str | None]]:
     return {
-        "adapter": package_source_identity("rag_eval_lightrag_adapter"),
-        "lightrag": package_source_identity("lightrag"),
+        "adapter": installed_identity("rag-eval-adapter-lightrag"),
+        "lightrag": installed_identity("lightrag-hku"),
     }
-
-
-def package_source_identity(package: str) -> dict[str, str | None]:
-    spec = importlib.util.find_spec(package)
-    root = Path(spec.origin).parent if spec and spec.origin else None
-    git_root = find_git_root(root) if root else None
-    return {
-        "package_version": distribution_version_or_none(package),
-        "git_commit": git_output(git_root, ["rev-parse", "HEAD"]) if git_root else None,
-        "dirty_patch_digest": dirty_digest(git_root),
-        "direct_url": direct_url(package),
-    }
-
-
-def find_git_root(path: Path) -> Path | None:
-    for candidate in (path, *path.parents):
-        if (candidate / ".git").exists():
-            return candidate
-    return None
-
-
-def git_output(root: Path, arguments: list[str]) -> str | None:
-    result = subprocess.run(["git", "-C", str(root), *arguments], capture_output=True, text=True, check=False)
-    return result.stdout.strip() or None if result.returncode == 0 else None
-
-
-def dirty_digest(root: Path | None) -> str | None:
-    if root is None:
-        return None
-    status = git_output(root, ["status", "--porcelain=v1", "--untracked-files=all"])
-    if not status:
-        return None
-    patch = git_output(root, ["diff", "--binary", "HEAD", "--"]) or ""
-    return hashlib.sha256(f"{status}\0{patch}".encode()).hexdigest()
-
-
-def direct_url(distribution: str) -> str | None:
-    try:
-        raw = importlib.metadata.distribution(distribution).read_text("direct_url.json")
-    except importlib.metadata.PackageNotFoundError:
-        return None
-    if not raw:
-        return None
-    try:
-        value = json.loads(raw).get("url")
-        return safe_direct_url(value) if isinstance(value, str) else None
-    except (TypeError, ValueError):
-        return None
-
-
-def distribution_version_or_none(distribution: str) -> str | None:
-    try:
-        return importlib.metadata.version(distribution)
-    except importlib.metadata.PackageNotFoundError:
-        return None
-
-
-def safe_direct_url(value: str) -> str:
-    parsed = urlsplit(value)
-    if not parsed.scheme:
-        return value
-    hostname = parsed.hostname or ""
-    port = f":{parsed.port}" if parsed.port else ""
-    return urlunsplit((parsed.scheme, hostname + port, parsed.path, "", ""))
 
 
 def normalize_service_url(value: str) -> str:
@@ -1488,21 +1441,22 @@ def reserve_loopback_port() -> int:
 
 
 def system_version() -> str:
-    for distribution in ("lightrag-hku", "lightrag"):
-        try:
-            return importlib.metadata.version(distribution)
-        except importlib.metadata.PackageNotFoundError:
-            continue
-    return "unknown"
+    return installed_version("lightrag-hku") or "unknown"
 
 
 def create_worker_definition() -> WorkerDefinition:
+    mode = os.environ.get("RAG_EVAL_CONNECTION_MODE", "managed_worker")
+    if mode not in {"managed_worker", "direct_service"}:
+        raise ValueError("unsupported Worker connection mode")
+    service_url = None
+    if mode == "direct_service":
+        service_url = normalize_service_url(os.environ.get("RAG_EVAL_SERVICE_URL", ""))
     return WorkerDefinition(
-        adapter=LightRAGAdapter(),
+        adapter=LightRAGAdapter(connection_mode=mode, service_url=service_url),
         identity=WorkerIdentityV2(
             adapter_id="lightrag",
             adapter_version=ADAPTER_VERSION,
             system_id="lightrag",
-            system_version=system_version(),
+            system_version=DIRECT_SERVICE_VERSION if mode == "direct_service" else system_version(),
         ),
     )

@@ -10,24 +10,18 @@ from rag_eval.service import PlatformService
 from rag_eval.storage.layout import PlatformPaths
 
 
-def test_launcher_bootstrap_registers_system_without_starting_worker(
+def test_fresh_platform_has_no_configured_systems_or_runs(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
+    # Even an old launcher environment may only describe available Workers.
     monkeypatch.setenv("RAG_EVAL_BOOTSTRAP_LOCAL_SYSTEM", "1")
-    monkeypatch.setenv(
-        "RAG_EVAL_LIGHTRAG_WORKER_PYTHON",
-        sys.executable,
-    )
-    service = PlatformService(PlatformPaths(tmp_path / "platform"))
+    monkeypatch.setenv("RAG_EVAL_LIGHTRAG_WORKER_PYTHON", sys.executable)
+    service = PlatformService(PlatformPaths(tmp_path / "platform"), product_enabled=True)
+    client = TestClient(create_app(service, start_supervisor=False))
 
-    connections = (
-        service.products.connections.list()
-        if service.products is not None
-        else []
-    )
-    assert len(connections) == 1
-    assert connections[0].system_id == "lightrag"
+    assert client.get("/api/v1/product/systems").json() == []
+    assert client.get("/api/v1/systems").json() == []
     assert not service.run_records.list()
 
 

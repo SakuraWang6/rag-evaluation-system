@@ -1,0 +1,3 @@
+# Immutable target used for native DOCX ingestion, mirrored in ci/worker-runtime-lock.yaml.
+lightrag-hku[api] @ git+https://github.com/SakuraWang6/LightRAG.git@6eff00641f2b4a1b6cfcecb85d7f35d6f79cb339
+ollama==0.6.2

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+from importlib import metadata
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -239,20 +241,50 @@ def test_server_environment_ignores_unregistered_experimental_shell_state(
     assert environment["ENABLE_LLM_CACHE"] == "0"
 
 
-def test_tokenizer_cache_follows_the_worker_checkout_and_honors_overrides(
+def test_server_ignores_external_sources_and_uses_only_explicit_tokenizer_cache(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    checkout = tmp_path / "custom runtime"
-    spec = SimpleNamespace(origin=str(checkout / "lightrag" / "__init__.py"))
-    monkeypatch.setattr(adapter_module.importlib.util, "find_spec", lambda name: spec)
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "unrelated-code"))
     monkeypatch.delenv("TIKTOKEN_CACHE_DIR", raising=False)
     config = resolve_config({})
-    cache = checkout / "var" / "tiktoken-cache"
-    assert "TIKTOKEN_CACHE_DIR" not in build_server_environment(config, tmp_path)
-    cache.mkdir(parents=True)
-    assert build_server_environment(config, tmp_path)["TIKTOKEN_CACHE_DIR"] == str(cache)
+    environment = build_server_environment(config, tmp_path)
+    assert "PYTHONPATH" not in environment
+    assert "TIKTOKEN_CACHE_DIR" not in environment
     monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(tmp_path))
     assert build_server_environment(config, tmp_path)["TIKTOKEN_CACHE_DIR"] == str(tmp_path)
+
+
+def test_managed_worker_reports_the_installed_git_commit_without_scanning_repos(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    commit = "ab" * 20
+    package = SimpleNamespace(
+        version="1.5.7",
+        read_text=lambda _: json.dumps({
+            "url": "https://user:private@example.invalid/target",
+            "vcs_info": {"vcs": "git", "requested_revision": "release", "commit_id": commit},
+        }),
+    )
+    monkeypatch.setenv("RAG_EVAL_CONNECTION_MODE", "managed_worker")
+    monkeypatch.setattr(metadata, "distribution", lambda name: package)
+    monkeypatch.setattr(
+        adapter_module.subprocess, "run", lambda *a, **k: pytest.fail("unexpected process")
+    )
+    definition = adapter_module.create_worker_definition()
+    assert definition.identity.system_version == f"1.5.7+git.{commit}"
+    identity = adapter_module.code_identity()
+    assert identity["lightrag"] == {"package_version": "1.5.7", "git_commit": commit}
+    assert "private" not in str(identity)
+
+    for missing in (
+        None,
+        "malformed-json",
+        '{"dir_info": {"editable": true}, "url": "file:///private"}',
+        '{"vcs_info": {"vcs": "git", "commit_id": "main"}}',
+    ):
+        package.read_text = lambda _, value=missing: value
+        assert adapter_module.system_version() == "1.5.7"
+        assert adapter_module.code_identity()["lightrag"]["git_commit"] is None
 
 
 def test_rerank_requires_an_explicit_model_and_never_uses_shell_state(

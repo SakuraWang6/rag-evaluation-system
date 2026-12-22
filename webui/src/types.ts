@@ -295,11 +295,13 @@ export interface SystemProfile {
   adapter_id: string
   default_logical_endpoint: string
   docker_available: boolean
+  managed_credential_keys: string[]
+  model_binding: 'independent' | 'shared_ollama' | 'worker_managed'
   query_modes: string[]
   query_timeout_min_seconds: number | null
   direct_service_supported?: boolean
   direct_service_credential_key?: string | null
-  is_latest?: boolean
+  is_latest: boolean
 }
 
 export type ArtifactViewAvailability = 'available' | 'corrupted'

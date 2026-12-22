@@ -118,7 +118,7 @@ def main(argv: list[str] | None = None) -> int:
             system_id="fake-rag",
             adapter_id="fake",
             adapter_factory="rag_eval.adapters.fake:create_worker_definition",
-            python_executable=str(Path(args.python).resolve()),
+            python_executable=str(Path(args.python).expanduser().absolute()),
             environment=environment,
         )
         print(service.systems.register(registration))

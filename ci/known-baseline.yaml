@@ -12,12 +12,13 @@ adapter_pytest:
   test_paths:
     - adapters/lightrag/tests/test_canonical_provenance.py
     - adapters/lightrag/tests/test_lightrag_adapter.py
-  expected_passed: 23
+  expected_passed: 24
   exact_failed_node_ids: []
   required_passed_node_ids:
     - adapters/lightrag/tests/test_canonical_provenance.py::test_structure_bridge_preserves_hierarchy_table_topology_and_round_trips
     - adapters/lightrag/tests/test_lightrag_adapter.py::test_capabilities_claim_object_provenance_and_prompt_trace
-    - adapters/lightrag/tests/test_lightrag_adapter.py::test_tokenizer_cache_follows_the_worker_checkout_and_honors_overrides
+    - adapters/lightrag/tests/test_lightrag_adapter.py::test_server_ignores_external_sources_and_uses_only_explicit_tokenizer_cache
+    - adapters/lightrag/tests/test_lightrag_adapter.py::test_managed_worker_reports_the_installed_git_commit_without_scanning_repos
   policy:
     xfail: forbidden
     skip: forbidden
@@ -35,12 +36,14 @@ lightrag_native_pytest:
     adapters/lightrag/tests/test_native_unified_trace.py
     adapters/lightrag/tests/test_runtime_docx_and_trace.py
     adapters/lightrag/tests/test_runtime_secret_forwarding.py
+    adapters/lightrag/tests/test_direct_service_worker.py
   test_paths:
     - adapters/lightrag/tests/test_native_input_contract.py
     - adapters/lightrag/tests/test_native_unified_trace.py
     - adapters/lightrag/tests/test_runtime_docx_and_trace.py
     - adapters/lightrag/tests/test_runtime_secret_forwarding.py
-  expected_passed: 21
+    - adapters/lightrag/tests/test_direct_service_worker.py
+  expected_passed: 23
   exact_failed_node_ids: []
   required_passed_node_ids:
     - adapters/lightrag/tests/test_native_unified_trace.py::test_native_snapshot_projects_one_chunk_to_paragraph_and_text_span
@@ -50,6 +53,8 @@ lightrag_native_pytest:
     - adapters/lightrag/tests/test_runtime_docx_and_trace.py::test_direct_service_is_answer_only_and_never_ingests_or_stops_service
     - adapters/lightrag/tests/test_runtime_docx_and_trace.py::test_direct_service_health_does_not_report_unhealthy_payload_as_ready
     - adapters/lightrag/tests/test_runtime_secret_forwarding.py::test_binding_api_keys_reach_child_environment_but_not_runtime_identity
+    - adapters/lightrag/tests/test_direct_service_worker.py::test_direct_worker_probes_before_prepare_and_keeps_external_identity
+    - adapters/lightrag/tests/test_direct_service_worker.py::test_direct_launch_requires_a_service_endpoint
     - adapters/lightrag/tests/test_native_input_contract.py::test_lightrag_native_input_contract_rejects_non_docx_source
 
 rag_anything_pytest:
@@ -64,10 +69,11 @@ rag_anything_pytest:
   test_paths:
     - adapters/rag-anything/tests/test_rag_anything_adapter.py
     - adapters/rag-anything/tests/test_rag_anything_native_observation.py
-  expected_passed: 17
+  expected_passed: 18
   exact_failed_node_ids: []
   required_passed_node_ids:
     - adapters/rag-anything/tests/test_rag_anything_adapter.py::test_config_is_strict_and_model_identity_is_explicit
+    - adapters/rag-anything/tests/test_rag_anything_adapter.py::test_worker_binds_managed_profile_and_installed_revision
     - adapters/rag-anything/tests/test_rag_anything_adapter.py::test_native_docx_prepare_ingests_one_source_and_records_liveness
     - adapters/rag-anything/tests/test_rag_anything_adapter.py::test_direct_query_preserves_unobservable_stage_semantics
     - adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_native_query_hook_captures_one_execution_without_changing_answer
@@ -85,8 +91,10 @@ platform_pytest:
   pytest: "9.1.1"
   test_paths:
     - platform/tests
-  expected_collected: 489
+  expected_collected: 499
   required_passed_node_ids:
+    - platform/tests/rag_eval_platform/test_adapter_manifests.py::test_only_declared_profiles_supply_images_and_capabilities
+    - platform/tests/rag_eval_platform/test_adapter_manifests.py::test_profile_and_mode_gate_credential_forwarding
     - platform/tests/rag_eval_platform/test_adapter_observation_tck.py::test_shared_tck_accepts_verified_derivation_and_truncated_prefix
     - platform/tests/rag_eval_platform/test_adapter_observation_tck.py::test_shared_tck_accepts_observed_partial_stages_with_rank_gaps
     - platform/tests/rag_eval_platform/test_adapter_observation_tck.py::test_shared_tck_accepts_unobserved_stages_and_unobservable_transitions
@@ -133,11 +141,13 @@ platform_pytest:
   required_passed_node_ids_ci:
     - platform/tests/rag_eval_platform/test_worker_process.py::test_fake_adapter_runs_over_real_loopback_process
     - platform/tests/rag_eval_platform/test_worker_process.py::test_process_group_cancellation_ends_parser_descendants
+    - platform/tests/rag_eval_platform/test_adapter_manifests.py::test_demo_manifest_runs_through_product_api_without_model_or_engine
     - platform/tests/rag_eval_platform/test_executor_integration.py::test_standalone_fake_adapter_run_is_reproducible_and_source_only
     - platform/tests/rag_eval_platform/test_executor_integration.py::test_query_protocol_error_is_persisted_as_unavailable_artifact_case
   allowed_local_skipped_node_ids:
     - platform/tests/rag_eval_platform/test_worker_process.py::test_fake_adapter_runs_over_real_loopback_process
     - platform/tests/rag_eval_platform/test_worker_process.py::test_process_group_cancellation_ends_parser_descendants
+    - platform/tests/rag_eval_platform/test_adapter_manifests.py::test_demo_manifest_runs_through_product_api_without_model_or_engine
     - platform/tests/rag_eval_platform/test_executor_integration.py::test_standalone_fake_adapter_run_is_reproducible_and_source_only
     - platform/tests/rag_eval_platform/test_executor_integration.py::test_query_protocol_error_is_persisted_as_unavailable_artifact_case
 

@@ -5,7 +5,7 @@
 The proof chain below covers a managed Worker. In direct-service mode the
 index already exists. The Worker records that ingestion did not occur and
 returns answer-only observations, without certifying a link between external
-chunks and the Benchmark. See the [connection guide](../../platform/docs/QUICK_START.md).
+chunks and the Benchmark. See the [connection guide](../README.md).
 
 ```text
 Original DOCX bytes

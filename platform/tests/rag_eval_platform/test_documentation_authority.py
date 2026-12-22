@@ -8,8 +8,6 @@ ARCHITECTURE_DOCUMENTS = {
     "ARTIFACT_V2_PRESENTATION.md",
     "CANONICAL_CONFORMANCE.md",
     "CURRENT_ARCHITECTURE.md",
-    "LIGHTRAG_NATIVE_OBSERVATION.md",
-    "RAG_ANYTHING_NATIVE_OBSERVATION.md",
     "README.md",
     "RUN_ARTIFACT_V2.md",
     "UNIFIED_EVALUATION_V2.md",
@@ -30,7 +28,9 @@ ENTRY_DOCUMENTS = {
     Path("adapters/lightrag/README.md"),
     Path("adapters/rag-anything/README.md"),
     Path("webui/README.md"),
-    Path("docs/research/lightrag.md"),
+    Path("adapters/lightrag/docs/observation.md"),
+    Path("adapters/lightrag/docs/historical-experiments.md"),
+    Path("adapters/rag-anything/docs/observation.md"),
 }
 MARKDOWN_LINK = re.compile(r"(?<!!)\[[^\]]+\]\(([^)]+)\)")
 

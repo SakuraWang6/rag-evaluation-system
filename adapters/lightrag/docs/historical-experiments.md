@@ -4,8 +4,8 @@
 在一份文档的 42 道可回答题上，与同一构图模型的原生 Mix 相比，两种回答模型各多通过了 3 道题。
 两组均分差的 95% 区间都包含零，仍需用新文档验证。
 
-这是一次独立的离线研究。正式平台按 [Native v2](../architecture/CURRENT_ARCHITECTURE.md)
-从原始 DOCX 发起评测。[LightRAG 适配器](../architecture/LIGHTRAG_NATIVE_OBSERVATION.md)
+这是一次独立的离线研究。正式平台按 [Native v2](../../../docs/architecture/CURRENT_ARCHITECTURE.md)
+从原始 DOCX 发起评测。[LightRAG 适配器](observation.md)
 观察原生查询，保持上下文原样。下文的原文保护（Protected Text）和历史答案复评都在平台外完成，
 没有对应的 WebUI 开关。这里的答案分数也不能直接当作平台的证据覆盖率。
 
@@ -76,7 +76,7 @@
 
 ## 用自己的文档做对照
 
-1. 按[快速开始](../../platform/docs/QUICK_START.md)和[基准编制指南](../../platform/docs/BENCHMARK_AUTHORING.md)创建一个 DOCX 的不可变基准版本。提前划分开发题和测试题，冻结参考答案、排除规则、评分权重和计划比较的条件。
+1. 按[快速开始](../../../platform/docs/QUICK_START.md)和[基准编制指南](../../../platform/docs/BENCHMARK_AUTHORING.md)创建一个 DOCX 的不可变基准版本。提前划分开发题和测试题，冻结参考答案、排除规则、评分权重和计划比较的条件。
 2. 对平台支持的原生配置，使用同一基准版本分别创建评测。需要追踪检索证据时，选择平台管理的 LightRAG Worker。保存运行计划和 Artifact 2.0，检查各阶段是否可观测，按相同指标定义比较。
 3. 若要单独验证原文保护，在独立的离线实验中保存同题的无图谱输入和原生 Mix 输入。按上面的规则构造第三组输入，记录保留和删除的条目、原文摘要、分词器版本及实际用量。不要向正式 Worker 注入冻结片段或回写已发布的 Artifact。
 4. 固定回答模型和采样参数，匿名评审三组答案。分开报告可回答题与不可回答题，保留逐题配对结果，并在未参与调参的新文档上重复验证。

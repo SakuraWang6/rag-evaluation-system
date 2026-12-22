@@ -97,6 +97,9 @@ def test_local_launcher_does_not_enable_retired_run_or_host_profiles() -> None:
         "Historical runs:",
         "RAG_EVAL_BOOTSTRAP_LOCAL_SYSTEM",
         "RAG_EVAL_RUN_ARCHIVES",
+        "WORKSPACE_ROOT",
+        "data/evaluation-system/platform-home",
+        "--home",
     }
     assert not any(fragment in launcher for fragment in retired_fragments)
 
