@@ -43,7 +43,7 @@
         }
       }
     },
-    "manifest_digest": "e568b2b8c8c95c78a43e2fdfdf3e787f4af8b7cba9f4df149ca0ecabe0cc77ce",
+    "manifest_digest": "364773d370f6bd806fdd82317a3159796354dec55f36908a5c90f17cfaee1eee",
     "mock_usage": {
       "ingestion": {
         "calls": 1,
@@ -159,7 +159,7 @@
         }
       }
     },
-    "manifest_digest": "b8a5410ba966041433067399534787ca0333ad23e01029e3368a769d66675ddd",
+    "manifest_digest": "ea16388fbc782dfde3957ea5bcf170aafbd5c79d9186a826daf4968ec5a6cf38",
     "mock_usage": {
       "ingestion": {
         "calls": 1,

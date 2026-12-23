@@ -58,7 +58,7 @@ def test_public_development_counts_and_pending_holdout_are_distinct():
     status = (ROOT / "docs/research/HOLDOUT.md").read_text()
     for name in ("qasper", "tatqa"):
         row = preview[name]
-        assert row["converter"] == "public-docx-projection/3"
+        assert row["converter"] == "public-docx-projection/4"
         assert row["questions"] == row["projected_questions"] + sum(
             row["exclusions"].values()
         )
