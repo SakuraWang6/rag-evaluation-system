@@ -158,8 +158,10 @@ class Execution:
     ) -> None:
         if self._pin:
             self._pin.check_health(health, self._experiment)
-        token = self.heartbeat("PREPARING", model_phase="ingestion", repetition=repetition)
-        configure_gateway(client, self.gateway_url, token)
+        token = self.heartbeat(
+            "PREPARING", model_phase="ingestion", repetition=repetition
+        )
+        configure_gateway(client, self.gateway_url, token, self._scope.trace_id)
 
     def run_round(
         self,
@@ -205,11 +207,12 @@ class Execution:
             results[case.case_id] = case
 
         if pending and self.dispatch.execution_policy.warmup_queries:
+
             def authorize_warmup(index: int) -> None:
                 token = self.heartbeat(
                     model_phase="warmup", repetition=repetition, warmup_index=index
                 )
-                configure_gateway(client, self.gateway_url, token)
+                configure_gateway(client, self.gateway_url, token, self._scope.trace_id)
 
             warmup(authorize_warmup)
 
@@ -264,7 +267,10 @@ class Execution:
             **identity, attempt_id=UUID(permit["attempt_id"]), status="IN_FLIGHT"
         )
         configure_gateway(
-            client, self.gateway_url, response.headers.get("X-Gateway-Token")
+            client,
+            self.gateway_url,
+            response.headers.get("X-Gateway-Token"),
+            self._scope.trace_id,
         )
         if self.cancelled():
             raise Stopped

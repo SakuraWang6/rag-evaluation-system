@@ -20,12 +20,12 @@ class GatewayPersistenceTest extends GatewayTestSupport {
     @Test
     void unavailableOptionalCacheDoesNotLoseOrReplayTheSuccessfulResponse(
             @Autowired GatewayProperties settings, @Autowired UsageLedger ledger,
-            @Autowired ProviderDispatch dispatch) throws Exception {
+            @Autowired ProviderDispatch dispatch, @Autowired GatewayMetrics metrics) throws Exception {
         // Fail only the optional cache. The quota still goes through real Redis.
         var unavailable = mock(StringRedisTemplate.class);
         when(unavailable.opsForValue()).thenThrow(new RedisConnectionFailureException("offline"));
         var cache = new DevelopmentCache(unavailable, mapper, settings);
-        var service = new GatewayService(settings, ledger, permits, cache, dispatch);
+        var service = new GatewayService(settings, ledger, permits, cache, dispatch, metrics);
         var permit = queryPermit("DEV", "STANDARD", "OPT_IN_ENABLED", "scope");
         permits.activate(permit);
         var binding = settings.resolve("mock", "test-chat", CHAT);

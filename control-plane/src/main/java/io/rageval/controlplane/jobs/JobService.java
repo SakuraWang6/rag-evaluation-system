@@ -96,7 +96,7 @@ public class JobService {
         payload.set("expected", job.plan());
         payload.set("execution_policy", job.policy());
         payload.set("recovery", store.checkpoints(job));
-        return new Lease(job.id(), job.planDigest(), epoch, payload);
+        return new Lease(job.id(), job.planDigest(), epoch, payload, job.traceId());
     }
 
     @Transactional
@@ -123,7 +123,7 @@ public class JobService {
                 store.stop(job, "INTERRUPTED", "LEASE_EXPIRED");
             }
             if (job.leased()) {
-                stops.add(new Lease(job.id(), job.planDigest(), job.epoch(), store.mapper.createObjectNode()));
+                stops.add(new Lease(job.id(), job.planDigest(), job.epoch(), store.mapper.createObjectNode(), job.traceId()));
             }
         }
         return stops;

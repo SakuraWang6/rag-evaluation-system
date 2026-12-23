@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.annotation.JsonNaming;
 import jakarta.servlet.http.HttpServletResponse;
 import java.util.Locale;
 import org.springframework.dao.DataAccessException;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.transaction.TransactionException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
@@ -19,7 +20,7 @@ record ErrorEnvelope(String code, String message, boolean retryable, boolean ind
 class GatewayErrors {
     @ExceptionHandler(GatewayException.class)
     ResponseEntity<ErrorEnvelope> error(GatewayException error, HttpServletResponse response) {
-        var builder = ResponseEntity.status(error.status());
+        var builder = ResponseEntity.status(error.status()).contentType(MediaType.APPLICATION_JSON);
         if (error.status() == 429 || error.retryAfter() != null && error.retryAfter().isPositive()) {
             var delay = error.retryAfter();
             long seconds = delay == null ? 1 : delay.toSeconds() + (delay.getNano() > 0 ? 1 : 0);

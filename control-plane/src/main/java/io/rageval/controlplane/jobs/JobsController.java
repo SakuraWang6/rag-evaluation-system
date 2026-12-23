@@ -194,7 +194,8 @@ class JobsController {
     }
 
     private ObjectNode view(Job job) {
-        return store.mapper.createObjectNode().put("job_id", job.id().toString()).put("version", job.version())
+        return store.mapper.createObjectNode().put("job_id", job.id().toString()).put("run_id", job.runId())
+                .put("version", job.version())
                 .put("status", job.status()).put("completed", job.completed()).put("total", job.total())
                 .put("reason_code", job.reason());
     }

@@ -6,6 +6,7 @@ import static io.rageval.controlplane.jobs.Job.uuid;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.rageval.controlplane.api.CorrelationFilter;
 import io.rageval.controlplane.api.GatewayException;
 import java.io.IOException;
 import java.util.HashSet;
@@ -128,10 +129,10 @@ class JobAdmission {
         }
         store.jdbc.update("""
                 INSERT INTO eval_jobs (job_id, admission_id, study_id, registration_id, suite_id, member_id,
-                    arm_id, grant_id, experiment_id, plan_ref, plan_digest, execution_policy, status, total)
+                    arm_id, grant_id, experiment_id, plan_ref, plan_digest, execution_policy, status, total, trace_id)
                 SELECT ?, admission_id, study_id, registration_id, suite_id, member_id, arm_id, grant_id,
-                    experiment_id, plan_ref, plan_digest, ?::jsonb, 'QUEUED', ? FROM job_admissions WHERE admission_id = ?
-                """, candidate, policy.toString(), total, admissionId);
+                    experiment_id, plan_ref, plan_digest, ?::jsonb, 'QUEUED', ?, ? FROM job_admissions WHERE admission_id = ?
+                """, candidate, policy.toString(), total, CorrelationFilter.currentTrace(), admissionId);
         Job job = store.lock(candidate);
         store.event(job, "QUEUED");
         return job;

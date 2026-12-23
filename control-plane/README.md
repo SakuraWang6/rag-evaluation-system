@@ -57,7 +57,7 @@ GRANT UPDATE (disclosure_id) ON disclosures TO rag_eval_runtime;
 SPRING_PROFILES_ACTIVE=isrc ./mvnw spring-boot:run
 ```
 
-默认 Actuator 仅公开健康检查 `/actuator/health`。服务启动后授权表为空。真实任务接入前，可通过 [集成测试](src/test/java/io/rageval/controlplane/GatewayTestSupport.java) 在同一进程注册合成许可。没有对外签发令牌或激活授权的 HTTP 接口。
+默认 Actuator 仅公开健康检查 `/actuator/health`。独立鉴权的进度流和指标见[进度与监控](#进度与监控)。服务启动后授权表为空。真实任务接入前，可通过 [集成测试](src/test/java/io/rageval/controlplane/GatewayTestSupport.java) 在同一进程注册合成许可。没有对外签发令牌或激活授权的 HTTP 接口。
 
 ## 托管任务
 
@@ -170,7 +170,7 @@ managed_eval create-suite-plans papers-internal-holdout 1 --digest "$digest" \
 
 #### 披露边界和正式资格
 
-[V4 迁移](src/main/resources/db/migration/V4__study_disclosures.sql) 将报告摘要与接收人、登记和有效期绑定。Python 在受控目录 `managed/reports/<study_id>/` 冻结版本，包含当次执行、裁决与案例视图的摘要。每次读取均先由 Java 签发一次性请求，Python 回调兑换后复验整批 Artifact 和版本，Java 在返回前复查授权。缺少版本返回 422，越权或失效返回 403，受控内容失配返回 409。任一执行授权撤销或过期，整批已有披露也随即失效。独立撤销某一披露仅阻止该授权继续访问，不影响其余披露或已批准的执行。响应禁止缓存，事件订阅和导出暂不开放。
+[V4 迁移](src/main/resources/db/migration/V4__study_disclosures.sql) 将报告摘要与接收人、登记和有效期绑定。Python 在受控目录 `managed/reports/<study_id>/` 冻结版本，包含当次执行、裁决与案例视图的摘要。每次读取均先由 Java 签发一次性请求，Python 回调兑换后复验整批 Artifact 和版本，Java 在返回前复查授权。缺少版本返回 422，越权或失效返回 403，受控内容失配返回 409。任一执行授权撤销或过期，整批已有披露也随即失效。独立撤销某一披露仅阻止该授权继续访问，不影响其余披露或已批准的执行。响应禁止缓存。事件订阅沿用披露边界，导出暂不开放。
 
 合成演练、额外批次和获批例外只可用于探索。原文保护对照的正式预览要求 A/B 的 `ComparisonSpec`、分析契约、模型锁、实测版本和时延协议匹配，处理因素仅为上下文策略。登记采用 `answer_pass_rate`、A/B 配对、`v1` 评分、文档重采样、Holm 校正、无事后排除。报告按题、文档、领域分层汇总，缺判时不填通过率。确认性资格还要求真实执行记录满足注册方案、计量完整且证据覆盖达到阈值。资格本身不代表效果显著。盲评事件发生前不生成已完成的 `BlindProtocol`。
 
@@ -214,7 +214,7 @@ Worker 按操作接收许可。长时间建库可跨多次心跳，正式研究�
 
 ### 恢复与验证
 
-内部请求按用途、任务、计划摘要和租约代次签名。Python 在 `managed/<run_id>/` 保存受理映射及逐题回执，Java 仅保存引用和摘要。Python 先持久化再回调，重启后先对账。发布前 Java 比对完整题次集合，Python 验证并原子提交 Artifact 2.0。通知丢失时使用原授权复验既有记录。撤销或到期后隔离待查，无自动重发、补发布或披露。状态变化与 `run_events` 同事务提交，SSE 由 #10 接入。
+内部请求按用途、任务、计划摘要和租约代次签名。Python 在 `managed/<run_id>/` 保存受理映射及逐题回执，Java 仅保存引用和摘要。Python 先持久化再回调，重启后先对账。发布前 Java 比对完整题次集合，Python 验证并原子提交 Artifact 2.0。通知丢失时使用原授权复验既有记录。撤销或到期后隔离待查，无自动重发、补发布或披露。状态变化与 `run_events` 同事务提交。
 
 每次接管或首次执行时，Python 先核对本地版本和计划，再用 `admit` 回调确认登记、原授权与当前租约，成功后才写入 RunRecord。拒绝或失联时不新建本地运行。共享索引的来源任务一旦失败或被取消，调度器将等待它的任务记为 `FAILED / INDEX_SOURCE_UNAVAILABLE`，不重建替代索引。
 
@@ -224,6 +224,24 @@ Worker 按操作接收许可。长时间建库可跨多次心跳，正式研究�
 - **上游已收到请求体后超时**时，网关账本保留发送证据。系统拒绝未发出声明和直接续跑，保持待核查状态。
 
 另有独立的 Worker 崩溃、回执丢失、索引篡改和发布后进程退出测试。保管员可在受控环境用 `rag-eval --home "$MANAGED_HOME" verify-run <run_id>` 复验结果。
+
+## 进度与监控
+
+开启 `JOBS_GOVERNANCE_ENABLED=true` 后，使用可信代理认证的研究者身份访问下列接口。代理应删除客户端自带的身份和代理密钥头，再按会话注入。关闭 SSE 路由的代理缓冲，禁止共享缓存，空闲超时应长于心跳间隔。
+
+| 视图 | 获取快照 | 订阅变化 |
+| --- | --- | --- |
+| 自己的开发任务 | `GET /api/v1/runs/{run_id}/progress` | `GET /api/v1/runs/{run_id}/events` |
+| 自己的封存研究 | `GET /api/v1/studies/{id}` | `GET /api/v1/studies/{id}/events` |
+| 已披露的单项运行 | 同开发接口，须附 `disclosure_id` 和 `report_digest` | 同开发接口及版本参数，仅返回已核验终态 |
+
+1. 提交任务响应含 32 位 `run_id`。保存快照的 `cursor`，首次订阅传 `?after=<cursor>`，重连时优先使用 `Last-Event-ID`。缺省游标直接收到当前快照。每条数据的 `cursor` 与 SSE 的 `id` 相同。游标与主体、研究、运行和授权绑定，伪造或跨范围复用返回 403。
+2. [版本 1 示例](../contracts/managed-progress-v1.json)中的游标签名仅作示意。`progress` 使用绝对计数覆盖，开发集 `transition` 区分准备、恢复、限流、回执和发布，只有开发集核验回执携带题号、轮次。封存流定期读取整批汇总，游标独立于逐题事件计数。执行授权撤销或到期会关闭流，重新订阅返回 403。披露范围变化后须重新读取授权快照。
+3. `terminal` 后重新鉴权获取最终快照，已经收到终态的游标返回 204。完成时可能仍是 `SEALED_PROGRESS_ONLY`。收到 `reset` 后丢弃旧游标、重取快照再订阅。心跳为 `:heartbeat` 注释。断流后复查授权，拒绝时清空受限内容。
+4. [V8 迁移](src/main/resources/db/migration/V8__progress_and_traces.sql)保存运行级绝对计数、开发回执坐标和提交时的 `X-Trace-Id`。调度重启、Python 回调、Worker 模型调用、Java 网关和上游共用追踪标识。审计表保存受限操作关联，普通日志仅记录故障与追踪标识。
+5. 开发进度通过 Redis 频道 `rag-eval:progress:v1` 发送已提交的任务 UUID 作为唤醒提示。快照、重放和授权以 PostgreSQL 为准。默认每 2 秒回查、15 秒心跳，单节点最多 128 个订阅，连接 30 分钟后重连。默认重放窗口为 512 个序号，可设置 `JOBS_PROGRESS_POLL_MS`、`JOBS_PROGRESS_HEARTBEAT_MS`、`JOBS_PROGRESS_LIMIT` 和 `JOBS_PROGRESS_WINDOW`。
+
+单独配置至少 32 字节的 `JOBS_METRICS_SECRET`，采集器以 `Authorization: Bearer <secret>` 请求 `GET /actuator/prometheus`。凭据缺失或错误返回 403。保持默认 Actuator 暴露列表，禁用 Prometheus 导出时自定义端点也关闭。仅导出 `rag_` 系列。逻辑调用用 `rate(rag_gateway_calls_total[5m])`，进程内延迟用 `rag_gateway_latency_seconds` 的 0.50、0.95 和 0.99 分位，不能跨副本平均分位数。另有并发、重试尝试、限流、熔断、计量 Token、缺失用量和流连接指标。无模型、账号、题号、任务、追踪或凭据标签。重启后累计指标从零开始，正式对账仍查 PostgreSQL。
 
 ## 许可和调用
 

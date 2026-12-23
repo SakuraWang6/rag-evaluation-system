@@ -86,15 +86,6 @@ class GovernanceController {
                 (actor, target, replay) -> studies.cancel(target, actor, body));
     }
 
-    @GetMapping("/studies/{id}/events")
-    ObjectNode events(HttpServletRequest request, @PathVariable UUID id) {
-        return requests.run(request, "researcher", "study.events", id, null, (actor, target, replay) -> {
-            // Raw job events include identifiers. Until the aggregate stream
-            // exists, the only progress surface is the study snapshot.
-            throw new GatewayException(403, "EVENT_STREAM_FORBIDDEN");
-        });
-    }
-
     @PostMapping("/registrations")
     ResponseEntity<ObjectNode> register(HttpServletRequest request, @RequestBody JsonNode body) {
         return created("registrations", "registration_id", requests.run(request, "researcher",

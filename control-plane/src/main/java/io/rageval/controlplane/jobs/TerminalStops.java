@@ -47,10 +47,10 @@ class TerminalStops {
     private void deliver(Job job) {
         boolean cancel = job.status().equals("CANCELLED");
         try {
-            engine.stop(new Lease(job.id(), job.planDigest(), job.epoch(), store.mapper.createObjectNode()),
+            engine.stop(new Lease(job.id(), job.planDigest(), job.epoch(), store.mapper.createObjectNode(), job.traceId()),
                     cancel ? "cancel" : "terminate");
         } catch (IOException | GatewayException unavailable) {
-            LOG.warn("Terminal stop unconfirmed for job {} epoch {}", job.id(), job.epoch());
+            LOG.warn("Terminal stop unconfirmed trace_id={}", job.traceId());
             return;
         }
         store.transaction("control-plane", job.id(), "STOP_ACK", () -> {

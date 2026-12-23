@@ -132,6 +132,8 @@ class NativeLightRagGatewayIT extends MeteredStudySupport {
                         """, job, round, EMBEDDINGS)).isEqualTo(arm.equals("C") ? 3 : 0);
             }
         }
+        var traces = jdbc.queryForList("SELECT DISTINCT trace_id FROM eval_jobs", String.class);
+        assertThat(traces).hasSize(1);
         var usage = rows();
         var successes = usage.stream().filter(r -> "SUCCESS".equals(r.get("outcome"))).toList();
         assertThat(successes).hasSize(requests.size());
@@ -140,6 +142,7 @@ class NativeLightRagGatewayIT extends MeteredStudySupport {
             UUID id = UUID.fromString(request.getHeader("X-Call-Id"));
             assertThat(seen.add(id)).isTrue();
             assertThat(request.getHeader("Authorization")).isEqualTo("Bearer " + KEY);
+            assertThat(request.getHeader("X-Trace-Id")).isEqualTo(traces.getFirst());
             assertThat(request.getPath()).isIn(CHAT, EMBEDDINGS);
             var row = successes.stream().filter(r -> id.equals(r.get("call_id"))).findFirst().orElseThrow();
             assertThat(row).containsEntry("outcome", "SUCCESS")
@@ -153,6 +156,7 @@ class NativeLightRagGatewayIT extends MeteredStudySupport {
         for (var row : usage) {
             assertThat(seen).contains((UUID) row.get("call_id"));
             assertThat(row.get("outcome")).isIn("SUCCESS", "LOCAL_CONCURRENCY");
+            assertThat(row.get("trace_id")).isEqualTo(traces.getFirst());
         }
         assertThat(usage.toString()).doesNotContain("Reedbank", "high_level_keywords", KEY, "Bearer ");
         var frozen = postAs("curator", "custodian", "reports", registered, 201);

@@ -21,9 +21,11 @@ public class GatewayService {
     private final ExecutionPermitVerifier permits;
     private final DevelopmentCache cache;
     private final ProviderDispatch dispatch;
+    private final GatewayMetrics metrics;
 
     public GatewayService(GatewayProperties settings, UsageLedger ledger, ExecutionPermitVerifier permits,
-                          DevelopmentCache cache, ProviderDispatch dispatch) {
+                          DevelopmentCache cache, ProviderDispatch dispatch, GatewayMetrics metrics) {
+        this.metrics = metrics;
         this.settings = settings;
         this.ledger = ledger;
         this.permits = permits;
@@ -41,6 +43,18 @@ public class GatewayService {
 
     /** The controller has verified the original grant and model. Recheck after each wait. */
     public Result execute(ModelCall call, String idempotencyKey) {
+        long start = metrics.start();
+        String outcome = "failure";
+        try {
+            var result = invoke(call, idempotencyKey);
+            outcome = result.body() == null ? "duplicate" : "success";
+            return result;
+        } finally {
+            metrics.stop(call, start, outcome);
+        }
+    }
+
+    private Result invoke(ModelCall call, String idempotencyKey) {
         long deadline = System.nanoTime() + settings.callTimeout().toNanos();
         byte[] request = CanonicalJson.bytes(call.body());
         String cacheKey = cache.key(call, request);
@@ -80,11 +94,12 @@ public class GatewayService {
 
     private void finish(ModelCall call, int attempt, long started, String outcome, JsonNode usage) {
         // The JDBC write must get a chance to commit even after a virtual-thread interrupt.
+        Long input = tokens(usage, "prompt_tokens", "input_tokens");
+        Long output = tokens(usage, "completion_tokens", "output_tokens");
         boolean interrupted = Thread.interrupted();
         try {
             ledger.finish(call.callId(), attempt, outcome, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started),
-                    tokens(usage, "prompt_tokens", "input_tokens"), tokens(usage, "completion_tokens", "output_tokens"),
-                    outcome.equals("CACHE_HIT"));
+                    input, output, outcome.equals("CACHE_HIT"));
         } catch (DataAccessException | TransactionException writeFailure) {
             // The committed pre-dispatch row remains indeterminate. Never enter backoff here.
             throw new GatewayException(502, "INDETERMINATE", false, true, null);
@@ -93,6 +108,7 @@ public class GatewayService {
                 Thread.currentThread().interrupt();
             }
         }
+        metrics.attempt(call, outcome, input, output);
     }
 
     private static Long tokens(JsonNode usage, String primary, String alternate) {

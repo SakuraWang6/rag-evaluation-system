@@ -7,7 +7,8 @@ import os
 import re
 import sqlite3
 from contextlib import asynccontextmanager
-from uuid import UUID
+from dataclasses import replace
+from uuid import UUID, uuid4
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request, Response
@@ -26,6 +27,13 @@ from rag_eval.managed.reports import (
 )
 from rag_eval.runs.records import RunRecordStateV2
 from rag_eval.service import PlatformService
+
+
+def _trace(request: Request) -> str:
+    value = request.headers.get("X-Trace-Id", "")
+    if re.fullmatch(r"tr_[a-fA-F0-9]{4,64}|[a-fA-F0-9]{32}", value):
+        return value
+    return "tr_" + uuid4().hex
 
 
 def _suite_metadata(service: PlatformService, body: bytes) -> dict:
@@ -159,6 +167,7 @@ def create_managed_app(
                     headers={
                         "Authorization": authorization,
                         "Content-Type": "application/json",
+                        "X-Trace-Id": _trace(request),
                     },
                 )
                 if response.status_code != 200 or response.json() != {}:
@@ -173,6 +182,7 @@ def create_managed_app(
         scope = engine.tokens.verify(
             request.headers.get("Authorization"), "dispatch", str(job_id), body
         )
+        scope = replace(scope, trace_id=_trace(request))
         payload = Dispatch.model_validate_json(body)
         run_id = await run_in_threadpool(engine.accept, job_id, scope, payload)
         return {"run_id": run_id}

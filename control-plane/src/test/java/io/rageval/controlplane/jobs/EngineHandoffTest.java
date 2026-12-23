@@ -30,7 +30,7 @@ class EngineHandoffTest {
             server.enqueue(new MockResponse().setBody("""
                     {"run_id":"bound","lease_epoch":7}
                     """));
-            var lease = new Lease(job, plan, 7, mapper.createObjectNode().put("experiment_id", "protected"));
+            var lease = new Lease(job, plan, 7, mapper.createObjectNode().put("experiment_id", "protected"), "tr_fedc");
             assertThat(engine.accept(lease)).isEqualTo("bound");
             assertThat(server.getRequestCount()).isEqualTo(2);
             checkRequest(server.takeRequest(), "PUT", "dispatch");
@@ -40,6 +40,7 @@ class EngineHandoffTest {
 
     private void checkRequest(RecordedRequest request, String method, String purpose) throws Exception {
         assertThat(request.getMethod()).isEqualTo(method);
+        assertThat(request.getHeader("X-Trace-Id")).isEqualTo("tr_fedc");
         assertThat(request.getPath()).isEqualTo("/internal/v1/executions/" + job);
         String bearer = request.getHeader("Authorization");
         var claims = mapper.readTree(Base64.getUrlDecoder().decode(bearer.substring(7, bearer.indexOf('.'))));

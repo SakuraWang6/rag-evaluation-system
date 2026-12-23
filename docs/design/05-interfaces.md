@@ -242,11 +242,13 @@ sequenceDiagram
 研究页先从 `GET /api/v1/studies/{id}` 获取同一事务视图下的汇总和事件游标，再用 `GET /api/v1/studies/{id}/events` 订阅。开发或已授权运行的单项视图使用 `GET /api/v1/runs/{run_id}/events`，封存中禁止研究者订阅单项明细。浏览器使用同源会话或可携带认证头的流式客户端，访问凭证不能放入 URL。
 
 ```text
-id: ev_8bda2acd
+id: ev1_0000000000000000207_PPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPP
 event: progress
-data: {"study_code":"ST-024","completed":204,"total":300,"status":"RUNNING"}
+data: {"schema_version":1,"visibility":"SEALED_PROGRESS_ONLY","study_id":"10000000-0000-4000-8000-000000000024","completed":204,"total":300,"status":"NEEDS_REVIEW","cursor":"ev1_0000000000000000207_PPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPP"}
 
 ```
+
+[版本 1 快照和事件样例](../../contracts/managed-progress-v1.json)使用示意签名。开发任务快照走 `GET /api/v1/runs/{run_id}/progress`。已披露单项视图的快照与订阅均需 `disclosure_id` 和 `report_digest`。
 
 1. PostgreSQL 以研究为单位单调分配事件序号，业务变更与事件同事务提交。Redis 只提醒订阅者拉取，通知丢失时定期从持久层追赶。
 2. `id` 为不透明游标，绑定主体、研究、可选 Run、授权范围及序号。首次订阅可带 `?after=<cursor>`，重连优先使用 `Last-Event-ID`。服务端按序补发，客户端按事件 ID 去重、按绝对计数覆盖。

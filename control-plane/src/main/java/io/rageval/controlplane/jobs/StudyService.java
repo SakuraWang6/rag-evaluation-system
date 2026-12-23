@@ -22,8 +22,10 @@ class StudyService {
     private final JdbcTemplate jdbc;
     private final JobAdmission admission;
     private final StudyManifest manifests;
+    private final ProgressStore progress;
 
-    StudyService(JobStore store, JobAdmission admission, StudyManifest manifests) {
+    StudyService(JobStore store, JobAdmission admission, StudyManifest manifests, ProgressStore progress) {
+        this.progress = progress;
         this.store = store;
         this.jdbc = store.jdbc;
         this.admission = admission;
@@ -238,21 +240,7 @@ class StudyService {
     }
 
     ObjectNode progress(UUID study, String owner) {
-        var manifest = study(study, owner);
-        long completed = jdbc.queryForObject("SELECT coalesce(sum(completed),0) FROM eval_jobs WHERE study_id=?",
-                Long.class, study);
-        boolean disclosed = jdbc.queryForObject("""
-                SELECT EXISTS(SELECT FROM active_disclosures WHERE study_id=? AND subject_id=?)
-                """, Boolean.class, study, owner);
-        var result = store.mapper.createObjectNode().put("study_id", study.toString())
-                .put("visibility", disclosed ? "DISCLOSED" : "SEALED_PROGRESS_ONLY").put("completed", completed)
-                .put("total", manifest.required("queries").longValue());
-        if (cancelled(study)) {
-            boolean pending = jdbc.queryForObject("""
-                    SELECT EXISTS(SELECT FROM eval_jobs WHERE study_id=? AND status='NEEDS_REVIEW')
-                    """, Boolean.class, study);
-            result.put("cancellation", pending ? "STOPPED_PENDING_REVIEW" : "STOPPED");
-        }
-        return result;
+        study(study, owner);
+        return progress.read(new ProgressStore.Target(study, false, null, null), owner, false).body();
     }
 }

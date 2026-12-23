@@ -119,7 +119,7 @@ class Checkpoints {
                     UPDATE eval_jobs SET completed = completed + 1, version = version + 1, updated_at = now()
                     WHERE job_id = ?
                     """, job.id());
-            store.event(job, "VERIFIED");
+            store.event(job, "VERIFIED", (String) row.get("case_id"), (Integer) row.get("repetition"));
         } else {
             store.stop(job, status.equals("UNKNOWN") ? "NEEDS_REVIEW" : "FAILED", reason);
         }

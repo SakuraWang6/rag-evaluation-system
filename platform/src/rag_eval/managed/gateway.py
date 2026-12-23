@@ -21,7 +21,9 @@ class GatewayFailure(RuntimeError):
         super().__init__(self.code)
 
 
-_permit: ContextVar[tuple[str, str] | None] = ContextVar("gateway_permit", default=None)
+_permit: ContextVar[tuple[str, str, str | None] | None] = ContextVar(
+    "gateway_permit", default=None
+)
 _ROUTES = {"/v1/chat/completions", "/v1/embeddings", "/v1/rerank"}
 _REJECTIONS = {
     "LOCAL_THROTTLE",
@@ -39,15 +41,19 @@ _REJECTIONS = {
 
 
 def configure_gateway(
-    client: WorkerClient, control_url: str, token: str | None
+    client: WorkerClient, control_url: str, token: str | None, trace_id: str | None
 ) -> None:
-    client.set_gateway(control_url.rstrip("/"), token)
+    client.set_gateway(control_url.rstrip("/"), token, trace_id)
 
 
 @contextmanager
 def gateway_scope(headers: Mapping[str, str]) -> Iterator[None]:
     url = headers.get("x-gateway-url")
-    permit = (url, headers.get("x-gateway-token", "")) if url else None
+    permit = (
+        (url, headers.get("x-gateway-token", ""), headers.get("x-trace-id"))
+        if url
+        else None
+    )
     previous = _permit.set(permit)
     try:
         yield
@@ -74,8 +80,10 @@ async def gateway_call(
     permit = _permit.get()
     if permit is None or route not in _ROUTES:
         raise GatewayFailure(indeterminate=False)
-    url, token = permit
+    url, token, trace_id = permit
     headers = {"Authorization": f"Bearer {token}", "Idempotency-Key": uuid.uuid4().hex}
+    if trace_id:
+        headers["X-Trace-Id"] = trace_id
     if provider is not None:
         headers["X-Provider"] = provider
     try:

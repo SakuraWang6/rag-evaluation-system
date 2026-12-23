@@ -8,7 +8,7 @@ import hmac
 import json
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from fastapi import HTTPException
 
@@ -22,6 +22,7 @@ class Scope:
     job_id: str | None
     plan_digest: str
     lease_epoch: int
+    trace_id: str | None = field(default=None, compare=False)
 
 
 def _encode(value: bytes) -> bytes:
@@ -98,6 +99,9 @@ class ServiceTokens:
             "exp": int(time.time()) + 60,
         }
         payload = _encode(json.dumps(claims, separators=(",", ":")).encode())
-        return {
+        headers = {
             "Authorization": f"Bearer {payload.decode()}.{self._signature(payload).decode()}"
         }
+        if scope.trace_id:
+            headers["X-Trace-Id"] = scope.trace_id
+        return headers

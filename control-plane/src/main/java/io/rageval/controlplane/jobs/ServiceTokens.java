@@ -129,6 +129,11 @@ public class ServiceTokens {
         return new GatewayException(401, "INVALID_TOKEN");
     }
 
+    /** Domain separated from both service bearers and model permits. */
+    String progressSignature(String scope, long seq) {
+        return ENCODER.encodeToString(sign("progress.v1." + digest(scope.getBytes(UTF_8)) + "." + seq));
+    }
+
     private byte[] sign(String payload) {
         requireConfigured();
         try {

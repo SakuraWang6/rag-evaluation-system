@@ -46,11 +46,15 @@ class WorkerClient:
             "worker_gateway", default=None
         )
 
-    def set_gateway(self, url: str, token: str | None) -> None:
+    def set_gateway(
+        self, url: str, token: str | None, trace_id: str | None = None
+    ) -> None:
         # Each concurrent query has its own credential, even on a shared client.
         headers = {"X-Gateway-URL": url}
         if token:
             headers["X-Gateway-Token"] = token
+        if trace_id:
+            headers["X-Trace-Id"] = trace_id
         self._gateway.set(headers)
 
     def health(self) -> WorkerHealthV2:

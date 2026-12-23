@@ -2,6 +2,7 @@ package io.rageval.controlplane.jobs;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.rageval.controlplane.api.CorrelationFilter;
 import io.rageval.controlplane.api.GatewayException;
 import java.io.IOException;
 import java.net.Proxy;
@@ -109,15 +110,21 @@ public class PythonClient {
     }
 
     private ObjectNode exchange(String method, String path, String purpose, Lease lease, byte[] body) throws IOException {
-        return exchange(method, path, purpose, lease.jobId(), lease.planDigest(), lease.leaseEpoch(), body);
+        return exchange(method, path, purpose, lease.jobId(), lease.planDigest(), lease.leaseEpoch(), body, lease.traceId());
     }
 
     private ObjectNode exchange(String method, String path, String purpose, UUID id,
                                 String plan, long epoch, byte[] body) throws IOException {
+        return exchange(method, path, purpose, id, plan, epoch, body, CorrelationFilter.currentTrace());
+    }
+
+    private ObjectNode exchange(String method, String path, String purpose, UUID id,
+                                String plan, long epoch, byte[] body, String trace) throws IOException {
         String bearer = tokens.issue(purpose, id, plan, epoch, body);
         Request request = new Request.Builder().url(base + path)
                 // Handoffs are infrequent and often immediately follow a process restart.
                 .header("Connection", "close")
+                .header("X-Trace-Id", trace)
                 .header("Authorization", "Bearer " + bearer)
                 .method(method, method.equals("GET") ? null : RequestBody.create(body, MediaType.get("application/json")))
                 .build();

@@ -22,12 +22,14 @@ async def test_gateway_permit_is_local_to_the_worker_rpc(monkeypatch):
 
     async def invoke(model, route):
         permit = {"x-gateway-url": "https://gateway", "x-gateway-token": model}
+        permit["x-trace-id"] = traces[model]
         with gateway_scope(permit):
             await asyncio.sleep(0)
             return await post_model(
                 "https://provider", route, {"model": model}, "secret"
             )
 
+    traces = {"chat": "tr_aaaa", "embed": "tr_bbbb", "rank": "tr_cccc"}
     routes = {"chat": "/chat/completions", "embed": "/embeddings", "rank": "/rerank"}
     await asyncio.gather(*(invoke(model, route) for model, route in routes.items()))
     assert not managed_call()
@@ -36,6 +38,7 @@ async def test_gateway_permit_is_local_to_the_worker_rpc(monkeypatch):
         url, headers = calls[model]
         assert url == "https://gateway/v1" + route
         assert headers["Authorization"] == "Bearer " + model
+        assert headers["X-Trace-Id"] == traces[model]
 
 
 @pytest.mark.asyncio

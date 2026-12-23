@@ -43,6 +43,7 @@ class JobMigrationTest {
                         """);
                 assertThat(config.target("6").load().migrate().migrationsExecuted).isOne();
                 assertThat(config.target("7").load().migrate().migrationsExecuted).isOne();
+                assertThat(config.target("8").load().migrate().migrationsExecuted).isOne();
                 assertThat(config.target("latest").load().migrate().migrationsExecuted).isZero();
                 statement.execute("CREATE DATABASE restored");
             }
@@ -64,7 +65,7 @@ class JobMigrationTest {
                     FROM eval_studies WHERE owner_id='before-protocols';
                     """);
             assertThat(restored.getExitCode()).as(restored.getStderr()).isZero();
-            assertThat(restored.getStdout().trim()).isEqualTo("original|1|0|7\nv4|7|2|t|t|t\n0|0\nt");
+            assertThat(restored.getStdout().trim()).isEqualTo("original|1|0|8\nv4|7|2|t|t|t\n0|0\nt");
         }
     }
 }

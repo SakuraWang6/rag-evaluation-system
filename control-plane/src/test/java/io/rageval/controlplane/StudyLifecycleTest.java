@@ -385,7 +385,7 @@ class StudyLifecycleTest extends GovernanceSupport {
                 """)).isEqualTo(10);
         var progress = exchange("GET", path, null, headers(OWNER, ROLE));
         assertThat(progress.header("Cache-Control")).isEqualTo("no-store");
-        assertThat(progress.body().size()).isEqualTo(4);
+        assertThat(progress.body().size()).isEqualTo(7);
         assertThat(progress.body().required("visibility").asText()).isEqualTo("SEALED_PROGRESS_ONLY");
         assertThat(progress.body().required("total").intValue()).isEqualTo(300);
         assertThat(read(path + "/events?after=1").status()).isEqualTo(403);

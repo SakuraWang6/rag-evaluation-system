@@ -32,6 +32,10 @@ class St024Test extends GovernanceSupport {
         String digest = frozen.body().required("report_digest").asText();
         String report = studyPath + "/report";
         String detail = API + "runs/" + run + "/cases/F03-Q02";
+        String runProgress = API + "runs/" + run + "/progress";
+        assertThat(read(OWNER, runProgress).status()).isEqualTo(403);
+        assertThat(count("SELECT count(*) FROM run_events WHERE case_id IS NOT NULL OR repetition IS NOT NULL"))
+                .isZero();
         denied(OWNER, report, detail, pin(randomUUID().toString(), digest));
 
         var approval = mapper.createObjectNode().put("registration_id", request.required("registration_id").asText())
@@ -44,6 +48,13 @@ class St024Test extends GovernanceSupport {
         denied("other-researcher", report, detail, scope);
         denied(OWNER, report, detail, pin(id, EVIDENCE));
         progress(studyPath, "DISCLOSED");
+        var individual = read(OWNER, runProgress + scope);
+        assertThat(individual.status()).isEqualTo(200);
+        assertThat(individual.body().required("visibility").asText()).isEqualTo("DISCLOSED");
+        assertThat(individual.body().required("status").asText()).isEqualTo("COMPLETED");
+        assertThat(individual.body().toString()).doesNotContain("F03-Q02", "case_id", "营业收入");
+        assertThat(read("another", runProgress + scope).status()).isEqualTo(403);
+        assertThat(read(OWNER, runProgress + pin(id, EVIDENCE)).status()).isEqualTo(403);
         checkReport(disclosed(report + scope, digest));
         checkRevenue(disclosed(detail + scope + "&repetition=1", digest), run);
         assertThat(read(OWNER, API + "disclosures/" + id + "/export").status()).isEqualTo(403);
@@ -56,6 +67,9 @@ class St024Test extends GovernanceSupport {
         assertThat(revoked.status()).as(revoked.body().toString()).isEqualTo(200);
         assertThat(revoked.body().required("active").asBoolean()).isFalse();
         denied(OWNER, report, detail, scope);
+        assertThat(read(OWNER, runProgress + scope).status()).isEqualTo(403);
+        assertThat(read(OWNER, API + "runs/" + run + "/events" + scope + "&after="
+                + individual.body().required("cursor").asText()).status()).isEqualTo(403);
         progress(studyPath, "SEALED_PROGRESS_ONLY");
         assertThat(count("SELECT count(*) FROM disclosure_redemptions")).isEqualTo(2);
     }
@@ -162,7 +176,7 @@ class St024Test extends GovernanceSupport {
         var progress = read(OWNER, path).body();
         assertThat(progress.required("visibility").asText()).isEqualTo(visibility);
         assertThat(progress.required("completed").asInt()).isEqualTo(300);
-        assertThat(progress.size()).isEqualTo(4);
+        assertThat(progress.size()).isEqualTo(7);
     }
 
     private void denied(String principal, String report, String detail, String scope) throws Exception {

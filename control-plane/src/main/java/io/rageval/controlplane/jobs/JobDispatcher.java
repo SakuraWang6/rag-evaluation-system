@@ -9,6 +9,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.slf4j.MDC;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.scheduling.annotation.EnableScheduling;
@@ -62,7 +63,7 @@ public class JobDispatcher {
     }
 
     private void dispatch(Lease lease) {
-        try {
+        try (var ignored = MDC.putCloseable("trace_id", lease.traceId())) {
             if (!jobs.active(lease)) {
                 return;
             }
@@ -91,7 +92,7 @@ public class JobDispatcher {
             engine.stop(lease, null);
         } catch (IOException | GatewayException failure) {
             // A missed stop cannot revive a fenced lease. Never log the remote body or token.
-            LOG.warn("Engine stop unconfirmed for job {} epoch {}", lease.jobId(), lease.leaseEpoch());
+            LOG.warn("Engine stop unconfirmed trace_id={}", lease.traceId());
         }
     }
 

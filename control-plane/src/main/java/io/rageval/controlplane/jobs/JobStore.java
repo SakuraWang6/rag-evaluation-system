@@ -18,6 +18,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
 import java.util.function.Supplier;
 import org.slf4j.MDC;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -33,8 +34,12 @@ class JobStore {
     final JdbcTemplate jdbc;
     final ObjectMapper mapper;
     private final TransactionTemplate transactions;
+    private final ApplicationEventPublisher events;
 
-    JobStore(JdbcTemplate jdbc, ObjectMapper mapper, TransactionTemplate transactions) {
+    record ProgressChanged(UUID job) {}
+
+    JobStore(JdbcTemplate jdbc, ObjectMapper mapper, TransactionTemplate transactions, ApplicationEventPublisher events) {
+        this.events = events;
         this.jdbc = jdbc;
         this.mapper = mapper;
         this.transactions = transactions;
@@ -54,7 +59,7 @@ class JobStore {
                 rs.getString("owner_id"), rs.getString("status"), rs.getLong("version"),
                 rs.getLong("lease_epoch"), rs.getString("lease_owner") != null, rs.getBoolean("current_lease"),
                 rs.getString("plan_digest"), json(rs.getString("expected")), json(rs.getString("execution_policy")),
-                rs.getInt("completed"), rs.getInt("total"), rs.getString("reason_code"));
+                rs.getInt("completed"), rs.getInt("total"), rs.getString("reason_code"), rs.getString("trace_id"));
     }
 
     List<Job> find(String clause, Object... args) {
@@ -126,15 +131,35 @@ class JobStore {
     // The high-water update is a study-local serialization point. Always lock
     // affected jobs first; count only committed VERIFIED transitions.
     void event(Job job, String type) {
+        event(job, type, null, null);
+    }
+
+    void event(Job job, String type, String caseId, Integer repetition) {
         long seq = jdbc.queryForObject("""
                 INSERT INTO study_event_cursors AS c (study_id, event_seq) VALUES (?, 1)
                 ON CONFLICT (study_id) DO UPDATE SET event_seq = c.event_seq + 1 RETURNING event_seq
                 """, Long.class, job.studyId());
+        boolean dev = job.grantId() == null;
         jdbc.update("""
-                INSERT INTO run_events (study_id, job_id, seq, event_type, completed, total, visibility)
-                SELECT study_id, ?, ?, ?, SUM(completed), SUM(total), ?
-                FROM eval_jobs WHERE study_id = ? GROUP BY study_id
-                """, job.id(), seq, type, job.grantId() == null ? "DEV" : "SEALED_PROGRESS_ONLY", job.studyId());
+                INSERT INTO run_events (study_id, job_id, seq, event_type, completed, total, visibility,
+                                        job_status, job_completed, job_total, case_id, repetition)
+                SELECT j.study_id, j.job_id, ?, ?, s.completed, s.total, ?, j.status, j.completed, j.total, ?, ?
+                FROM eval_jobs j JOIN (
+                    SELECT study_id, SUM(completed) AS completed, SUM(total) AS total
+                    FROM eval_jobs WHERE study_id=? GROUP BY study_id
+                ) s USING(study_id) WHERE j.job_id=?
+                """, seq, type, dev ? "DEV" : "SEALED_PROGRESS_ONLY", dev ? caseId : null, dev ? repetition : null,
+                job.studyId(), job.id());
+        if (dev) {
+            events.publishEvent(new ProgressChanged(job.id()));
+        } else {
+            jdbc.update("""
+                    UPDATE study_event_cursors c SET progress_seq=c.progress_seq+1,
+                        last_completed=p.completed, last_status=p.status
+                    FROM study_progress p WHERE c.study_id=p.study_id AND c.study_id=?
+                      AND (c.last_completed,c.last_status) IS DISTINCT FROM (p.completed,p.status)
+                    """, job.studyId());
+        }
     }
 
     void audit(String actor, UUID id, String action, String decision, String reason, UUID attempt, String evidence) {

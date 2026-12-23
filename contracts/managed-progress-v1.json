@@ -1,0 +1,110 @@
+{
+  "developmentSnapshot": {
+    "schema_version": 1,
+    "visibility": "DEV",
+    "run_id": "123456781234423482341234567890ab",
+    "completed": 1,
+    "total": 2,
+    "status": "RUNNING",
+    "cursor": "ev1_0000000000000000005_FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"
+  },
+  "developmentReceipt": {
+    "event": "progress",
+    "data": {
+      "schema_version": 1,
+      "visibility": "DEV",
+      "run_id": "123456781234423482341234567890ab",
+      "completed": 1,
+      "total": 2,
+      "status": "RUNNING",
+      "cursor": "ev1_0000000000000000005_FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+      "transition": "VERIFIED",
+      "case_id": "dev-01",
+      "repetition": 1
+    }
+  },
+  "developmentRecovery": {
+    "event": "progress",
+    "data": {
+      "schema_version": 1,
+      "visibility": "DEV",
+      "run_id": "123456781234423482341234567890ab",
+      "completed": 1,
+      "total": 2,
+      "status": "RECOVERING",
+      "cursor": "ev1_0000000000000000007_HHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHH",
+      "transition": "RECOVERING"
+    }
+  },
+  "developmentThrottle": {
+    "event": "progress",
+    "data": {
+      "schema_version": 1,
+      "visibility": "DEV",
+      "run_id": "123456781234423482341234567890ab",
+      "completed": 1,
+      "total": 2,
+      "status": "RUNNING",
+      "cursor": "ev1_0000000000000000009_JJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJ",
+      "transition": "THROTTLED"
+    }
+  },
+  "developmentTerminal": {
+    "event": "terminal",
+    "data": {
+      "schema_version": 1,
+      "visibility": "DEV",
+      "run_id": "123456781234423482341234567890ab",
+      "completed": 2,
+      "total": 2,
+      "status": "COMPLETED",
+      "cursor": "ev1_0000000000000000014_OOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOO",
+      "transition": "COMPLETED"
+    }
+  },
+  "sealedProgress": {
+    "event": "progress",
+    "data": {
+      "schema_version": 1,
+      "visibility": "SEALED_PROGRESS_ONLY",
+      "study_id": "10000000-0000-4000-8000-000000000024",
+      "completed": 204,
+      "total": 300,
+      "status": "NEEDS_REVIEW",
+      "cursor": "ev1_0000000000000000207_PPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPP"
+    }
+  },
+  "expiredCursor": {
+    "event": "reset",
+    "data": {
+      "schema_version": 1,
+      "visibility": "SEALED_PROGRESS_ONLY",
+      "study_id": "10000000-0000-4000-8000-000000000024",
+      "completed": 204,
+      "total": 300,
+      "status": "NEEDS_REVIEW",
+      "cursor": "ev1_0000000000000000207_PPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPP"
+    }
+  },
+  "sealedTerminal": {
+    "event": "terminal",
+    "data": {
+      "schema_version": 1,
+      "visibility": "SEALED_PROGRESS_ONLY",
+      "study_id": "10000000-0000-4000-8000-000000000024",
+      "completed": 300,
+      "total": 300,
+      "status": "COMPLETED",
+      "cursor": "ev1_0000000000000000306_SSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSS"
+    }
+  },
+  "disclosedSnapshot": {
+    "schema_version": 1,
+    "visibility": "DISCLOSED",
+    "study_id": "10000000-0000-4000-8000-000000000024",
+    "completed": 300,
+    "total": 300,
+    "status": "COMPLETED",
+    "cursor": "ev1_0000000000000000306_ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ"
+  }
+}
