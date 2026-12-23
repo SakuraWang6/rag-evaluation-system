@@ -35,6 +35,7 @@ from rag_eval.contracts.observation import (
     SourceIdentity,
 )
 from rag_eval.contracts.wire import WorkerIdentityV2
+from rag_eval.managed.model_routes import GatewayRoutes
 from rag_eval.worker.app import WorkerDefinition
 
 ADAPTER_ID = "closed-book"
@@ -82,12 +83,18 @@ class ClosedBookAdapter:
     def __init__(self) -> None:
         self._session: _Session | None = None
         self._closed = False
+        self._routes = (
+            GatewayRoutes.load(retrieval=False)
+            if os.getenv("RAG_EVAL_MANAGED_WORKER") == "1"
+            else None
+        )
 
     async def health(self) -> NativeHealthReportV2:
         return NativeHealthReportV2(
             status="closed" if self._closed else "ready",
             ready=not self._closed,
             details={
+                **(self._routes.details if self._routes else {}),
                 "prepared": self._session is not None,
                 "provenance_capability": "answer_only",
             },
@@ -103,6 +110,7 @@ class ClosedBookAdapter:
         if self._session is not None:
             raise RuntimeError("adapter is already prepared")
         config = ClosedBookConfig.model_validate(resolved_config.adapter_config)
+        observed = self._routes.observe(config) if self._routes else {}
         source_dir = Path(resolved_config.source_dir).resolve()
         _verify_source(source_dir, original_docx)
         source = SourceIdentity(
@@ -112,7 +120,7 @@ class ClosedBookAdapter:
             source_coordinate_schema="ooxml-structural-v1",
             canonical_catalog_sha256=original_docx.canonical_catalog_sha256,
         )
-        effective = config.model_dump(mode="json", exclude_none=True)
+        effective = config.model_dump(mode="json", exclude_none=True) | observed
         effective["generation"]["user_prompt"] = (
             config.generation.user_prompt or DEFAULT_INSTRUCTIONS
         )

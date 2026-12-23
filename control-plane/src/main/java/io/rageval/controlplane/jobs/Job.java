@@ -35,21 +35,28 @@ record Job(UUID id, UUID studyId, UUID registrationId, UUID grantId, String owne
         return models;
     }
 
-    boolean lightRagMix() {
-        var research = plan.path("research");
-        return grantId != null && research.path("formal").asBoolean()
-                && "lightrag".equals(research.path("adapter_id").asText()) && "mix".equals(plan.path("query_mode").asText());
+    boolean pinnedModels() {
+        return plan.path("research").path("formal").asBoolean()
+                && (grantId != null || policy.hasNonNull("model_profile"));
+    }
+
+    Set<String> models(String phase) {
+        if (!pinnedModels()) {
+            return models();
+        }
+        return ModelStages.resolve(plan, policy).scope(phase, id, policy, models(),
+                field(plan.required("research"), "generation_model"));
     }
 
     ExecutionPermit permit(String phase, UUID checkpoint, String caseId, UUID attempt, Instant expires,
                            Integer repetition, Integer warmupIndex) {
         var research = plan.path("research");
-        String generation = grantId != null && research.path("formal").asBoolean()
+        String generation = pinnedModels()
                 ? field(research, "generation_model") : null;
         return new ExecutionPermit("MODEL_CALL", registrationId, id, runId(), checkpoint, caseId, attempt,
                 null, planDigest, epoch, phase, grantId == null ? "DEV" : "SEALED",
-                formal() ? "FORMAL_LATENCY" : "STANDARD", models(), registrationId.toString(), "DISABLED", expires,
-                repetition, warmupIndex, generation, lightRagMix() && !"query".equals(phase) ? version : null);
+                formal() ? "FORMAL_LATENCY" : "STANDARD", models(phase), registrationId.toString(), "DISABLED", expires,
+                repetition, warmupIndex, generation, pinnedModels() && !"query".equals(phase) ? version : null);
     }
 
     static void require(boolean valid, int status, String code) {

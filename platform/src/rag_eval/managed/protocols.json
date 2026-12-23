@@ -1,0 +1,92 @@
+{
+  "native-context/1": {
+    "version": "native-context/1",
+    "pair": [
+      "A",
+      "B"
+    ],
+    "treatment": "adapter.context_policy",
+    "share_index": true,
+    "controls": [
+      "release",
+      "cases",
+      "seed",
+      "repetitions",
+      "query",
+      "resources",
+      "generation",
+      "embedding",
+      "worker",
+      "index"
+    ],
+    "roles": {
+      "A": {
+        "role": "baseline",
+        "adapter": "lightrag",
+        "mode": "mix",
+        "context": "native",
+        "metering": "native-mix/1",
+        "index": "source"
+      },
+      "B": {
+        "role": "candidate",
+        "adapter": "lightrag",
+        "mode": "mix",
+        "context": "protected_text_kg",
+        "metering": "native-mix/1",
+        "index": "mount"
+      },
+      "C": {
+        "role": "reference",
+        "adapter": "hybrid-rag",
+        "mode": "hybrid",
+        "metering": "hybrid/1",
+        "index": "fresh"
+      },
+      "D": {
+        "role": "reference",
+        "adapter": "closed-book",
+        "mode": "closed_book",
+        "metering": "answer-only/1",
+        "index": "none"
+      }
+    }
+  },
+  "hybrid-version/1": {
+    "version": "hybrid-version/1",
+    "pair": [
+      "baseline",
+      "candidate"
+    ],
+    "treatment": "system.system_config_digest",
+    "share_index": false,
+    "controls": [
+      "release",
+      "cases",
+      "seed",
+      "repetitions",
+      "query",
+      "resources",
+      "generation",
+      "embedding",
+      "profile",
+      "adapter_config"
+    ],
+    "roles": {
+      "baseline": {
+        "role": "baseline",
+        "adapter": "hybrid-rag",
+        "mode": "hybrid",
+        "metering": "hybrid/1",
+        "index": "fresh"
+      },
+      "candidate": {
+        "role": "candidate",
+        "adapter": "hybrid-rag",
+        "mode": "hybrid",
+        "metering": "hybrid/1",
+        "index": "fresh"
+      }
+    }
+  }
+}

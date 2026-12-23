@@ -119,6 +119,9 @@ def readiness_api_view(
 
 
 class SystemConnection(ProductModel):
+    connection_id: str | None = Field(
+        default=None, pattern=r"^[A-Za-z0-9_-]{1,128}$", exclude_if=lambda value: value is None
+    )
     system_id: str = Field(min_length=1)
     display_name: str = Field(min_length=1)
     profile_id: str
@@ -170,6 +173,10 @@ class SystemConnection(ProductModel):
         return self
 
     @property
+    def key(self) -> str:
+        return self.connection_id or self.system_id
+
+    @property
     def provenance_capability(self) -> Literal["canonical", "answer_only"]:
         return "answer_only" if self.connection_mode == "direct_service" else "canonical"
 
@@ -181,6 +188,7 @@ class SystemConnection(ProductModel):
 
         payload = {
             "system_id": self.system_id,
+            **({"connection_id": self.connection_id} if self.connection_id else {}),
             "profile_id": self.profile_id,
             "profile_version": self.profile_version,
             "execution_provider": self.execution_provider,
@@ -303,6 +311,9 @@ def direct_service_endpoint_metadata(value: str) -> dict[str, str]:
 
 
 class EvaluationDraft(ProductModel):
+    connection_id: str | None = Field(
+        default=None, pattern=r"^[A-Za-z0-9_-]{1,128}$", exclude_if=lambda value: value is None
+    )
     draft_id: str = Field(default_factory=lambda: uuid.uuid4().hex)
     mode: ProductMode = ProductMode.BASIC
     dataset_release_id: str = Field(pattern=r"^[A-Za-z0-9_-]+$")
@@ -373,6 +384,8 @@ def canonical_experiment(
     system_config_digest: str | None = None,
     scorer_digest: str | None = None,
 ) -> ExperimentSpec:
+    if draft.connection_id != connection.connection_id or draft.system_id not in (None, connection.system_id):
+        raise ValueError("draft identifies a different system connection")
     if draft.profile_id != connection.profile_id or draft.profile_version != connection.profile_version:
         raise ValueError("evaluation draft and system connection profile versions differ")
     if connection.system_id != profile.system_id or connection.profile_id != profile.profile_id:
@@ -412,6 +425,7 @@ def canonical_experiment(
             {
                 "dataset_release_id": draft.dataset_release_id,
                 "system_id": connection.system_id,
+                **({"connection_id": connection.key, "connection_digest": connection.configuration_digest()} if connection.connection_id else {}),
                 # A changed worker runtime must not be rebound to an existing
                 # experiment's immutable resolved plan.  Product callers pass
                 # the resolver's secret-safe digest; direct library callers
@@ -446,6 +460,8 @@ def canonical_experiment(
         display_name=draft.display_name.strip() or None,
         dataset_release_id=draft.dataset_release_id,
         system_id=connection.system_id,
+        connection_id=connection.connection_id,
+        connection_digest=connection.configuration_digest() if connection.connection_id else None,
         adapter_id=profile.adapter_id,
         adapter_config=adapter,
         query_config=query,
@@ -573,9 +589,11 @@ class ProductResources:
         with self._connection_lock:
             candidate = self.validate_connection_candidate(connection)
             try:
-                previous = self.get_connection(candidate.system_id)
+                previous = self.get_connection(candidate.key)
             except FileNotFoundError:
                 previous = None
+            if previous and previous.system_id != candidate.system_id:
+                raise ValueError("connection belongs to a different system")
             if previous is not None and (
                 previous.configuration_digest() == candidate.configuration_digest()
             ):
@@ -611,7 +629,7 @@ class ProductResources:
                 )
             return self.connections.save(
                 candidate.model_copy(update={"updated_at": datetime.now(UTC)}),
-                candidate.system_id,
+                candidate.key,
             )  # type: ignore[return-value]
 
     def record_connection_readiness(
@@ -624,7 +642,7 @@ class ProductResources:
         with self._connection_lock:
             candidate = self.validate_connection_candidate(connection)
             try:
-                current = self.get_connection(candidate.system_id)
+                current = self.get_connection(candidate.key)
             except FileNotFoundError as exc:
                 raise ValueError(
                     "system connection changed or was deleted during readiness test"
@@ -638,7 +656,7 @@ class ProductResources:
             tested = current.with_readiness(readiness).model_copy(
                 update={"updated_at": datetime.now(UTC)}
             )
-            return self.connections.save(tested, tested.system_id)  # type: ignore[return-value]
+            return self.connections.save(tested, tested.key)  # type: ignore[return-value]
 
     def validate_connection_candidate(
         self,
@@ -652,6 +670,11 @@ class ProductResources:
         )
         if connection.system_id != profile.system_id:
             raise ValueError("system connection does not match selected profile")
+        if connection.connection_id and any(
+            connection.key.casefold() == item.system_id.casefold()
+            for item in self.profiles.list()
+        ):
+            raise ValueError("named connection cannot shadow a standard system ID")
         profile.validate_mode(connection.connection_mode, connection.execution_provider)
         if (profile.model_binding == "worker_managed") != (connection.logical_endpoint_ref == "worker.managed"):
             raise ValueError("model endpoint does not match the selected profile")
@@ -708,17 +731,13 @@ class ProductResources:
         return connection
 
     def get_connection(self, system_id: str) -> SystemConnection:
-        return self.connections.get(system_id)  # type: ignore[return-value]
+        connection = self.connections.get(system_id)
+        if not isinstance(connection, SystemConnection) or connection.key != system_id:
+            raise ValueError("stored connection ID does not match its key")
+        return connection
 
     def delete_connection(self, system_id: str) -> SystemConnection:
-        """Remove exactly one configured product system.
-
-        A system ID is the product identity (not the execution provider), so
-        switching between Local and Docker replaces this one record rather
-        than creating a second provider-specific system.  Deletion is exposed
-        explicitly by the product API; immutable runs and datasets are not
-        touched.
-        """
-
+        """Remove one editable connection without changing immutable experiments."""
         with self._connection_lock:
+            self.get_connection(system_id)
             return self.connections.delete(system_id)  # type: ignore[return-value]

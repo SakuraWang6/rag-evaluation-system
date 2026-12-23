@@ -9,14 +9,11 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.rageval.controlplane.config.GatewayProperties;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
 import org.springframework.stereotype.Component;
 
 /** Formal status is derived from the trusted plan identities, never a request flag. */
 @Component
 class StudyQualification {
-    private static final Map<String, String> ADAPTERS = Map.of(
-            "A", "lightrag", "B", "lightrag", "C", "hybrid-rag", "D", "closed-book");
     private final GatewayProperties gateway;
 
     StudyQualification(GatewayProperties gateway) {
@@ -24,6 +21,8 @@ class StudyQualification {
     }
 
     void qualify(ObjectNode manifest) {
+        var protocol = StudyProtocol.frozen(manifest.required("analysis"));
+        var pair = protocol.pair();
         var execution = manifest.required("execution_policy");
         var plans = manifest.required("plans");
         var required = new HashSet<String>();
@@ -40,22 +39,23 @@ class StudyQualification {
             if (rehearsal) {
                 continue;
             }
-            require(execution.get("share_index").asBoolean()
+            var role = protocol.role(arm);
+            require(execution.get("share_index").asBoolean() == protocol.shared()
                     && research.path("formal").isBoolean() && research.path("formal").asBoolean()
                     && research.path("identity_pinned").isBoolean() && research.path("identity_pinned").asBoolean()
-                    && ADAPTERS.get(arm).equals(field(research, "adapter_id")), 409, "UNVERIFIED_IDENTITY");
+                    && role.path("adapter").asText().equals(field(research, "adapter_id")), 409, "UNVERIFIED_IDENTITY");
             digest(research, "worker_identity_digest");
-            if ("A".equals(arm)) {
+            if (pair.getFirst().equals(arm)) {
                 left = expected;
             } else {
                 require(left != null && field(left.required("research"), "generation_model")
                         .equals(field(research, "generation_model")), 409, "GENERATION_MODEL_DRIFT");
-                if ("B".equals(arm)) {
-                    checkPair(left, expected);
+                if (pair.getLast().equals(arm)) {
+                    checkPair(left, expected, protocol);
                 }
             }
             var models = research.path("required_models");
-            require(models.isArray() && models.size() == ("D".equals(arm) ? 1 : 2),
+            require(models.isArray() && models.size() == ("none".equals(role.path("index").asText()) ? 1 : 2),
                     409, "MODEL_LOCK_REQUIRED");
             var names = new HashSet<String>();
             for (var name : models) {
@@ -64,6 +64,8 @@ class StudyQualification {
             require(models.get(0).asText().equals(field(research, "generation_model")), 409, "GENERATION_MODEL_DRIFT");
             required.addAll(names);
             policy.set("allowed_models", models);
+            policy.set("model_profile", role.required("metering"));
+            ModelStages.resolve(expected, policy);
         }
         if (!rehearsal) {
             var analysis = manifest.required("analysis");
@@ -80,13 +82,15 @@ class StudyQualification {
         manifest.put("classification", rehearsal ? "EXPLORATORY" : "CONFIRMATORY");
     }
 
-    private void checkPair(JsonNode left, JsonNode right) {
+    private void checkPair(JsonNode left, JsonNode right, StudyProtocol protocol) {
         var a = left.required("research");
         var b = right.required("research");
-        for (String key : List.of("comparison_spec_digest", "analysis_contract_digest", "worker_identity_digest",
+        for (String key : List.of("comparison_spec_digest", "analysis_contract_digest",
                 "latency_protocol_digest", "model_lock_digest")) {
             require(digest(a, key).equals(digest(b, key)), 409, "COMPARISON_DRIFT");
         }
+        require(protocol.shared() == digest(a, "worker_identity_digest").equals(digest(b, "worker_identity_digest")),
+                409, "COMPARISON_DRIFT");
         var ids = a.path("experiment_ids");
         require(a.path("required_models").equals(b.path("required_models"))
                 && ids.isArray() && ids.size() == 2 && ids.equals(b.path("experiment_ids"))

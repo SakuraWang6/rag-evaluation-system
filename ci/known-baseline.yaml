@@ -160,8 +160,13 @@ platform_pytest:
   pytest: "9.1.1"
   test_paths:
     - platform/tests
-  expected_collected: 677
+  expected_collected: 688
   required_passed_node_ids:
+    - platform/tests/rag_eval_platform/test_managed_qualification.py::test_reference_routes_are_pinned_and_fail_closed[C]
+    - platform/tests/rag_eval_platform/test_managed_qualification.py::test_reference_routes_are_pinned_and_fail_closed[D]
+    - platform/tests/rag_eval_platform/test_managed_qualification.py::test_frozen_protocol_cannot_be_relaxed_or_reassigned
+    - platform/tests/rag_eval_platform/test_native_formal_cutover.py::test_named_connections_survive_restart_and_bind_historical_experiments
+    - platform/tests/rag_eval_platform/test_system_routing_and_readiness.py::test_mix_preflight_verifies_installed_source_and_capabilities[protected_text_modes]
     - platform/tests/rag_eval_platform/test_suites.py::test_broken_source_cannot_hide_a_family_link_or_leave_pool_state
     - platform/tests/rag_eval_platform/test_public_import.py::test_exact_arithmetic_supports_grouping_and_compatible_symbols
     - platform/tests/rag_eval_platform/test_numeric_judgments.py::test_answer_scorer_is_frozen_and_legacy_judgments_are_readable

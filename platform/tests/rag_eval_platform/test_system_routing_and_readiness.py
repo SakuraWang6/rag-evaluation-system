@@ -887,3 +887,44 @@ def test_direct_system_api_exposes_boundary_and_rejects_platform_models(
     )
     assert draft.status_code == 400
     assert "owns its model configuration" in draft.json()["detail"]
+
+
+@pytest.mark.parametrize("missing", [
+    "target_source_digest", "query_modes", "stage_trace_modes", "context_policies",
+    "protected_text_modes", "trace_schema_version", None,
+])
+def test_mix_preflight_verifies_installed_source_and_capabilities(tmp_path, monkeypatch, missing):
+    service = PlatformService(PlatformPaths(tmp_path))
+    pin = "sha256:" + "a" * 64
+    capabilities = {
+        "query_modes": ["mix"], "stage_trace_modes": ["mix"], "protected_text_modes": ["mix"],
+        "context_policies": ["protected_text_kg"], "trace_schema_version": "1.2",
+    }
+    capabilities.pop(missing, None)
+    health = SimpleNamespace(
+        ready=True,
+        identity=SimpleNamespace(system_id="lightrag", adapter_id="lightrag"),
+        details={"target_source_digest": pin if missing != "target_source_digest" else "sha256:" + "b" * 64,
+                 "evaluation_capabilities": capabilities},
+    )
+    asked = []
+    handle = SimpleNamespace(client=SimpleNamespace(health=lambda: health, query=asked.append),
+                             stop=lambda: None)
+    monkeypatch.setattr(service.providers.get("local"), "start", lambda _request: handle)
+    monkeypatch.setattr("rag_eval.api.probe_model_requirement", lambda _: (ConnectionComponentStatus.PASSED, None))
+    response = TestClient(create_app(service, start_supervisor=False)).post(
+        "/api/v1/product/systems/test-draft",
+        json={"connection": {
+            "connection_id": "target-B", "system_id": "lightrag", "profile_id": "lightrag",
+            "profile_version": "1.1.0", "display_name": "B",
+            "adapter_overrides": {"query_mode": "mix", "context_policy": "protected_text_kg",
+                                  "expected_target_source_digest": pin},
+        }},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["connection_id"] == "target-B"
+    worker = response.json()["worker"]
+    assert worker["status"] == ("failed" if missing else "passed")
+    if missing:
+        assert "LightRAG" in worker["message"]
+    assert asked == []

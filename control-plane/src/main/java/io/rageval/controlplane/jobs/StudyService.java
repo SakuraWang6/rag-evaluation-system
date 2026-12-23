@@ -60,6 +60,7 @@ class StudyService {
                 .put("queries", manifest.required("queries").longValue())
                 .put("prepare_upper_bound", manifest.required("prepare_upper_bound").longValue());
         result.set("arms", manifest.required("arms"));
+        result.set("protocol", StudyProtocol.frozen(manifest.required("analysis")).definition());
         result.set("classification", manifest.required("classification"));
         return result;
     }

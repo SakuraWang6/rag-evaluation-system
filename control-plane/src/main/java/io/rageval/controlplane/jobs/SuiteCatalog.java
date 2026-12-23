@@ -21,7 +21,7 @@ import org.springframework.transaction.annotation.Transactional;
 @Component
 @Transactional(propagation = Propagation.MANDATORY)
 class SuiteCatalog {
-    private static final Set<String> ARM_CODES = Set.of("A", "B", "C", "D");
+    private static final Set<String> ARM_CODES = StudyProtocol.knownCodes();
     private final JobStore store;
     private final JdbcTemplate jdbc;
     private final PythonClient python;
@@ -94,7 +94,7 @@ class SuiteCatalog {
             require(arms.putIfAbsent(arm, plan) == null, 422, "DUPLICATE_ARM");
         }
         Set<String> codes = byRelease.values().iterator().next().keySet();
-        require(byRelease.size() == members.size() && codes.containsAll(Set.of("A", "B")),
+        require(byRelease.size() == members.size() && StudyProtocol.supportedMatrix(codes),
                 422, "INVALID_ARM_COVERAGE");
         var families = new HashSet<String>();
         var releases = new HashSet<String>();

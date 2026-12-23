@@ -16,7 +16,7 @@ from starlette.concurrency import run_in_threadpool
 
 from rag_eval.datasets.curation import curation_store
 from rag_eval.managed.admission import Dispatch, resolve
-from rag_eval.managed.engine import ManagedEngine
+from rag_eval.managed.engine import ManagedEngine, preflight
 from rag_eval.managed.receipts import publication
 from rag_eval.managed.reports import (
     FreezeRequest,
@@ -120,6 +120,7 @@ def create_managed_app(
         if not isinstance(data, dict) or not isinstance(data.get("experiment_id"), str):
             raise HTTPException(422, "INVALID_EXPERIMENT")
         admission = await run_in_threadpool(resolve, service, data["experiment_id"])
+        await run_in_threadpool(preflight, service, admission)
         return admission.metadata()
 
     @app.post("/internal/v1/suites/resolve")

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 from dataclasses import dataclass
+from pathlib import Path
 from time import monotonic
 
 from rag_eval.adapters.generation import GenerationOptions, generate_answer
@@ -24,6 +25,7 @@ from rag_eval.contracts.observation import (
     RuntimeProfileIdentity,
 )
 from rag_eval.contracts.wire import WorkerIdentityV2
+from rag_eval.managed.model_routes import GatewayRoutes
 from rag_eval.worker.app import WorkerDefinition
 
 from .config import HybridConfig
@@ -44,6 +46,19 @@ from .retrieval import (
 
 ADAPTER_ID = "hybrid-rag"
 ADAPTER_VERSION = installed_version("rag-eval-adapter-hybrid-rag") or "0.1.0"
+
+
+def _implementation_version() -> str:
+    """Distinguish editable builds even when their wheel versions are equal."""
+    digest = hashlib.sha256()
+    root = Path(__file__).parent
+    for source in sorted(root.rglob("*.py")):
+        digest.update(source.relative_to(root).as_posix().encode() + b"\0")
+        digest.update(hashlib.sha256(source.read_bytes()).digest())
+    return f"{ADAPTER_VERSION}+src.{digest.hexdigest()}"
+
+
+SYSTEM_VERSION = _implementation_version()
 INSTRUCTIONS = (
     "Answer the question concisely using only the context. "
     "If the evidence is insufficient, say so. Preserve units."
@@ -77,7 +92,7 @@ def _receipt(
     source = corpus.source_identity
     fingerprint = _digest(
         {
-            "version": ADAPTER_VERSION,
+            "version": SYSTEM_VERSION,
             "source": source.source_sha256,
             "chunk_size": config.chunk_size,
             "chunk_overlap": config.chunk_overlap,
@@ -105,12 +120,20 @@ class HybridRAGAdapter:
     def __init__(self) -> None:
         self._session: _Session | None = None
         self._closed = False
+        self._routes = (
+            GatewayRoutes.load(retrieval=True)
+            if os.getenv("RAG_EVAL_MANAGED_WORKER") == "1"
+            else None
+        )
 
     async def health(self) -> NativeHealthReportV2:
         return NativeHealthReportV2(
             status="closed" if self._closed else "ready",
             ready=not self._closed,
-            details={"prepared": self._session is not None},
+            details={
+                **(self._routes.details if self._routes else {}),
+                "prepared": self._session is not None,
+            },
         )
 
     async def prepare(
@@ -123,6 +146,7 @@ class HybridRAGAdapter:
         if self._session is not None:
             raise RuntimeError("adapter is already prepared")
         config = HybridConfig.model_validate(resolved_config.adapter_config)
+        observed = self._routes.observe(config) if self._routes else {}
         corpus = ingest(
             original_docx,
             resolved_config.source_dir,
@@ -133,7 +157,7 @@ class HybridRAGAdapter:
             raise ValueError("DOCX contains no indexable paragraphs or table cells")
         lexical = BM25(corpus.chunks)
         vectors = await embed(config.model, [chunk.text for chunk in corpus.chunks])
-        effective = config.model_dump(mode="json", exclude_none=True)
+        effective = config.model_dump(mode="json", exclude_none=True) | observed
         effective["generation"]["user_prompt"] = (
             config.generation.user_prompt or INSTRUCTIONS
         )
@@ -148,7 +172,7 @@ class HybridRAGAdapter:
             runtime_profile=RuntimeProfileIdentity(
                 profile_id="hybrid-rag/1.0.0",
                 system_id=ADAPTER_ID,
-                system_version=ADAPTER_VERSION,
+                system_version=SYSTEM_VERSION,
                 configuration_digest=_digest(effective),
             ),
             observation_profile=ObservationProfileIdentity.build(
@@ -218,7 +242,7 @@ class HybridRAGAdapter:
             adapter_id=ADAPTER_ID,
             adapter_version=ADAPTER_VERSION,
             system_id=ADAPTER_ID,
-            system_version=ADAPTER_VERSION,
+            system_version=SYSTEM_VERSION,
             trace=trace,
             telemetry={
                 "native_query_executions": 1,
@@ -241,6 +265,6 @@ def create_worker_definition() -> WorkerDefinition:
             adapter_id=ADAPTER_ID,
             adapter_version=ADAPTER_VERSION,
             system_id=ADAPTER_ID,
-            system_version=ADAPTER_VERSION,
+            system_version=SYSTEM_VERSION,
         ),
     )

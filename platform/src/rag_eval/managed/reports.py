@@ -19,6 +19,7 @@ from rag_eval.artifact_contract import artifact_digest, canonical_artifact_bytes
 from rag_eval.contracts.benchmark import BenchmarkAnswerKindV2
 from rag_eval.contracts.observation import ObservationStatus
 from rag_eval.managed.admission import Dispatch
+from rag_eval.managed.protocols import protocol_for
 from rag_eval.managed.qualification import strict_pair, strict_reference
 from rag_eval.managed.receipts import publication
 from rag_eval.runs.models import RunArtifactCaseV2
@@ -47,7 +48,7 @@ class RunPin(_Model):
     artifact_digest: Digest
     member_id: UUID
     domain: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,80}$")
-    arm_code: Literal["A", "B", "C", "D"]
+    arm_code: Identifier
 
 
 class FreezeRequest(_Model):
@@ -68,12 +69,10 @@ class FreezeRequest(_Model):
             raise ValueError("incomplete or duplicate batch")
         arms = {run.arm_code for run in self.runs}
         members = {run.member_id for run in self.runs}
-        if (
-            not {"A", "B"} <= arms
-            or len({(run.member_id, run.arm_code) for run in self.runs})
-            != len(self.runs)
-            or len(members) * len(arms) != len(self.runs)
-        ):
+        protocol_for(self.analysis).validate_codes(arms)
+        if len({(run.member_id, run.arm_code) for run in self.runs}) != len(
+            self.runs
+        ) or len(members) * len(arms) != len(self.runs):
             raise ValueError("incomplete arm matrix")
         return self
 
@@ -128,7 +127,7 @@ def _verified_cases(service: PlatformService, batch: FreezeRequest):
     """Java checks the registration matrix. Independently check all execution pins."""
     members = {}
     analysis_digest = digest_json(batch.analysis)
-    paired_contexts = {"A": "native", "B": "protected_text_kg"}
+    protocol = protocol_for(batch.analysis)
     for run in batch.runs:
         record = service.run_records.get(run.run_id)
         binding = service.paths.home / "managed" / run.run_id / "dispatch.json"
@@ -150,11 +149,7 @@ def _verified_cases(service: PlatformService, batch: FreezeRequest):
             or record.artifact_digest != run.artifact_digest
         ):
             raise ValueError("unverified study run")
-        if run.arm_code in paired_contexts and (
-            dispatch.expected.get("query_mode") != "mix"
-            or dispatch.expected.get("context_policy") != paired_contexts[run.arm_code]
-        ):
-            raise ValueError("unverified treatment")
+        protocol.check_role(run.arm_code, dispatch.expected)
         publication(service.run_history, record)
         plan = service.run_history.plan(run.run_id)
         pair = (
@@ -262,13 +257,15 @@ def _domains(batch: FreezeRequest, decisions: tuple[Decision, ...]) -> list[dict
         run = runs[row.run_id]
         key = run.member_id, row.case_id, row.repetition
         groups[run.domain][run.arm_code][key] = row
+    first, second = protocol_for(batch.analysis).pair
     domains = []
     for domain, arms in sorted(groups.items()):
         stats = [_arm_stats(code, arms[code]) for code in sorted(arms)]
-        a, b = stats[0]["pass_rate"], stats[1]["pass_rate"]
+        rates = {item["arm_code"]: item["pass_rate"] for item in stats}
+        a, b = rates[first], rates[second]
         wins = losses = ties = missing = 0
-        for key, left in arms["A"].items():
-            right = arms["B"][key]
+        for key, left in arms[first].items():
+            right = arms[second][key]
             if left.answerable != right.answerable:
                 raise ValueError("inconsistent case eligibility")
             if not left.answerable:
@@ -284,7 +281,7 @@ def _domains(batch: FreezeRequest, decisions: tuple[Decision, ...]) -> list[dict
         domains.append(
             {
                 "domain": domain,
-                "documents": len({key[0] for key in arms["A"]}),
+                "documents": len({key[0] for key in arms[first]}),
                 "arms": stats,
                 "wins": wins,
                 "losses": losses,
@@ -298,9 +295,9 @@ def _domains(batch: FreezeRequest, decisions: tuple[Decision, ...]) -> list[dict
 
 
 def _classification(service, batch, decisions, domains) -> Classification:
+    first, second = protocol_for(batch.analysis).pair
     if (
         batch.classification != "CONFIRMATORY"
-        or batch.analysis.get("paired_comparison") != "A:B"
         or batch.analysis.get("primary_metric") != "answer_pass_rate"
         or not domains
         or {row.run_id for row in decisions} != {pin.run_id for pin in batch.runs}
@@ -320,17 +317,17 @@ def _classification(service, batch, decisions, domains) -> Classification:
     coverage = defaultdict(list)
     for decision in decisions:
         pin = pins[decision.run_id]
-        if pin.arm_code in {"A", "B"} and decision.answerable:
+        if pin.arm_code in (first, second) and decision.answerable:
             coverage[pin.domain, pin.arm_code].append(decision.evidence_observed)
     if any(fmean(scores) < floor for scores in coverage.values()):
         return "EXPLORATORY"
     pairs = {(pin.member_id, pin.arm_code): pin.run_id for pin in batch.runs}
     for pin in batch.runs:
-        if pin.arm_code == "A" and not strict_pair(
-            service, pin.run_id, pairs[pin.member_id, "B"], analysis=batch.analysis
+        if pin.arm_code == first and not strict_pair(
+            service, pin.run_id, pairs[pin.member_id, second], analysis=batch.analysis
         ):
             return "EXPLORATORY"
-        if pin.arm_code in {"C", "D"} and not strict_reference(
+        if pin.arm_code not in (first, second) and not strict_reference(
             service, pin.run_id, analysis=batch.analysis, arm_code=pin.arm_code
         ):
             return "EXPLORATORY"

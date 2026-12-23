@@ -58,6 +58,12 @@ class ExperimentSpec(ContractModel):
     display_name: str | None = Field(default=None, max_length=160)
     dataset_release_id: str = Field(pattern=r"^[A-Za-z0-9_-]+$")
     system_id: str = Field(min_length=1)
+    connection_id: str | None = Field(
+        default=None, pattern=r"^[A-Za-z0-9_-]{1,128}$", exclude_if=lambda value: value is None
+    )
+    connection_digest: str | None = Field(
+        default=None, pattern=r"^sha256:[0-9a-f]{64}$", exclude_if=lambda value: value is None
+    )
     adapter_id: str = Field(min_length=1)
     adapter_config: dict[str, Any] = Field(default_factory=dict)
     query_config: dict[str, Any] = Field(default_factory=dict)
@@ -97,8 +103,14 @@ class ExperimentSpec(ContractModel):
     latency_protocol: LatencyProtocol | None = None
     comparison_spec: ComparisonSpec | None = None
 
+    @property
+    def connection_key(self) -> str:
+        return self.connection_id or self.system_id
+
     @model_validator(mode="after")
     def validate_formal_model_lock(self) -> ExperimentSpec:
+        if (self.connection_id is None) != (self.connection_digest is None):
+            raise ValueError("named connections require an exact configuration digest")
         if not self.formal:
             return self
         if not self.model_lock_digest:

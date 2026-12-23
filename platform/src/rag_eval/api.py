@@ -21,6 +21,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
 from starlette.concurrency import run_in_threadpool
 
+from rag_eval.adapters.target import check_lightrag_target
 from rag_eval.api_requests import (
     AnswerSupportReviewRequest,
     APIModel,
@@ -208,6 +209,7 @@ def _product_system_api_view(
     not_tested = ConnectionComponentStatus.NOT_TESTED.value
     return {
         "system_id": connection.system_id,
+        **({"connection_id": connection.key} if connection.connection_id else {}),
         "display_name": connection.display_name,
         "profile_id": connection.profile_id,
         "profile_version": connection.profile_version,
@@ -260,7 +262,7 @@ def _run_product_system_readiness(
         connection,
         transient_secrets=transient_secrets,
     )
-    test_run_id = f"connection-test-{safe_id(connection.system_id)}-{uuid4_hex()}"
+    test_run_id = f"connection-test-{safe_id(connection.key)}-{uuid4_hex()}"
     sandbox = service.paths.product_uploads / test_run_id
     source, work = sandbox / "source", sandbox / "work"
     source.mkdir(parents=True, exist_ok=True)
@@ -290,6 +292,8 @@ def _run_product_system_readiness(
             raise ValueError(
                 "Worker health identity does not match the selected adapter"
             )
+        if identity.adapter_id == "lightrag" and connection.connection_mode == "managed_worker":
+            check_lightrag_target(connection.adapter_overrides, getattr(health, "details", {}))
         worker_status = ConnectionComponentStatus.PASSED
     except Exception as exc:  # noqa: BLE001
         # Provider-specific startup or health failures must leave both model
@@ -347,11 +351,13 @@ def _system_readiness_response(
     readiness: SystemConnectionReadiness,
     *,
     system_id: str,
+    connection_id: str | None = None,
     adapter_id: str,
     execution_provider: str,
 ) -> dict[str, Any]:
     result = {
         **readiness_api_view(readiness),
+        **({"connection_id": connection_id} if connection_id else {}),
         "system_id": system_id,
         "adapter_id": adapter_id,
         "execution_provider": execution_provider,
@@ -1928,8 +1934,8 @@ def create_app(
     async def create_experiment(experiment: ExperimentSpec) -> dict[str, Any]:
         try:
             service.admit_new_public_experiment(experiment)
-            if not service.system_resolver.exists(experiment.system_id):
-                raise FileNotFoundError(experiment.system_id)
+            if not service.system_resolver.exists(experiment.connection_key):
+                raise FileNotFoundError(experiment.connection_key)
             service.experiments.create(experiment)
         except (OSError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2667,10 +2673,12 @@ def create_app(
                 # carry a new value.
                 try:
                     existing = service.products.get_connection(
-                        connection.system_id
+                        connection.key
                     )
                 except FileNotFoundError:
                     existing = None
+                if existing and existing.system_id != connection.system_id:
+                    raise ValueError("connection belongs to a different system")
                 existing_bindings = (
                     dict(existing.secret_bindings)
                     if existing is not None
@@ -2691,7 +2699,7 @@ def create_app(
                 active_jobs = [
                     job
                     for job in service.jobs.list()
-                    if job.experiment.system_id == connection.system_id
+                    if job.experiment.connection_key == connection.key
                     and job.status not in TERMINAL_JOB_STATUSES
                 ]
                 changes_runtime = (
@@ -2704,7 +2712,7 @@ def create_app(
                     raise HTTPException(
                         status_code=409,
                         detail=(
-                            f"system {connection.system_id!r} configuration is "
+                            f"system {connection.key!r} configuration is "
                             "frozen while used by active job(s): "
                             + ", ".join(job.job_id for job in active_jobs)
                         ),
@@ -2714,7 +2722,7 @@ def create_app(
                         raise HTTPException(
                             status_code=409,
                             detail=(
-                                f"system {connection.system_id!r} no longer exists; "
+                                f"system {connection.key!r} no longer exists; "
                                 "refresh before saving"
                             ),
                         )
@@ -2725,7 +2733,7 @@ def create_app(
                     raise HTTPException(
                         status_code=409,
                         detail=(
-                            f"system {connection.system_id!r} changed since it was loaded; "
+                            f"system {connection.key!r} changed since it was loaded; "
                             "refresh before saving"
                         ),
                     )
@@ -2755,7 +2763,7 @@ def create_app(
             active_jobs = [
                 job
                 for job in service.jobs.list()
-                if job.experiment.system_id == system_id
+                if job.experiment.connection_key == system_id
                 and job.status not in TERMINAL_JOB_STATUSES
             ]
             if active_jobs:
@@ -2795,15 +2803,7 @@ def create_app(
         system_id: str,
         expected_updated_at: datetime,
     ) -> dict[str, Any]:
-        """Delete one editable product system configuration.
-
-        Local and Docker are execution providers for the same product system
-        identity; they are never separate records.  Deleting the connection
-        therefore removes the one active provider selection, while immutable
-        run artifacts and immutable Benchmark Releases remain untouched.  Refuse the
-        operation while a queued/running job still depends on this system so
-        a live evaluation cannot lose its resolver input.
-        """
+        """Delete one editable connection unless an active job depends on it."""
 
         require_product()
         assert service.products is not None and service.secrets is not None
@@ -2811,7 +2811,7 @@ def create_app(
             active_jobs = [
                 job
                 for job in service.jobs.list()
-                if job.experiment.system_id == system_id
+                if job.experiment.connection_key == system_id
                 and job.status not in TERMINAL_JOB_STATUSES
             ]
             if active_jobs:
@@ -2846,6 +2846,7 @@ def create_app(
                     service.secrets.delete(reference)
         return {
             "system_id": removed.system_id,
+            **({"connection_id": removed.key} if removed.connection_id else {}),
             "deleted": True,
             "previous_execution_provider": removed.execution_provider,
             "secret_keys": sorted(removed.secret_bindings),
@@ -2861,13 +2862,15 @@ def create_app(
         assert service.products is not None
         connection = request.connection
         try:
-            existing = service.products.get_connection(connection.system_id)
+            existing = service.products.get_connection(connection.key)
         except FileNotFoundError:
             existing = None
         # The client never receives or supplies secret references.  Reuse the
         # server-owned bindings for an edited connection, then overlay only
         # this request's unsaved plaintext values in the ephemeral Worker env.
         try:
+            if existing and existing.system_id != connection.system_id:
+                raise ValueError("connection belongs to a different system")
             transient_secrets = _validated_product_system_secrets(service, connection, request.secrets)
             connection = _managed_product_connection_candidate(
                 service,
@@ -2888,6 +2891,7 @@ def create_app(
         return _system_readiness_response(
             readiness,
             system_id=connection.system_id,
+            connection_id=connection.connection_id,
             adapter_id=adapter_id,
             execution_provider=execution_provider,
         )
@@ -2919,6 +2923,7 @@ def create_app(
         return _system_readiness_response(
             readiness,
             system_id=connection.system_id,
+            connection_id=connection.connection_id,
             adapter_id=adapter_id,
             execution_provider=execution_provider,
         )
@@ -2936,9 +2941,13 @@ def create_app(
         require_product()
         assert service.products is not None
         try:
-            draft_connection = service.products.get_connection(draft.system_id)
+            draft_connection = service.products.get_connection(draft.connection_id or draft.system_id)
         except FileNotFoundError:
             draft_connection = None
+        if draft.connection_id and (
+            draft_connection is None or draft_connection.system_id != draft.system_id
+        ):
+            raise HTTPException(status_code=400, detail="unknown or mismatched system connection")
         if draft_connection is not None and draft.generation_provider_id is not None:
             try:
                 profile = service.products.profiles.get(
@@ -3074,7 +3083,7 @@ def _canonical_draft(service: PlatformService, draft_id: str) -> ExperimentSpec:
         case_ids=None if draft.case_ids is None else tuple(draft.case_ids),
         seed=draft.seed,
     )
-    connection = service.products.get_connection(draft.system_id)
+    connection = service.products.get_connection(draft.connection_id or draft.system_id)
     if not connection.readiness_is_current:
         raise ValueError(
             "selected System must pass a current Worker, generation-model, "
@@ -3098,7 +3107,7 @@ def _canonical_draft(service: PlatformService, draft_id: str) -> ExperimentSpec:
                 "draft was saved; create or resave a draft from the current catalogue"
             )
     system_identity = service.system_resolver.plan_identity(
-        draft.system_id,
+        connection.key,
         expected_adapter_id=profile.adapter_id,
         provider=connection.execution_provider,
         runtime_model_selection=draft.runtime_model_selection,

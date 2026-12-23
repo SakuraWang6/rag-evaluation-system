@@ -329,6 +329,19 @@
           "title": "System Config Digest",
           "type": "string"
         },
+        "installation_controls_digest": {
+          "anyOf": [
+            {
+              "pattern": "^sha256:[0-9a-f]{64}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Installation Controls Digest"
+        },
         "execution_provider": {
           "minLength": 1,
           "title": "Execution Provider",

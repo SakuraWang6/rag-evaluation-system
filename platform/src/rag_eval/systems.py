@@ -17,7 +17,7 @@ from rag_eval.adapters.model_binding import (
     model_probes,
     validate_selection,
 )
-from rag_eval.contracts.run import RuntimeModelSelection
+from rag_eval.contracts.run import ExperimentSpec, RuntimeModelSelection
 from rag_eval.execution_provider import runtime_endpoint
 from rag_eval.llm import LLMConfigurationService
 from rag_eval.products import (
@@ -371,6 +371,19 @@ class SystemResolver:
         self.secrets = secrets
         self.llm = llm
 
+    def experiment_key(self, experiment: ExperimentSpec) -> str:
+        """Never fall back to a default connection if a named one changed or disappeared."""
+        if experiment.connection_id:
+            if self.products is None:
+                raise ValueError("named system connections are unavailable")
+            connection = self.products.get_connection(experiment.connection_id)
+            if (
+                connection.system_id != experiment.system_id
+                or connection.configuration_digest() != experiment.connection_digest
+            ):
+                raise ValueError("selected system connection changed after admission")
+        return experiment.connection_key
+
     def resolve(
         self,
         system_id: str,
@@ -495,7 +508,12 @@ class SystemResolver:
                     "python_executable": connection.python_executable,
                     "non_secret_environment": connection.non_secret_environment,
                     "secret_binding_digests": secret_digests,
-                    "adapter_overrides": connection.adapter_overrides,
+                    # Named connections are separately frozen on ExperimentSpec.
+                    # Keep the shared Worker identity independent of the Mix treatment.
+                    "adapter_overrides": {
+                        key: value for key, value in connection.adapter_overrides.items()
+                        if not (connection.connection_id and profile.adapter_id == "lightrag" and key == "context_policy")
+                    },
                     "query_overrides": connection.query_overrides,
                     "metric_overrides": connection.metric_overrides,
                     "request_timeout_seconds": connection.request_timeout_seconds,
@@ -516,6 +534,10 @@ class SystemResolver:
                     worker_profile_version=profile.profile_version,
                     worker_profile_digest=profile_digest,
                     system_config_digest=digest_json(config_identity),
+                    installation_controls_digest=(
+                        digest_json({k: v for k, v in config_identity.items() if k != "python_executable"})
+                        if connection.connection_id else None
+                    ),
                     execution_provider=selected_provider,
                     worker_request_timeout_seconds=connection.request_timeout_seconds,
                 )

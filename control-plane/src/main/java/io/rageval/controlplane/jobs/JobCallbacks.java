@@ -101,7 +101,7 @@ class JobCallbacks {
                             .put("attempt_id", attempt.attempt().toString());
                     if (attempt.permitted() && !job.models().isEmpty()) {
                         // Warmup and query share RUNNING. Starting an attempt closes the preparation permit.
-                        if (job.lightRagMix()) {
+                        if (job.pinnedModels()) {
                             store.jdbc.update("UPDATE eval_jobs SET version=version+1,updated_at=now() WHERE job_id=?", id);
                         }
                         response.header(MODEL_HEADER, models.issue(job.permit("query", attempt.checkpoint(),
@@ -142,7 +142,7 @@ class JobCallbacks {
             Job.digest(body, "runtime_digest");
         }
         boolean changed = !job.status().equals(phase);
-        boolean preparation = body.hasNonNull("model_phase") && job.lightRagMix();
+        boolean preparation = body.hasNonNull("model_phase") && job.pinnedModels();
         if (preparation) {
             // A replacement lease must re-mount the index before reconciling a prior lease's durable receipts.
             require(!store.jdbc.queryForObject("""
@@ -170,14 +170,11 @@ class JobCallbacks {
                     && job.policy().path("warmup_queries").intValue() > 0, 409, "INVALID_PHASE");
             boolean warmup = modelPhase.equals("warmup");
             Integer repetition = coordinate(body, "repetition", job.plan().required("repetitions").intValue(),
-                    job.lightRagMix());
+                    job.pinnedModels());
             Integer index = coordinate(body, "warmup_index", warmup ? job.policy().path("warmup_queries").intValue() : 0,
-                    warmup && job.lightRagMix());
+                    warmup && job.pinnedModels());
             require(index == null || repetition != null, 422, "INVALID_MODEL_COORDINATE");
-            // Mounting a source snapshot must not grant a second ingestion budget.
-            boolean mount = job.lightRagMix() && !warmup && !job.id().toString().equals(
-                    job.policy().path("index_snapshot").path("source_job_id").asText());
-            if (!job.models().isEmpty() && !mount) {
+            if (!job.models(modelPhase).isEmpty()) {
                 var current = preparation ? store.lock(job.id()) : job;
                 response.header(MODEL_HEADER, models.issue(
                         current.permit(modelPhase, null, null, null, modelExpiry(current, until), repetition, index)));
@@ -189,7 +186,7 @@ class JobCallbacks {
         // One native RPC spans many heartbeats. The signed outer limit is the
         // earliest grant expiry. Every dispatch still requires a live matching
         // lease, phase and preparation version or open query attempt.
-        if (!job.lightRagMix()) {
+        if (!job.pinnedModels() || job.grantId() == null) {
             return leaseExpiry;
         }
         return store.jdbc.queryForObject("SELECT min(expires_at) FROM job_grants WHERE registration_id=?",

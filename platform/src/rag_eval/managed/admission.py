@@ -11,7 +11,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from rag_eval.contracts.run import ExperimentSpec
 from rag_eval.datasets.curation import curation_store
-from rag_eval.managed.research import Research
+from rag_eval.managed.protocols import VERSION_TREATMENT
+from rag_eval.managed.research import GATEWAY_FACTORIES, Research
 from rag_eval.runs.index_snapshots import IndexRegistration
 from rag_eval.runs.plans import (
     ResolvedRunPlanReferenceV2,
@@ -119,6 +120,15 @@ class Admission:
         controls = {
             key: value for key, value in adapter.items() if key != "context_policy"
         }
+        compared = {**configuration, "adapter": controls}
+        if research.get("treatment") == VERSION_TREATMENT:
+            # Only the installed build and the location of its executable may vary.
+            compared.pop("worker_identity_digest")
+            compared.pop("system_digest")
+            compared["system"] = self.plan.system.model_dump(
+                mode="json", exclude={"system_config_digest"}
+            )
+            compared["adapter"] = adapter
         return {
             "experiment_id": self.plan.experiment_id,
             "plan_ref": self.reference.path,
@@ -131,7 +141,7 @@ class Admission:
             "research": research,
             "system_digest": system_digest,
             "config_digest": digest_json({**configuration, "adapter": adapter}),
-            "comparison_digest": digest_json({**configuration, "adapter": controls}),
+            "comparison_digest": digest_json(compared),
             "context_policy": adapter.get("context_policy"),
             "query_mode": adapter.get("query_mode"),
             "seed": self.plan.seed,
@@ -154,7 +164,7 @@ class Admission:
         ):
             raise ValueError("dispatch differs from the frozen plan")
         sealed = self.split == "sealed_test"
-        if sealed or self.experiment.adapter_id == "lightrag":
+        if sealed or self.experiment.adapter_id in GATEWAY_FACTORIES:
             self.research.validate_policy(self.experiment, policy, sealed=sealed)
         keys = set()
         for item in dispatch.recovery:
@@ -264,7 +274,7 @@ def resolve(service: PlatformService, experiment_id: str) -> Admission:
         or plan.metric_descriptors != formal_metric_descriptors(plan.evaluation_profile)
         or plan.system
         != service.system_resolver.plan_identity(
-            experiment.system_id,
+            service.system_resolver.experiment_key(experiment),
             expected_adapter_id=experiment.adapter_id,
             provider=plan.system.execution_provider,
             runtime_model_selection=experiment.runtime_model_selection,
@@ -274,7 +284,7 @@ def resolve(service: PlatformService, experiment_id: str) -> Admission:
     research = Research.resolve(
         service.paths.product / "managed-pins", experiment, plan
     )
-    if research.pin and experiment.adapter_id == "lightrag":
+    if research.pin:
         # Earlier versions of the native profile support only naive retrieval.
         profile = (
             service.products.profiles.get(
@@ -283,6 +293,9 @@ def resolve(service: PlatformService, experiment_id: str) -> Admission:
             if service.products
             else None
         )
-        if profile is None or "mix" not in profile.query_modes:
+        if (
+            profile is None
+            or experiment.adapter_config["query_mode"] not in profile.query_modes
+        ):
             raise ValueError("worker profile does not support the registered mode")
     return Admission(experiment, plan, reference, catalog, split, research)

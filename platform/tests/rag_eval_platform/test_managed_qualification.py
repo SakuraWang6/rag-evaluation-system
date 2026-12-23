@@ -6,8 +6,10 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from uuid import UUID
 
+import httpx
 import pytest
 
+from rag_eval.adapters.generation import post_model
 from rag_eval.artifact_contract import artifact_digest
 from rag_eval.contracts.native import IngestionReceiptV2
 from rag_eval.contracts.research import (
@@ -27,10 +29,14 @@ from rag_eval.execution import adapter_field_digests
 from rag_eval.managed import qualification
 from rag_eval.managed.admission import Admission, Dispatch
 from rag_eval.managed.engine import _managed_command
+from rag_eval.managed.gateway import GatewayFailure, gateway_scope
+from rag_eval.managed.model_routes import GatewayRoutes
 from rag_eval.managed.research import (
+    GATEWAY_FACTORIES,
     LIGHTRAG_FACTORY,
     Research,
     WorkerPin,
+    managed_models,
     measured_fields,
 )
 from rag_eval.runs.plans import digest_json
@@ -132,7 +138,23 @@ def make_arm(tmp_path):
                     },
                 }
                 if adapter == "lightrag"
-                else {},
+                else {
+                    "query_mode": "hybrid" if code == "C" else "closed_book",
+                    "model": {
+                        "llm_binding": "openai",
+                        "llm_model": "llm",
+                        "query_llm_binding": "openai",
+                        "query_llm_model": "llm",
+                        **(
+                            {
+                                "embedding_binding": "openai",
+                                "embedding_model": "embedding",
+                            }
+                            if code == "C"
+                            else {}
+                        ),
+                    },
+                },
                 "query_config": {**base.query_config, "generate_answer": True},
             }
         )
@@ -140,9 +162,7 @@ def make_arm(tmp_path):
             update={
                 "adapter_id": adapter,
                 "system_id": adapter,
-                "adapter_factory": LIGHTRAG_FACTORY
-                if adapter == "lightrag"
-                else "fixture:gateway",
+                "adapter_factory": GATEWAY_FACTORIES[adapter],
                 **(system_overrides or {}),
             }
         )
@@ -290,6 +310,13 @@ def test_worker_must_observe_version_model_and_treatment_before_queries(make_arm
         details={
             "model_transport": "gateway",
             "managed_models_digest": fields["managed_models_digest"],
+            "target_source_digest": DIGEST,
+            "evaluation_capabilities": {
+                "query_modes": ["mix"],
+                "stage_trace_modes": ["mix"],
+                "context_policies": ["native"],
+                "trace_schema_version": "1.2",
+            },
         },
     )
     pin.check_health(health, arm.experiment)
@@ -524,3 +551,97 @@ def test_reference_arms_require_measured_versions(
     assert not qualification.strict_reference(
         service, A, arm_code=code, analysis=ANALYSIS
     )
+
+
+@pytest.mark.parametrize("code", ["C", "D"])
+@pytest.mark.asyncio
+async def test_reference_routes_are_pinned_and_fail_closed(
+    code, make_arm, monkeypatch, tmp_path
+):
+    arm = make_arm(code)
+    experiment = arm.experiment
+    pin = arm.research.pin
+    assert pin
+    monkeypatch.setenv("RAG_EVAL_MANAGED_WORKER", "1")
+    monkeypatch.delenv("RAG_EVAL_MANAGED_MODELS", raising=False)
+    with pytest.raises(ValueError):
+        GatewayRoutes.load(retrieval=code == "C")
+    bindings = managed_models(experiment)
+    monkeypatch.setenv("RAG_EVAL_MANAGED_MODELS", json.dumps(bindings))
+    routes = GatewayRoutes.load(retrieval=code == "C")
+    health = WorkerHealthV2(
+        identity=pin.worker, status="ready", ready=True, details=routes.details
+    )
+    pin.check_health(health, experiment)
+    for key in ("model_transport", "managed_models_digest"):
+        with pytest.raises(ValueError):
+            pin.check_health(
+                health.model_copy(update={"details": {**routes.details, key: "wrong"}}),
+                experiment,
+            )
+    called = []
+
+    async def provider(_client, url, *, headers, json):
+        called.append((url, headers["X-Provider"]))
+        return httpx.Response(
+            200, json={"model": json["model"], "model_revision": "drifted"}
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", provider)
+    with gateway_scope(
+        {"x-gateway-url": "http://localhost", "x-gateway-token": "permit"}
+    ):
+        with pytest.raises(GatewayFailure, match="gateway_rejected"):
+            await post_model(
+                "https://direct.invalid", "/chat/completions", {"model": "wrong"}, None
+            )
+        if code == "D":
+            with pytest.raises(GatewayFailure, match="gateway_rejected"):
+                await post_model(
+                    "https://direct.invalid",
+                    "/embeddings",
+                    {"model": "embedding"},
+                    None,
+                )
+        assert not called
+        with pytest.raises(GatewayFailure, match="gateway_indeterminate"):
+            await post_model(
+                "https://direct.invalid", "/chat/completions", {"model": "llm"}, None
+            )
+    assert called == [("http://localhost/v1/chat/completions", "fixture")]
+    for override in (
+        {"query_llm_binding": "deterministic"},
+        {"llm_host": "https://direct.invalid"},
+    ):
+        invalid = experiment.model_copy(deep=True)
+        invalid.adapter_config["model"].update(override)
+        assert Research.resolve(tmp_path, invalid, arm.plan).pin is None
+    wrong = arm.plan.model_copy(deep=True)
+    wrong = wrong.model_copy(update={"system": wrong.system.model_copy(
+        update={"adapter_factory": "fixture:mock"}
+    )})
+    assert Research.resolve(tmp_path, experiment, wrong).pin is None
+
+
+def test_frozen_protocol_cannot_be_relaxed_or_reassigned(make_arm):
+    arm = make_arm("B")
+    dispatch = _dispatch(arm)
+    arm.validate(dispatch)
+    for override in (
+        {"protocol": {"version": "native-context/1", "share_index": False}},
+        {"protocol": {"version": "native-context/9"}},
+        {"paired_comparison": "candidate:baseline"},
+    ):
+        policy = dispatch.execution_policy.model_copy(
+            update={"analysis": {**ANALYSIS, **override}}
+        )
+        with pytest.raises(ValueError):
+            arm.validate(dispatch.model_copy(update={"execution_policy": policy}))
+    for key in ("C", "D"):
+        reference = make_arm(key)
+        job = _dispatch(reference)
+        policy = job.execution_policy.model_copy(
+            update={"index_snapshot": dispatch.execution_policy.index_snapshot}
+        )
+        with pytest.raises(ValueError, match="unexpected index sharing"):
+            reference.validate(job.model_copy(update={"execution_policy": policy}))

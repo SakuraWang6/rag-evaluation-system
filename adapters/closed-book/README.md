@@ -39,3 +39,8 @@ docker build -f adapters/closed-book/Dockerfile -t rag-eval-adapter-closed-book:
 七项检索指标均为 `UNAVAILABLE`，结果可查看，不能进入检索排行榜。按统一回答规则判分，分别报告 QASPER 和 TAT-QA 的闭卷回答通过率和分母。闭卷答对可能来自推理、记忆或猜测。此参考组不参与 A/B 主检验，也不改变 ST-024 的计数。
 
 [实验与评分协议](../../docs/design/02-evaluation.md) · [适配器协议](../README.md)
+
+
+## 通过控制面执行
+
+D 作为[原文保护对照](../../control-plane/README.md#选择版本化研究协议)的可选参考组，只登记生成模型锁，使用与主对照相同的生成路由。正式 Worker 在建库和预热阶段没有模型调用许可。正式回答仅使用问题与指令，生成账单按题次核验。报告将检索指标保留为不可用。

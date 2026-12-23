@@ -9,6 +9,7 @@ import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.transaction.annotation.Transactional;
@@ -36,6 +37,9 @@ class StudyMeteringTest extends GatewayTestSupport {
                 call(arm, "query", round, EMBEDDINGS);
                 call(arm, "query", round, CHAT);
             }
+            for (String phase : List.of("ingestion", "warmup", "query")) {
+                call("C", phase, round, EMBEDDINGS);
+            }
             for (String arm : List.of("A", "B", "C", "D")) {
                 call(arm, "query", round, CHAT);
             }
@@ -52,7 +56,7 @@ class StudyMeteringTest extends GatewayTestSupport {
             policy.putObject("index_snapshot").put("source_job_id", source.toString());
         }
         var expected = mapper.createObjectNode().put("repetitions", 2).put("warmup_queries", 1)
-                .put("query_mode", adapter.equals("lightrag") ? "mix" : "hybrid");
+                .put("query_mode", adapter.equals("lightrag") ? "mix" : arm.equals("C") ? "hybrid" : "closed_book");
         expected.putObject("research").put("adapter_id", adapter).put("generation_model", allowed.get(0).asText())
                 .set("required_models", allowed);
         jdbc.update("""
@@ -111,6 +115,46 @@ class StudyMeteringTest extends GatewayTestSupport {
                 FROM llm_usage_ledger WHERE attempt_no=2
                 """);
         assertThat(reports.fullyMetered(registration)).isTrue();
+    }
+
+    @ParameterizedTest
+    @CsvSource({"ingestion,1,false", "ingestion,2,false", "warmup,1,false", "warmup,2,false",
+            "query,1,false", "query,2,false", "query,1,true", "query,2,true"})
+    void hybridRequiresEveryRegisteredCall(String phase, int round, boolean chat) {
+        assertThat(reports.fullyMetered(registration)).isTrue();
+        call("C", phase, 3-round, chat ? CHAT : EMBEDDINGS);
+        assertThat(jdbc.update("""
+                DELETE FROM llm_usage_ledger WHERE run_id='C' AND phase=? AND repetition=? AND route=?
+                """, phase, round, chat ? CHAT : EMBEDDINGS)).isOne();
+        assertThat(reports.meteringGaps(registration)).singleElement().satisfies(gap -> {
+            assertThat(gap.jobId()).isEqualTo(jdbc.queryForObject(
+                    "SELECT job_id FROM eval_runs WHERE run_id='C'", UUID.class));
+            assertThat(gap.phase()).isEqualTo(phase);
+            assertThat(gap.repetition()).isEqualTo(round);
+            assertThat(gap.warmup()).isEqualTo(phase.equals("warmup") ? 1 : null);
+            assertThat(gap.attempt() != null).isEqualTo(phase.equals("query"));
+            assertThat(gap.reason()).isEqualTo(chat ? "MISSING_CHAT" : "MISSING_EMBEDDING");
+        });
+        assertThat(reports.fullyMetered(registration)).isFalse();
+    }
+
+    @ParameterizedTest
+    @CsvSource({"C,ingestion,true", "C,warmup,true", "D,ingestion,true", "D,warmup,true", "D,query,false"})
+    void extraCallsOutsideRegisteredStagesInvalidateMetering(String arm, String phase, boolean chat) {
+        call(arm, phase, 1, chat ? CHAT : EMBEDDINGS);
+        assertThat(reports.fullyMetered(registration)).isFalse();
+    }
+
+    @Test
+    void aRetryCannotChangeCoordinate() {
+        UUID id = jdbc.queryForObject("""
+                SELECT call_id FROM llm_usage_ledger WHERE run_id='C' AND phase='warmup' AND repetition=1
+                """, UUID.class);
+        jdbc.update("""
+                UPDATE llm_usage_ledger SET call_id=?,attempt_no=2
+                WHERE run_id='C' AND phase='warmup' AND repetition=2
+                """, id);
+        assertThat(reports.fullyMetered(registration)).isFalse();
     }
 
     @Test

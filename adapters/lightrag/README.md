@@ -84,7 +84,7 @@ registration = IndexRegistration(
 
 原始建库和挂载分别记录为 `fresh_build`、`snapshot_mount`。同一运行中断后，仅对仍为 `running` 的记录使用相同计划、登记和 Run ID，并传入 `resume=True`。已经核验的题会跳过，未决调用不会自动补发。严格对照的 `ComparisonSpec.treatment_factors` 填写 `["adapter.context_policy"]`。索引证明缺失或未声明的配置变化会阻止单独归因。完整执行和核验代码见[开发对照测试](tests/managed_development.py)。
 
-比较目标系统的两个版本时，分别在目标仓库提交，使用对应的完整提交号安装到两个独立环境。可以把[安装清单](requirements-worker.txt)复制到本机 `.workspace/` 后替换目标提交号，并将上方命令中的目录和 `-r` 参数改为各自的路径。每次切换都重新启动平台、保存并测试连接，固定评测基准、题目、模型和其余参数。在运行记录中核对实际版本。只有升级平台支持的标准运行时才需要更新仓库内的清单和版本锁。
+比较目标系统的两个版本时，分别在目标仓库提交，使用对应的完整提交号安装到两个独立环境。可以把[安装清单](requirements-worker.txt)复制到本机 `.workspace/` 后替换目标提交号，并将上方命令中的目录和 `-r` 参数改为各自的路径。产品接口 `POST /api/v1/product/systems` 允许用不同的 `connection_id`（如 `mix-A`、`mix-B`）保存两套配置，`system_id` 均为 `lightrag`。省略该字段时仍使用原来的系统键。按连接键测试和删除，编辑时提交对应记录的 `expected_updated_at`。评测草稿同时指定系统和连接，生成的实验冻结命名连接及配置摘要。旧实验不会跟随编辑自动切换。预检要求目标实测支持 Mix 和阶段追踪，保护组另须支持原文保护，设置了 `expected_target_source_digest` 时还会核对安装源码。固定评测基准、题目、模型和其余参数。在运行记录中核对实际版本。只有升级平台支持的标准运行时才需要更新仓库内的清单和版本锁。
 
 ## 构建托管镜像
 

@@ -95,13 +95,14 @@ class JobSupervisor:
                 raise ValueError(
                     "queued execution provider does not match the resolved plan"
                 )
+            key = self.systems.experiment_key(job.experiment)
             resolved = self.systems.resolve(
-                job.experiment.system_id,
+                key,
                 provider=job.execution_provider,
                 runtime_model_selection=job.experiment.runtime_model_selection,
             )
             current_system_identity = self.systems.plan_identity(
-                job.experiment.system_id,
+                key,
                 expected_adapter_id=job.experiment.adapter_id,
                 provider=job.execution_provider,
                 runtime_model_selection=job.experiment.runtime_model_selection,

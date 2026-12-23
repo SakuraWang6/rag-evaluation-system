@@ -9,7 +9,7 @@ import org.testcontainers.containers.PostgreSQLContainer;
 
 class JobMigrationTest {
     @Test
-    void existingUsageSurvivesV5AndPostgresBackupRestoreWithoutInventingRoutesOrRepetitions() throws Exception {
+    void existingUsageSurvivesProtocolUpgradeAndBackupRestoreWithoutInventingRoutesOrRepetitions() throws Exception {
         try (var db = new PostgreSQLContainer<>("postgres:18-alpine")) {
             db.start();
             var config = Flyway.configure().dataSource(db.getJdbcUrl(), db.getUsername(), db.getPassword());
@@ -35,7 +35,14 @@ class JobMigrationTest {
                         VALUES (gen_random_uuid(),gen_random_uuid(),'v4','warmup','old-call',gen_random_uuid(),1,
                                 'mock','test-chat','r1','SUCCESS',now(),7,2,false)
                         """);
-                assertThat(config.target("latest").load().migrate().migrationsExecuted).isOne();
+                assertThat(config.target("5").load().migrate().migrationsExecuted).isOne();
+                statement.executeUpdate("""
+                        INSERT INTO eval_studies(study_id,owner_id,preview_digest,manifest)
+                        VALUES(gen_random_uuid(),'before-protocols','sha256:'||repeat('a',64),
+                               '{"arms":{"A":"baseline","B":"candidate"}}'::jsonb)
+                        """);
+                assertThat(config.target("6").load().migrate().migrationsExecuted).isOne();
+                assertThat(config.target("latest").load().migrate().migrationsExecuted).isZero();
                 statement.execute("CREATE DATABASE restored");
             }
 
@@ -51,9 +58,11 @@ class JobMigrationTest {
                     FROM llm_usage_ledger WHERE trace_id = 'before-upgrade';
                     SELECT run_id,input_tokens,output_tokens,route IS NULL,repetition IS NULL,warmup_index IS NULL
                     FROM llm_usage_ledger WHERE trace_id='old-call';
+                    SELECT manifest='{"arms":{"A":"baseline","B":"candidate"}}'::jsonb
+                    FROM eval_studies WHERE owner_id='before-protocols';
                     """);
             assertThat(restored.getExitCode()).as(restored.getStderr()).isZero();
-            assertThat(restored.getStdout().trim()).isEqualTo("original|1|0|5\nv4|7|2|t|t|t");
+            assertThat(restored.getStdout().trim()).isEqualTo("original|1|0|6\nv4|7|2|t|t|t\nt");
         }
     }
 }

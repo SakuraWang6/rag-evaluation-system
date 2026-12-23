@@ -10,18 +10,20 @@ from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event, Lock, Thread, current_thread
 from urllib.parse import urlsplit
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 from fastapi import HTTPException
 
 from rag_eval.execution import RunExecutor
+from rag_eval.execution_provider import ExecutionRequest
 from rag_eval.managed.admission import Admission, Dispatch, resolve
 from rag_eval.managed.coordination import Execution, Rejected, Stopped
 from rag_eval.managed.receipts import ReceiptStore, publication
-from rag_eval.managed.research import LIGHTRAG_FACTORY, managed_models, native_bindings
+from rag_eval.managed.research import GATEWAY_FACTORIES, managed_models, native_bindings
 from rag_eval.managed.tokens import Scope, ServiceTokens
 from rag_eval.runs.artifacts import ArtifactV2Reader
 from rag_eval.runs.models import ARTIFACT_V2_DIRECTORY
@@ -37,24 +39,24 @@ _LOG = logging.getLogger(__name__)
 def _managed_command(command: WorkerCommand, admitted: Admission) -> WorkerCommand:
     """The gateway holds provider credentials. Workers receive only per-RPC permits."""
     if (
-        admitted.experiment.adapter_id == "lightrag"
-        or command.adapter_id == "lightrag"
-        or command.adapter_factory == LIGHTRAG_FACTORY
+        admitted.experiment.adapter_id in GATEWAY_FACTORIES
+        or command.adapter_id in GATEWAY_FACTORIES
+        or command.adapter_factory in GATEWAY_FACTORIES.values()
     ):
         pin = admitted.research.pin
         experiment = admitted.experiment
         if (
             pin is None
-            or command.adapter_factory != LIGHTRAG_FACTORY
-            or command.adapter_id != "lightrag"
+            or command.adapter_factory != GATEWAY_FACTORIES.get(experiment.adapter_id)
+            or command.adapter_id != experiment.adapter_id
             or pin.worker.adapter_id != command.adapter_id
             or command.environment.get("RAG_EVAL_CONNECTION_MODE") != "managed_worker"
             or "RAG_EVAL_SERVICE_URL" in command.environment
         ):
-            raise ValueError("native worker requires a pinned gateway profile")
+            raise ValueError("managed worker requires a pinned gateway profile")
         routes = {k.upper(): v for k, v in native_bindings(experiment).items()}
         if any(command.environment.get(k) != v for k, v in routes.items()):
-            raise ValueError("resolved native model routes differ from admission")
+            raise ValueError("resolved model routes differ from admission")
         # Rebuild the launch environment. The target process must never see
         # direct provider URLs, proxy settings, API keys, or import overrides.
         environment = {
@@ -75,6 +77,34 @@ def _managed_command(command: WorkerCommand, admitted: Admission) -> WorkerComma
     }
     environment["RAG_EVAL_MANAGED_WORKER"] = "1"
     return replace(command, environment=environment)
+
+
+def preflight(service: PlatformService, admitted: Admission) -> None:
+    """Probe the pinned executable before grant allocation, without staging any data."""
+    pin = admitted.research.pin
+    if not pin:
+        if admitted.experiment.adapter_id in GATEWAY_FACTORIES:
+            raise ValueError("managed deployment requires a verified pin and routes")
+        return
+    experiment = admitted.experiment
+    resolved = service.system_resolver.resolve(
+        service.system_resolver.experiment_key(experiment),
+        provider=admitted.plan.system.execution_provider,
+        runtime_model_selection=experiment.runtime_model_selection,
+    )
+    command = _managed_command(resolved.command, admitted)
+    with TemporaryDirectory(dir=service.paths.home) as temp:
+        root = Path(temp)
+        source, work = root / "source", root / "work"
+        source.mkdir()
+        work.mkdir()
+        handle = service.providers.get(resolved.provider).start(
+            ExecutionRequest(command, uuid4().hex, root / "worker.log", source, work)
+        )
+        try:
+            pin.check_health(handle.client.health(), experiment)
+        finally:
+            handle.stop()
 
 
 @contextmanager
@@ -332,11 +362,11 @@ class ManagedEngine:
 
         experiment = admitted.experiment
         resolved = service.system_resolver.resolve(
-            experiment.system_id,
+            service.system_resolver.experiment_key(experiment),
             provider=admitted.plan.system.execution_provider,
             runtime_model_selection=experiment.runtime_model_selection,
         )
-        if experiment.adapter_id == "lightrag":
+        if admitted.research.pin:
             # The controller handshake can outlive a deployment or pin change.
             resolve(service, experiment.experiment_id).validate(execution.dispatch)
         executor = RunExecutor(

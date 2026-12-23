@@ -76,6 +76,9 @@ class NativeEvaluationDraftRequest(APIModel):
     mode: ProductMode = ProductMode.BASIC
     dataset_release_id: str = Field(pattern=r"^[A-Za-z0-9_-]+$")
     system_id: str = Field(min_length=1)
+    connection_id: str | None = Field(
+        default=None, pattern=r"^[A-Za-z0-9_-]{1,128}$", exclude_if=lambda value: value is None
+    )
     profile_id: str = Field(min_length=1)
     profile_version: str = Field(pattern=r"^[0-9]+\.[0-9]+\.[0-9]+$")
     display_name: str = ""

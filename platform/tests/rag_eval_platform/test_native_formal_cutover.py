@@ -100,9 +100,7 @@ def _native_draft(release_id: str) -> dict[str, object]:
     }
 
 
-def _preview_native_experiment(
-    client: TestClient, release_id: str
-) -> ExperimentSpec:
+def _preview_native_experiment(client: TestClient, release_id: str) -> ExperimentSpec:
     created = client.post(
         "/api/v1/product/evaluation-drafts", json=_native_draft(release_id)
     )
@@ -138,9 +136,9 @@ def test_formal_release_preview_and_staging_use_only_the_original_docx(
     )
     canonical_records = [
         json.loads(line)
-        for line in (
-            tmp_path / "run-source" / str(staged.canonical_catalog_path)
-        ).read_text(encoding="utf-8").splitlines()
+        for line in (tmp_path / "run-source" / str(staged.canonical_catalog_path))
+        .read_text(encoding="utf-8")
+        .splitlines()
     ]
     physical_cell = next(
         item for item in canonical_records if item["object_type"] == "cell"
@@ -305,17 +303,9 @@ def test_invalid_release_state_cannot_create_a_job(
     release = formal.releases.get(release_id)
 
     if failure_mode == "missing_payload":
-        (
-            formal.releases.root
-            / "payload-snapshots"
-            / f"{release_id}.json"
-        ).unlink()
+        (formal.releases.root / "payload-snapshots" / f"{release_id}.json").unlink()
     elif failure_mode == "payload_digest_mismatch":
-        path = (
-            formal.releases.root
-            / "payload-snapshots"
-            / f"{release_id}.json"
-        )
+        path = formal.releases.root / "payload-snapshots" / f"{release_id}.json"
         payload = json.loads(path.read_text(encoding="utf-8"))
         payload["cases"][0]["draft"]["question"] = "tampered after preview"
         path.write_text(
@@ -385,12 +375,10 @@ def test_presegmented_execution_and_materialization_symbols_are_absent() -> None
 
 def test_leaderboard_and_admission_have_no_adapter_specific_policy() -> None:
     source_root = Path(__file__).resolve().parents[2] / "src" / "rag_eval"
-    eligibility = (source_root / "runs" / "eligibility.py").read_text(
-        encoding="utf-8"
+    eligibility = (source_root / "runs" / "eligibility.py").read_text(encoding="utf-8")
+    admission = (
+        (source_root / "runtime_admission.py").read_text(encoding="utf-8").lower()
     )
-    admission = (source_root / "runtime_admission.py").read_text(
-        encoding="utf-8"
-    ).lower()
 
     for forbidden in ("adapter_id", "system_id", "execution_view", "diagnostic_only"):
         assert forbidden not in eligibility
@@ -417,3 +405,92 @@ def test_webui_exposes_only_release_based_evaluation_creation() -> None:
     assert "selectedLegacyBundle" not in wizard_source
     assert "dataset_release_id: selectedRelease!.release_id" in wizard_source
     assert "bundle_id:" not in wizard_source
+
+
+def test_named_connections_survive_restart_and_bind_historical_experiments(tmp_path):
+    service, client, release = _native_product_service(tmp_path)
+    systems = "/api/v1/product/systems"
+    drafts = "/api/v1/product/evaluation-drafts"
+    stored = {}
+    for key, policy in (("target-A", "native"), ("target-B", "protected_text_kg")):
+        connection = {
+            "connection_id": key,
+            "system_id": "lightrag",
+            "display_name": key,
+            "profile_id": "lightrag",
+            "profile_version": "1.1.0",
+            "adapter_overrides": {"query_mode": "mix", "context_policy": policy},
+        }
+        saved = client.post(systems, json={"connection": connection})
+        assert saved.status_code == 200, saved.text
+        assert saved.json()["connection_id"] == key
+        _mark_connection_ready(service, key)
+        stored[key] = connection
+    restarted = PlatformService(service.paths, product_enabled=True)
+    restarted.formal_datasets = service.formal_datasets
+    client = TestClient(create_app(restarted, start_supervisor=False))
+    rows = {row.get("connection_id"): row for row in client.get(systems).json()}
+    assert (
+        rows["target-A"]["configuration_digest"]
+        != rows["target-B"]["configuration_digest"]
+    )
+    assert all(rows[key]["readiness_current"] for key in stored)
+    assert None in rows  # legacy system-keyed connection remains selectable
+    experiments = {}
+    for key, connection in stored.items():
+        draft = {
+            **_native_draft(release),
+            "connection_id": key,
+            "profile_version": "1.1.0",
+        }
+        response = client.post(drafts, json=draft)
+        assert response.status_code == 200, response.text
+        preview = client.get(f"{drafts}/{response.json()['draft_id']}/preview")
+        assert preview.status_code == 200, preview.text
+        experiment = ExperimentSpec.model_validate(preview.json())
+        assert experiment.system_id == "lightrag"
+        assert experiment.connection_id == key
+        assert experiment.connection_digest == rows[key]["configuration_digest"]
+        assert (
+            experiment.adapter_config["context_policy"]
+            == connection["adapter_overrides"]["context_policy"]
+        )
+        restarted.experiments.create(experiment)
+        experiments[key] = experiment
+    assert (
+        experiments["target-A"].experiment_id != experiments["target-B"].experiment_id
+    )
+    before = restarted.system_resolver.plan_identity(
+        "target-A", expected_adapter_id="lightrag"
+    )
+    assert before == restarted.system_resolver.plan_identity(
+        "target-B", expected_adapter_id="lightrag"
+    )
+    edit = {
+        "connection": {**stored["target-B"], "request_timeout_seconds": 901},
+        "expected_updated_at": rows["target-B"]["updated_at"],
+    }
+    assert client.post(systems, json=edit).status_code == 200
+    assert client.post(systems, json=edit).status_code == 409
+    after = {row.get("connection_id"): row for row in client.get(systems).json()}
+    assert after["target-A"] == rows["target-A"]
+    assert not after["target-B"]["readiness_current"]
+    for key, exp in experiments.items():
+        assert restarted.experiments.get(exp.experiment_id) == exp
+    assert (
+        restarted.system_resolver.experiment_key(experiments["target-A"]) == "target-A"
+    )
+    with pytest.raises(ValueError, match="changed after admission"):
+        restarted.system_resolver.experiment_key(experiments["target-B"])
+    bad = {**stored["target-A"], "connection_id": "hybrid-rag"}
+    assert client.post(systems, json={"connection": bad}).status_code == 400
+    assert (
+        client.delete(
+            f"{systems}/target-B",
+            params={"expected_updated_at": after["target-B"]["updated_at"]},
+        ).status_code
+        == 200
+    )
+    with pytest.raises(FileNotFoundError):
+        restarted.system_resolver.experiment_key(experiments["target-B"])
+    assert restarted.products.get_connection("target-A").readiness_is_current

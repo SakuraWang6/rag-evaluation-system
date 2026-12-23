@@ -63,8 +63,8 @@ TokenBudget = Annotated[int, Field(strict=True, ge=1, le=1_000_000)]
 KG_TRACE_VERSION = "1.2"
 
 
-def lightrag_server_available() -> bool:
-    """Return whether this worker runtime can launch LightRAG's API server."""
+def _installed_capabilities() -> dict[str, Any] | None:
+    """Read capabilities from the same interpreter that will launch the server."""
     try:
         result = subprocess.run(
             [
@@ -73,18 +73,27 @@ def lightrag_server_available() -> bool:
                 "-c",
                 (
                     "import lightrag.api.lightrag_server; "
-                    "import lightrag.parser.docx.parse_document"
+                    "import lightrag.parser.docx.parse_document; "
+                    "import json, lightrag.base as base; "
+                    "print(json.dumps(getattr(base, 'EVALUATION_CAPABILITIES', {})))"
                 ),
             ],
             check=False,
             stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             timeout=10.0,
         )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return result.returncode == 0
+        if result.returncode:
+            return None
+        data = json.loads(result.stdout.splitlines()[-1])
+        return data if isinstance(data, dict) else None
+    except (OSError, subprocess.SubprocessError, IndexError, ValueError):
+        return None
+
+
+def lightrag_server_available() -> bool:
+    return _installed_capabilities() is not None
 
 
 @dataclass(frozen=True, slots=True)
@@ -602,7 +611,8 @@ class LightRAGAdapter:
                 },
             )
         if self._server is None:
-            if not lightrag_server_available():
+            capabilities = _installed_capabilities()
+            if capabilities is None:
                 return NativeHealthReportV2(
                     status="missing_dependency",
                     ready=False,
@@ -616,6 +626,8 @@ class LightRAGAdapter:
                 ready=True,
                 details={
                     "prepared": False,
+                    "target_source_digest": package_source_digest("lightrag"),
+                    "evaluation_capabilities": capabilities,
                     **(self._gateway.details if self._gateway else {}),
                 },
             )

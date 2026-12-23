@@ -8,8 +8,10 @@ from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from rag_eval.adapters.target import check_lightrag_target
 from rag_eval.contracts.run import ExperimentSpec
 from rag_eval.contracts.wire import WorkerIdentityV2
+from rag_eval.managed.protocols import VERSION_TREATMENT, protocol_for
 from rag_eval.runs.plans import ResolvedRunPlanV2, digest_json
 
 if TYPE_CHECKING:
@@ -21,13 +23,18 @@ if TYPE_CHECKING:
 
 
 LIGHTRAG_FACTORY = "rag_eval_lightrag_adapter.adapter:create_worker_definition"
+GATEWAY_FACTORIES = {
+    "lightrag": LIGHTRAG_FACTORY,
+    "hybrid-rag": "rag_eval_hybrid_rag_adapter.adapter:create_worker_definition",
+    "closed-book": "rag_eval_closed_book_adapter.adapter:create_worker_definition",
+}
 
 
 def managed_models(experiment: ExperimentSpec) -> dict[str, dict[str, object]]:
-    """Routes for the native Worker. Never include launch endpoints or secrets."""
+    """Routes for the managed Worker. Never include launch endpoints or secrets."""
     selection = experiment.runtime_model_selection
     if (
-        experiment.adapter_id != "lightrag"
+        experiment.adapter_id not in GATEWAY_FACTORIES
         or selection is None
         or not _models(experiment)
     ):
@@ -43,6 +50,7 @@ def managed_models(experiment: ExperimentSpec) -> dict[str, dict[str, object]]:
             ("llm", selection.generation),
             ("embedding", selection.embedding),
         )
+        if role in experiment.model_artifacts
     }
 
 
@@ -50,14 +58,17 @@ def native_bindings(experiment: ExperimentSpec) -> dict[str, str]:
     selection = experiment.runtime_model_selection
     if selection is None:
         raise ValueError("native Worker requires frozen routes")
-    return {
+    result = {
         "llm_binding": "openai",
         "llm_model": selection.generation.model,
         "query_llm_binding": "openai",
         "query_llm_model": selection.generation.model,
-        "embedding_binding": "openai",
-        "embedding_model": selection.embedding.model,
     }
+    if experiment.adapter_id != "closed-book":
+        result.update(
+            embedding_binding="openai", embedding_model=selection.embedding.model
+        )
+    return result
 
 
 def _native_routes_match(experiment: ExperimentSpec) -> bool:
@@ -93,7 +104,8 @@ class _StudyAnalysis(BaseModel):
 
     model_config = ConfigDict(extra="forbid", strict=True)
     primary_metric: Literal["answer_pass_rate"]
-    paired_comparison: Literal["A:B"]
+    paired_comparison: str
+    protocol: dict[str, object] | None = None
     scoring_rubric: Literal["v1"]
     thresholds: _Thresholds
     uncertainty: Literal["document_bootstrap"]
@@ -130,15 +142,17 @@ class WorkerPin(BaseModel):
             not health.ready
             or health.identity != self.worker
             or health.details.get("model_transport") != self.model_transport
-            or (
-                self.worker.adapter_id == "lightrag"
-                and health.details.get("managed_models_digest")
-                != digest_json(managed_models(experiment))
-            )
+            or self.worker.adapter_id != experiment.adapter_id
+            or self.required_models != _models(experiment)
+            or health.details.get("managed_models_digest")
+            != digest_json(managed_models(experiment))
         ):
             raise ValueError(
                 "worker identity or model transport differs from admission"
             )
+
+        if self.worker.adapter_id == "lightrag":
+            check_lightrag_target(experiment.adapter_config, health.details)
 
     def check_prepared(
         self,
@@ -167,13 +181,16 @@ def measured_fields(experiment: ExperimentSpec) -> dict[str, object]:
         role: artifact.model_dump(mode="json", exclude={"resolved_at"})
         for role, artifact in experiment.model_artifacts.items()
     }
-    if experiment.adapter_id != "lightrag":
-        return {"model_artifacts": models}
-    config = experiment.adapter_config
-    return {
+    transport = {
         "model_artifacts": models,
         "model_transport": "gateway",
         "managed_models_digest": digest_json(managed_models(experiment)),
+    }
+    if experiment.adapter_id != "lightrag":
+        return {**transport, "model": native_bindings(experiment)}
+    config = experiment.adapter_config
+    return {
+        **transport,
         "runtime": native_bindings(experiment),
         "ingestion_policy": {
             "parser": "native",
@@ -245,15 +262,30 @@ def _eligible(experiment: ExperimentSpec, plan: ResolvedRunPlanV2) -> bool:
         or spec.latency_protocol_digest != experiment.latency_protocol_digest
     ):
         return False
+    if (
+        system.adapter_factory != GATEWAY_FACTORIES.get(experiment.adapter_id)
+        or system.system_id != experiment.adapter_id
+        or system.adapter_id != experiment.adapter_id
+        or not _native_routes_match(experiment)
+    ):
+        return False
     if experiment.adapter_id != "lightrag":
-        return experiment.adapter_id in {"hybrid-rag", "closed-book"}
-    # Only the bundled bridge implements per-RPC gateway transport for the
-    # target subprocess. A pin alone cannot confer this capability.
+        mode = {"hybrid-rag": "hybrid", "closed-book": "closed_book"}
+        if config.get("query_mode") != mode.get(experiment.adapter_id):
+            return False
+        if spec.treatment_factors == [VERSION_TREATMENT]:
+            return (
+                spec.tier == "strict_controlled"
+                and spec.model_lock_digest == experiment.model_lock_digest
+                and spec.primary_metrics == ["answer_pass_rate"]
+                and len(spec.experiment_ids) == 2
+                and experiment.experiment_id in spec.experiment_ids
+                and experiment.connection_id is not None
+                and system.installation_controls_digest is not None
+            )
+        return True
     return (
-        system.adapter_factory == LIGHTRAG_FACTORY
-        and system.system_id == system.adapter_id == "lightrag"
-        and _native_routes_match(experiment)
-        and spec.tier == "strict_controlled"
+        spec.tier == "strict_controlled"
         and spec.model_lock_digest == experiment.model_lock_digest
         and spec.primary_metrics == ["answer_pass_rate"]
         and spec.treatment_factors == ["adapter.context_policy"]
@@ -319,7 +351,14 @@ class Research:
 
     def metadata(self, experiment: ExperimentSpec) -> dict[str, object]:
         spec = experiment.comparison_spec
+        version = {}
+        if self.pin and spec and spec.treatment_factors == [VERSION_TREATMENT]:
+            version = {
+                "treatment": VERSION_TREATMENT,
+                "version_digest": digest_json(self.pin.worker.system_version),
+            }
         return {
+            **version,
             "synthetic": self.synthetic,
             "formal": experiment.formal,
             "identity_pinned": self.pin is not None,
@@ -346,8 +385,34 @@ class Research:
             raise ValueError("unverified managed identity or routes")
         if not sealed:
             return
-        _StudyAnalysis.model_validate(extras.get("analysis"))
-        if experiment.adapter_id == "lightrag" and (
+        analysis = extras.get("analysis")
+        _StudyAnalysis.model_validate(analysis)
+        protocol = protocol_for(analysis)
+        spec = experiment.comparison_spec
+        if not spec or spec.treatment_factors != [protocol.treatment]:
+            raise ValueError("comparison differs from frozen version")
+        if len(spec.experiment_ids) != len(protocol.pair):
+            raise ValueError("unexpected comparison size")
+        if experiment.experiment_id in spec.experiment_ids:
+            code = protocol.pair[spec.experiment_ids.index(experiment.experiment_id)]
+        else:
+            code = next(
+                (
+                    key
+                    for key, role in protocol.roles.items()
+                    if role["role"] == "reference"
+                    and role["adapter"] == experiment.adapter_id
+                ),
+                None,
+            )
+        if code is None or protocol.roles[code]["adapter"] != experiment.adapter_id:
+            raise ValueError("adapter outside the registered comparison")
+        role = protocol.roles[code]
+        if extras.get("model_profile", role["metering"]) != role["metering"]:
+            raise ValueError("wrong model profile")
+        if role["index"] in ("fresh", "none") and policy.index_snapshot is not None:
+            raise ValueError("unexpected index sharing")
+        if role["index"] in ("source", "mount") and (
             policy.index_snapshot is None
             or experiment.comparison_spec is None
             or list(policy.index_snapshot.experiment_ids)

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from importlib.util import find_spec
 from pathlib import Path
 from threading import Thread
 
@@ -184,11 +186,17 @@ def _verified_cases(
             case.adapter_result, adapter_id=name, system_id=name, case_id=case.case_id
         )
         assert result.telemetry["native_query_executions"] == 1
-        assert (
-            result.adapter_version
-            == result.system_version
-            == installed_version(f"rag-eval-adapter-{name}")
-        )
+        version = installed_version(f"rag-eval-adapter-{name}")
+        assert result.adapter_version == version
+        if name == "hybrid-rag":
+            root = Path(find_spec("rag_eval_hybrid_rag_adapter").origin).parent
+            source = hashlib.sha256()
+            for path in sorted(root.rglob("*.py")):
+                source.update(path.relative_to(root).as_posix().encode() + b"\0")
+                source.update(hashlib.sha256(path.read_bytes()).digest())
+            assert result.system_version == f"{version}+src.{source.hexdigest()}"
+        else:
+            assert result.system_version == version
         trace = result.trace
         assert (
             trace.source_identity.source_sha256 == plan.original_document.source_sha256

@@ -8,6 +8,7 @@ import static io.rageval.controlplane.jobs.Job.uuid;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.rageval.controlplane.gateway.CanonicalJson;
+import java.util.List;
 import java.util.UUID;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
@@ -114,67 +115,101 @@ class StudyReports {
         return reply;
     }
 
-    /** Every required coordinate must be covered. Extra calls at one coordinate cannot fill a gap elsewhere. */
     boolean fullyMetered(UUID registration) {
-        return jdbc.queryForObject("""
-                WITH jobs AS (
-                    SELECT j.job_id, r.run_pk, r.run_id, j.execution_policy->'allowed_models' AS allowed,
+        return meteringGaps(registration).isEmpty();
+    }
+
+    record Gap(UUID jobId, String phase, Integer repetition, Integer warmup, UUID attempt, String reason) {}
+
+    /** Check every required coordinate and reject off-plan calls, including surplus ones.
+     * A confirmed non-dispatch can be retried. Only distinct successful logical calls count. */
+    List<Gap> meteringGaps(UUID registration) {
+        return jdbc.query("""
+                WITH profiles AS (
+                    SELECT * FROM jsonb_to_recordset(?::jsonb) AS profile(
+                        profile text,adapter text,mode text,"preparationChats" int,"queryChats" int,
+                        embeds boolean,shared boolean)
+                ), jobs AS (
+                    SELECT j.job_id, r.run_pk, r.run_id, j.total, j.execution_policy->'allowed_models' AS allowed,
                            a.expected #>> '{research,generation_model}' AS chat,
                            a.expected #>> '{research,required_models,1}' AS embedding,
                            (a.expected->>'repetitions')::integer AS rounds,
                            (a.expected->>'warmup_queries')::integer AS warmups,
-                           a.expected #>> '{research,adapter_id}'='lightrag' AND a.expected->>'query_mode'='mix' AS mix,
-                           j.execution_policy #>> '{index_snapshot,source_job_id}'=j.job_id::text AS builds
-                    FROM eval_jobs j JOIN job_admissions a USING(admission_id) JOIN eval_runs r USING(job_id)
+                           p.profile,p."preparationChats" AS prep_chats,p."queryChats" AS query_chats,p.embeds,
+                           p.embeds AND (NOT p.shared OR
+                               j.execution_policy #>> '{index_snapshot,source_job_id}'=j.job_id::text) AS builds
+                    FROM eval_jobs j JOIN job_admissions a USING(admission_id) LEFT JOIN eval_runs r USING(job_id)
+                    LEFT JOIN profiles p ON p.adapter=a.expected #>> '{research,adapter_id}'
+                       AND p.mode=a.expected->>'query_mode'
+                       AND p.profile=coalesce(j.execution_policy->>'model_profile',p.profile)
                     WHERE j.registration_id=?
+                ), expected AS (
+                    SELECT job_id,'query' AS phase,c.repetition,NULL::integer AS warmup_index,c.attempt_id,
+                           query_chats AS chats,embeds
+                    FROM jobs JOIN eval_case_checkpoints c USING(run_pk) WHERE c.status='VERIFIED'
+                    UNION ALL
+                    SELECT job_id,'ingestion',n,NULL,NULL,prep_chats,embeds
+                    FROM jobs CROSS JOIN LATERAL generate_series(1,rounds) n WHERE builds
+                    UNION ALL
+                    SELECT job_id,'warmup',n,w,NULL,prep_chats,embeds
+                    FROM jobs CROSS JOIN LATERAL generate_series(1,rounds) n
+                              CROSS JOIN LATERAL generate_series(1,warmups) w WHERE embeds
                 ), calls AS (
-                    SELECT u.*, j.run_pk, j.chat, j.embedding, j.mix, j.builds, j.rounds, j.warmups, j.allowed,
+                    SELECT u.*, j.run_pk, j.chat, j.embedding, j.prep_chats, j.builds,
+                           j.embeds, j.rounds, j.warmups, j.allowed,
                            u.provider||'/'||u.model||'@'||u.model_revision AS binding
                     FROM llm_usage_ledger u LEFT JOIN jobs j USING(job_id,run_id)
                     WHERE u.registration_id=?
-                ), required AS (
-                    SELECT job_id,'query' AS phase,c.repetition,NULL::integer AS warmup_index,c.attempt_id
-                    FROM jobs JOIN eval_case_checkpoints c USING(run_pk) WHERE c.status='VERIFIED'
-                    UNION ALL
-                    SELECT job_id,'ingestion',n,NULL,NULL
-                    FROM jobs CROSS JOIN LATERAL generate_series(1,rounds) n WHERE mix AND builds
-                    UNION ALL
-                    SELECT job_id,'warmup',n,w,NULL
-                    FROM jobs CROSS JOIN LATERAL generate_series(1,rounds) n
-                              CROSS JOIN LATERAL generate_series(1,warmups) w WHERE mix
                 ), covered AS (
-                    SELECT job_id,phase,repetition,warmup_index,attempt_id FROM calls
-                    WHERE outcome='SUCCESS' AND phase<>'review'
-                    GROUP BY job_id,phase,repetition,warmup_index,attempt_id,mix
-                    -- Mix queries extract keywords and generate an answer. Warmup only extracts.
-                    HAVING count(DISTINCT call_id) FILTER (WHERE route='/v1/chat/completions')
-                               >= CASE WHEN mix AND phase='query' THEN 2 ELSE 1 END
-                       AND (NOT mix OR bool_or(route='/v1/embeddings'))
-                )
-                SELECT EXISTS (SELECT FROM jobs) AND NOT EXISTS (TABLE required EXCEPT TABLE covered)
-                AND NOT EXISTS (
-                    -- Check every call, including additional extraction and embedding requests.
-                    -- Confirmed rejections may be retried but cannot themselves supply coverage.
-                    SELECT FROM calls u WHERE finished_at IS NULL OR cache_hit IS DISTINCT FROM false
+                    SELECT job_id,phase,repetition,warmup_index,attempt_id,
+                           count(DISTINCT call_id) FILTER (WHERE route='/v1/chat/completions') AS chat_calls,
+                           bool_or(route='/v1/embeddings') AS embedded
+                    FROM calls WHERE outcome='SUCCESS' AND phase<>'review'
+                    GROUP BY job_id,phase,repetition,warmup_index,attempt_id
+                ), gaps AS (
+                    SELECT e.job_id,e.phase,e.repetition,e.warmup_index,e.attempt_id,m.reason
+                    FROM expected e LEFT JOIN covered c ON c.job_id=e.job_id AND c.phase=e.phase
+                       AND c.repetition=e.repetition AND c.warmup_index IS NOT DISTINCT FROM e.warmup_index
+                       AND c.attempt_id IS NOT DISTINCT FROM e.attempt_id
+                    CROSS JOIN LATERAL (VALUES ('MISSING_CHAT',coalesce(c.chat_calls,0)<e.chats),
+                         ('MISSING_EMBEDDING',e.embeds AND c.embedded IS NOT TRUE)) m(reason,missing)
+                    WHERE m.missing
+                    UNION ALL
+                    SELECT job_id,phase,repetition,warmup_index,attempt_id,'INVALID_CALL' FROM calls u
+                    WHERE finished_at IS NULL OR cache_hit IS DISTINCT FROM false
                     OR outcome NOT IN ('SUCCESS','LOCAL_CONCURRENCY','LOCAL_THROTTLE','CONNECT_FAILED',
                         'UPSTREAM_429','UPSTREAM_502','UPSTREAM_503','UPSTREAM_REJECTED',
                         'CIRCUIT_OPEN','DISPATCH_CANCELLED','QUOTA_UNAVAILABLE','INVALID_TOKEN_OPTIONS')
                     OR (phase<>'review' AND (
                         run_pk IS NULL OR jsonb_exists(allowed,binding) IS NOT TRUE
-                        OR (CASE route WHEN '/v1/chat/completions' THEN binding=chat
-                                      WHEN '/v1/embeddings' THEN binding=embedding END) IS NOT TRUE
+                        OR (CASE route WHEN '/v1/chat/completions' THEN binding=chat AND (phase='query' OR prep_chats>0)
+                                      WHEN '/v1/embeddings' THEN embeds AND binding=embedding END) IS NOT TRUE
                         OR (outcome='SUCCESS' AND (latency_ms IS NULL OR input_tokens IS NULL
                             OR (route='/v1/chat/completions' AND output_tokens IS NULL)))
+                        OR (repetition BETWEEN 1 AND rounds AND
+                            CASE phase WHEN 'warmup' THEN embeds AND warmup_index BETWEEN 1 AND warmups
+                                       WHEN 'ingestion' THEN builds ELSE true END) IS NOT TRUE
+                        OR (phase<>'query' AND (checkpoint_id IS NOT NULL OR attempt_id IS NOT NULL OR case_id IS NOT NULL))
                         OR (phase='query' AND outcome='SUCCESS' AND NOT EXISTS (
                             SELECT FROM eval_case_checkpoints c WHERE c.run_pk=u.run_pk AND c.status='VERIFIED'
                               AND c.checkpoint_id=u.checkpoint_id AND c.attempt_id=u.attempt_id
                               AND c.repetition=u.repetition AND c.case_id=u.case_id
                         ))
-                        OR (mix AND (repetition BETWEEN 1 AND rounds AND
-                            CASE phase WHEN 'warmup' THEN warmup_index BETWEEN 1 AND warmups
-                                       WHEN 'ingestion' THEN builds ELSE true END) IS NOT TRUE)
                     ))
+                    UNION ALL
+                    SELECT NULL,NULL,NULL,NULL,NULL,'CONFLICTING_RETRY' FROM calls GROUP BY call_id
+                    HAVING count(*) FILTER (WHERE outcome='SUCCESS')>1 OR
+                           count(DISTINCT (job_id,run_id,phase,repetition,warmup_index,attempt_id,route,binding))>1
+                    UNION ALL
+                    SELECT job_id,NULL,NULL,NULL,NULL,'UNVERIFIED_PLAN' FROM jobs j
+                    WHERE profile IS NULL OR builds IS NULL OR total<>(
+                        SELECT count(*) FROM expected e WHERE e.job_id=j.job_id AND e.phase='query')
+                    UNION ALL
+                    SELECT NULL,NULL,NULL,NULL,NULL,'EMPTY_BATCH' WHERE NOT EXISTS (TABLE jobs)
                 )
-                """, Boolean.class, registration, registration);
+                SELECT * FROM gaps ORDER BY job_id,phase,repetition,warmup_index,attempt_id,reason LIMIT 100
+                """, (rs, i) -> new Gap(rs.getObject(1, UUID.class), rs.getString(2), rs.getObject(3, Integer.class),
+                rs.getObject(4, Integer.class), rs.getObject(5, UUID.class), rs.getString(6)),
+                ModelStages.definitions(store.mapper), registration, registration);
     }
 }

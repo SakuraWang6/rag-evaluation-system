@@ -264,7 +264,7 @@ class PlatformService:
             ) from exc
         try:
             system_identity = self.system_resolver.plan_identity(
-                experiment.system_id,
+                self.system_resolver.experiment_key(experiment),
                 expected_adapter_id=experiment.adapter_id,
                 runtime_model_selection=experiment.runtime_model_selection,
             )

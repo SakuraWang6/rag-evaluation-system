@@ -9,6 +9,7 @@ from rag_eval.comparison import ArtifactComparisonRunV2, validate_artifact_compa
 from rag_eval.contracts.run import ComparisonTier
 from rag_eval.execution import adapter_field_digests
 from rag_eval.managed.admission import Dispatch, resolve
+from rag_eval.managed.protocols import protocol_for
 from rag_eval.managed.research import measured_fields
 
 if TYPE_CHECKING:
@@ -90,8 +91,26 @@ def strict_pair(
 ) -> bool:
     """Validate A then B. Scoring, adjudication and metering are separate gates."""
     try:
-        a, spec = _verified_arm(service, left_run_id, "lightrag", analysis)
-        b, other = _verified_arm(service, right_run_id, "lightrag", analysis)
+        protocol = protocol_for(analysis)
+        left, right = protocol.pair
+        a, spec = _verified_arm(
+            service, left_run_id, protocol.roles[left]["adapter"], analysis
+        )
+        b, other = _verified_arm(
+            service, right_run_id, protocol.roles[right]["adapter"], analysis
+        )
+        if not protocol.share_index:
+            identities = [
+                resolve(service, arm.plan.experiment_id).metadata() for arm in (a, b)
+            ]
+            first, second = identities
+            if (
+                first["comparison_digest"] != second["comparison_digest"]
+                or first["research"]["version_digest"]
+                == second["research"]["version_digest"]
+                or first["system_digest"] == second["system_digest"]
+            ):
+                return False
         if (
             spec is None
             or spec != other
@@ -116,7 +135,10 @@ def strict_reference(
 ) -> bool:
     """C and D need matching execution evidence but are outside the A/B treatment."""
     try:
-        adapter = {"C": "hybrid-rag", "D": "closed-book"}[arm_code]
+        role = protocol_for(analysis).roles[arm_code]
+        if role["role"] != "reference":
+            return False
+        adapter = role["adapter"]
         _verified_arm(service, run_id, adapter, analysis)
         return True
     except (ValueError, OSError, KeyError, RuntimeError):

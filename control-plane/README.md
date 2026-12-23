@@ -19,7 +19,7 @@ export JAVA_HOME=/Users/sakura/.local/share/mise/installs/java/zulu-21.54.201.0
 ./mvnw -Dtest=GatewayRoutingTest#tracesWorkerToProviderAndLedgerWithoutPersistingPayloads test
 ```
 
-原生 Mix 验收单独运行。先按[本地开发与同索引对照](../adapters/lightrag/README.md#本地开发与同索引对照)安装独立 Worker 并准备分词器缓存，再在仓库根目录执行。
+真实 A/B/C、A/B/C/D 验收单独运行。先按[本地开发与同索引对照](../adapters/lightrag/README.md#本地开发与同索引对照)安装独立 Worker 并准备分词器缓存，再在仓库根目录执行。
 
 ```sh
 export RAG_EVAL_LIGHTRAG_WORKER_PYTHON="$PWD/.workspace/workers/lightrag/bin/python"
@@ -27,7 +27,7 @@ export TIKTOKEN_CACHE_DIR="$PWD/.workspace/tiktoken"
 ./mvnw -f control-plane/pom.xml -Dtest=NativeLightRagGatewayIT test
 ```
 
-[原生集成测试](src/test/java/io/rageval/controlplane/NativeLightRagGatewayIT.java) 使用合成文档、实际 LightRAG 服务和回环模拟模型。A/B 重复两轮，每轮 A 建库，B 挂载同轮快照，两组各预热一次、答一道题。测试按 `X-Call-Id` 核对上游请求、提供方、路由、冻结版本和报告资格。另一用例让回答请求返回无拒绝执行证据的 502，核对只发一次、检查点转为 `UNKNOWN` 且任务不能直接续跑。该演练不评估真实模型效果。
+[原生集成测试](src/test/java/io/rageval/controlplane/NativeLightRagGatewayIT.java) 使用合成文档、实际 LightRAG 服务和回环模拟模型。每组重复两轮。A 建库，B 挂载同轮快照，C 重新构建 BM25 和向量索引，D 只向模型发送指令和问题。测试按 `X-Call-Id` 核对上游请求、提供方、路由、冻结版本和报告资格。另一用例让回答请求返回无拒绝执行证据的 502，核对只发一次、检查点转为 `UNKNOWN` 且任务不能直接续跑。该演练不评估真实模型效果。
 
 ## 启动与配置
 
@@ -117,17 +117,28 @@ JOBS_DISPATCH_ENABLED=true ./mvnw -f control-plane/pom.xml spring-boot:run
 
 [V4 迁移](src/main/resources/db/migration/V4__study_disclosures.sql) 将报告摘要与接收人、登记和有效期绑定。Python 在受控目录 `managed/reports/<study_id>/` 冻结版本，包含当次执行、裁决与案例视图的摘要。每次读取均先由 Java 签发一次性请求，Python 回调兑换后复验整批 Artifact 和版本，Java 在返回前复查授权。缺少版本返回 422，越权或失效返回 403，受控内容失配返回 409。撤销任一执行授权也会停止整批披露。响应禁止缓存，事件订阅和导出暂不开放。
 
-合成演练、额外批次和获批例外只可用于探索。正式预览要求 A/B 的 `ComparisonSpec`、分析契约、模型锁、实测版本和时延协议匹配，处理因素仅为上下文策略。登记采用 `answer_pass_rate`、A/B 配对、`v1` 评分、文档重采样、Holm 校正、无事后排除。报告按题、文档、领域分层汇总，缺判时不填通过率。确认性资格还要求真实执行记录满足注册方案、计量完整且证据覆盖达到阈值。资格本身不代表效果显著。盲评事件发生前不生成已完成的 `BlindProtocol`。
+合成演练、额外批次和获批例外只可用于探索。原文保护对照的正式预览要求 A/B 的 `ComparisonSpec`、分析契约、模型锁、实测版本和时延协议匹配，处理因素仅为上下文策略。登记采用 `answer_pass_rate`、A/B 配对、`v1` 评分、文档重采样、Holm 校正、无事后排除。报告按题、文档、领域分层汇总，缺判时不填通过率。确认性资格还要求真实执行记录满足注册方案、计量完整且证据覆盖达到阈值。资格本身不代表效果显著。盲评事件发生前不生成已完成的 `BlindProtocol`。
 
 受控部署须由保管员在 `PlatformPaths.product/managed-pins/<system_digest 的十六进制部分>.json` 预置 [WorkerPin](../platform/src/rag_eval/managed/research.py)，绑定系统摘要、完整 Worker 身份、`model_transport=gateway` 及按生成、嵌入顺序排列的版本化路由。闭卷组只需生成路由。运行时再查 Worker 健康信息、实际配置、索引来源与逐题用量。
 
-### 原生 LightRAG 的模型调用
+### 选择版本化研究协议
+
+`POST /studies` 的可选顶层字段 `protocol_version` 从[共享协议表](../platform/src/rag_eval/managed/protocols.json)选取。预览返回完整定义。登记、审批、执行、计量和报告复验使用冻结定义。客户端不得提交自定义能力或放宽受控差异。已有登记缺少版本时沿用原文保护对照规则。
+
+| 协议 | `arm_codes` 和 `analysis.paired_comparison` | 对照约束 |
+| --- | --- | --- |
+| `native-context/1`（默认） | `["A","B"]` 可追加 C、D，`A:B` | 主对照只改变 `adapter.context_policy`。正式运行须启用 `share_index`。C、D 单列参考 |
+| `hybrid-version/1` | `["baseline","candidate"]`，`baseline:candidate` | `share_index=false`，两套独立安装的 Hybrid 源码版本必须不同。仅允许 `system.system_config_digest` 作为处理因素，安装路径以外的启动控制项与算法配置固定，各自建库 |
+
+运行 `./mvnw -f control-plane/pom.xml -Dtest=HybridVersionTest,StudyMeteringTest test` 可用合成资料验收双版本登记、审批、发布中断恢复、对账和报告冻结。测试把一份临时 Hybrid 实现的 BM25 参数改为 1.5，另一份保留 1.2。每组两轮，核对四次正式回答、十六次实际调用和报告资格。此处的合成模型只检验流程。
+
+### 各阶段的模型调用
 
 原生 A/B 使用[自带适配器](../adapters/lightrag/README.md#控制面托管的原生查询)、支持 Mix 的产品配置、已核验的目标源码摘要及两个 OpenAI 兼容模型。将提供方、模型名和不可变版本同时固定在计划、WorkerPin、执行策略和网关路由中。版本由部署方核验并固定，网关拒绝上游明确报告的版本冲突。建议预先准备离线分词器缓存，并限制子进程出站网络仅可连接 Worker 的回环服务。
 
-Worker 按操作接收许可。长时间建库可跨多次心跳，正式 Mix 许可的最晚过期时间取本次登记最早到期的授权。网关每次派发仍核验当前租约、代次、授权与阶段。切换准备阶段、下一道预热或开始正式题次会使之前的准备许可失效。查询许可绑定轮次、检查点和具体尝试。B 挂载时不签发建库许可。
+Worker 按操作接收许可。长时间建库可跨多次心跳，正式研究许可的最晚过期时间取本次登记最早到期的授权。网关每次派发仍核验当前租约、代次、授权与阶段。切换准备阶段、下一道预热或开始正式题次会使之前的准备许可失效。查询许可绑定轮次、检查点和具体尝试。B 挂载时不签发建库许可。
 
-[V5 迁移](src/main/resources/db/migration/V5__metered_model_routes.sql) 在逐次账本中增加 `route`、`repetition`、`warmup_index`，历史未知字段留空。正式报告逐轮核对来源组建库、两组每道预热及每个已核验题次的聊天与嵌入请求。查询至少需要两个独立聊天调用，分别用于关键词和回答。网关在同一调用下的重试只算一次。缺少必要调用、用量不全、命中缓存或执行结果不明时，不保留确认性资格。
+[V5 迁移](src/main/resources/db/migration/V5__metered_model_routes.sql) 在逐次账本中增加 `route`、`repetition`、`warmup_index`，历史未知字段留空。正式报告逐轮核对来源组建库、两组每道预热及每个已核验题次的聊天与嵌入请求。Mix 查询至少需要两个独立聊天调用，分别用于关键词和回答。Hybrid 每轮建库、每次预热及每个正式题次均须有嵌入账单，正式题次还须有生成账单。闭卷组只允许正式题次的生成调用。网关在同一调用下的重试只算一次。缺少必要调用、用量不全、命中缓存或执行结果不明时，不保留确认性资格。
 
 ### 准入和操作
 

@@ -94,6 +94,10 @@ class ResolvedSystemIdentityV2(RunPlanModel):
     worker_profile_version: str = Field(min_length=1)
     worker_profile_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
     system_config_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    # Named builds may differ only by executable in a version comparison.
+    installation_controls_digest: str | None = Field(
+        default=None, pattern=r"^sha256:[0-9a-f]{64}$", exclude_if=lambda value: value is None
+    )
     execution_provider: str = Field(min_length=1)
     worker_request_timeout_seconds: float = Field(gt=0)
 

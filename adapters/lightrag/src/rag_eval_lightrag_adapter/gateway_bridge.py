@@ -9,9 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
-import json
 import math
-import os
 import secrets
 import socket
 from collections.abc import AsyncIterator
@@ -21,14 +19,12 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from aiohttp import web
-from pydantic import BaseModel, ConfigDict, Field, model_validator
-from rag_eval.contracts.research import ModelArtifactIdentity
 from rag_eval.managed.gateway import (
     GatewayFailure,
     gateway_call,
     require_gateway_permit,
 )
-from rag_eval.runs.plans import digest_json
+from rag_eval.managed.model_routes import Binding, GatewayRoutes
 
 if TYPE_CHECKING:
     from rag_eval_lightrag_adapter.adapter import LightRAGAdapterConfig
@@ -42,25 +38,6 @@ _ROLES = ("extract", "keyword", "query", "vlm")
 _EMBEDDING_DIM = 1536
 
 
-class Binding(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    provider: str = Field(pattern=r"^[A-Za-z0-9_.-]+$")
-    model: str = Field(min_length=1)
-    revision: str = Field(min_length=1)
-    artifact: ModelArtifactIdentity
-
-    @model_validator(mode="after")
-    def verified(self):
-        if (
-            not self.artifact.verified
-            or self.model != self.artifact.requested_ref
-            or self.revision != self.artifact.identity
-        ):
-            raise ValueError("model binding differs from frozen artifact")
-        return self
-
-
 @dataclass
 class _Operation:
     context: Context | None
@@ -72,19 +49,9 @@ class _Operation:
 
 class NativeGateway:
     def __init__(self) -> None:
-        try:
-            raw = json.loads(os.environ["RAG_EVAL_MANAGED_MODELS"])
-            if not isinstance(raw, dict) or raw.keys() != {"llm", "embedding"}:
-                raise ValueError
-            self.bindings = {
-                key: Binding.model_validate(value) for key, value in raw.items()
-            }
-        except (ValueError, KeyError, TypeError):
-            raise ValueError("verified native model bindings required") from None
-        self.details = {
-            "model_transport": "gateway",
-            "managed_models_digest": digest_json(raw),
-        }
+        routes = GatewayRoutes.load(retrieval=True)
+        self.bindings = routes.bindings
+        self.details = routes.details
         self.server_key = secrets.token_urlsafe(32)
         self._local_key = secrets.token_urlsafe(32)
         self._query_key = secrets.token_urlsafe(32)
@@ -290,11 +257,7 @@ class NativeGateway:
 def _validate_response(
     route: str, payload: dict, result: dict[str, Any], binding: Binding
 ) -> None:
-    if (
-        result.get("model") not in (binding.model, binding.revision)
-        or result.get("model_revision", binding.revision) != binding.revision
-    ):
-        raise GatewayFailure(indeterminate=True)
+    binding.check_response(result)
     if route == _CHAT:
         choices = result.get("choices")
         if (

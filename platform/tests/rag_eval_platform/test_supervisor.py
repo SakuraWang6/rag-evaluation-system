@@ -200,6 +200,7 @@ def test_supervisor_keeps_the_formal_release_store_for_queued_runs(tmp_path, mon
         plans,
         run_records,
         SimpleNamespace(
+            experiment_key=lambda experiment: experiment.connection_key,
             plan_identity=lambda *_args, **_kwargs: system_identity,
             resolve=lambda *_args, **_kwargs: SimpleNamespace(
                 command=SimpleNamespace(), provider="fixture", execution_metadata={}

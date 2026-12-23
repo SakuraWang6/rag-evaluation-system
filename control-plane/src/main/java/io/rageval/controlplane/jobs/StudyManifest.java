@@ -39,21 +39,24 @@ class StudyManifest {
     }
 
     ObjectNode build(UUID study, String owner, JsonNode request) {
-        JsonNode analysis = request.path("analysis");
+        var protocol = StudyProtocol.requested(request);
+        var pair = protocol.pair();
+        JsonNode analysis = request.path("analysis").deepCopy();
         JsonNode execution = request.path("execution_policy");
-        require(request.size() == 4 && request.path("suite_ids").isArray() && !request.path("suite_ids").isEmpty()
+        require(request.size() == (request.has("protocol_version") ? 5 : 4) && request.path("suite_ids").isArray() && !request.path("suite_ids").isEmpty()
                 && request.path("arm_codes").isArray() && analysis.isObject() && execution.isObject(),
                 422, "INVALID_STUDY");
-        validateAnalysis(analysis);
+        validateAnalysis(analysis, protocol);
+        ((ObjectNode) analysis).set("protocol", protocol.definition());
         require(execution.size() == 4 && execution.path("share_index").isBoolean()
                 && execution.path("allowed_models").isArray() && execution.hasNonNull("concurrency")
                 && execution.path("failure_policy").isTextual(), 422, "INVALID_POLICY");
         Set<String> codes = new TreeSet<>();
         for (var code : request.get("arm_codes")) {
-            require(code.isTextual() && Set.of("A","B","C","D").contains(code.asText()) && codes.add(code.asText()),
+            require(code.isTextual() && protocol.supports(code.asText()) && codes.add(code.asText()),
                     422, "INVALID_ARM");
         }
-        require(codes.containsAll(List.of("A","B")), 422, "PAIR_REQUIRED");
+        require(codes.containsAll(pair), 422, "PAIR_REQUIRED");
         var manifest = store.mapper.createObjectNode().put("study_id", study.toString()).put("owner_id", owner);
         manifest.set("analysis", analysis);
         manifest.set("execution_policy", execution);
@@ -87,14 +90,14 @@ class StudyManifest {
                     choices.put(rs.getString(1), store.json(rs.getString(2)));
                 }, member);
                 require(choices.keySet().containsAll(codes), 409, "INCOMPLETE_MATRIX");
-                validatePair(choices.get("A"), choices.get("B"));
+                protocol.validatePair(choices.get(pair.getFirst()), choices.get(pair.getLast()));
                 for (String code : codes) {
                     var plan = choices.get(code);
                     var config = digest(plan, "config_digest");
                     require(!configs.has(code) || configs.get(code).asText().equals(config), 409, "CONFIG_DRIFT");
                     configs.put(code, config);
                     for (String key : List.of("seed", "repetitions", "case_ids", "formal_latency", "warmup_queries")) {
-                        require(choices.get("A").path(key).equals(plan.path(key)), 409, "UNPAIRED_PLAN");
+                        require(choices.get(pair.getFirst()).path(key).equals(plan.path(key)), 409, "UNPAIRED_PLAN");
                     }
                     var item = plans.addObject().put("suite_id", suite.toString()).put("member_id", member.toString())
                             .put("arm_code", code);
@@ -105,10 +108,10 @@ class StudyManifest {
                     }
                     policy.set("formal_latency", plan.get("formal_latency"));
                     policy.set("warmup_queries", plan.get("warmup_queries"));
-                    if (execution.get("share_index").asBoolean() && (code.equals("A") || code.equals("B"))) {
+                    if (execution.get("share_index").asBoolean() && pair.contains(code)) {
                         policy.putObject("index_snapshot").put("group_id", member.toString())
-                                .putArray("experiment_ids").add(field(choices.get("A"), "experiment_id"))
-                                .add(field(choices.get("B"), "experiment_id"));
+                                .putArray("experiment_ids").add(field(choices.get(pair.getFirst()), "experiment_id"))
+                                .add(field(choices.get(pair.getLast()), "experiment_id"));
                     } else if (plan.path("research").path("synthetic").asBoolean(false)) {
                         policy.putObject("index_snapshot").put("group_id", member + ":" + code)
                                 .putArray("experiment_ids").add(field(plan, "experiment_id"));
@@ -124,9 +127,9 @@ class StudyManifest {
         return manifest.put("queries", queries).put("prepare_upper_bound", preparations);
     }
 
-    private void validateAnalysis(JsonNode analysis) {
+    private void validateAnalysis(JsonNode analysis, StudyProtocol protocol) {
         require(analysis.size() == 7 && analysis.path("exclusions").isArray()
-                && "A:B".equals(field(analysis, "paired_comparison"))
+                && String.join(":", protocol.pair()).equals(field(analysis, "paired_comparison"))
                 && "answer_pass_rate".equals(field(analysis, "primary_metric")), 422, "INVALID_ANALYSIS");
         for (String name : List.of("scoring_rubric", "uncertainty", "correction")) {
             field(analysis, name);
@@ -142,14 +145,8 @@ class StudyManifest {
         }
     }
 
-    private void validatePair(JsonNode a, JsonNode b) {
-        require("mix".equals(field(a,"query_mode")) && "mix".equals(field(b,"query_mode"))
-                && "native".equals(field(a,"context_policy")) && "protected_text_kg".equals(field(b,"context_policy"))
-                && digest(a, "system_digest").equals(digest(b, "system_digest"))
-                && digest(a, "comparison_digest").equals(digest(b, "comparison_digest")), 409, "UNPAIRED_PLAN");
-    }
-
     void revalidate(JsonNode manifest) {
+        StudyProtocol.frozen(manifest.required("analysis"));
         qualification.verifyRoutes(manifest);
         try {
             for (var item : manifest.required("plans")) {
