@@ -45,7 +45,7 @@ abstract class GovernanceSupport extends ManagedTestSupport {
                 return call.callRealMethod();
             }
             return ids.stream().map(id -> plans.get(id).deepCopy()).toList();
-        }).when(stubPython).resolveBatch(anyList());
+        }).when(stubPython).resolveBatch(anyList(), anyList());
     }
 
     Map<String, String> headers(String principal, String role) {

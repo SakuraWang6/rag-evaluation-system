@@ -48,25 +48,31 @@ class StudyLaunch {
         require(admitted == plans.size(), 409, "INVALID_ALLOCATION");
 
         // Generate job IDs once. Resolve the shared index only within the same
-        // member, grant and exact sharing group, independent of iteration order.
+        // member, grant and exact sharing group. A window avoids a quadratic
+        // self-join when the new admissions are invisible to planner statistics.
         int queued = jdbc.update("""
                 WITH batch AS MATERIALIZED (
-                    SELECT a.*, gen_random_uuid() AS job_id, execution_policy->'index_snapshot' AS snapshot
-                    FROM job_admissions a WHERE registration_id=?
+                    SELECT j.admission_id, j.study_id, j.registration_id, j.suite_id, j.member_id, j.arm_id,
+                           j.grant_id, j.experiment_id, j.plan_ref, j.plan_digest, j.execution_policy,
+                           j.execution_policy->'index_snapshot' AS snapshot, gen_random_uuid() AS job_id,
+                           jsonb_array_length(j.expected->'case_ids') * (j.expected->>'repetitions')::int AS total,
+                           a.arm_code
+                    FROM job_admissions j JOIN study_arms a ON a.arm_id=j.arm_id WHERE j.registration_id=?
+                ), shared AS (
+                    SELECT b.*, min(job_id::text) FILTER (WHERE experiment_id=snapshot#>>'{experiment_ids,0}')
+                           OVER (PARTITION BY member_id, grant_id, snapshot) AS source_id
+                    FROM batch b
                 )
                 INSERT INTO eval_jobs (job_id, admission_id, study_id, registration_id, suite_id, member_id, arm_id,
                     grant_id, experiment_id, plan_ref, plan_digest, execution_policy, status, total, trace_id)
                 SELECT b.job_id, b.admission_id, b.study_id, b.registration_id, b.suite_id, b.member_id, b.arm_id,
                     b.grant_id, b.experiment_id, b.plan_ref, b.plan_digest,
                     CASE WHEN b.snapshot IS NULL THEN b.execution_policy ELSE jsonb_set(
-                        b.execution_policy, '{index_snapshot,source_job_id}', to_jsonb(source.job_id)) END,
-                    'QUEUED', jsonb_array_length(b.expected->'case_ids') * (b.expected->>'repetitions')::int, ?
-                FROM batch b JOIN study_arms a ON a.arm_id=b.arm_id
-                LEFT JOIN batch source
-                    ON source.member_id=b.member_id AND source.grant_id=b.grant_id AND source.snapshot=b.snapshot
-                    AND source.experiment_id=b.snapshot#>>'{experiment_ids,0}'
-                WHERE b.snapshot IS NULL OR source.job_id IS NOT NULL
-                ORDER BY b.suite_id,b.member_id,a.arm_code
+                        b.execution_policy, '{index_snapshot,source_job_id}', to_jsonb(b.source_id)) END,
+                    'QUEUED', b.total, ?
+                FROM shared b
+                WHERE b.snapshot IS NULL OR b.source_id IS NOT NULL
+                ORDER BY b.suite_id,b.member_id,b.arm_code
                 """, registration, CorrelationFilter.currentTrace());
         require(queued == admitted, 403, "SHARING_NOT_AUTHORIZED");
 

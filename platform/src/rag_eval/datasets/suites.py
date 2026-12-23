@@ -343,6 +343,7 @@ class ReleaseIndex:
         self._version = db.execute("PRAGMA data_version").fetchone()
         self._releases: dict[str, tuple[Split, str | None, str, str]] = {}
         self._positions: dict[tuple[str, str], SuitePosition] = {}
+        self._manifests: set[str] = set()
         self._blocked: dict[str, str] = {}
         for item in conflicts(db):
             if item.status != "false_link":
@@ -364,6 +365,7 @@ class ReleaseIndex:
     def _register(self, digest: str, manifest: BenchmarkSuiteManifest) -> None:
         # _registered has already verified the family split/pool joins. The
         # whole manifest and its member index have been matched to their ledger.
+        self._manifests.add(digest)
         if manifest.split == "dev":
             self._dev_sources[digest] = manifest.source_checksums
         for ordinal, member in enumerate(manifest.members):
@@ -396,6 +398,27 @@ class ReleaseIndex:
         ):
             raise ValueError("suite registry changed during verification")
 
+    def require_manifests(self, digests: set[str]) -> None:
+        """Check the entire study on every page, including suites outside this page."""
+        self._check_registry()
+        for digest in digests:
+            self._require_manifest(digest)
+
+    def _require_manifest(self, digest: str) -> None:
+        if digest not in self._manifests:
+            raise ValueError("unregistered suite manifest")
+        if reason := self._blocked_suites.get(digest):
+            raise ValueError(reason)
+        if digest in self._dev_sources:
+            root = self.store.formal.releases.root / "public-imports" / "sources"
+            for checksum in self._dev_sources[digest]:
+                path = root / f"{checksum}.json"
+                if path not in self._files:
+                    before = path.lstat()
+                    verify_source_checksum(self.store.formal, checksum)
+                    self._files[path] = before
+            del self._dev_sources[digest]
+
     def release_split(
         self,
         release_id: str,
@@ -412,19 +435,9 @@ class ReleaseIndex:
             raise ValueError("release membership drift")
         if expected:
             digest = expected.manifest_digest
-            if reason := self._blocked_suites.get(digest):
-                raise ValueError(reason)
             if self._positions.get((release_id, digest)) != expected:
                 raise ValueError("member position differs from frozen batch")
-            if digest in self._dev_sources:
-                root = self.store.formal.releases.root / "public-imports" / "sources"
-                for checksum in self._dev_sources[digest]:
-                    path = root / f"{checksum}.json"
-                    if path not in self._files:
-                        before = path.lstat()
-                        verify_source_checksum(self.store.formal, checksum)
-                        self._files[path] = before
-                del self._dev_sources[digest]
+            self._require_manifest(digest)
         return pin[0] if pin else None
 
     @contextmanager

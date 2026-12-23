@@ -183,14 +183,16 @@ class StudyManifest {
         StudyComparison.project(manifest);
         qualification.verifyRoutes(manifest);
         try {
+            var suiteDigests = new ArrayList<String>();
             for (var suite : manifest.required("suites")) {
+                suiteDigests.add(digest(suite, "manifest_digest").substring("sha256:".length()));
                 catalog.verify(suite, !"PUBLIC_HOLDOUT".equals(
                         manifest.at("/analysis/inference/data_kind").textValue()));
             }
             var plans = manifest.required("plans");
             var ids = new ArrayList<String>(plans.size());
             plans.forEach(item -> ids.add(field(item.required("expected"), "experiment_id")));
-            python.resolveEach(ids, (index, actual) ->
+            python.resolveEach(ids, suiteDigests, (index, actual) ->
                     require(actual.equals(plans.get(index).required("expected")), 409, "PLAN_DRIFT"));
         } catch (IOException unavailable) {
             throw new GatewayException(503, "ENGINE_UNAVAILABLE");

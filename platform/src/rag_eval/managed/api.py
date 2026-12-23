@@ -20,6 +20,7 @@ from rag_eval.managed.admission import Attempt, BatchChecks, Dispatch, resolve
 from rag_eval.managed.engine import ManagedEngine, preflight
 from rag_eval.managed.receipts import publication
 from rag_eval.managed.reports import (
+    MAX_DOCUMENTS,
     MAX_FREEZE_BYTES,
     FreezeRequest,
     ReadRequest,
@@ -30,7 +31,7 @@ from rag_eval.runs.records import RunRecordStateV2
 from rag_eval.service import PlatformService
 
 MAX_RESOLVE_PLANS = 2048
-MAX_RESOLVE_BYTES = 512 * 1024
+MAX_RESOLVE_BYTES = 2 * 1024 * 1024
 MAX_RESOLVED_BYTES = 32 * 1024 * 1024
 
 
@@ -43,35 +44,67 @@ async def _bounded_body(request: Request, limit: int) -> bytes:
     return bytes(payload)
 
 
-def _resolve_batch(service: PlatformService, body: bytes) -> Response:
+def _batch_fields(pairs: list[tuple[str, object]]) -> dict:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate field")
+    return fields
+
+
+def _batch_request(body: bytes) -> tuple[list[str], set[str]]:
     try:
-        data = json.loads(body)
+        data = json.loads(body, object_pairs_hook=_batch_fields)
     except (ValueError, RecursionError):
         raise HTTPException(422, "INVALID_EXPERIMENT_BATCH") from None
-    ids = data.get("experiment_ids") if isinstance(data, dict) else None
+    if not isinstance(data, dict) or set(data) != {
+        "experiment_ids",
+        "manifest_digests",
+    }:
+        raise HTTPException(422, "INVALID_EXPERIMENT_BATCH")
+    ids, digests = data["experiment_ids"], data["manifest_digests"]
     if (
         not isinstance(ids, list)
-        or set(data) != {"experiment_ids"}
         or not 1 <= len(ids) <= MAX_RESOLVE_PLANS
+        or not isinstance(digests, list)
+        or not 1 <= len(digests) <= MAX_DOCUMENTS
         or any(
             not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", key)
             for key in ids
         )
         or len(set(ids)) != len(ids)
+        or any(
+            not isinstance(key, str) or not re.fullmatch(r"[0-9a-f]{64}", key)
+            for key in digests
+        )
+        or len(set(digests)) != len(digests)
     ):
         raise HTTPException(422, "INVALID_EXPERIMENT_BATCH")
+    return ids, set(digests)
 
+
+def _resolve_batch(service: PlatformService, body: bytes) -> Response:
+    ids, manifests = _batch_request(body)
     # Build the complete reply privately. A late failure must not leak a
     # partial matrix or leave the caller guessing which plans were checked.
     output = bytearray(b'{"plans":[')
     probes = {}
     with BatchChecks(service) as checks:
+        # A prior page may now be ineligible, even if this page contains
+        # only another domain. Validate every signed suite on the same view.
+        checks.membership().require_manifests(manifests)
         for i, key in enumerate(ids):
             admitted = checks.resolve(service, key)
-            if admitted.plan.experiment_id != key:
+            metadata = admitted.metadata()
+            binding = metadata.get("suite_binding")
+            if (
+                admitted.plan.experiment_id != key
+                or not isinstance(binding, dict)
+                or not isinstance(binding.get("manifest_digest"), str)
+                or binding.get("manifest_digest") not in manifests
+            ):
                 raise ValueError("unexpected resolved experiment")
             preflight(service, admitted, probes=probes)
-            row = JSONResponse(admitted.metadata()).body
+            row = JSONResponse(metadata).body
             if i:
                 output.extend(b",")
             if len(output) + len(row) + 2 > MAX_RESOLVED_BYTES:

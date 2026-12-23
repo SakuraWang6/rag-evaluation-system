@@ -1,13 +1,19 @@
 package io.rageval.controlplane;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.Mockito.doAnswer;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.rageval.controlplane.api.GatewayException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** Opt-in, dispatch disabled. Exercise real HTTP, Postgres and grant gates with a synthetic plan supplier. */
 class StudyCapacityIT extends GovernanceSupport {
@@ -49,7 +55,38 @@ class StudyCapacityIT extends GovernanceSupport {
     }
 
     @Test
-    void registerApproveAndQueueBothDomains() throws Exception {
+    void lateConflictOnFirstDomainBlocksSecondChunkBeforeSpendingQuota() throws Exception {
+        var registration = registerStudy("owner", List.of(createSuite("papers", 1024), createSuite("finance", 1024)));
+        registration.remove("study_id");
+        var approval = registration.put("reason", "synthetic conflict check")
+                .put("expires_at", Instant.now().plusSeconds(3600).toString());
+        var consulted = new CopyOnWriteArrayList<List<String>>();
+        var domains = new CopyOnWriteArrayList<String>();
+        doAnswer(call -> {
+            List<String> ids = call.getArgument(0);
+            List<String> pins = call.getArgument(1);
+            consulted.add(pins);
+            String domain = plans.get(ids.getFirst()).at("/suite_binding/manifest_digest").asText();
+            domains.add(domain);
+            if (consulted.size() == 2 && pins.contains(domains.getFirst())) {
+                // The first domain became ineligible after its plans were sent.
+                throw new GatewayException(409, "ENGINE_REJECTED");
+            }
+            return ids.stream().map(id -> plans.get(id).deepCopy()).toList();
+        }).when(stubPython).resolveBatch(anyList(), anyList());
+        var decision = write("reviewer", "approver", "/api/v1/grants", approval, "late-conflict");
+        assertThat(domains).hasSize(2).doesNotHaveDuplicates();
+        assertThat(consulted).hasSize(2).allSatisfy(pins -> assertThat(pins).containsExactlyInAnyOrderElementsOf(domains));
+        assertThat(decision.status()).isEqualTo(409);
+        assertThat(count("SELECT count(*) FROM registration_decisions")).isZero();
+        assertThat(count("SELECT count(*) FROM sealed_test_grants")).isZero();
+        assertThat(count("SELECT count(*) FROM grant_arms")).isZero();
+        assertThat(count("SELECT count(*) FROM eval_jobs")).isZero();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void registerApproveAndQueueBothDomains(boolean analyzed) throws Exception {
         long begin = System.nanoTime();
         var suites = List.of(createSuite("papers", PER_DOMAIN), createSuite("finance", PER_DOMAIN));
         long published = System.nanoTime();
@@ -61,6 +98,11 @@ class StudyCapacityIT extends GovernanceSupport {
         var decision = write("reviewer", "approver", "/api/v1/grants", approval, "approve-capacity");
         assertThat(decision.status()).as(decision.body().toString()).isEqualTo(200);
         assertThat(count("SELECT count(*) FROM eval_jobs")).isZero();
+        // Simulate autovacuum updating estimates before these rows exist.
+        // The launch transaction must not rely on a lucky self-join plan.
+        if (analyzed) {
+            jdbc.execute("ANALYZE job_admissions, eval_jobs, suite_plans, study_arms");
+        }
         long approved = System.nanoTime();
         var started = write("owner", "researcher", path, registration, "launch-capacity");
         assertThat(started.status()).as(started.body().toString()).isEqualTo(202);
@@ -81,8 +123,8 @@ class StudyCapacityIT extends GovernanceSupport {
                     AND s.created_at <= j.created_at
                 """)).isEqualTo(JOBS_IN_BATCH / 2);
         assertThat(count("SELECT count(*) FROM llm_usage_ledger")).isZero();
-        System.out.printf("study capacity perDomain=%d jobs=%d catalogMs=%d registerMs=%d approveMs=%d startMs=%d%n",
-                PER_DOMAIN, JOBS_IN_BATCH, (published - begin) / 1_000_000, (registered - published) / 1_000_000,
+        System.out.printf("study capacity analyzed=%b perDomain=%d jobs=%d catalogMs=%d registerMs=%d approveMs=%d startMs=%d%n",
+                analyzed, PER_DOMAIN, JOBS_IN_BATCH, (published - begin) / 1_000_000, (registered - published) / 1_000_000,
                 (approved - registered) / 1_000_000, (queued - approved) / 1_000_000);
     }
 }

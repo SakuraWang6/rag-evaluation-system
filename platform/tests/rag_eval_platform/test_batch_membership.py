@@ -23,7 +23,7 @@ from tests.rag_eval_platform import test_managed_planning as planning
 from tests.rag_eval_platform.test_curation_cli import _papers
 from tests.rag_eval_platform.test_managed_reports import _paired_study
 from tests.rag_eval_platform.test_suite_history import _bridge, _open
-from tests.rag_eval_platform.test_suites import _import, _paper, _request
+from tests.rag_eval_platform.test_suites import _import, _paper, _request, _table
 
 ROUTE = "/internal/v1/plans/resolve-batch"
 custodian = planning.custodian
@@ -168,20 +168,115 @@ def controlled(custodian, tmp_path, monkeypatch):
         service, control_url="http://127.0.0.1:1", hmac_secret=planning.SECRET
     )
     with TestClient(app) as client:
-        yield service, client, ids
+        yield service, client, ids, [suite["manifest_digest"]]
 
 
-def _post(client, ids):
-    body = json.dumps({"experiment_ids": ids}).encode()
+def _post(client, ids, manifests):
+    body = json.dumps({"experiment_ids": ids, "manifest_digests": manifests}).encode()
     return client.post(
         ROUTE, content=body, headers=handoff._headers("resolve-batch", body)
     )
 
 
+def test_every_chunk_rechecks_the_complete_study_across_domains(
+    custodian, tmp_path, monkeypatch
+):
+    cli, service = custodian
+    store = curation_store(service)
+    papers, bridge = _history(store)
+    (finance,) = store.freeze(
+        _request(_import(store, _table("boats", "acme", "York", "Wheat.")), "finance")
+    )
+    deploy = cli("managed-deploy", planning.config(tmp_path, "/variant/bin/python"))
+    chunks = []
+    for suite in (papers, finance):
+        matrix = cli(*planning.plans(suite.model_dump(mode="json"), deploy))
+        chunks.append([plan["experiment_id"] for plan in matrix["plans"]])
+    left, right = chunks
+    manifests = [papers.manifest_digest, finance.manifest_digest]
+    monkeypatch.setattr(handoff, "SECRET", planning.SECRET)
+    app = api.create_managed_app(
+        service, control_url="http://127.0.0.1:1", hmac_secret=planning.SECRET
+    )
+    with TestClient(app) as client:
+        combined = right + left
+        history = Mock(wraps=BenchmarkSuiteStore._history)
+        monkeypatch.setattr(BenchmarkSuiteStore, "_history", lambda *a: history(*a))
+        matrices = Mock(wraps=Publication.model_validate_json)
+        monkeypatch.setattr(Publication, "model_validate_json", matrices)
+        reply = _post(client, combined, manifests)
+        assert reply.status_code == 200
+        assert [item["experiment_id"] for item in reply.json()["plans"]] == combined
+        assert history.call_count == 1 and matrices.call_count == 2
+        # The referenced suite exists, but does not cover the requested plans.
+        assert _post(client, left, [finance.manifest_digest]).status_code == 409
+        assert _post(client, right, [papers.manifest_digest]).status_code == 409
+        assert _post(client, left, manifests).status_code == 200
+        with pytest.raises(ValueError, match="ambiguous"):
+            store.observe_rejected(bridge)
+        # A late first-domain conflict must block the second page before
+        # any of its workers are probed, without blocking an unrelated study.
+        with monkeypatch.context() as guard:
+            guard.setattr(engine, "probe_worker", lambda *_: pytest.fail("late probe"))
+            assert _post(client, right, manifests).status_code == 409
+        assert _post(client, right, [finance.manifest_digest]).status_code == 200
+        (incident,) = store.family_conflicts()
+        store.review_conflict(
+            FamilyReview(
+                conflict_digest=incident["conflict_digest"],
+                decision="false_link",
+                reason="Sources independently verified",
+                reviewer="custodian",
+            )
+        )
+        assert _post(client, right, manifests).status_code == 200
+    assert not service.jobs.list() and not service.run_records.list()
+
+
+def test_batch_requires_distinct_known_manifests_and_a_bound_plan(
+    controlled, monkeypatch
+):
+    _service, client, ids, manifests = controlled
+    for invalid in (
+        [],
+        None,
+        manifests * 2,
+        manifests[0],
+        [True],
+        ["F" * 64],
+        ["f" * 63],
+        ["sha256:" + manifests[0]],
+        [f"{i:064x}" for i in range(12_001)],
+    ):
+        assert _post(client, ids, invalid).status_code == 422
+    valid = json.dumps({"experiment_ids": ids, "manifest_digests": manifests})
+    for raw in (
+        json.dumps({"experiment_ids": ids}),
+        valid[:-1] + ', "extra": true}',
+        '{"manifest_digests": [], ' + valid[1:],
+    ):
+        body = raw.encode()
+        response = client.post(
+            ROUTE, content=body, headers=handoff._headers("resolve-batch", body)
+        )
+        assert response.status_code == 422
+    assert _post(client, ids, [*manifests, "0" * 64]).status_code == 409
+
+    original = BatchChecks.resolve
+
+    def unbound(*args):
+        return replace(original(*args), suite_binding=None)
+
+    monkeypatch.setattr(BatchChecks, "resolve", unbound)
+    monkeypatch.setattr(engine, "probe_worker", lambda *_: pytest.fail("unbound plan"))
+    response = _post(client, ids, manifests)
+    assert response.status_code == 409 and ids[0] not in response.text
+
+
 def test_one_history_one_matrix_two_worker_probes_and_every_pin(
     controlled, monkeypatch
 ):
-    service, client, ids = controlled
+    service, client, ids, manifests = controlled
     expected = [resolve(service, key).metadata() for key in ids]
     assert len(expected) == 4
     probes = Mock(wraps=engine.probe_worker)
@@ -197,7 +292,7 @@ def test_one_history_one_matrix_two_worker_probes_and_every_pin(
     monkeypatch.setattr(WorkerPin, "check_health", lambda *a: checks(*a))
 
     for request in (1, 2):
-        response = _post(client, ids)
+        response = _post(client, ids, manifests)
         assert response.status_code == 200 and response.json() == {"plans": expected}
         assert response.headers["cache-control"] == "no-store"
         assert history.call_count == load.call_count == matrices.call_count == request
@@ -206,15 +301,15 @@ def test_one_history_one_matrix_two_worker_probes_and_every_pin(
     assert not service.run_records.list() and not service.jobs.list()
 
     probes.side_effect = ValueError("worker drift")
-    rejected = _post(client, ids)
+    rejected = _post(client, ids, manifests)
     assert rejected.status_code == 409 and ids[0] not in rejected.text
 
 
 def test_resolve_batch_requires_scoped_signature_and_complete_response(
     controlled, monkeypatch
 ):
-    service, client, ids = controlled
-    body = json.dumps({"experiment_ids": ids}).encode()
+    service, client, ids, manifests = controlled
+    body = json.dumps({"experiment_ids": ids, "manifest_digests": manifests}).encode()
     assert client.post(ROUTE, content=body).status_code == 401
     for headers in (
         handoff._headers("resolve", body),
@@ -232,11 +327,11 @@ def test_resolve_batch_requires_scoped_signature_and_complete_response(
         ["trial"] * 2049,
         [f"p{i}" for i in range(2049)],
     ):
-        assert _post(client, invalid).status_code == 422
-    rejected = _post(client, [ids[0], "missing"])
+        assert _post(client, invalid, manifests).status_code == 422
+    rejected = _post(client, [ids[0], "missing"], manifests)
     assert rejected.status_code == 409 and ids[0] not in rejected.text
 
-    payload = body.ljust(512 * 1024)
+    payload = body.ljust(2 * 1024 * 1024)
     for data, status in ((payload, 200), (payload + b" ", 413)):
         response = client.post(
             ROUTE, content=data, headers=handoff._headers("resolve-batch", data)
@@ -245,13 +340,13 @@ def test_resolve_batch_requires_scoped_signature_and_complete_response(
 
     # Include the envelope and comma bytes in the cap. Reject even one
     # oversized plan without truncation or issuance of a partial response.
-    response = _post(client, ids[:1])
+    response = _post(client, ids[:1], manifests)
     assert response.status_code == 200
     monkeypatch.setattr(api, "MAX_RESOLVED_BYTES", len(response.content))
-    assert _post(client, ids[:1]).status_code == 200
-    assert _post(client, ids[:2]).status_code == 413
+    assert _post(client, ids[:1], manifests).status_code == 200
+    assert _post(client, ids[:2], manifests).status_code == 413
     monkeypatch.setattr(api, "MAX_RESOLVED_BYTES", len(response.content) - 1)
-    assert _post(client, ids[:1]).status_code == 413
+    assert _post(client, ids[:1], manifests).status_code == 413
 
     with BatchChecks(service) as checks:
         with pytest.raises(ValueError, match="another request"):
@@ -262,7 +357,7 @@ def test_resolve_batch_requires_scoped_signature_and_complete_response(
 
 
 def test_publication_mutation_rejects_late_and_next_resolutions(controlled):
-    service, client, ids = controlled
+    service, client, ids, manifests = controlled
     with BatchChecks(service) as checks:
         admitted = checks.resolve(service, ids[0])
         key = ids[0].split("-")[1]
@@ -276,22 +371,31 @@ def test_publication_mutation_rejects_late_and_next_resolutions(controlled):
             checks.publication_guard(),
         ):
             pytest.fail("replaced marker admitted to publication")
-    assert _post(client, ids[:1]).status_code == 409
+    assert _post(client, ids[:1], manifests).status_code == 409
 
 
 def test_maximum_batch_keeps_every_plan_and_input_order(monkeypatch):
     keys = [f"exp-{i:0124}" for i in reversed(range(2048))]
+    manifests = [f"{i:064x}" for i in range(12_000)]
+    registry = Mock()
+    binding = {"manifest_digest": manifests[-1]}
 
     def generate(_checks, _service, key):
         return SimpleNamespace(
             plan=SimpleNamespace(experiment_id=key),
-            metadata=lambda: {"experiment_id": key},
+            metadata=lambda: {"experiment_id": key, "suite_binding": binding},
         )
 
+    monkeypatch.setattr(BatchChecks, "membership", lambda _: registry)
     monkeypatch.setattr(BatchChecks, "resolve", generate)
     monkeypatch.setattr(api, "preflight", lambda *_args, **_kwargs: None)
-    response = api._resolve_batch(None, json.dumps({"experiment_ids": keys}).encode())
-    assert json.loads(response.body) == {"plans": [{"experiment_id": k} for k in keys]}
+    body = json.dumps({"experiment_ids": keys, "manifest_digests": manifests}).encode()
+    assert len(body) <= api.MAX_RESOLVE_BYTES
+    response = api._resolve_batch(None, body)
+    registry.require_manifests.assert_called_once_with(set(manifests))
+    assert json.loads(response.body) == {
+        "plans": [{"experiment_id": k, "suite_binding": binding} for k in keys]
+    }
 
 
 def test_freeze_rechecks_registry_after_inference_before_publishing(

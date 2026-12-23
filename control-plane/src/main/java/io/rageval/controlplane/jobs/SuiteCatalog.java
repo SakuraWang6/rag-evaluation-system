@@ -142,7 +142,7 @@ class SuiteCatalog {
             require(reference.size() == 2 && ARM_CODES.contains(arm) && experiments.add(experiment),
                     422, "INVALID_PLAN_REFERENCE");
         }
-        python.resolveEach(List.copyOf(experiments), (index, plan) -> {
+        python.resolveEach(List.copyOf(experiments), List.of(field(suite, "manifest_digest")), (index, plan) -> {
             var reference = plans.get(index);
             String experiment = field(reference, "experiment_id");
             String arm = field(reference, "arm_code");

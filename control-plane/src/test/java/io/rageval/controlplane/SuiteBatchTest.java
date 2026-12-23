@@ -25,7 +25,8 @@ class SuiteBatchTest extends MeteredStudySupport {
         String batch = pin("batch-" + seed + "-" + scorer);
         for (var ref : body.required("plans")) {
             String old = ref.required("experiment_id").asText();
-            String id = old + "-" + seed + "-" + scorer;
+            // The display version has dots, published experiment IDs must be path-safe.
+            String id = old + "-" + seed + "-" + scorer.replace('.', '_');
             var plan = plans.get(old).deepCopy().put("experiment_id", id).put("seed", seed)
                     .put("plan_ref", "resolved-run-plans/" + id + ".json")
                     .put("scorer_digest", pin(scorer)).put("plan_digest", pin(id))

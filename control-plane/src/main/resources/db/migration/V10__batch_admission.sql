@@ -78,7 +78,12 @@ BEGIN
             SELECT j.*, a.execution_policy AS approved_policy, a.expected,
                    a.study_id AS approved_study, a.suite_id AS approved_suite, a.member_id AS approved_member,
                    a.arm_id AS approved_arm, a.grant_id AS approved_grant, a.experiment_id AS approved_experiment,
-                   a.plan_ref AS approved_ref, a.plan_digest AS approved_digest
+                   a.plan_ref AS approved_ref, a.plan_digest AS approved_digest,
+                   min(j.job_id::text) FILTER (WHERE j.experiment_id =
+                       a.execution_policy#>>'{index_snapshot,experiment_ids,0}') OVER (
+                           PARTITION BY j.registration_id, j.grant_id, j.member_id,
+                                        a.execution_policy->'index_snapshot'
+                       ) AS approved_source_id
             FROM queued j JOIN job_admissions a USING(admission_id,registration_id)
             WHERE EXISTS (SELECT FROM experiment_registrations WHERE registration_id=j.registration_id)
                OR EXISTS (SELECT FROM eval_studies WHERE study_id=j.study_id)
@@ -94,12 +99,6 @@ BEGIN
                       AND (g.revoked_at IS NOT NULL OR g.expires_at<=clock_timestamp()))
         UNION ALL
         SELECT FROM governed j
-        LEFT JOIN governed source
-          ON source.job_id::text=j.execution_policy#>>'{index_snapshot,source_job_id}'
-         AND source.registration_id=j.registration_id AND source.member_id=j.member_id
-         AND source.grant_id=j.grant_id
-         AND source.approved_policy->'index_snapshot'=j.approved_policy->'index_snapshot'
-         AND source.experiment_id=j.approved_policy#>>'{index_snapshot,experiment_ids,0}'
         WHERE (j.study_id,j.suite_id,j.member_id,j.arm_id,j.grant_id,j.experiment_id,j.plan_ref,j.plan_digest)
               IS DISTINCT FROM (j.approved_study,j.approved_suite,j.approved_member,j.approved_arm,
                                 j.approved_grant,j.approved_experiment,j.approved_ref,j.approved_digest)
@@ -107,7 +106,7 @@ BEGIN
            OR j.total IS DISTINCT FROM jsonb_array_length(j.expected->'case_ids') * (j.expected->>'repetitions')::int
            OR j.execution_policy IS DISTINCT FROM
                 CASE WHEN j.approved_policy ? 'index_snapshot' THEN
-                    jsonb_set(j.approved_policy,'{index_snapshot,source_job_id}',to_jsonb(source.job_id))
+                    jsonb_set(j.approved_policy,'{index_snapshot,source_job_id}',to_jsonb(j.approved_source_id))
                 ELSE j.approved_policy END
     ) THEN
         RAISE EXCEPTION 'jobs outside approved scope' USING ERRCODE = '23514';

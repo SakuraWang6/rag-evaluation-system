@@ -15,6 +15,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.BiConsumer;
+import java.util.regex.Pattern;
 import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
@@ -64,25 +65,36 @@ public class PythonClient {
         return result;
     }
 
-    // Each call binds the ordered experiment IDs to a fresh signed request.
+    // Every chunk rechecks the whole study's eligibility. A conflict affecting
+    // an earlier chunk must still stop a later one before a slot is spent.
     // Consume one bounded response at a time when verifying a large study.
     static final int MAX_BATCH_PLANS = 2048;
+    private static final Pattern MANIFEST_DIGEST = Pattern.compile("[0-9a-f]{64}");
 
-    void resolveEach(List<String> ids, BiConsumer<Integer, ObjectNode> consumer) throws IOException {
+    void resolveEach(List<String> ids, List<String> suiteDigests,
+                     BiConsumer<Integer, ObjectNode> consumer) throws IOException {
+        if (ids.isEmpty() || new HashSet<>(ids).size() != ids.size()) {
+            throw new GatewayException(422, "INVALID_PLAN_REFERENCE");
+        }
         for (int from = 0; from < ids.size(); from += MAX_BATCH_PLANS) {
-            var batch = resolveBatch(ids.subList(from, Math.min(from + MAX_BATCH_PLANS, ids.size())));
+            var batch = resolveBatch(ids.subList(from, Math.min(from + MAX_BATCH_PLANS, ids.size())), suiteDigests);
             for (int i = 0; i < batch.size(); i++) {
                 consumer.accept(from + i, batch.get(i));
             }
         }
     }
 
-    public List<ObjectNode> resolveBatch(List<String> ids) throws IOException {
+    public List<ObjectNode> resolveBatch(List<String> ids, List<String> suiteDigests) throws IOException {
+        if (suiteDigests.isEmpty() || suiteDigests.size() > ReportCapacity.MAX_DOCUMENTS
+                || new HashSet<>(suiteDigests).size() != suiteDigests.size()
+                || suiteDigests.stream().anyMatch(pin -> pin == null || !MANIFEST_DIGEST.matcher(pin).matches())) {
+            throw new GatewayException(422, "INVALID_SUITE");
+        }
         if (ids.isEmpty() || ids.size() > MAX_BATCH_PLANS || new HashSet<>(ids).size() != ids.size()
                 || ids.stream().anyMatch(id -> !ReportCapacity.validId(id))) {
             throw new GatewayException(422, "INVALID_PLAN_REFERENCE");
         }
-        byte[] body = mapper.writeValueAsBytes(Map.of("experiment_ids", ids));
+        byte[] body = mapper.writeValueAsBytes(Map.of("experiment_ids", ids, "manifest_digests", suiteDigests));
         var plans = exchange("POST", "/plans/resolve-batch", "resolve-batch", null,
                 ServiceTokens.digest(body), 0, body).path("plans");
         if (!plans.isArray() || plans.size() != ids.size()) {

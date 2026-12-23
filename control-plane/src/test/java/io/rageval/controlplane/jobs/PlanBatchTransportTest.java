@@ -22,6 +22,7 @@ class PlanBatchTransportTest {
     void verifiesTheCompleteOrderedResponseOfEachSignedChunk() throws Exception {
         var tokens = new ServiceTokens("test-only-plan-" + "a".repeat(32), mapper);
         var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        var pins = List.of("a".repeat(64), "b".repeat(64));
         var sizes = new CopyOnWriteArrayList<Integer>();
         server.createContext("/internal/v1/plans/resolve-batch", exchange -> {
             try (exchange) {
@@ -30,6 +31,7 @@ class PlanBatchTransportTest {
                 var encoded = bearer.substring("Bearer ".length(), bearer.indexOf('.'));
                 var claims = mapper.readTree(Base64.getUrlDecoder().decode(encoded));
                 if (!"POST".equals(exchange.getRequestMethod())
+                        || !mapper.valueToTree(pins).equals(mapper.readTree(body).path("manifest_digests"))
                         || !"resolve-batch".equals(claims.path("purpose").textValue())
                         || !ServiceTokens.digest(body).equals(claims.path("body_digest").textValue())
                         || !ServiceTokens.digest(body).equals(claims.path("plan_digest").textValue())) {
@@ -62,25 +64,32 @@ class PlanBatchTransportTest {
             var client = new PythonClient(URI.create("http://127.0.0.1:" + server.getAddress().getPort()), mapper, tokens);
             var ids = IntStream.rangeClosed(0, 2048).mapToObj(i -> "id-" + i).toList();
             var delivered = new ArrayList<String>();
-            client.resolveEach(ids, (index, item) -> {
+            client.resolveEach(ids, pins, (index, item) -> {
                 assertThat(index).isEqualTo(delivered.size());
                 delivered.add(item.required("experiment_id").textValue());
             });
             assertThat(delivered).isEqualTo(ids);
             assertThat(sizes).containsExactly(2048, 1);
             for (var invalid : List.of("short", "duplicate", "reordered", "invalid")) {
-                assertThatThrownBy(() -> client.resolveEach(List.of(invalid, "other"),
+                assertThatThrownBy(() -> client.resolveEach(List.of(invalid, "other"), pins,
                         (index, item) -> delivered.add("unexpected")))
                         .isInstanceOfSatisfying(GatewayException.class, ex -> assertThat(ex.status()).isEqualTo(409))
                         .hasMessage("PLAN_DRIFT");
             }
             assertThat(delivered).isEqualTo(ids);
-            assertThatThrownBy(() -> client.resolveBatch(List.of("too_large")))
+            assertThatThrownBy(() -> client.resolveBatch(List.of("too_large"), pins))
                     .isInstanceOfSatisfying(GatewayException.class, ex -> assertThat(ex.status()).isEqualTo(422))
                     .hasMessage("REPORT_CAPACITY_EXCEEDED");
             for (var invalid : List.of(ids, List.of("x", "x"), List.of("bad id"), List.<String>of())) {
-                assertThatThrownBy(() -> client.resolveBatch(invalid)).hasMessage("INVALID_PLAN_REFERENCE");
+                assertThatThrownBy(() -> client.resolveBatch(invalid, pins)).hasMessage("INVALID_PLAN_REFERENCE");
             }
+            for (var invalid : List.of(List.of("a"), List.of(pins.getFirst(), pins.getFirst()), List.<String>of())) {
+                assertThatThrownBy(() -> client.resolveBatch(List.of("x"), invalid)).hasMessage("INVALID_SUITE");
+            }
+            var duplicate = new ArrayList<>(ids);
+            duplicate.set(2048, ids.getFirst());
+            assertThatThrownBy(() -> client.resolveEach(duplicate, pins, (index, item) -> {}))
+                    .hasMessage("INVALID_PLAN_REFERENCE");
             assertThat(sizes).containsExactly(2048, 1, 2, 2, 2, 2, 1);
         } finally {
             server.stop(0);

@@ -72,7 +72,7 @@ class JobMigrationTest {
                            expected->>'seed' FROM suite_plans_archive_v8;
                     """);
             assertThat(restored.getExitCode()).as(restored.getStderr()).isZero();
-            assertThat(restored.getStdout().trim()).isEqualTo("original|1|0|9\nv4|7|2|t|t|t\n0|0\nt\n0|0|17");
+            assertThat(restored.getStdout().trim()).isEqualTo("original|1|0|10\nv4|7|2|t|t|t\n0|0\nt\n0|0|17");
         }
     }
 
