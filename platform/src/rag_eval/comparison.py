@@ -11,6 +11,7 @@ from rag_eval.artifact_contract import artifact_digest
 from rag_eval.contracts.native import IngestionReceiptV2
 from rag_eval.contracts.research import ComparisonSpec
 from rag_eval.contracts.run import ComparisonTier, ExperimentSpec
+from rag_eval.execution import adapter_field_digests
 from rag_eval.runs.plans import ResolvedRunPlanV2, digest_json
 from rag_eval.runs.records import RunRecordStateV2, RunRecordV2
 
@@ -191,6 +192,16 @@ def validate_artifact_comparison_v2(
             policy_comparison = any(
                 factor.rsplit(".", 1)[-1] in _POLICY_FIELDS
                 for factor in spec.treatment_factors
+            ) or any(
+                len(
+                    {
+                        digest_json(run.experiment.adapter_config.get(key))
+                        for run in runs
+                        if run.experiment is not None
+                    }
+                )
+                > 1
+                for key in _POLICY_FIELDS
             )
             reasons.extend(
                 _index_equivalence_errors(
@@ -204,7 +215,7 @@ def validate_artifact_comparison_v2(
                     )
                 for run, config in zip(runs, plan_configs, strict=True):
                     config["adapter"] = _policy_fields(
-                        run, summaries.get(run.run_id, {}), reasons
+                        run, summaries.get(run.run_id, {}), spec, reasons
                     )
                 if not _policy_changed(plan_configs, spec):
                     reasons.append("no verified change in the declared adapter policy")
@@ -267,6 +278,7 @@ def validate_artifact_comparison_v2(
 def _policy_fields(
     run: ArtifactComparisonRunV2,
     summary: dict[str, Any],
+    spec: ComparisonSpec,
     errors: list[str],
 ) -> dict[str, tuple[str | None, str | None]]:
     """Keep the frozen request and the execution evidence as independent controls."""
@@ -289,9 +301,33 @@ def _policy_fields(
     ):
         errors.append(f"{run.run_id} lacks verified adapter field differences")
 
-    # The executor hashes the union of requested and stable effective fields.
-    # Workers can normalize values, add defaults or omit requested-only keys
-    # from their effective config. Never assume the two inputs are identical.
+    # A digest over both inputs changes even when the Worker ignores the request.
+    # Reconstruct the only valid receipt for each explicit policy, arm by arm.
+    # Other inputs may legitimately be normalized, omitted or defaulted.
+    required = {"context_policy"}
+    required.update(
+        key for key in _POLICY_FIELDS if f"adapter.{key}" in spec.treatment_factors
+    )
+    for key in sorted(required):
+        value = requested.get(key)
+        if (
+            key == "context_policy"
+            and (not isinstance(value, str) or not value.strip())
+        ) or (key == "protected_text_tokens" and (type(value) is not int or value < 1)):
+            errors.append(f"{run.run_id}: missing or invalid frozen adapter.{key}")
+            valid.pop(key, None)
+            continue
+        field = {key: value}
+        observed = valid.get(key)
+        if not observed or observed == adapter_field_digests(field, {})[key]:
+            errors.append(f"{run.run_id}: missing effective adapter.{key} evidence")
+            valid.pop(key, None)
+        elif observed != adapter_field_digests(field, field)[key]:
+            errors.append(
+                f"{run.run_id}: effective adapter.{key} differs from preregistration"
+            )
+            valid.pop(key, None)
+
     return {
         key: (
             digest_json(requested[key]) if key in requested else None,
@@ -307,7 +343,7 @@ def _policy_changed(configs: Sequence[dict[str, Any]], spec: ComparisonSpec) -> 
             continue
         values = [config["adapter"].get(key, (None, None)) for config in configs]
         requested, reported = zip(*values, strict=True)
-        if len(set(requested)) > 1 and len(set(reported)) > 1:
+        if None not in reported and len(set(requested)) > 1 and len(set(reported)) > 1:
             return True
     return False
 

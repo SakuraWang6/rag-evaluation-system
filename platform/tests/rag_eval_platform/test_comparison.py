@@ -307,6 +307,8 @@ def _policy_pair(
                 },
             }
         )
+        if factor == "protected_text_tokens":
+            effective[factor] = requested[factor]
         summaries[run.run_id] = {
             **_summary(run),
             "ingestion_receipts": [receipt.model_dump(mode="json")],
