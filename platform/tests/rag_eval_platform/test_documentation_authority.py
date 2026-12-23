@@ -26,6 +26,7 @@ ENTRY_DOCUMENTS = {
     Path("README.md"),
     Path("control-plane/README.md"),
     Path("demo/README.md"),
+    Path("diagnosis/README.md"),
     Path("benchmarks/README.md"),
     Path("docs/ROADMAP.md"),
     Path("docs/research/PUBLIC_DEV.md"),

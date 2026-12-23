@@ -48,6 +48,12 @@ def _rank_fixture(result, reverse):
 class ManagedGraph(NondeterministicGraph):
     """Fail in an actual isolated Worker, or make one real Java gateway call."""
 
+    async def prepare(self, original_docx, resolved_config):
+        if resolved_config.adapter_config.get("observe_synthetic_cells"):
+            self.capabilities = self.capabilities.model_copy(update={"provenance": True})
+            self.sidecar = Path(resolved_config.source_dir) / original_docx.canonical_catalog_path
+        return await super().prepare(original_docx, resolved_config)
+
     async def query(self, prepared_system, request):
         config = prepared_system.effective_config
         if config.get("crash"):
@@ -78,6 +84,10 @@ class ManagedGraph(NondeterministicGraph):
             fields = dict(trace)
             for key in ("schema_version", "trace_digest", "provenance_map_digest"):
                 fields.pop(key)
+            if config.get("observe_synthetic_cells"):
+                from tests.rag_eval_platform.managed_revenue_fixture import record_cells
+
+                record_cells(fields, self.sidecar, cells[start : start + 2])
             fields["answer"] = ContentObservation.observed(change)
             return result.model_copy(update={"trace": UnifiedTrace.build(**fields)})
         return result

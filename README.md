@@ -141,6 +141,7 @@ flowchart TD
 | [平台侧适配器契约](platform/src/rag_eval/adapters/) · [worker/](platform/src/rag_eval/worker/) | 声明注册、协议一致性检查、演示实现和进程通信 |
 | [execution.py](platform/src/rag_eval/execution.py) · [runs/](platform/src/rag_eval/runs/) · [evaluation/unified/](platform/src/rag_eval/evaluation/unified/) | 执行、运行计划、统一评分与结果发布 |
 | [webui/](webui/README.md) | React 界面、系统连接、基准编制、文档阅读和结果分析 |
+| [diagnosis/](diagnosis/README.md) | 获准报告的只读诊断、原件和阶段引用、可选的 MCP 接入与撤权验收 |
 | [contracts/](contracts/) · [schemas/](platform/schemas/2.0/) | WebUI 关键 API 清单和可导出的数据契约 |
 | [docs/architecture/](docs/architecture/README.md) · [docs/decisions/](docs/decisions/) | 当前架构与设计决策 |
 | [ci/](ci/) · [工作流](.github/workflows/required.yml) | 必过用例、打包检查与 Worker 生命周期验证 |

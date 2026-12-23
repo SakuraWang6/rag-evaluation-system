@@ -109,7 +109,7 @@ class DisclosureController {
         });
     }
 
-    private static UUID queryId(HttpServletRequest request, String key) {
+    static UUID queryId(HttpServletRequest request, String key) {
         String[] values = request.getParameterValues(key);
         if (values == null || values.length != 1) {
             return null;

@@ -33,15 +33,32 @@ class ReportDelivery {
     }
 
     ObjectNode read(HttpServletRequest request, UUID disclosure, UUID study, String run, String caseId) {
+        return read(request, disclosure, study, run, caseId, null, true);
+    }
+
+    ObjectNode summary(HttpServletRequest request, UUID disclosure, UUID study) {
+        // A run page never needs the potentially large index of case coordinates.
+        return read(request, disclosure, study, null, null, null, false);
+    }
+
+    // The diagnostic reader takes the repetition from a verified checkpoint,
+    // never from an extra caller-supplied query parameter. Each case still gets
+    // its own subject, scope, one-use redemption and final authorization check.
+    ObjectNode readCheckpoint(HttpServletRequest request, UUID disclosure, String run, String caseId, int repetition) {
+        return read(request, disclosure, null, run, caseId, repetition, false);
+    }
+
+    private ObjectNode read(HttpServletRequest request, UUID disclosure, UUID study, String run, String caseId,
+                            Integer checkpoint, boolean includeCaseIndex) {
         String resource = run == null ? "report" : "case";
         var scope = requests.run(request, "researcher", resource + ".request", disclosure, null,
                 (actor, id, replay) -> {
-            var keys = run == null ? Set.of("disclosure_id", "report_digest")
+            var keys = run == null || checkpoint != null ? Set.of("disclosure_id", "report_digest")
                     : Set.of("disclosure_id", "report_digest", "repetition");
             require(id != null && keys.equals(request.getParameterMap().keySet())
                     && keys.stream().allMatch(key -> request.getParameterValues(key).length == 1),
                     422, "INVALID_DISCLOSURE_SCOPE");
-            String repetition = request.getParameter("repetition");
+            String repetition = checkpoint == null ? request.getParameter("repetition") : checkpoint.toString();
             require(run == null || repetition.matches("[1-9][0-9]{0,8}"), 422, "REPETITION_REQUIRED");
             var grant = disclosures.scope(id, actor, request.getParameter("report_digest"), study, run, caseId,
                     run == null ? 0 : Integer.parseInt(repetition));
@@ -68,7 +85,7 @@ class ReportDelivery {
                     SELECT EXISTS (SELECT FROM disclosure_redemptions WHERE request_id=?)
                     """, Boolean.class, uuid(scope, "request_id")), 403, "DISCLOSURE_FORBIDDEN");
             ReportProjection.check(scope, result);
-            if (run == null) {
+            if (run == null && includeCaseIndex) {
                 addCaseIndex(result, uuid(scope, "registration_id"));
             }
             disclosures.lockActive(id);

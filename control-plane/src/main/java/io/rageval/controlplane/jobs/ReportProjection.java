@@ -53,7 +53,7 @@ final class ReportProjection {
         }
     }
 
-    private static void locations(JsonNode item) {
+    static void locations(JsonNode item) {
         for (var location : array(item, "locations")) {
             require(location.isObject(), 409, "ARTIFACT_INVALID");
             location.fields().forEachRemaining(entry -> require(LOCATION.contains(entry.getKey())

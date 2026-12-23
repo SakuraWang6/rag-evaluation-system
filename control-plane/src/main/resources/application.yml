@@ -24,6 +24,7 @@ spring:
 jobs:
   metrics-secret: ${JOBS_METRICS_SECRET:}
   governance-enabled: ${JOBS_GOVERNANCE_ENABLED:false}
+  diagnostics-enabled: ${JOBS_DIAGNOSTICS_ENABLED:false}
   dispatch-enabled: ${JOBS_DISPATCH_ENABLED:false}
   python-url: ${JOBS_PYTHON_URL:http://127.0.0.1:8765}
   proxy-secret: ${JOBS_PROXY_SECRET:}

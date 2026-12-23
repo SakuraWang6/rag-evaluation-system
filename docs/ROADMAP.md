@@ -65,4 +65,4 @@
 
 - 平台维护基准、调度、核验和报告。目标系统的算法改动留在各自仓库。沿用手动 API、CLI 和 WebUI 入口，保留已有仓库自检，不新增目标仓库监听、CI/CD 触发评测或发布门禁。
 - [#6](https://github.com/SakuraWang6/rag-evaluation-system/issues/6) 多步轨迹契约、[#7](https://github.com/SakuraWang6/rag-evaluation-system/issues/7) Agentic RAG Worker 本轮关闭。自动改进、自动提 PR 不纳入平台。
-- [#17](https://github.com/SakuraWang6/rag-evaluation-system/issues/17) 只读诊断与可选 MCP 保留在 Backlog。它只能读取获准披露的结果，不占本轮排期，也不成为主线依赖。
+- [#17](https://github.com/SakuraWang6/rag-evaluation-system/issues/17) [只读诊断与可选 MCP](../diagnosis/README.md) 已在合成研究中验证。入口默认关闭，仅检查获准披露的结果，不参与评分，也不成为执行依赖。

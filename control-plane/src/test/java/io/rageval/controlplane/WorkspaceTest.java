@@ -32,6 +32,12 @@ class WorkspaceTest extends GovernanceSupport {
     }
 
     @Test
+    void diagnosticsAreOffByDefaultEvenWithGovernance() {
+        routes.getHandlerMethods().keySet().forEach(mapping ->
+                assertThat(mapping.getPatternValues()).noneMatch(path -> path.contains("/diagnostics/")));
+    }
+
+    @Test
     void identityCanOnlyComeFromATrustedProxyAndNavigationIsScoped() throws Exception {
         String session = "/api/v1/session";
         var forged = Map.of("X-Principal-Id", "owner", "X-Role", "approver");

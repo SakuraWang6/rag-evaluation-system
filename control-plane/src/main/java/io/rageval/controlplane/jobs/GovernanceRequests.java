@@ -80,7 +80,10 @@ class GovernanceRequests {
                 }
                 String pin = result.path("report_digest").asText(result.path("exception_digest")
                         .asText(result.path("registration_digest").asText(hash)));
-                if ("case.read".equals(operation)) {
+                if (operation.startsWith("diagnosis.")) {
+                    // Bind the bounded selection or answer without logging its coordinates.
+                    pin = StudyManifest.fingerprint(result);
+                } else if ("case.read".equals(operation)) {
                     // A reviewer can match a disclosed coordinate to its digest
                     // without putting case identifiers or restricted text in the log.
                     var coordinate = store.mapper.createObjectNode();

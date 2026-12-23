@@ -13,8 +13,10 @@ import java.util.List;
 import java.util.UUID;
 import java.util.regex.Pattern;
 import org.junit.jupiter.api.Test;
+import org.springframework.test.context.TestPropertySource;
 
 /** Synthetic QASPER and TAT-QA sources, with real catalog, execution, verification and disclosure handoffs. */
+@TestPropertySource(properties = "jobs.diagnostics-enabled=true")
 class St024Test extends GovernanceSupport {
     private static final String API = "/api/v1/";
     private static final String OWNER = "researcher-1";
@@ -36,7 +38,10 @@ class St024Test extends GovernanceSupport {
         assertThat(read(OWNER, runProgress).status()).isEqualTo(403);
         assertThat(count("SELECT count(*) FROM run_events WHERE case_id IS NOT NULL OR repetition IS NOT NULL"))
                 .isZero();
-        denied(OWNER, report, detail, pin(randomUUID().toString(), digest));
+        String absent = pin(randomUUID().toString(), digest);
+        denied(OWNER, report, detail, absent);
+        var diagnostics = new DiagnosisChecks(this, studyPath, run);
+        diagnostics.denied(OWNER, absent);
 
         var approval = mapper.createObjectNode().put("registration_id", request.required("registration_id").asText())
                 .put("subject_id", OWNER).put("report_digest", digest).put("reason", "inspect synthetic report")
@@ -58,8 +63,10 @@ class St024Test extends GovernanceSupport {
         assertThat(individual.body().toString()).doesNotContain("F03-Q02", "case_id", "营业收入");
         assertThat(read("another", runProgress + scope).status()).isEqualTo(403);
         assertThat(read(OWNER, runProgress + pin(id, EVIDENCE)).status()).isEqualTo(403);
-        checkReport(disclosed(report + scope, digest));
-        checkRevenue(disclosed(detail + scope + "&repetition=1", digest), run);
+        var summary = disclosed(report + scope, digest);
+        var revenue = disclosed(detail + scope + "&repetition=1", digest);
+        checkReport(summary);
+        checkRevenue(revenue, run);
         assertThat(read(OWNER, API + "disclosures/" + id + "/export").status()).isEqualTo(403);
 
         var headers = headers("reviewer", "approver");
@@ -86,11 +93,15 @@ class St024Test extends GovernanceSupport {
         assertThat(read("another", studyPath).status()).isEqualTo(404);
         String grant = shared.body().required("disclosure_id").asText();
         assertThat(read("another", report + pin(grant, digest)).status()).isEqualTo(200);
+        String paired = diagnostics.verify(OWNER, pin(grant, digest), summary, revenue);
+        diagnostics.verifyMcp(summary, grant, paired, "active");
         headers.put("Idempotency-Key", "stop-sharing");
         assertThat(exchange("POST", API + "disclosures/" + grant + "/revoke",
                 mapper.createObjectNode().put("reason", "shared review ended"), headers).status()).isEqualTo(200);
         assertThat(read("another", API + "studies").body().required("items").size()).isZero();
         assertThat(read("another", report + pin(grant, digest)).status()).isEqualTo(403);
+        diagnostics.denied("another", pin(grant, digest));
+        diagnostics.verifyMcp(summary, grant, paired, "revoked");
     }
 
     private ObjectNode startStudy() throws Exception {
