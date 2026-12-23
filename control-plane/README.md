@@ -288,8 +288,8 @@ managed_eval create-suite-plans papers-internal-holdout 1 --digest "$digest" \
       "correction_scope": "registered_domains",
       "missing_policy": "complete_pairs",
       "domains": {
-        "qasper": {"minimum_documents": 20, "minimum_gain": 0.03, "evidence_coverage": 0.8},
-        "tatqa": {"minimum_documents": 20, "minimum_gain": 0.03, "evidence_coverage": 0.8}
+        "qasper": {"minimum_documents": 20, "minimum_gain": 0.03, "minimum_evidence_observation_rate": 0.8},
+        "tatqa": {"minimum_documents": 20, "minimum_gain": 0.03, "minimum_evidence_observation_rate": 0.8}
       }
     }
   }
@@ -300,15 +300,18 @@ managed_eval create-suite-plans papers-internal-holdout 1 --digest "$digest" \
 
 #### 预览与审批的材料核验
 
-- 每个领域都要登记独立规则，键集合须与入选套件的领域完全一致。`minimum_documents` 取 2 至 1000000，`minimum_gain` 和 `evidence_coverage` 均取 0 至 1。置信水平为 0.90 至 0.99，重采样 1000 至 100000 次，种子为 0 至 2147483647 的整数。禁止事后排除、旧版全局 `thresholds` 或旧检验协议。
+- 每个领域都要登记独立规则，键集合须与入选套件的领域完全一致。`minimum_documents` 取 2 至 1000000，`minimum_gain` 和 `minimum_evidence_observation_rate` 均取 0 至 1。置信水平为 0.90 至 0.99，重采样 1000 至 100000 次，种子为 0 至 2147483647 的整数。禁止事后排除、旧版全局 `thresholds` 或旧检验协议。
 - [#35](https://github.com/SakuraWang6/rag-evaluation-system/issues/35) 的 `PUBLIC_HOLDOUT` 必须由受控来源证明材料真实，且使用真实 Worker、经核验的模型和两个独立来源。`qasper`、`papers`、`science` 归属 QASPER，`tatqa`、`finance` 归属 TAT-QA。未知或来源不符的领域返回 `409 UNVERIFIED_DOMAIN`，同一来源拆成两个领域返回 `409 DEPENDENT_DOMAINS`。修改标签无法升级合成材料。
-- 同域多个套件按独立原文档家族合计。重复家族或额度池禁止入选。预览、登记和批准前按域核对家族数，低于门槛返回 `409 INSUFFICIENT_DOCUMENTS_<大写领域名>`，不占用额度。达到门槛仍须在报告中复核实际完整配对数。
+- 同域多个套件按独立原文档家族合计。重复家族或额度池禁止入选。每份成员计划用 `primary_scope` 固定可答题数和逐题适用性摘要。各臂的题目、适用性和重复次数须完全一致。预览只展示总家族数 `family_count`、至少含一道可答题的家族数 `primary_family_count` 和仅拒答家族数 `refusal_only_family_count`。预览、登记和批准前按域核对主指标适用家族数，低于门槛返回 `409 INSUFFICIENT_DOCUMENTS_<大写领域名>`，不占用额度。达到门槛仍须在报告中复核实际完整配对数。
 
 #### 判读报告
 
-`managed-report/2` 将文档分母、配对统计、计算结果、诊断和已计量查询成本纳入冻结摘要。每次读取复验整批原始产物。历史报告保留原冻结内容。详见[文档等权分析](../docs/design/02-evaluation.md)和[合成校准记录](../docs/research/inference-calibration.json)。
+`managed-report/3` 将文档分母、配对统计、计算结果、诊断和已计量查询成本纳入冻结摘要。每次读取复验整批原始产物。历史报告保留原冻结内容。详见[文档等权分析](../docs/design/02-evaluation.md)和[合成校准记录](../docs/research/inference-calibration.json)。
 
-- `classification` 表示执行资格，`inference.data_kind` 标记材料，`domains[].inference.status` 表示分域推断资格。仅对完整的主对照配对计算文档等权差。合成材料、探索执行、主对照缺判、独立文档不足或证据覆盖不足均限制推断。某一域的主对照缺判或覆盖不足只限制该域，C/D 参考组缺判不单独否定 A/B。差值仅有浮点舍入波动等退化情形标为 `DEGENERATE_RESAMPLING`，只作描述。
+- 每域的 `documents` 包含 `primary_documents` 和 `refusal_only_documents`。每篇文档的 `planned` 只计可答题的预定题次。整篇仅含拒答题时仍保留文档及拒答统计，增益为空，不计缺配对。若全域没有适用文档则显示 `NO_APPLICABLE_DOCUMENTS`。可答题任一侧缺判仍计入 `missing`。
+- 各臂 `evidence_observation_rate` 是可判定上下文证据的题次占全部可答题次的比例。两主臂各自须达到预登记的 `minimum_evidence_observation_rate`。这是可观测性条件，命中率不参与资格判断。
+- `evidence_complete_rate` 以可观测题次为分母。完整命中、部分命中和全缺次数分别记作 `evidence_complete`、`evidence_partial`、`evidence_missing`。不可观测次数单列，`evidence_unavailable_reasons` 只披露执行失败 `execution_failed`、上下文轨迹不可用 `no_trace` 和定位不确定 `unlocalized` 的计数。分母为零时比率为 `null`。历史第 2 版的 `evidence_coverage` 只表示可观测率，不反推命中。旧版按原始摘要只读。
+- `classification` 表示执行资格，`inference.data_kind` 标记材料，`domains[].inference.status` 表示分域推断资格。仅对完整的主对照配对计算文档等权差。合成材料、探索执行、主对照缺判、独立文档不足或证据可观测率不足均限制推断。某一域的主对照缺判或可观测率不足只限制该域，C/D 参考组缺判不单独否定 A/B。差值仅有浮点舍入波动等退化情形标为 `DEGENERATE_RESAMPLING`，只作描述。
 - `document-bootstrap/2` 在固定样本量、独立文档和文档通过率差位于 [−1, 1] 的前提下整篇重采样。输出 `inference.interval=bonferroni_basic_hoeffding`，同时区间包住基本 Bootstrap 区间和 Hoeffding 界，并截在 [−1, 1] 内。单侧原始 p 值取中心化 Bootstrap 与 Hoeffding 上界的较大值，再按登记的全部领域做 Holm 校正。不可估计域以 1 保留校正位置，对外不报告该域 p 值。
 - 只有校正 p 值不大于 `1 − confidence_level` 且区间下界严格高于 `minimum_gain` 的领域才标记 `PRACTICAL_GAIN`。两个领域都满足条件才能得到 `BOTH_DOMAINS_IMPROVED`。
 - 仅比较同成员、同 Release、问题、轮次和种子。对每个阶段按顺序核对原生块标识和内容摘要。相同前缀不足以证明全序列一致。候选或排序不同、观测不足、索引挂载或严格对照缺证时，限制为完整配置差异。上游一致时，仍须有已核验来源和组装阶段证据损失量才可定位改善。每次检查复用已有产物，不发起检索。

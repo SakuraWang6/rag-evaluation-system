@@ -49,7 +49,7 @@ def _plans(seed: int) -> tuple[InferencePlan, ...]:
                 key: {
                     "minimum_documents": 8,
                     "minimum_gain": MARGIN,
-                    "evidence_coverage": 0.8,
+                    "minimum_evidence_observation_rate": 0.8,
                 }
                 for key in DOMAINS
             },
@@ -65,10 +65,10 @@ def _evaluate(samples, plan):
     rows = [
         {
             "domain": key,
-            "document_results": [{"delta": value} for value in sample],
+            "document_results": [{"planned": 1, "delta": value} for value in sample],
             "delta": fmean(sample),
             "missing": 0,
-            "arms": [{"primary": True, "evidence_coverage": 1.0}] * 2,
+            "arms": [{"primary": True, "evidence_observation_rate": 1.0}] * 2,
         }
         for key, sample in zip(DOMAINS, samples, strict=True)
     ]

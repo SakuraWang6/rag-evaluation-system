@@ -135,7 +135,7 @@ abstract class GovernanceSupport extends ManagedTestSupport {
             var catalog = exchange("GET", "/api/v1/suites/" + suite, null, headers("owner", "researcher"));
             var domain = catalog.body().required("domain").asText();
             domains.putObject(domain).put("minimum_documents", 20).put("minimum_gain", 0.03)
-                    .put("evidence_coverage", 0.8);
+                    .put("minimum_evidence_observation_rate", 0.8);
         }
         analysis.putArray("exclusions");
         body.putObject("execution_policy").put("concurrency", 1).put("failure_policy", "fail")

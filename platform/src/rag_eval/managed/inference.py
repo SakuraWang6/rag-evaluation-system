@@ -20,7 +20,7 @@ class DomainRule(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
     minimum_documents: int = Field(ge=2, le=1_000_000)
     minimum_gain: float = Field(ge=0, le=1)
-    evidence_coverage: float = Field(ge=0, le=1)
+    minimum_evidence_observation_rate: float = Field(ge=0, le=1)
 
 
 class InferencePlan(BaseModel):
@@ -151,7 +151,7 @@ def infer(
     for domain in domains:
         key = domain["domain"]
         rule = plan.domains[key]
-        documents = domain["document_results"]
+        documents = [doc for doc in domain["document_results"] if doc["planned"] > 0]
         sample = [doc["delta"] for doc in documents if doc["delta"] is not None]
         reasons = []
         if data_kind != "PUBLIC_HOLDOUT":
@@ -162,7 +162,9 @@ def infer(
             reasons.append("EXPLORATORY_EXECUTION")
         if len(domains) != 2 or len(names) != 2 or names != family:
             reasons.append("INCOMPLETE_FAMILY")
-        if (
+        if not documents:
+            reasons.append("NO_APPLICABLE_DOCUMENTS")
+        elif (
             domain["missing"]
             or domain["delta"] is None
             or len(sample) != len(documents)
@@ -170,13 +172,17 @@ def infer(
             reasons.append("INCOMPLETE_PAIRS")
         if len(sample) < rule.minimum_documents:
             reasons.append("INSUFFICIENT_DOCUMENTS")
-        coverage = [
-            arm["evidence_coverage"] for arm in domain["arms"] if arm["primary"]
+        observation_rates = [
+            arm["evidence_observation_rate"] for arm in domain["arms"] if arm["primary"]
         ]
-        if len(coverage) != 2 or any(
-            rate is None or not rule.evidence_coverage <= rate <= 1 for rate in coverage
+        if documents and (
+            len(observation_rates) != 2
+            or any(
+                rate is None or not rule.minimum_evidence_observation_rate <= rate <= 1
+                for rate in observation_rates
+            )
         ):
-            reasons.append("INSUFFICIENT_COVERAGE")
+            reasons.append("INSUFFICIENT_OBSERVATION")
         result = {
             "status": "DESCRIPTIVE",
             "effect": "UNDETERMINED",
@@ -184,7 +190,7 @@ def infer(
             "complete_documents": len(sample),
             "minimum_documents": rule.minimum_documents,
             "minimum_gain": rule.minimum_gain,
-            "evidence_coverage": rule.evidence_coverage,
+            "minimum_evidence_observation_rate": rule.minimum_evidence_observation_rate,
             "lower": None,
             "upper": None,
             "p_value": None,

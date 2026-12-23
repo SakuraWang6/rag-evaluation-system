@@ -72,7 +72,7 @@ record StudyProtocol(JsonNode definition) {
                     422, "INVALID_DOMAIN_RULE");
             integer(rule, "minimum_documents", 2, 1_000_000);
             decimal(rule, "minimum_gain", 0, 1);
-            decimal(rule, "evidence_coverage", 0, 1);
+            decimal(rule, "minimum_evidence_observation_rate", 0, 1);
         });
     }
 

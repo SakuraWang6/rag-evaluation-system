@@ -6,7 +6,7 @@ import hashlib
 import hmac
 import os
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from fractions import Fraction
 from pathlib import Path
 from statistics import fmean
@@ -18,7 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from rag_eval.artifact_contract import artifact_digest, canonical_artifact_bytes
 from rag_eval.contracts.benchmark import BenchmarkAnswerKindV2
-from rag_eval.contracts.observation import ObservationStatus
+from rag_eval.contracts.observation import ObservationCompleteness, ObservationStatus
 from rag_eval.managed import attribution
 from rag_eval.managed.admission import Dispatch
 from rag_eval.managed.inference import infer, plan_for
@@ -31,7 +31,7 @@ from rag_eval.managed.protocols import (
 from rag_eval.managed.qualification import strict_pair, strict_reference
 from rag_eval.managed.receipts import publication
 from rag_eval.runs.models import RunArtifactCaseV2
-from rag_eval.runs.plans import digest_json
+from rag_eval.runs.plans import PrimaryScope, digest_json
 from rag_eval.runs.records import RunRecordStateV2
 
 if TYPE_CHECKING:
@@ -149,7 +149,7 @@ class ReadRequest(_Model):
         return self
 
 
-class Decision(_Model):
+class _DecisionFields(_Model):
     run_id: RunId
     case_id: Identifier
     repetition: int
@@ -157,7 +157,6 @@ class Decision(_Model):
     view_digest: Digest
     authorization_digest: Digest
     answerable: bool
-    evidence_observed: bool
     verdict: Literal["correct", "incorrect", "needs_review", "unavailable"]
     correctness_revision: int = 0
     support_revision: int = 0
@@ -171,14 +170,25 @@ class Decision(_Model):
     worker_identity_digest: Digest | None = None
 
 
+class Decision(_DecisionFields):
+    evidence_result: Literal[
+        "complete", "partial", "missing", "execution_failed", "no_trace", "unlocalized"
+    ]
+
+
+class _ArchivedDecision(_DecisionFields):
+    # v1 and v2 did not retain enough information to reconstruct a hit rate.
+    evidence_observed: bool
+
+
 class _SnapshotFields(_Model):
     classification: Classification
-    decisions: tuple[Decision, ...]
     domains_digest: Digest
 
 
 class _Publication(_SnapshotFields):
-    version: Literal["managed-report/2"]
+    version: Literal["managed-report/3"]
+    decisions: tuple[Decision, ...]
     projection: dict
     batch: FreezeRequest
 
@@ -186,9 +196,18 @@ class _Publication(_SnapshotFields):
 class Snapshot(_SnapshotFields):
     """Decoder for previously frozen bytes, never used to issue a report."""
 
-    version: Literal["managed-report/1", "managed-report/2"]
+    version: Literal["managed-report/1", "managed-report/2", "managed-report/3"]
+    decisions: tuple[Decision, ...] | tuple[_ArchivedDecision, ...]
     projection: dict | None = None
     batch: _ArchivedBatch
+
+    @model_validator(mode="after")
+    def check_version(self):
+        if not self.decisions or isinstance(self.decisions[0], Decision) != (
+            self.version == "managed-report/3"
+        ):
+            raise ValueError("unexpected evidence record for report version")
+        return self
 
 
 def _verified_cases(service: PlatformService, batch: _Batch):
@@ -231,8 +250,15 @@ def _verified_cases(service: PlatformService, batch: _Batch):
             raise ValueError("unverified study model profile")
         publication(service.run_history, record)
         plan = service.run_history.plan(run.run_id)
+        if isinstance(batch, FreezeRequest) and (
+            not plan.primary_scope
+            or plan.primary_scope.model_dump(mode="json")
+            != dispatch.expected.get("primary_scope")
+        ):
+            raise ValueError("unverified primary scope")
         pair = (
             run.domain,
+            plan.primary_scope,
             dispatch.grant_id,
             plan.benchmark_release,
             plan.case_ids,
@@ -251,7 +277,11 @@ def _verified_cases(service: PlatformService, batch: _Batch):
             for case_id in plan.case_ids
             for repetition in range(1, plan.repetitions + 1)
         }
+        applicable = {}
         for case in reader.cases():
+            answerable = case.gold_answer.kind != BenchmarkAnswerKindV2.ABSTAIN
+            if applicable.setdefault(case.case_id, answerable) != answerable:
+                raise ValueError("inconsistent applicability across repetitions")
             key = case.case_id, case.repetition, case.seed
             if key not in expected:
                 raise ValueError("unregistered case, repetition or seed")
@@ -264,6 +294,25 @@ def _verified_cases(service: PlatformService, batch: _Batch):
             yield run, case, dispatch, receipt
         if expected:
             raise ValueError("incomplete frozen document")
+        if (
+            plan.primary_scope
+            and PrimaryScope.from_cases(applicable) != plan.primary_scope
+        ):
+            raise ValueError("primary scope differs from execution")
+
+
+def _evidence_result(case: RunArtifactCaseV2) -> str:
+    if case.status != "completed":
+        return "execution_failed"
+    if case.evidence_judgment.status.value == "observed":
+        return case.evidence_judgment.value
+    if (
+        not case.adapter_result
+        or case.adapter_result.trace.final_context.observation_status
+        != ObservationStatus.OBSERVED
+    ):
+        return "no_trace"
+    return "unlocalized"
 
 
 def _decision(
@@ -299,9 +348,13 @@ def _decision(
     decision = correctness.latest_human or correctness.latest
     verdict = case.answer_judgment.value or case.answer_judgment.status.value
     if (
-        not case.adapter_result
+        case.status != "completed"
+        or not case.adapter_result
         or case.adapter_result.trace.answer.observation_status
         != ObservationStatus.OBSERVED
+        or case.adapter_result.trace.answer.completeness
+        != ObservationCompleteness.COMPLETE
+        or verdict == "unavailable"
     ):
         verdict = "unavailable"
     elif decision:
@@ -322,7 +375,7 @@ def _decision(
         ),
         worker_identity_digest=research.get("worker_identity_digest"),
         answerable=case.gold_answer.kind != BenchmarkAnswerKindV2.ABSTAIN,
-        evidence_observed=case.evidence_judgment.status.value == "observed",
+        evidence_result=_evidence_result(case),
         verdict=verdict,
         correctness_revision=decision.revision if decision else 0,
         support_revision=support_review.revision if support_review else 0,
@@ -360,7 +413,7 @@ def _arm_stats(code: str, rows: dict) -> dict:
     }
 
 
-def _domains(batch: _Batch, decisions: tuple[Decision, ...]) -> list[dict]:
+def _domains(batch: _Batch, decisions: tuple[_DecisionFields, ...]) -> list[dict]:
     """Original managed-report/1 projection, including its rate subtraction."""
     runs = {run.run_id: run for run in batch.runs}
     groups = defaultdict(lambda: defaultdict(dict))
@@ -438,6 +491,26 @@ def _classification(
     return "CONFIRMATORY"
 
 
+def _evidence_stats(rows: list[Decision]) -> dict:
+    counts = Counter(row.evidence_result for row in rows if row.answerable)
+    observed = counts["complete"] + counts["partial"] + counts["missing"]
+    reasons = {
+        key: counts[key]
+        for key in ("execution_failed", "no_trace", "unlocalized")
+        if counts[key]
+    }
+    return {
+        "evidence_observed": observed,
+        "evidence_observation_rate": observed / counts.total() if counts else None,
+        "evidence_complete": counts["complete"],
+        "evidence_partial": counts["partial"],
+        "evidence_missing": counts["missing"],
+        "evidence_complete_rate": counts["complete"] / observed if observed else None,
+        "evidence_unavailable": sum(reasons.values()),
+        "evidence_unavailable_reasons": reasons,
+    }
+
+
 def _results(batch: FreezeRequest, decisions, controls):
     """Project complete document clusters and pair observations without another retrieval."""
     protocol = batch.protocol
@@ -453,6 +526,8 @@ def _results(batch: FreezeRequest, decisions, controls):
             raise ValueError("duplicate report coordinate")
         rows[key] = row
 
+    if {(m, a) for m in groups for a in groups[m]} != pins.keys():
+        raise ValueError("missing registered document or arm")
     domains = _domains(batch, decisions)
     diagnostics = {}
     for summary in domains:
@@ -465,7 +540,11 @@ def _results(batch: FreezeRequest, decisions, controls):
             arms = groups[member]
             baseline = arms[first]
             if not baseline or any(
-                set(rows) != set(baseline) for rows in arms.values()
+                rows.keys() != baseline.keys()
+                or any(
+                    row.answerable != baseline[k].answerable for k, row in rows.items()
+                )
+                for rows in arms.values()
             ):
                 raise ValueError("unpaired case coordinates")
             scores = []
@@ -514,7 +593,10 @@ def _results(batch: FreezeRequest, decisions, controls):
                     "delta": float(gain) if gain is not None else None,
                 }
             )
+        applicable = sum(doc["planned"] > 0 for doc in documents)
         summary.update(
+            primary_documents=applicable,
+            refusal_only_documents=len(documents) - applicable,
             document_results=documents,
             delta=float(sum(gains) / len(gains))
             if gains and not summary["missing"]
@@ -527,7 +609,6 @@ def _results(batch: FreezeRequest, decisions, controls):
             code = arm["arm_code"]
             selected = [pins[member, code] for member in members]
             rows = [row for member in members for row in groups[member][code].values()]
-            coverage = [row.evidence_observed for row in rows if row.answerable]
             workers = {row.worker_identity_digest for row in rows}
             tokens = [pin.query_tokens for pin in selected]
             measured = batch.metering_complete and None not in tokens
@@ -542,8 +623,7 @@ def _results(batch: FreezeRequest, decisions, controls):
                 failed=sum(row.failed for row in rows),
                 needs_review=sum(row.verdict == "needs_review" for row in rows),
                 unavailable=sum(row.verdict == "unavailable" for row in rows),
-                evidence_observed=sum(coverage),
-                evidence_coverage=fmean(coverage) if coverage else None,
+                **_evidence_stats(rows),
                 query_tokens=sum(tokens) if measured else None,
                 tokens_per_query=sum(tokens) / len(rows) if measured else None,
             )
@@ -593,7 +673,7 @@ def _freeze_projection(service, batch, decisions):
         for row in decisions
     )
     return _Publication(
-        version="managed-report/2",
+        version="managed-report/3",
         batch=batch,
         classification=classification,
         decisions=pinned,

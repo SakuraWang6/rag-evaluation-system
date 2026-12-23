@@ -17,7 +17,8 @@ final class ReportProjection {
             require(scope.path(key).equals(result.path(key)), 409, "ARTIFACT_INVALID");
         }
         boolean versioned = result.has("version");
-        require(!versioned || "managed-report/2".equals(result.path("version").textValue()), 409, "ARTIFACT_INVALID");
+        require(!versioned || Set.of("managed-report/2", "managed-report/3").contains(result.path("version").asText()),
+                409, "ARTIFACT_INVALID");
         if (scope.has("run_id")) {
             checkCase(result, versioned);
         } else {
@@ -72,7 +73,7 @@ final class ReportProjection {
         }
         for (var domain : array(result, "domains")) {
             if (versioned) {
-                checkDomain(domain);
+                checkDomain(domain, "managed-report/3".equals(result.path("version").textValue()));
             } else {
                 fields(domain, Set.of("arms"), "domain", "documents", "wins", "losses", "ties", "paired", "missing", "delta");
                 for (var arm : array(domain, "arms")) {
@@ -83,17 +84,46 @@ final class ReportProjection {
         }
     }
 
-    private static void checkDomain(JsonNode domain) {
-        fields(domain, Set.of("arms", "document_results", "inference", "attribution"), "domain", "documents", "wins",
-                "losses", "ties", "paired", "missing", "delta", "planned", "questions");
-        for (var arm : array(domain, "arms")) {
-            fields(arm, Set.of(), "arm_code", "answerable", "judged", "correct", "pass_rate", "unanswerable",
-                    "correct_refusals", "primary", "adapter_id", "config_digest", "worker_identity_digest", "queries",
-                    "failed", "needs_review", "unavailable", "evidence_observed", "evidence_coverage",
-                    "query_tokens", "tokens_per_query");
+    private static void checkDomain(JsonNode domain, boolean current) {
+        var nested = Set.of("arms", "document_results", "inference", "attribution");
+        if (current) {
+            fields(domain, nested, "domain", "documents", "wins", "losses", "ties", "paired", "missing", "delta",
+                    "planned", "questions", "primary_documents", "refusal_only_documents");
+        } else {
+            fields(domain, nested, "domain", "documents", "wins", "losses", "ties", "paired", "missing", "delta",
+                    "planned", "questions");
         }
-        for (var document : array(domain, "document_results")) {
+        for (var arm : array(domain, "arms")) {
+            if (current) {
+                checkArm(arm, count(domain, "planned"));
+            } else {
+                fields(arm, Set.of(), "arm_code", "answerable", "judged", "correct", "pass_rate", "unanswerable",
+                        "correct_refusals", "primary", "adapter_id", "config_digest", "worker_identity_digest", "queries",
+                        "failed", "needs_review", "unavailable", "evidence_observed", "evidence_coverage",
+                        "query_tokens", "tokens_per_query");
+            }
+        }
+        int applicable = 0;
+        int complete = 0;
+        long planned = 0;
+        long paired = 0;
+        var documents = array(domain, "document_results");
+        for (var document : documents) {
             fields(document, Set.of("arms"), "member_id", "planned", "paired", "missing", "questions", "delta");
+            if (current) {
+                long n = count(document, "planned");
+                long actual = count(document, "paired");
+                require(n == actual + count(document, "missing") && ((n > 0 && n == actual)
+                        ? document.path("delta").isNumber() : document.path("delta").isNull()), 409, "ARTIFACT_INVALID");
+                planned += n;
+                paired += actual;
+                if (n > 0) {
+                    applicable++;
+                    if (n == actual) {
+                        complete++;
+                    }
+                }
+            }
             for (var arm : array(document, "arms")) {
                 fields(arm, Set.of(), "arm_code", "run_id", "answerable", "judged", "correct", "pass_rate",
                         "unanswerable", "correct_refusals");
@@ -101,7 +131,16 @@ final class ReportProjection {
         }
         var inference = domain.path("inference");
         fields(inference, Set.of("reasons"), "status", "effect", "complete_documents", "minimum_documents",
-                "minimum_gain", "evidence_coverage", "lower", "upper", "p_value", "adjusted_p_value");
+                "minimum_gain", current ? "minimum_evidence_observation_rate" : "evidence_coverage",
+                "lower", "upper", "p_value", "adjusted_p_value");
+        if (current) {
+            require(count(domain, "documents") == documents.size()
+                    && count(domain, "primary_documents") == applicable
+                    && count(domain, "refusal_only_documents") == documents.size() - applicable
+                    && count(inference, "complete_documents") == complete
+                    && count(domain, "planned") == planned && count(domain, "paired") == paired
+                    && count(domain, "missing") == planned - paired, 409, "ARTIFACT_INVALID");
+        }
         for (var reason : array(inference, "reasons")) {
             require(reason.isTextual() && reason.asText().matches("[A-Z_]{1,64}"), 409, "ARTIFACT_INVALID");
         }
@@ -111,6 +150,42 @@ final class ReportProjection {
         for (var stage : array(attribution, "stages")) {
             fields(stage, Set.of(), "stage", "matched", "different", "unavailable", "comparable");
         }
+    }
+
+    private static void checkArm(JsonNode arm, long planned) {
+        fields(arm, Set.of("evidence_unavailable_reasons"), "arm_code", "answerable", "judged", "correct",
+                "pass_rate", "unanswerable", "correct_refusals", "primary", "adapter_id", "config_digest",
+                "worker_identity_digest", "queries", "failed", "needs_review", "unavailable", "evidence_observed",
+                "evidence_observation_rate", "evidence_complete", "evidence_partial", "evidence_missing",
+                "evidence_complete_rate", "evidence_unavailable", "query_tokens", "tokens_per_query");
+        var reasons = arm.path("evidence_unavailable_reasons");
+        require(reasons.isObject(), 409, "ARTIFACT_INVALID");
+        var allowed = Set.of("execution_failed", "no_trace", "unlocalized");
+        long unavailable = 0;
+        for (var entries = reasons.fieldNames(); entries.hasNext();) {
+            String key = entries.next();
+            require(allowed.contains(key), 409, "ARTIFACT_INVALID");
+            unavailable += count(reasons, key);
+        }
+        long observed = count(arm, "evidence_observed");
+        long hits = count(arm, "evidence_complete");
+        require(count(arm, "answerable") == planned && planned + count(arm, "unanswerable") == count(arm, "queries")
+                && hits + count(arm, "evidence_partial") + count(arm, "evidence_missing") == observed
+                && count(arm, "evidence_unavailable") == unavailable && observed + unavailable == planned,
+                409, "ARTIFACT_INVALID");
+        rate(arm.path("evidence_observation_rate"), observed, planned);
+        rate(arm.path("evidence_complete_rate"), hits, observed);
+    }
+
+    private static long count(JsonNode node, String name) {
+        var value = node.path(name);
+        require(value.isIntegralNumber() && value.canConvertToInt() && value.intValue() >= 0, 409, "ARTIFACT_INVALID");
+        return value.longValue();
+    }
+
+    private static void rate(JsonNode node, long numerator, long denominator) {
+        require(denominator == 0 ? node.isNull() : node.isNumber()
+                && Math.abs(node.doubleValue() - (double) numerator / denominator) < 1e-12, 409, "ARTIFACT_INVALID");
     }
 
     private static JsonNode array(JsonNode node, String key) {

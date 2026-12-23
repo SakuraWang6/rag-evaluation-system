@@ -16,17 +16,24 @@ import pytest
 from fastapi.testclient import TestClient
 
 from rag_eval.api import create_app
+from rag_eval.contracts.observation import (
+    ObservationCompleteness,
+    ObservationStatus,
+    StageName,
+)
 from rag_eval.managed import reports
 from rag_eval.managed.coordination import Execution
 from rag_eval.managed.reports import (
     Decision,
     FreezeRequest,
     _classification,
+    _decision,
     _domains,
     _locations,
     _text,
 )
 from rag_eval.reviews import CaseReviewSource, CaseReviewVerdict
+from rag_eval.runs.orchestration import EvaluationEngine
 from tests.rag_eval_platform.managed_fixture import fixture, prepare_sealed_pair
 from tests.rag_eval_platform.test_managed_execution import SECRET, Job, _headers, _reply
 from tests.rag_eval_platform.test_managed_inference import (
@@ -308,6 +315,11 @@ def test_frozen_versions_are_immutable_and_revalidate_the_whole_batch(
             pin.pop("config_digest")
             pin.pop("query_tokens")
         for pin, item in zip(frozen.batch.runs, historical["decisions"], strict=True):
+            item["evidence_observed"] = item.pop("evidence_result") in {
+                "complete",
+                "partial",
+                "missing",
+            }
             source = service.run_history.artifact_reader(pin.run_id).cases()[0]
             item["view_digest"] = reports.digest_json(
                 reports._case_view(pin, source, item["verdict"])
@@ -335,7 +347,9 @@ def test_frozen_versions_are_immutable_and_revalidate_the_whole_batch(
         # Even full scores and an optimistic controller cannot promote a fake worker.
         formal = frozen.batch.model_copy(update={"classification": "CONFIRMATORY"})
         judged = tuple(
-            item.model_copy(update={"verdict": "correct", "evidence_observed": True})
+            item.model_copy(
+                update={"verdict": "correct", "evidence_result": "complete"}
+            )
             for item in frozen.decisions
         )
         verify = Mock(wraps=reports.strict_pair)
@@ -370,9 +384,29 @@ def _verify_archived_inference(service, frozen, home, monkeypatch):
         run_history=service.run_history,
     )
     record = frozen.model_dump(mode="json")
+    record["version"] = "managed-report/2"
+    for item in record["decisions"]:
+        item["evidence_observed"] = item.pop("evidence_result") in {
+            "complete",
+            "partial",
+            "missing",
+        }
+    for domain in record["projection"]["domains"]:
+        domain.pop("primary_documents")
+        domain.pop("refusal_only_documents")
+        rule = domain["inference"]
+        rule["evidence_coverage"] = rule.pop("minimum_evidence_observation_rate")
+        for arm in domain["arms"]:
+            rate = arm["evidence_observation_rate"]
+            for key in list(arm):
+                if key.startswith("evidence_") and key != "evidence_observed":
+                    arm.pop(key)
+            arm["evidence_coverage"] = rate
     analysis = record["batch"]["analysis"]
     analysis.pop("protocol")
     old = parameters(("qasper",), data_kind="SYNTHETIC")
+    for rule in old["domains"].values():
+        rule["evidence_coverage"] = rule.pop("minimum_evidence_observation_rate")
     analysis["inference"] = old
     for run, item in zip(frozen.batch.runs, record["decisions"], strict=True):
         path = Path("managed") / run.run_id / "dispatch.json"
@@ -415,6 +449,9 @@ def _verify_archived_inference(service, frozen, home, monkeypatch):
         copied = current.model_copy(
             update={"analysis": current.analysis | {"inference": old}}
         )
+        with pytest.raises(ValueError, match="minimum_evidence_observation_rate"):
+            reports.freeze_report(archive, copied)
+        copied.analysis["inference"] = parameters(("qasper",), data_kind="SYNTHETIC")
         with pytest.raises(ValueError, match="document-bootstrap/2"):
             reports.freeze_report(archive, copied)
 
@@ -448,7 +485,7 @@ def test_document_weighting_and_missing_pairs_cannot_inflate_a_rate(monkeypatch)
                             view_digest=DIGEST,
                             authorization_digest=DIGEST,
                             answerable=True,
-                            evidence_observed=True,
+                            evidence_result="complete",
                             verdict="correct"
                             if doc == 0 or code == "B"
                             else "incorrect",
@@ -484,7 +521,7 @@ def test_document_weighting_and_missing_pairs_cannot_inflate_a_rate(monkeypatch)
     assert _classification(None, formal, rows, [summary]) == "EXPLORATORY"
     reference.return_value = True
     insufficient = [
-        item.model_copy(update={"evidence_observed": False}) for item in rows
+        item.model_copy(update={"evidence_result": "no_trace"}) for item in rows
     ]
     # Missing evidence or an answer affects that domain, not execution identity.
     assert _classification(None, formal, insufficient, [summary]) == "CONFIRMATORY"
@@ -552,7 +589,7 @@ def test_registered_two_document_example_weights_documents_and_not_repetitions()
                         view_digest=DIGEST,
                         authorization_digest=DIGEST,
                         answerable=True,
-                        evidence_observed=True,
+                        evidence_result="complete",
                         verdict="correct" if i < passed else "incorrect",
                         correctness_digest=DIGEST,
                         support_digest=DIGEST,
@@ -621,7 +658,7 @@ def _paired_study(arms="ABCD", *, counts=None, plan=None, size=8):
                         view_digest=DIGEST,
                         authorization_digest=DIGEST,
                         answerable=True,
-                        evidence_observed=code != "D",
+                        evidence_result="complete" if code != "D" else "no_trace",
                         verdict="correct" if j < passed else "incorrect",
                         correctness_digest=DIGEST,
                         support_digest=DIGEST,
@@ -664,6 +701,193 @@ def freeze_pair(tmp_path, monkeypatch):
             return reports.read_report(service, query)
 
     return freeze
+
+
+@pytest.mark.parametrize("size", [8, 9, 64])
+def test_refusal_only_documents_are_outside_the_planned_endpoint(freeze_pair, size):
+    batch, rows = _paired_study("AB", size=size)
+    for i in range(10):
+        rows[i] = rows[i].model_copy(update={"answerable": False, "verdict": "correct"})
+    result = freeze_pair(batch, rows)
+    assert result["version"] == "managed-report/3"
+    first, second = result["domains"]
+    assert first["documents"] == second["primary_documents"] == size
+    assert first["primary_documents"] == size - 1
+    assert first["refusal_only_documents"] == 1
+    assert first["paired"] == first["planned"] == (size - 1) * 5
+    assert first["missing"] == first["document_results"][0]["planned"] == 0
+    assert first["document_results"][0]["delta"] is None
+    for arm in first["arms"]:
+        assert arm["unanswerable"] == arm["correct_refusals"] == 5
+        assert arm["evidence_observed"] == arm["answerable"] == first["planned"]
+    estimate = first["inference"]
+    assert estimate["complete_documents"] == size - 1
+    if size == 8:
+        assert estimate["reasons"] == ["INSUFFICIENT_DOCUMENTS"]
+    else:
+        assert estimate["status"] == "ESTIMATED"
+        assert not estimate["reasons"]
+
+
+def test_inapplicable_domain_has_no_primary_denominator(freeze_pair):
+    batch, rows = _paired_study("AB")
+    rows = [row.model_copy(update={"answerable": False}) for row in rows]
+    for domain in freeze_pair(batch, rows)["domains"]:
+        assert domain["refusal_only_documents"] == 8
+        assert (
+            domain["primary_documents"] == domain["missing"] == domain["planned"] == 0
+        )
+        assert domain["delta"] is None
+        assert domain["inference"]["reasons"] == [
+            "NO_APPLICABLE_DOCUMENTS",
+            "INSUFFICIENT_DOCUMENTS",
+        ]
+        for arm in domain["arms"]:
+            assert arm["pass_rate"] is None
+            assert (
+                arm["evidence_observation_rate"]
+                is arm["evidence_complete_rate"]
+                is None
+            )
+
+
+def test_mixed_questions_and_real_missing_verdict_remain_in_their_denominators(
+    freeze_pair,
+):
+    batch, rows = _paired_study("AB", size=9, counts=lambda _: (3, 2, 0, 3))
+    for i, row in enumerate(rows):
+        if row.case_id == "0":
+            rows[i] = row.model_copy(update={"answerable": False})
+    rows[2] = rows[2].model_copy(update={"verdict": "unavailable"})
+    domain = freeze_pair(batch, rows)["domains"][0]
+    assert domain["primary_documents"] == 9
+    assert domain["planned"] == 36 and domain["paired"] == 35
+    assert domain["missing"] == 1
+    assert domain["delta"] is None
+    assert domain["inference"]["complete_documents"] == 8
+    assert domain["inference"]["reasons"] == ["INCOMPLETE_PAIRS"]
+    assert domain["arms"][0]["unanswerable"] == 18
+    with pytest.raises(ValueError, match="unpaired"):
+        freeze_pair(batch, rows[1:])
+
+
+def _observed_decision(
+    monkeypatch,
+    pin,
+    row,
+    context,
+    *,
+    status="completed",
+    completeness=ObservationCompleteness.COMPLETE,
+    review=None,
+):
+    def ledger(run, case, rep, *, human=None, **_):
+        return SimpleNamespace(
+            run_id=run,
+            case_id=case,
+            repetition=rep,
+            decisions=[],
+            latest_human=human,
+            latest=None,
+        )
+
+    service = SimpleNamespace(
+        case_reviews=SimpleNamespace(
+            get=lambda *a, **kw: ledger(*a, **kw, human=review)
+        ),
+        answer_support_reviews=SimpleNamespace(get=ledger),
+    )
+    dispatch = SimpleNamespace(authorization=DIGEST, expected={})
+    trace = SimpleNamespace(
+        answer=SimpleNamespace(
+            observation_status=ObservationStatus.OBSERVED, completeness=completeness
+        ),
+        final_context=SimpleNamespace(observation_status=ObservationStatus.OBSERVED),
+    )
+    evaluation = SimpleNamespace(localizations=[] if context is None else [context])
+    case = SimpleNamespace(
+        case_id=row.case_id,
+        repetition=row.repetition,
+        case_digest=DIGEST,
+        status=status,
+        answer_judgment=SimpleNamespace(value=row.verdict),
+        evidence_judgment=EvaluationEngine._evidence_judgment(evaluation),
+        gold_answer=SimpleNamespace(kind="abstain" if review else "text"),
+        adapter_result=SimpleNamespace(trace=trace),
+    )
+    with monkeypatch.context() as artifacts:
+        artifacts.setattr(reports, "artifact_digest", lambda _: DIGEST)
+        artifacts.setattr(reports, "_observed_view", lambda *_: {})
+        artifacts.setattr(reports.attribution, "observe", lambda *_: None)
+        return _decision(service, pin, case, dispatch, None)
+
+
+@pytest.mark.parametrize(
+    ("coverage", "expected", "complete"),
+    [
+        (0, "missing", 0),
+        (0.5, "partial", 0),
+        (1, "complete", 1),
+        (None, "unavailable", None),
+    ],
+)
+def test_evidence_observability_does_not_predict_a_hit(
+    freeze_pair, monkeypatch, coverage, expected, complete
+):
+    batch, rows = _paired_study("AB", size=64)
+    context = (
+        None
+        if coverage is None
+        else SimpleNamespace(
+            stage=StageName.CONTEXT,
+            coverage_lower=coverage,
+            coverage_upper=coverage,
+            complete_recall_lower=int(coverage == 1),
+            complete_recall_upper=int(coverage == 1),
+        )
+    )
+    decision = _observed_decision(monkeypatch, batch.runs[0], rows[0], context)
+    updated = [
+        row.model_copy(update={"evidence_result": decision.evidence_result})
+        for row in rows
+    ]
+    result = freeze_pair(batch, updated)
+    assert result["inference"]["effect"] == (
+        "BOTH_DOMAINS_IMPROVED" if coverage is not None else "NOT_ESTABLISHED"
+    )
+    for domain in result["domains"]:
+        for arm in domain["arms"]:
+            assert "evidence_coverage" not in arm
+            assert arm["evidence_observation_rate"] == int(coverage is not None)
+            assert arm["evidence_complete_rate"] == complete
+            assert arm["evidence_" + expected] == 320
+            assert arm["evidence_unavailable_reasons"] == (
+                {"unlocalized": 320} if coverage is None else {}
+            )
+
+
+@pytest.mark.parametrize(
+    ("status", "completeness"),
+    [
+        ("failed", ObservationCompleteness.COMPLETE),
+        ("completed", ObservationCompleteness.TRUNCATED),
+    ],
+)
+def test_unavailable_output_cannot_become_a_correct_refusal(
+    monkeypatch, status, completeness
+):
+    batch, rows = _paired_study("AB")
+    review = SimpleNamespace(revision=1, verdict=SimpleNamespace(value="correct"))
+    decision = _observed_decision(
+        monkeypatch,
+        batch.runs[0],
+        rows[0],
+        None,
+        status=status,
+        completeness=completeness,
+        review=review,
+    )
+    assert not decision.answerable and decision.verdict == "unavailable"
 
 
 def test_frozen_document_gains_are_exact_across_baselines_and_denominators(freeze_pair):
@@ -755,8 +979,8 @@ def test_local_missingness_keeps_the_other_domain_and_its_holm_position(freeze_p
             }
             for i, row in enumerate(rows):
                 if row.run_id in subset:
-                    changed[i] = row.model_copy(update={"evidence_observed": False})
-            reason = "INSUFFICIENT_COVERAGE"
+                    changed[i] = row.model_copy(update={"evidence_result": "no_trace"})
+            reason = "INSUFFICIENT_OBSERVATION"
         else:
             changed[5] = rows[5].model_copy(update={"verdict": "needs_review"})
             reason = "INCOMPLETE_PAIRS"

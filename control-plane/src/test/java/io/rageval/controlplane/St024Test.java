@@ -238,7 +238,7 @@ class St024Test extends GovernanceSupport {
     private void checkReport(JsonNode report) {
         assertThat(report.required("classification").asText()).isEqualTo("EXPLORATORY");
         assertThat(report.required("case_index")).hasSize(300);
-        assertThat(report.required("version").asText()).isEqualTo("managed-report/2");
+        assertThat(report.required("version").asText()).isEqualTo("managed-report/3");
         assertThat(report.at("/inference/data_kind").asText()).isEqualTo("SYNTHETIC");
         assertThat(report.at("/inference/effect").asText()).isEqualTo("NOT_ESTABLISHED");
         assertThat(report.required("metering_complete").asBoolean()).isFalse();

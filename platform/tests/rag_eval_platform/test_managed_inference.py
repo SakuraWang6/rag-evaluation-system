@@ -27,7 +27,7 @@ def parameters(domains=("qasper", "tatqa"), **overrides):
             name: {
                 "minimum_documents": 8,
                 "minimum_gain": 0.03,
-                "evidence_coverage": 0.8,
+                "minimum_evidence_observation_rate": 0.8,
             }
             for name in domains
         },
@@ -62,11 +62,11 @@ def study_analysis(domains=("qasper", "tatqa"), *, data_kind="SYNTHETIC"):
 def _domain(name, values, missing=0):
     return {
         "domain": name,
-        "document_results": [{"delta": value} for value in values],
+        "document_results": [{"planned": 1, "delta": value} for value in values],
         "delta": None if missing else sum(values) / len(values),
         "missing": missing,
-        "arms": [{"primary": True, "evidence_coverage": 1.0}] * 2
-        + [{"primary": False, "evidence_coverage": None}],
+        "arms": [{"primary": True, "evidence_observation_rate": 1.0}] * 2
+        + [{"primary": False, "evidence_observation_rate": None}],
     }
 
 
@@ -213,9 +213,9 @@ def test_holm_step_down_and_degraded_eligibility():
     assert rows[0]["inference"]["reasons"] == ["SYNTHETIC"]
     _estimate(rows, classification="EXPLORATORY")
     assert rows[0]["inference"]["reasons"] == ["EXPLORATORY_EXECUTION"]
-    rows[0]["arms"][0]["evidence_coverage"] = 0.4
+    rows[0]["arms"][0]["evidence_observation_rate"] = 0.4
     _estimate(rows)
-    assert rows[0]["inference"]["reasons"] == ["INSUFFICIENT_COVERAGE"]
+    assert rows[0]["inference"]["reasons"] == ["INSUFFICIENT_OBSERVATION"]
 
 
 @pytest.mark.parametrize(

@@ -23,7 +23,7 @@ uv --directory diagnosis sync --locked --python 3.11.15
 ## 接入受控环境
 
 1. 在隔离的控制面启用 `JOBS_GOVERNANCE_ENABLED=true` 和 `JOBS_DIAGNOSTICS_ENABLED=true`。配置[受信身份代理](../control-plane/README.md#启动与配置)，仅开放下表的 GET 路径。代理验证接收人凭据，清除外部身份头，再向内网控制面设置 `X-Principal-Id`、`X-Role` 和 `X-Proxy-Secret`。禁用缓存和包含路径、查询、认证头或正文的访问日志。
-2. 保管员在整批核验后冻结报告。审批者独立批准接收人、报告摘要和有效期。执行授权或研究所有权本身均不足以读取结果。接收人以 `researcher` 身份从 `GET /api/v1/disclosures?study_id=…` 获取自己的有效披露版本。仅支持 `managed-report/2`，旧版披露不扩展字段。
+2. 保管员在整批核验后冻结报告。审批者独立批准接收人、报告摘要和有效期。执行授权或研究所有权本身均不足以读取结果。接收人以 `researcher` 身份从 `GET /api/v1/disclosures?study_id=…` 获取自己的有效披露版本。阶段诊断支持 `managed-report/2` 和 `managed-report/3`。第 1 版披露保留原字段。
 3. 通过同一代理访问 `/api/v1/studies/{study_id}/diagnostics`。每次只附加 `?disclosure_id={UUID}&report_digest={sha256摘要}`，各一次，不传请求体。摘要应按 URL 查询参数编码。页码和轮次从 1 开始，运行号为 32 位小写十六进制，题号仅允许 1 至 128 位英文字母、数字、下划线和连字符。
 
 | 工具 | GET 相对路径 | 返回内容 |
