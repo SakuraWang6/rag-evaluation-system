@@ -10,6 +10,7 @@ from rag_eval.contracts.run import ExperimentSpec
 from rag_eval.datasets.curation import _publish_development, curation_store
 from rag_eval.datasets.public_import import PublicSourceMetadata, import_public_dataset
 from rag_eval.datasets.suites import BenchmarkSuiteManifest, SuiteRequest
+from rag_eval.evaluation.unified.scorer import scorer_source_digest
 from rag_eval.service import PlatformService
 from rag_eval.systems import SystemRegistration
 from rag_eval.worker.process import WorkerCommand
@@ -102,12 +103,13 @@ def run_quick_demo(service: PlatformService) -> dict[str, object]:
     manifests = build_quick_demo(service)
     assert service.formal_datasets is not None
     command = _local_fake_worker(service)
+    scorer_key = scorer_source_digest().removeprefix("sha256:")[:16]
     runs = []
     for suite in manifests:
         member = suite.members[0]
         benchmark = service.formal_datasets.resolve_native_benchmark(member.release_id)
         experiment = ExperimentSpec(
-            experiment_id=f"{suite.suite_key}-v{suite.revision}",
+            experiment_id=f"{suite.suite_key}-v{suite.revision}-{scorer_key}",
             display_name=f"Development demo · {suite.domain}",
             dataset_release_id=benchmark.release_id,
             case_selection_id=benchmark.case_selection_id,

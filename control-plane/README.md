@@ -81,6 +81,8 @@ SPRING_PROFILES_ACTIVE=isrc ./mvnw spring-boot:run
 
 调度默认关闭。保管员在独立的受控目录中用 `managed-deploy` 固定安装及路由，再用 `create-suite-plans` 生成套件计划。普通单机 `create-experiment` 只能访问公开目录。该目录须支持文件锁、硬链接和原子重命名，不能由单机实例同时挂载。用部署系统为两端注入同一份至少 32 字节的随机密钥，Java 读取 `JOBS_HMAC_SECRET`，Python 读取 `RAG_EVAL_SERVICE_SECRET`。它也保护待对账的磁盘回执，保留期内须能验证原密钥。网关使用另一份独立密钥。
 
+计划批次绑定评分器源码摘要。升级评分器后，用原套件和部署重新运行 `create-suite-plans` 会得到新的实验 ID。运行时仍会拒绝评分器与冻结计划不一致的任务。旧计划、运行结果和已占用的额度保留。若涉及封存研究，新计划须重新登记和独立审批，不能沿用旧授权。
+
 在仓库根目录启动仅提供内部接口的 Python 实例，再在另一个终端启动控制面。
 
 ```sh

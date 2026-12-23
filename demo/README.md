@@ -19,7 +19,7 @@ PASS · 10/10 synthetic cases · 2 verified Artifacts
 
 ## 核对进度、证据和模拟用量
 
-保持上面的唯一一批任务和服务运行。在仓库根目录执行下列命令。
+保持上面的唯一一批任务和服务运行。在仓库根目录执行下列命令。汇总会检查恰好两份原件和对应账本。评分器升级会生成不同的计划，若卷内已有旧版任务，请保留原卷，用[独立项目名和端口](#复验恢复和清理)运行新版演示。
 
 ```bash
 python3 demo/summary.py
@@ -66,10 +66,11 @@ docker compose down
 构建上限 20 分钟，Compose 等待就绪 150 秒，执行与校验上限 360 秒。启动失败时先检查 Docker、软件源、端口和容器健康状态。修复后重跑同一命令。`down` 保留命名卷，同一部署、套件和计划通过幂等键复用原任务。若已进入 `NEEDS_REVIEW`，保留现场并核查账本，避免重复执行未知请求。若只需新的演示，另选项目和端口。
 
 ```bash
-COMPOSE_PROJECT_NAME=rag-eval-demo-2 DEMO_PORT=4180 python3 demo/quick_demo.py
+export COMPOSE_PROJECT_NAME=rag-eval-demo-2 DEMO_PORT=4180
+python3 demo/quick_demo.py && python3 demo/summary.py --check
 ```
 
-确认项目名、结果及密钥均可丢弃后，才可在对应项目运行 `docker compose down --volumes`。不要单独删除密钥卷或在这里挂载生产数据。
+在同一终端用 `docker compose ps -a` 核对项目。确认项目名、结果及密钥均可丢弃后，才可在对应项目运行 `docker compose down --volumes`。不要单独删除密钥卷或在这里挂载生产数据。
 
 ## 本地验收
 

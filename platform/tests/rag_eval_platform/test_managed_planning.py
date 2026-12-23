@@ -9,8 +9,10 @@ import pytest
 from rag_eval.cli import main
 from rag_eval.contracts.wire import WorkerHealthV2, WorkerIdentityV2
 from rag_eval.datasets.curation import curation_store
+from rag_eval.evaluation import answers
 from rag_eval.managed import deployment, engine
 from rag_eval.managed.admission import resolve
+from rag_eval.managed.bindings import binding
 from rag_eval.managed.research import managed_models, measured_fields
 from rag_eval.runs.plans import digest_json
 from rag_eval.service import PlatformService
@@ -231,6 +233,62 @@ def test_managed_dev_cli_binds_owner_and_never_promotes_development(
             "mock/test-chat@r1",
             "mock/test-embed@r1",
         )
+
+
+def test_dev_plans_preserve_frozen_batches_across_scorer_upgrades(
+    custodian, tmp_path, monkeypatch
+):
+    cli, service = custodian
+    deploy = cli("managed-deploy", config(tmp_path))
+    suite = cli("quick-demo", "--managed", "--build-only")[0]
+    args = [*plans(suite, deploy), "--owner", "owner"]
+    (old,) = cli(*args)["plans"]
+    previous = resolve(service, old["experiment_id"])
+    path = service.paths.home / "managed/plan-batches"
+    marker = next(path.glob("*.json"))
+    frozen = marker.read_bytes()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(answers, "ANSWER_SCORER_DIGEST", "sha256:" + "0" * 64)
+        (new,) = cli(*args)["plans"]
+        assert old["experiment_id"] != new["experiment_id"]
+        assert marker.read_bytes() == frozen
+        assert len(list(path.glob("*.json"))) == 2
+        assert cli(*args)["plans"] == [new]
+        current = resolve(service, new["experiment_id"])
+        assert current.suite_binding["manifest_digest"] == suite["manifest_digest"]
+        assert "scorer_digest" not in current.metadata()["suite_binding"]
+        assert current.plan.metric_descriptors != previous.plan.metric_descriptors
+        with pytest.raises(ValueError, match="managed plan identity drift"):
+            resolve(service, old["experiment_id"])
+
+    assert cli(*args)["plans"] == [old]
+    assert resolve(service, old["experiment_id"]).reference == previous.reference
+
+
+def test_legacy_batch_uses_the_original_digest_and_nullable_owner(tmp_path):
+    fields = {
+        "suite_key": "fixture",
+        "revision": 1,
+        "manifest_digest": "2" * 64,
+        "deployment_digest": "sha256:" + "3" * 64,
+        "owner_id": None,
+        "seed": 17,
+        "repetitions": 2,
+    }
+    digest = digest_json(fields)
+    experiment_id = f"mp-{digest[7:]}-0-A"
+    plan_digest = "sha256:" + "4" * 64
+    marker = tmp_path / "managed/plan-batches" / f"{digest[7:]}.json"
+    marker.parent.mkdir(parents=True)
+    marker.write_text(
+        json.dumps({"batch": fields, "plans": {experiment_id: plan_digest}})
+    )
+    original = marker.read_bytes()
+    result = binding(tmp_path, experiment_id, plan_digest, "sha256:" + "5" * 64)
+    assert result["batch_digest"] == digest
+    assert result["owner_id"] is None and "scorer_digest" not in result
+    assert marker.read_bytes() == original
 
 
 def test_pinned_vector_size_survives_deployment_planning_and_admission(

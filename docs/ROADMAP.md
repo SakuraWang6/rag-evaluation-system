@@ -10,6 +10,33 @@
 
 本文保留原排期和验收标准。2026-12-23 已完成[合成托管演示](../demo/README.md)、[公开开发预览](research/PUBLIC_DEV.md)和[后端压测](../benchmarks/README.md)。[两域留出验证](research/HOLDOUT.md)等待原报告映射和独立授权，保持封存。可运行能力见[项目首页](../README.md)，各项进度见 [GitHub Issues](https://github.com/SakuraWang6/rag-evaluation-system/issues)。
 
+## 2026-12-23 开发验收记录
+
+以下结果来自本地开发验收。公开开发数据只进行转换和复验。执行、故障注入与披露测试使用合成材料。各行有交叉覆盖，不能相加作为独立用例总数。
+
+| 复验范围 | 本次结果 | 复现入口 |
+| --- | --- | --- |
+| 数据、判分与计划 | Python 3.11.15 平台 791 项通过，38 份 Schema 一致。`typed-answer` 1.4 升至 1.5 后旧运行仍可核验，新计划与旧计划分开。旧环境回滚后可读原计划 | [判分规则](../platform/docs/BENCHMARK_AUTHORING.md#reserve-families-before-development) · [单机升级](../platform/docs/QUICK_START.md#数据目录与升级) · [基线配置](../ci/known-baseline.yaml) |
+| 适配器及网关 | 5 组适配器测试共 222 项通过。原生 LightRAG、Hybrid 和 Closed-Book 经 Java 网关对账。独立的 BGE-M3 验收使用本机 1024 维嵌入、模拟生成 | [网关与原生 Worker](../control-plane/README.md#本地验证) · [嵌入验收](../control-plane/README.md#本机-bge-m3-集成验收) |
+| 调度、审批和披露 | Java 21 共 259 项通过，含原生集成、恢复、SSE 和 ST-024。合成研究有 30 个运行、300 个题次。可选 MCP 桥接另有 7 项通过 | [从空目录准入](../control-plane/README.md#从空目录准入) · [只读诊断](../diagnosis/README.md#本地验收) |
+| 报告与 WebUI | 123 项前端测试通过，单机和托管构建完成。浏览器核对了进度更新、两域摘要、证据坐标和撤权后的可见性 | [WebUI](../webui/README.md) · [分域推断与归因](research/HOLDOUT.md#报告怎样产生) |
+| 演示与性能 | 干净副本中 10 题完成、2 份原件核验通过、22 次模拟调用。Redis 停止时就绪检查失败，重启重放未重复调用。压测另用隔离项目 | [Compose 验收](../demo/README.md#本地验收) · [耗时与故障恢复](../benchmarks/README.md#复现) |
+
+独立副本使用 Python 3.12.12 重跑平台与适配器，1,013 项全部通过。CI 工具和文档检查 33 项通过。Ruff 相对仓库基线没有新增问题。单机版构建仍提示主包超过 500 kB，Python 测试仍有 Starlette 引用旧版 AnyIO 别名的弃用警告。
+
+在仓库根目录按[控制面](../control-plane/README.md#本地验证)准备全套开发依赖后，可按下列顺序复验。最后一条命令额外需要独立 LightRAG Worker、分词器缓存和[诊断测试环境](../diagnosis/README.md#本地验收)。常规演示无需这些可选依赖。
+
+```bash
+.venv/bin/python -m pytest -q platform/tests adapters
+python3 -m unittest discover -s demo
+python3 -m unittest discover -s benchmarks
+(cd webui && npm ci && npm test && npm run build && npm run build:managed)
+python3 demo/acceptance.py
+./mvnw -f control-plane/pom.xml clean test -Drageval.it.diagnosis=true -Dtest='*Test,NativeLightRagGatewayIT'
+```
+
+[正式研究](research/HOLDOUT.md)仍待保管员核验财报身份、独立授权及冻结研究参数。上述验收无法估计两域回答通过率的变化，也没有测量真实生成模型的费用。
+
 ## V0.1 两周 MVP 交付边界
 
 **治理必交项（P0）**　[访问治理 #15](https://github.com/SakuraWang6/rag-evaluation-system/issues/15) 和[结果展示 #11](https://github.com/SakuraWang6/rag-evaluation-system/issues/11) 共用以下规则。完整界面可分期交付，已开放入口必须通过[封存演练](design/07-acceptance.md)。

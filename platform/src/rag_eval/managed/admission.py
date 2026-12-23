@@ -271,7 +271,12 @@ def resolve(service: PlatformService, experiment_id: str) -> Admission:
         digest="sha256:" + hashlib.sha256(path.read_bytes()).hexdigest(),
     )
     plan = store.get(reference)
-    bound = binding(service.paths.home, experiment_id, reference.digest)
+    bound = binding(
+        service.paths.home,
+        experiment_id,
+        reference.digest,
+        plan.metric_descriptors[0].scorer_digest,
+    )
     catalog, split = _catalog(service, plan, bound)
     releases = catalog.releases
     release = releases.get(plan.benchmark_release.release_id)

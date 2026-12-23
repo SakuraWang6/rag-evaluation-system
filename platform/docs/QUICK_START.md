@@ -31,6 +31,8 @@ uv run --project platform --frozen --python 3.12.12 rag-eval quick-demo
 .venv/bin/rag-eval verify-run RUN_ID
 ```
 
+`quick-demo` 在同一目录重跑会创建新运行。评分器源码摘要不变时复用当前计划。升级到 `typed-answer` 1.5 后，首次重跑会为原套件创建新计划，旧运行仍可用 `verify-run` 核验，历史判分保持原样。版本间比较需核对评分器摘要。
+
 只构建套件可用 `quick-demo --build-only`。如果已有同名 `fake-rag` 连接且配置不同，演示会停止并保留原配置。用独立的演示目录时，在所有子命令前加上同一个 `--home PATH`。演示与正式验证分开，不从封存材料抽题。外部数据导入和按文档分区见[编制规范](BENCHMARK_AUTHORING.md#7-import-public-annotations-and-freeze-suites)。
 
 ## 单独启动平台

@@ -1,5 +1,5 @@
 schema_version: 2
-captured_at: "2026-12-23T17:47:00+08:00"
+captured_at: "2026-12-23T21:28:32+08:00"
 
 adapter_pytest:
   python: "3.11.15"
@@ -161,8 +161,14 @@ platform_pytest:
   pytest: "9.1.1"
   test_paths:
     - platform/tests
-  expected_collected: 715
+  expected_collected: 791
   required_passed_node_ids:
+    - platform/tests/rag_eval_platform/test_quick_demo.py::test_quick_demo_scorer_upgrade_keeps_the_original_runs
+    - platform/tests/rag_eval_platform/test_managed_planning.py::test_dev_plans_preserve_frozen_batches_across_scorer_upgrades
+    - platform/tests/rag_eval_platform/test_managed_planning.py::test_legacy_batch_uses_the_original_digest_and_nullable_owner
+    - platform/tests/rag_eval_platform/test_public_import.py::test_tatqa_rounded_paragraph_does_not_override_exact_table_scale
+    - platform/tests/rag_eval_platform/test_public_import.py::test_tatqa_rounded_corroboration_still_checks_currency
+    - platform/tests/rag_eval_platform/test_public_import.py::test_tatqa_exact_amount_in_a_paragraph_checks_its_local_scale
     - platform/tests/rag_eval_platform/test_public_dev_preview.py::test_private_review_links_do_not_assign_report_ids
     - platform/tests/rag_eval_platform/test_public_dev_preview.py::test_partial_and_non_unique_matches_cannot_produce_suggestions
     - platform/tests/rag_eval_platform/test_managed_attribution.py::test_same_observed_upstream_can_localize_context_loss_only_with_proof

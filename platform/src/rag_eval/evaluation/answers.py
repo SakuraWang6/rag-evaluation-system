@@ -1,4 +1,4 @@
-"""Typed deterministic answer scorer v1.4.
+"""Typed deterministic answer scorer v1.5.
 
 The scorer owns only outcomes it can establish without interpretation.  Text
 answers which are neither an exact match nor a mechanical contradiction are
@@ -20,7 +20,7 @@ from pathlib import Path
 from rag_eval.contracts.benchmark import BenchmarkAnswerKindV2, BenchmarkAnswerV2
 
 ANSWER_SCORER_ID = "typed-answer"
-ANSWER_SCORER_VERSION = "1.4"
+ANSWER_SCORER_VERSION = "1.5"
 
 
 def scorer_source_digest() -> str:
@@ -198,22 +198,32 @@ _NUMBER_RE = re.compile(
     r"(?<![\d.])(?<!\d,)([-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(?!\d|[.,]\d)"
 )
 _UNCERTAIN_AMOUNT = re.compile(
-    r"\b(?:not|no|neither|nor|or|either|incorrect|wrong|false|except|excluding|"
+    r"\b(?:not|no|neither|nor|or|either|incorrect|wrong|false|untrue|invalid|except|excluding|"
     r"less than|more than|at least|at most|under|over|approximately|maybe|possibly|"
-    r"negative|minus|never|isn't|wasn't|isn’t|wasn’t|unlikely|inaccurate|"
+    r"negative|minus|never|cannot|[a-z]+n['’]t|unlikely|inaccurate|"
     r"between|versus|vs|instead|doubt)\b|[≠<>?]|\(\s*[$€£¥]?\s*\d[^)]*\)|"
+    r"[–—]\s*[$€£¥]?\s*\d|"
     r"不是|并非|不正确|错误|有误|不对|否认|不是指|或|不足|超过|少于|至少|至多|不等于|负",
     re.IGNORECASE,
 )
 _CURRENCIES = {
     "$": "usd",
     "us$": "usd",
+    "us dollar": "usd",
+    "us dollars": "usd",
+    "a$": "aud",
+    "au$": "aud",
+    "c$": "cad",
+    "ca$": "cad",
+    "hk$": "hkd",
     "€": "eur",
     "£": "gbp",
     "¥": "jpy",
     "￥": "jpy",
     "usd": "usd",
     "eur": "eur",
+    "euro": "eur",
+    "euros": "eur",
     "gbp": "gbp",
     "cny": "cny",
     "jpy": "jpy",
@@ -238,20 +248,57 @@ _SCALES = {
     "b": 10**9,
     "tn": 10**12,
 }
-_CURRENCY = r"(?:us\$|[$€£¥]|(?:usd|eur|gbp|cny|jpy|cad|aud|hkd|inr|chf|usdt|dollars?)(?![a-z0-9_]))"
-_PREFIX = re.compile(rf"(?<![a-z_])([+-]?)({_CURRENCY})\s*$")
+# A code-shaped continuation must be consumed as a whole. A $ prefix does
+# not make "$17 USDC" or "$17 USD_extra" evidence for USD.
+_CURRENCY = (
+    r"(?:(?:us|a|au|c|ca|hk)?\$|[€£¥]|(?:us )?dollars?(?![a-z0-9_])|"
+    r"usd[a-z0-9_]*|(?:euros?|eur|gbp|cny|jpy|cad|aud|hkd|inr|chf)(?![a-z_]))"
+)
+_PREFIX = re.compile(rf"(?:(?<![a-z_])({_CURRENCY})|([+-]))\s*$")
 _SUFFIX = re.compile(
     rf"\s*(?:(thousands?|millions?|billions?|trillions?|mn|bn|tn|[kmb])(?![a-z_])\s*)?"
     rf"({_CURRENCY})?"
 )
 _PERCENT = re.compile(r"\s*(?:%|percent(?:age)?(?![a-z_])|per\s+cent(?![a-z_]))")
+_DIMENSION = re.compile(
+    r"(?:/|per\b|(?:percentage\s+)?points?\b|basis\s+points?\b|"
+    r"个百分点|(?:百?万|千|亿)?(?:元|美元|英镑|欧元|人民币))"
+)
+
+
+def _has_extra_unit(remainder: str) -> bool:
+    """A trailing scale, denominator or currency changes the local quantity."""
+    tail = remainder.lstrip(" ,:;([").removeprefix("in ")
+    return bool(
+        _PERCENT.match(tail)
+        or _DIMENSION.match(tail)
+        or any(_SUFFIX.match(tail).groups())
+    )
 
 
 def _amount(text: str, match: re.Match[str], unit: str) -> Decimal | None:
     """Value in the Gold unit. Only consume markers touching this number."""
-    value = Decimal(match[1].replace(",", ""))
+    raw = match[1].replace(",", "")
     left, right = text[: match.start()], text[match.end() :]
-    prefix = _PREFIX.search(left)
+    # Read adjacent currency markers and at most one sign in either order.
+    # A second sign must never cancel the first, even across whitespace.
+    sign = ""
+    if raw[0] in "+-":
+        sign, raw = raw[0], raw[1:]
+    markers = []
+    while prefix := _PREFIX.search(left):
+        if prefix[1]:
+            if len(markers) >= 2:
+                return None
+            markers.append(prefix[1])
+        elif sign:
+            return None
+        else:
+            sign = prefix[2]
+        left = left[: prefix.start()]
+    if left.endswith(("$", "€", "£", "¥", "±")) or re.search(r"[a-z_]$", left):
+        return None
+    value = Decimal(sign + raw)
     suffix = _SUFFIX.match(right)
     scale, currency = suffix.groups()
     declared = unit.split()
@@ -260,29 +307,32 @@ def _amount(text: str, match: re.Match[str], unit: str) -> Decimal | None:
         len(declared) == 1
         or (len(declared) == 2 and declared[0].removesuffix("s") in _SCALES)
     ):
-        markers = [code for code in (prefix[2] if prefix else None, currency) if code]
-        if not markers or any(_CURRENCIES[code] != base for code in markers):
+        if currency:
+            markers.append(currency)
+        if not markers or any(_CURRENCIES.get(code) != base for code in markers):
             return None
-        remainder = right[suffix.end() :]
-        if _PERCENT.match(remainder) or any(_SUFFIX.match(remainder).groups()):
+        if _has_extra_unit(right[suffix.end() :]):
             return None
-        if prefix and prefix[1] == "-":
-            value = -value
         given = _SCALES[scale.removesuffix("s")] if scale else 1
         expected = _SCALES[declared[0].removesuffix("s")] if len(declared) == 2 else 1
         return value * given / expected
 
+    if markers:
+        return None
     if unit in {"%", "percent", "percentage", "per cent"}:
-        if (not prefix and _PERCENT.match(right)) or left.endswith("百分之"):
-            return value
+        percent = _PERCENT.match(right)
+        if percent or left.rstrip().endswith("百分之"):
+            tail = right[percent.end() :] if percent else right
+            return None if _has_extra_unit(tail) else value
         return None
     if not unit:
-        return None if prefix or scale or currency or _PERCENT.match(right) else value
+        return None if _has_extra_unit(right) else value
 
-    # General units (kg, 万元, kWh, ...). An ASCII name may touch the
-    # number, but must not be a prefix of a longer identifier.
+    # General units (kg, 万元, kWh, ...). Match the entire declared unit
+    # before checking for an extra denominator or qualifier.
     end = r"(?![a-z0-9_])" if unit[-1].isascii() and unit[-1].isalnum() else ""
-    if not prefix and re.match(r"\s*" + re.escape(unit) + end, right):
+    found = re.match(r"\s*" + re.escape(unit) + end, right)
+    if found and not _has_extra_unit(right[found.end() :]):
         return value
     return None
 

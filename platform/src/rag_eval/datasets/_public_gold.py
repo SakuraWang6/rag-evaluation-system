@@ -16,7 +16,7 @@ from rag_eval.authoring.ledger import (
     MsesPath,
 )
 from rag_eval.contracts.canonical import CanonicalObject, canonical_json
-from rag_eval.datasets._derivation import verify_derivation
+from rag_eval.datasets._derivation import normalize_witness_signs, verify_derivation
 from rag_eval.datasets._public_docx import ImportIssue
 
 _Objects = dict[str, CanonicalObject]
@@ -263,9 +263,11 @@ _NUMBER = re.compile(
 
 _CURRENCY_NAMES = {"$": "USD", "€": "EUR", "£": "GBP", "%": "percent"}
 _CURRENCY_TOKEN = re.compile(
-    r"(?<![A-Za-z])(?:USD|EUR|GBP|JPY|CNY|CAD|AUD|HKD|INR|CHF|USDT)(?![A-Za-z])|[$€£¥]",
+    r"(?<![A-Za-z])(?:USD|EUR|GBP|JPY|CNY|CAD|AUD|HKD|INR|CHF|USDT|USDC)(?![A-Za-z])|[$€£¥]",
     re.IGNORECASE,
 )
+_SCALE_WORD = re.compile(r"\b(thousand|million|billion|trillion)s?\b", re.IGNORECASE)
+_SCALES = {"ones", "percent", "thousand", "million", "billion", "trillion"}
 
 
 def _currency(name: str) -> str:
@@ -273,14 +275,16 @@ def _currency(name: str) -> str:
     return _CURRENCY_NAMES.get(value, value).casefold()
 
 
-def _check_currency(
+def _check_amount(
     unit: str,
-    symbol: str,
+    scale: str,
+    amount: re.Match[str],
     q: dict[str, Any],
     record: dict[str, Any],
     evidence: list[CanonicalObject],
 ) -> None:
     expected = _currency(unit)
+    symbol = amount["currency"]
     if (
         symbol
         and _currency(symbol) != expected
@@ -291,18 +295,35 @@ def _check_currency(
         return
     # Do not derive a missing unit from the surrounding document. These
     # declarations can disprove, but cannot supply, an annotation.
-    context = [
-        q["question"],
-        str(record.get("currency") or ""),
-        *(item.canonical_value for item in evidence),
-    ]
-    if q.get("answer_from") in ("table", "table-text") or q.get("table_cells"):
+    declarations = [record.get("scale")]
+    context = [q["question"], str(record.get("currency") or "")]
+    if (
+        q.get("answer_from") in ("table", "table-text")
+        or q.get("table_cells")
+        or "table_uid" in q
+    ):
         table = record["table"]
+        declarations.append(table.get("scale"))
         context.append(str(table.get("currency") or ""))
         rows = table.get("header_rows", 1)
         if type(rows) is int and rows > 0:
             context.extend(str(c) for row in table["table"][:rows] for c in row)
-    for text in context:
+    # A table may give exact amounts in thousands while accompanying
+    # paragraphs quote rounded amounts in millions. Only an actual span
+    # witness constrains a quoted value. Headers still apply to all cells.
+    for declared in declarations:
+        if declared not in (None, "", scale):
+            raise ImportIssue("conflicting_annotations")
+    for text in [*context, *(item.canonical_value for item in evidence)]:
+        check_scale = (
+            text in context
+            or q["answer_type"] != "span"
+            or _supports_span(text, amount[0], numeric=True)
+        )
+        if check_scale and any(
+            word.casefold() != scale for word in _SCALE_WORD.findall(text)
+        ):
+            raise ImportIssue("conflicting_annotations")
         for marker in _CURRENCY_TOKEN.findall(text):
             if marker == "¥" and expected in {"cny", "jpy"}:
                 continue
@@ -310,9 +331,13 @@ def _check_currency(
                 raise ImportIssue("conflicting_annotations")
 
 
-def _supports_span(text: str, span: str, *, numeric: bool) -> bool:
+def _supports_span(
+    text: str, span: str, *, numeric: bool, monetary: bool = False
+) -> bool:
     # A part of a year, decimal or thousands group is not a quoted amount.
     # CJK answers may touch other characters without whitespace.
+    if numeric:
+        text = normalize_witness_signs(text)
     before = (
         r"(?<![a-z0-9_.+-])(?<!\d,)"
         if numeric
@@ -323,6 +348,8 @@ def _supports_span(text: str, span: str, *, numeric: bool) -> bool:
         if numeric
         else (r"(?![a-z0-9_])" if span[-1].isascii() and span[-1].isalnum() else "")
     )
+    if monetary:
+        after += r"(?!\s*(?:[%％]|percent(?:age)?\b|per\s+cent\b))"
     return (
         re.search(before + re.escape(_normalized(span)) + after, _normalized(text))
         is not None
@@ -362,6 +389,8 @@ def _tatqa(q: dict[str, Any], record: dict[str, Any], objects: _Objects) -> Gold
             raise ImportIssue("missing_unit")
         if not scale:
             raise ImportIssue("missing_scale")
+        if scale not in _SCALES:
+            raise ImportIssue("invalid_scale")
         if (
             (unit in ("%", "percent")) != (scale == "percent")
             or (number["percent"] and scale != "percent")
@@ -379,7 +408,7 @@ def _tatqa(q: dict[str, Any], record: dict[str, Any], objects: _Objects) -> Gold
         answer = _span_answer(spans)
     evidence = _tatqa_evidence(q, record, objects)
     if number:
-        _check_currency(unit, number["currency"], q, record, evidence)
+        _check_amount(unit, scale, number, q, record, evidence)
     if kind == "arithmetic":
         verify_derivation(
             derivation,
@@ -390,7 +419,12 @@ def _tatqa(q: dict[str, Any], record: dict[str, Any], objects: _Objects) -> Gold
     elif kind in ("span", "multi-span"):
         for span in spans:
             if not any(
-                _supports_span(item.canonical_value, span, numeric=number is not None)
+                _supports_span(
+                    item.canonical_value,
+                    span,
+                    numeric=number is not None,
+                    monetary=number is not None and scale != "percent",
+                )
                 for item in evidence
             ):
                 raise ImportIssue("unmappable_evidence")

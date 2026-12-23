@@ -23,6 +23,12 @@ _WITNESS = re.compile(
 )
 
 
+def normalize_witness_signs(text: str) -> str:
+    """Keep a separated sign attached to its operand, including before a symbol."""
+    text = text.replace("−", "-").replace("－", "-").replace("＋", "+")
+    return re.sub(r"([+-])\s*([$€£¥]\s*)?(?=\d)", r"\2\1", text)
+
+
 def _calculate(source: str) -> tuple[Fraction, set[Decimal]]:
     # Bound the amount of exact arithmetic and recursion before parsing.
     source = source.strip()
@@ -82,7 +88,7 @@ def verify_derivation(
     supported = {
         Decimal(match[1].replace(",", ""))
         for text in witnesses
-        for match in _WITNESS.finditer(text)
+        for match in _WITNESS.finditer(normalize_witness_signs(text))
     }
     constants = {Decimal(100)} if percent else set()
     if not operands.intersection(supported) or operands - supported - constants:

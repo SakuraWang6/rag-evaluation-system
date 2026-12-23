@@ -19,6 +19,7 @@ from rag_eval.contracts.research import (
 )
 from rag_eval.contracts.run import ExperimentSpec
 from rag_eval.datasets.curation import curation_store
+from rag_eval.evaluation.unified.scorer import scorer_source_digest
 from rag_eval.managed.admission import Admission, _catalog
 from rag_eval.managed.bindings import Batch, Publication
 from rag_eval.managed.deployment import DEVELOPMENT, Deployment
@@ -118,6 +119,8 @@ def _build(
     plan = admit_new_public_experiment(
         experiment, benchmark, system_identity=arm.system
     )
+    if any(m.scorer_digest != batch.scorer_digest for m in plan.metric_descriptors):
+        raise ValueError("scorer changed during suite planning")
     research = Research.resolve(
         service.paths.product / "managed-pins", experiment, plan
     )
@@ -174,6 +177,8 @@ def _publish(service: PlatformService, batch: Batch, entries: list[Admission]) -
 
 def create_plans(service: PlatformService, batch: Batch) -> dict:
     service.home_access.require_managed()
+    if batch.scorer_digest is None:
+        batch = batch.model_copy(update={"scorer_digest": scorer_source_digest()})
     store = curation_store(service)
     suite = store.verify(batch.suite_key, batch.revision, batch.manifest_digest)
     deployment = Deployment.load(service, batch.deployment_digest)

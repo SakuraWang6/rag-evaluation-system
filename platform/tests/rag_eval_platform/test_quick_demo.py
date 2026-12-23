@@ -22,6 +22,7 @@ from rag_eval.datasets.public_import import (
 )
 from rag_eval.datasets.quick_demo import build_quick_demo, run_quick_demo
 from rag_eval.datasets.suites import SuiteRequest
+from rag_eval.evaluation import answers
 from rag_eval.evaluation.answers import ANSWER_SCORER_DIGEST, ANSWER_SCORER_VERSION
 from rag_eval.runs import RunRecordStateV2
 from rag_eval.service import PlatformService
@@ -237,6 +238,22 @@ def test_quick_demo_runs_and_verifies_ten_dev_cases(
             for staged in source.iterdir()
             for case in cases
         )
+
+
+def test_quick_demo_scorer_upgrade_keeps_the_original_runs(tmp_path, monkeypatch):
+    service = PlatformService(PlatformPaths(tmp_path))
+    original = run_quick_demo(service)["runs"]
+    monkeypatch.setattr(answers, "ANSWER_SCORER_DIGEST", "sha256:" + "0" * 64)
+    upgraded = run_quick_demo(service)["runs"]
+
+    assert len(service.resolved_run_plans.list()) == 4
+    assert {run["manifest_digest"] for run in original} == {
+        run["manifest_digest"] for run in upgraded
+    }
+    for run in [*original, *upgraded]:
+        reader = service.run_history.artifact_reader(run["run_id"])
+        assert reader.verify().valid
+        assert reader.manifest().artifact_digest == run["artifact_digest"]
 
 
 def test_quick_demo_preserves_conflicting_worker_registration(tmp_path: Path) -> None:

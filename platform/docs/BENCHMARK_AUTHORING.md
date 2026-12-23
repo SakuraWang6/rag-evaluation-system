@@ -280,10 +280,13 @@ existing revision 1 suites and runs.
   `rel_paragraphs` and zero-based `table_cells` such as `[[1,1],[1,2]]`.
   A declared table reference without cell coordinates retains table-level
   evidence. Blank cells remain mapped and cannot serve as evidence.
-  Numeric answers require a unit or currency and a scale (`ones` for unscaled
-  values). Percent and count carry their own units. Numeric multi-span sets
-  are held for review. The importer checks currency declarations, cited
-  operands and the exact result of arithmetic using decimal literals,
+  Numeric answers require a unit or currency and a scale (`ones`, `thousand`,
+  `million`, `billion`, `trillion` or `percent`). Counts use `ones` by default.
+  Numeric multi-span sets are held for review. Declared scales, table headers,
+  the question and the exact quoted amount must agree. Supporting prose may
+  round a table value in another scale. All cited evidence still has to
+  agree on the currency. The importer checks signed operands and the exact
+  result of arithmetic using decimal literals,
   parentheses and the four basic operations. Unsupported derivations and
   division by zero go to review. Source code is never executed. The derivation
   stays on the scoring side.
@@ -299,11 +302,18 @@ An excluded source can still link multiple families. A damaged projection
 keeps its readable identifiers and requires review. Repair and reimport the
 source before partitioning, freezing or recording development contact.
 
-Numeric scorer `typed-answer` 1.4 checks each amount with its adjacent scale
-and currency, converts compatible magnitudes to the Gold unit and applies
-the declared tolerance. Negations and competing values require review. New
-answer judgments record the scorer version and source digest. Historical
-judgments retain their original results.
+Numeric scorer `typed-answer` 1.5 reads the sign, magnitude and currency of
+each amount together, converts compatible scales to the Gold unit and applies
+the declared tolerance. A denominator changes the unit. Percentage points
+differ from percentages. Negations and competing values require review.
+Each judgment records the scorer version and source digest.
+
+A scorer change creates new experiment IDs for `quick-demo` and new plan
+batches for `create-suite-plans`. The suite revision stays fixed when its
+source and projection are unchanged. Historical runs retain the original
+plans and verdicts. Recheck earlier imports against the current eligibility
+rules before use. A projection that fails verification must be reviewed
+and reimported before it can enter a new suite.
 
 Register previously exposed sources even if their questions lack Gold. Use
 `import-public FILE --metadata META --record-development-contact`. For a new

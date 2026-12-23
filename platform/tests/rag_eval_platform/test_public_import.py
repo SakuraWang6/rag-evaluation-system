@@ -349,6 +349,10 @@ def test_malformed_source_structure_cannot_change_coordinate_meaning(formal):
         ({"answer": "$17", "unit": "EUR"}, "conflicting_annotations"),
         ({"answer": "€17", "unit": "USD"}, "conflicting_annotations"),
         ({"unit": "EUR"}, "conflicting_annotations"),
+        ({"scale": "billion"}, "conflicting_annotations"),
+        ({"scale": "ones"}, "conflicting_annotations"),
+        ({"scale": "bananas"}, "invalid_scale"),
+        ({"scale": "thousand", "answer": "$17"}, "conflicting_annotations"),
         ({"derivation": "97 - 80 + 0"}, "unmappable_evidence"),
         ({"derivation": "97 - 80 + eval('0')"}, "unverifiable_derivation"),
         ({"derivation": "97 / (80 - 80)"}, "unverifiable_derivation"),
@@ -372,7 +376,83 @@ def test_tatqa_requires_a_verified_result_currency_and_evidence(formal, patch, r
         assert loss in result.needs_review
 
 
-@pytest.mark.parametrize("evidence", ["1200", "120.50", "1,120", "-120", "A120"])
+@pytest.mark.parametrize(
+    "heading",
+    [
+        "Evergrove (USD billions)",
+        "Evergrove (thousands of USD)",
+        "Evergrove (USDC millions)",
+    ],
+)
+def test_tatqa_header_must_agree_with_the_monetary_annotation(formal, heading):
+    source = _fixture("tatqa")
+    report = source[0]
+    report["table"]["table"][0][0] = heading
+    growth, expense, *_ = report["questions"]
+    report["questions"] = [growth, expense]
+    result = _import(formal, "tatqa", source)
+    assert result.documents[0].case_count == 1
+    assert result.exclusion_counts == {"conflicting_annotations": 1}
+    assert result.exclusions[0].question_id == expense["uid"]
+
+
+def test_tatqa_rounded_paragraph_does_not_override_exact_table_scale(formal):
+    source = _fixture("tatqa")
+    report = source[0]
+    question = report["questions"][2]
+    report["questions"] = [question]
+    report["paragraphs"][0]["text"] = "Combined reserves were $0.014 billion."
+    question.update(answer_from="table-text", rel_paragraphs=[1])
+    result = _import(formal, "tatqa", source)
+    assert not result.exclusions
+    assert result.documents[0].case_count == 1
+
+
+def test_tatqa_rounded_corroboration_still_checks_currency(formal):
+    source = _fixture("tatqa")
+    report = source[0]
+    question = report["questions"][2]
+    report["questions"] = [question]
+    report["paragraphs"][0]["text"] = "Total reserves were €0.014 billion."
+    question.update(answer_from="table-text", rel_paragraphs=[1])
+    result = _import(formal, "tatqa", source)
+    assert result.exclusion_counts == {"conflicting_annotations": 1}
+
+
+@pytest.mark.parametrize("cell", ["−14", "- $14", "- 14", "14%", "14 percent"])
+def test_tatqa_monetary_span_cannot_drop_a_sign_or_percent(formal, cell):
+    source = _fixture("tatqa")
+    report = source[0]
+    report["questions"] = [report["questions"][2]]
+    report["table"]["table"][3][1] = cell
+    result = _import(formal, "tatqa", source)
+    assert result.exclusion_counts == {"unmappable_evidence": 1}
+
+
+@pytest.mark.parametrize("cell", ["−97", "- 97", "-$97"])
+def test_tatqa_arithmetic_keeps_the_sign_of_an_operand(formal, cell):
+    source = _fixture("tatqa")
+    report = source[0]
+    report["questions"] = [report["questions"][1]]
+    report["table"]["table"][2][2] = cell
+    result = _import(formal, "tatqa", source)
+    assert result.exclusion_counts == {"unmappable_evidence": 1}
+
+
+def test_tatqa_exact_amount_in_a_paragraph_checks_its_local_scale(formal):
+    source = _fixture("tatqa")
+    report = source[0]
+    report["paragraphs"][0]["text"] = "Total reserves were $14 billion."
+    question = report["questions"][2]
+    report["questions"] = [question]
+    question.update(answer_from="text", rel_paragraphs=[1], table_cells=[])
+    result = _import(formal, "tatqa", source)
+    assert result.exclusion_counts == {"conflicting_annotations": 1}
+
+
+@pytest.mark.parametrize(
+    "evidence", ["1200", "120.50", "1,120", "-120", "−120", "- 120", "A120"]
+)
 def test_qasper_extractive_number_needs_a_complete_witness(formal, evidence):
     data = _fixture("qasper")
     doc = next(iter(data.values()))
