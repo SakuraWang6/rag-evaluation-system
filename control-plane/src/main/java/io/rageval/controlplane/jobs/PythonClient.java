@@ -8,9 +8,13 @@ import java.io.IOException;
 import java.net.Proxy;
 import java.net.URI;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.BiConsumer;
 import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
@@ -58,6 +62,41 @@ public class PythonClient {
             throw new GatewayException(409, "PLAN_DRIFT");
         }
         return result;
+    }
+
+    // Each call binds the ordered experiment IDs to a fresh signed request.
+    // Consume one bounded response at a time when verifying a large study.
+    static final int MAX_BATCH_PLANS = 2048;
+
+    void resolveEach(List<String> ids, BiConsumer<Integer, ObjectNode> consumer) throws IOException {
+        for (int from = 0; from < ids.size(); from += MAX_BATCH_PLANS) {
+            var batch = resolveBatch(ids.subList(from, Math.min(from + MAX_BATCH_PLANS, ids.size())));
+            for (int i = 0; i < batch.size(); i++) {
+                consumer.accept(from + i, batch.get(i));
+            }
+        }
+    }
+
+    public List<ObjectNode> resolveBatch(List<String> ids) throws IOException {
+        if (ids.isEmpty() || ids.size() > MAX_BATCH_PLANS || new HashSet<>(ids).size() != ids.size()
+                || ids.stream().anyMatch(id -> !ReportCapacity.validId(id))) {
+            throw new GatewayException(422, "INVALID_PLAN_REFERENCE");
+        }
+        byte[] body = mapper.writeValueAsBytes(Map.of("experiment_ids", ids));
+        var plans = exchange("POST", "/plans/resolve-batch", "resolve-batch", null,
+                ServiceTokens.digest(body), 0, body).path("plans");
+        if (!plans.isArray() || plans.size() != ids.size()) {
+            throw new GatewayException(409, "PLAN_DRIFT");
+        }
+        var verified = new ArrayList<ObjectNode>(ids.size());
+        for (var item : plans) {
+            if (!(item instanceof ObjectNode plan)
+                    || !ids.get(verified.size()).equals(plan.path("experiment_id").textValue())) {
+                throw new GatewayException(409, "PLAN_DRIFT");
+            }
+            verified.add(plan);
+        }
+        return verified;
     }
 
     public ObjectNode resolveSuite(String key, int revision, String digest) throws IOException {
@@ -139,13 +178,17 @@ public class PythonClient {
                 .header("Authorization", "Bearer " + bearer)
                 .method(method, method.equals("GET") ? null : RequestBody.create(body, MediaType.get("application/json")))
                 .build();
-        boolean bulkRead = purpose.equals("read-report") || purpose.equals("resolve-suite");
+        boolean bulkRead = purpose.equals("read-report") || purpose.equals("resolve-suite")
+                || purpose.equals("resolve-batch");
         int limit = bulkRead ? ReportCapacity.MAX_SUMMARY_BYTES : MAX_RESPONSE;
         var transport = bulkRead || purpose.equals("freeze-report") ? batchClient : client;
         try (var response = transport.newCall(request).execute()) {
             if (!response.isSuccessful()) {
                 if (purpose.equals("read-report") && (response.code()==403 || response.code()==401)) {
                     throw new GatewayException(403, "DISCLOSURE_FORBIDDEN");
+                }
+                if (response.code() == 413 && (bulkRead || purpose.equals("freeze-report"))) {
+                    throw new GatewayException(422, "REPORT_CAPACITY_EXCEEDED");
                 }
                 if (response.code() >= 500 || response.code() == 423 || response.code() == 429
                         || purpose.equals("status") && response.code() == 404) {

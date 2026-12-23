@@ -131,9 +131,13 @@ abstract class ManagedTestSupport extends GatewayTestSupport {
         return admission;
     }
 
+    Duration requestTimeout() {
+        return Duration.ofSeconds(10);
+    }
+
     Exchange exchange(String method, String path, JsonNode body, Map<String, String> headers) throws Exception {
         var builder = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
-                .timeout(Duration.ofSeconds(10)).header("Content-Type", "application/json")
+                .timeout(requestTimeout()).header("Content-Type", "application/json")
                 .method(method, body == null ? HttpRequest.BodyPublishers.noBody()
                         : HttpRequest.BodyPublishers.ofByteArray(mapper.writeValueAsBytes(body)));
         headers.forEach(builder::header);

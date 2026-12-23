@@ -59,7 +59,7 @@ public class JobService {
                   AND (j.execution_policy #>> '{index_snapshot,source_job_id}' IS NULL
                     OR j.execution_policy #>> '{index_snapshot,source_job_id}' = j.job_id::text
                     OR EXISTS (SELECT 1 FROM eval_jobs source
-                        WHERE source.job_id::text = j.execution_policy #>> '{index_snapshot,source_job_id}'
+                        WHERE source.job_id = (j.execution_policy #>> '{index_snapshot,source_job_id}')::uuid
                         AND source.registration_id = j.registration_id AND source.status = 'COMPLETED'))
                 ORDER BY j.created_at, j.job_id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
                 """);

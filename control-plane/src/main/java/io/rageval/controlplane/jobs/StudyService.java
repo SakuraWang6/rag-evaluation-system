@@ -19,15 +19,15 @@ import org.springframework.transaction.annotation.Transactional;
 class StudyService {
     private final JobStore store;
     private final JdbcTemplate jdbc;
-    private final JobAdmission admission;
+    private final StudyLaunch launch;
     private final StudyManifest manifests;
     private final ProgressStore progress;
 
-    StudyService(JobStore store, JobAdmission admission, StudyManifest manifests, ProgressStore progress) {
+    StudyService(JobStore store, StudyLaunch launch, StudyManifest manifests, ProgressStore progress) {
         this.progress = progress;
         this.store = store;
         this.jdbc = store.jdbc;
-        this.admission = admission;
+        this.launch = launch;
         this.manifests = manifests;
     }
 
@@ -188,33 +188,10 @@ class StudyService {
         require(existing == 0 || existing == plans.size(), 409, "PARTIAL_BATCH");
         if (existing == 0) {
             require(!replay, 409, "BATCH_MISSING");
-            for (var plan : plans) {
-                admit(study, id, owner, plan);
-            }
+            launch.enqueue(study, id, owner, plans);
+            require(store.authorized(id, grants.getFirst()), 403, "GRANT_REVOKED");
         }
         return store.mapper.createObjectNode().put("study_id", study.toString()).put("run_count", plans.size());
-    }
-
-    private void admit(UUID study, UUID registration, String owner, JsonNode item) {
-        var expected = item.required("expected");
-        UUID admissionId = UUID.randomUUID();
-        int inserted = jdbc.update("""
-                INSERT INTO job_admissions (admission_id,owner_id,study_id,registration_id,suite_id,member_id,
-                    arm_id,grant_id,experiment_id,plan_ref,plan_digest,execution_policy,expected)
-                SELECT ?,?,?,g.registration_id,g.suite_id,m.member_id,a.arm_id,g.grant_id,?,?,?,?::jsonb,p.expected
-                FROM sealed_test_grants g JOIN grant_arms ga USING (grant_id,pool_id)
-                JOIN study_arms a USING (arm_id,config_digest)
-                JOIN suite_members m ON m.suite_id = g.suite_id
-                JOIN suite_plans p ON p.member_id=m.member_id AND p.arm_code=a.arm_code
-                WHERE g.registration_id=? AND g.suite_id=? AND m.member_id=? AND a.arm_code=?
-                    AND a.config_digest=? AND p.expected=?::jsonb AND p.batch_id=?
-                """, admissionId, owner, study, expected.required("experiment_id").asText(),
-                expected.required("plan_ref").asText(), digest(expected,"plan_digest"), item.required("policy").toString(),
-                registration, uuid(item,"suite_id"), uuid(item,"member_id"), item.required("arm_code").asText(),
-                digest(expected,"config_digest"), expected.toString(),
-                uuid(item, "batch_id"));
-        require(inserted == 1, 409, "INVALID_ALLOCATION");
-        admission.startStudyMember(admissionId, study, owner);
     }
 
     private boolean cancelled(UUID study) {

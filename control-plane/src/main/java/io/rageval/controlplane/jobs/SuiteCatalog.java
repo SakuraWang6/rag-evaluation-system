@@ -7,8 +7,12 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.rageval.controlplane.api.GatewayException;
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -67,7 +71,7 @@ class SuiteCatalog {
                 VALUES (?,?,?,?,?,?,?) ON CONFLICT DO NOTHING
                 """, candidate, key, revision.intValue(), field(suite, "domain"), split, pool, digest) == 1;
         UUID suiteId = candidate;
-        Map<String, UUID> memberIds = Map.of();
+        Map<String, UUID> memberIds;
         if (!first) {
             var existing = jdbc.queryForList("""
                     SELECT suite_id FROM benchmark_suites WHERE suite_key=? AND revision=?
@@ -76,23 +80,22 @@ class SuiteCatalog {
             require(existing.size() == 1, 409, "SUITE_CONFLICT");
             suiteId = existing.getFirst();
             memberIds = verifyMembers(suiteId, suite);
+        } else {
+            memberIds = bindMembers(suiteId, split, pool, suite.required("members"));
         }
         require(jdbc.update("""
                 INSERT INTO suite_plan_batches (batch_id,suite_id,batch_digest,plan_count,source_dataset,synthetic_source)
                 VALUES (?,?,?,?,?,?) ON CONFLICT DO NOTHING
                 """, batchId, suiteId, batch.digest(), plans.size(), source,
                 suite.required("synthetic_source").booleanValue()) == 1, 409, "SUITE_CONFLICT");
-        int position = 0;
+        var rows = new ArrayList<PlanRow>(plans.size());
         for (var member : suite.path("members")) {
             String release = field(member, "release_id");
-            UUID id = first ? bindMember(suiteId, split, pool, member) : memberIds.get(release);
-            for (var entry : batch.byRelease().get(release).entrySet()) {
-                jdbc.update("""
-                        INSERT INTO suite_plans (suite_id,batch_id,member_id,arm_code,expected,position)
-                        VALUES (?,?,?,?,?::jsonb,?)
-                        """, suiteId, batchId, id, entry.getKey(), entry.getValue().toString(), ++position);
-            }
+            var memberId = memberIds.get(release);
+            batch.byRelease().get(release).forEach((arm, expected) ->
+                    rows.add(new PlanRow(memberId, arm, expected, rows.size() + 1)));
         }
+        insertPlans(suiteId, batchId, rows);
         // A fresh curator registry cannot relabel a family already published here.
         require(!jdbc.queryForObject("""
                 SELECT EXISTS (
@@ -106,6 +109,22 @@ class SuiteCatalog {
         return receipt(batchId);
     }
 
+    private record PlanRow(UUID member, String code, ObjectNode expected, int position) {}
+
+    private void insertPlans(UUID suite, UUID batch, List<PlanRow> rows) {
+        jdbc.batchUpdate("""
+                INSERT INTO suite_plans (suite_id,batch_id,member_id,arm_code,expected,position)
+                VALUES (?,?,?,?,?::jsonb,?)
+                """, rows, 512, (ps, row) -> {
+            ps.setObject(1, suite);
+            ps.setObject(2, batch);
+            ps.setObject(3, row.member());
+            ps.setString(4, row.code());
+            ps.setString(5, row.expected().toString());
+            ps.setInt(6, row.position());
+        });
+    }
+
     private record Batch(String digest, Map<String, Map<String, ObjectNode>> byRelease) {}
 
     private Batch resolvePlans(JsonNode suite, JsonNode plans)
@@ -116,13 +135,17 @@ class SuiteCatalog {
         require(members.isArray() && !members.isEmpty() && plans.size() >= 2L * members.size()
                 && plans.size() <= (long) ARM_CODES.size() * members.size(), 422, "INVALID_ARM_COVERAGE");
         var byRelease = new LinkedHashMap<String, Map<String, ObjectNode>>();
-        var experiments = new HashSet<String>();
+        var experiments = new LinkedHashSet<String>();
         for (var reference : plans) {
             String experiment = field(reference, "experiment_id");
             String arm = field(reference, "arm_code");
             require(reference.size() == 2 && ARM_CODES.contains(arm) && experiments.add(experiment),
                     422, "INVALID_PLAN_REFERENCE");
-            ObjectNode plan = python.resolve(experiment);
+        }
+        python.resolveEach(List.copyOf(experiments), (index, plan) -> {
+            var reference = plans.get(index);
+            String experiment = field(reference, "experiment_id");
+            String arm = field(reference, "arm_code");
             require(experiment.equals(field(plan, "experiment_id")) && split.equals(field(plan, "split")),
                     409, "PLAN_DRIFT");
             var binding = plan.path("suite_binding");
@@ -141,7 +164,7 @@ class SuiteCatalog {
             field(plan, "plan_ref");
             var arms = byRelease.computeIfAbsent(field(plan, "release_id"), ignored -> new LinkedHashMap<>());
             require(arms.putIfAbsent(arm, plan) == null, 422, "DUPLICATE_ARM");
-        }
+        });
         Set<String> codes = byRelease.values().iterator().next().keySet();
         require(byRelease.size() == members.size() && StudyProtocol.supportedMatrix(codes),
                 422, "INVALID_ARM_COVERAGE");
@@ -172,15 +195,17 @@ class SuiteCatalog {
                 """, Boolean.class, suiteId, suite.path("source_dataset").textValue(),
                 suite.path("synthetic_source").booleanValue()),
                 409, "SUITE_DRIFT");
+        var stored = new HashMap<String, Map<String, Object>>();
+        jdbc.queryForList("SELECT * FROM suite_members WHERE suite_id=?", suiteId)
+                .forEach(row -> stored.put(row.get("release_id").toString(), row));
         for (var member : members) {
             String release = field(member, "release_id");
-            var matches = jdbc.queryForList("""
-                    SELECT member_id FROM suite_members WHERE suite_id=? AND family_key=? AND release_id=?
-                    AND release_digest=? AND source_digest=? AND mapping_digest=? AND grouping_digest=?
-                    """, UUID.class, suiteId, field(member, "family_key"), release, pin(member, "release_digest"),
-                    pin(member, "source_digest"), pin(member, "mapping_digest"), pin(member, "grouping_digest"));
-            require(matches.size() == 1 && verified.putIfAbsent(release, matches.getFirst()) == null,
-                    409, "SUITE_DRIFT");
+            var row = stored.remove(release);
+            require(row != null && field(member, "family_key").equals(row.get("family_key")), 409, "SUITE_DRIFT");
+            for (var key : List.of("release_digest", "source_digest", "mapping_digest", "grouping_digest")) {
+                require(pin(member, key).equals(row.get(key)), 409, "SUITE_DRIFT");
+            }
+            verified.put(release, (UUID) row.get("member_id"));
         }
         return verified;
     }
@@ -233,29 +258,46 @@ class SuiteCatalog {
         return matches.getFirst();
     }
 
-    private UUID bindMember(UUID suite, String split, UUID pool, JsonNode member) {
-        String family = field(member, "family_key");
-        String release = field(member, "release_id");
-        String source = pin(member, "source_digest");
-        String digest = pin(member, "release_digest");
+    private Map<String, UUID> bindMembers(UUID suite, String split, UUID pool, JsonNode members) {
+        var ids = new LinkedHashMap<String, UUID>();
+        var rows = store.mapper.createArrayNode();
+        var sources = new HashSet<String>();
+        for (var member : members) {
+            String release = field(member, "release_id");
+            UUID id = UUID.randomUUID();
+            String source = pin(member, "source_digest");
+            require(sources.add(source), 409, "FAMILY_CONFLICT");
+            ids.put(release, id);
+            rows.addObject().put("member_id", id.toString()).put("family_key", field(member, "family_key"))
+                    .put("release_id", release).put("source_digest", source)
+                    .put("release_digest", pin(member, "release_digest")).put("mapping_digest", pin(member, "mapping_digest"))
+                    .put("grouping_digest", pin(member, "grouping_digest"));
+        }
+        String json = rows.toString();
         jdbc.update("""
-                INSERT INTO document_families (family_key,split,pool_id) VALUES (?,?,?)
+                INSERT INTO document_families (family_key,split,pool_id)
+                SELECT family_key,?,? FROM jsonb_to_recordset(?::jsonb) AS m(family_key text)
                 ON CONFLICT (family_key) DO NOTHING
-                """, family, split, pool);
-        require(jdbc.queryForObject("""
-                SELECT EXISTS (SELECT FROM document_families
-                    WHERE family_key=? AND split=? AND pool_id IS NOT DISTINCT FROM ?)
-                AND NOT EXISTS (SELECT FROM suite_members
-                    WHERE (family_key<>? AND (release_id=? OR source_digest=?))
-                       OR (release_id=? AND (release_digest<>? OR source_digest<>?)))
-                """, Boolean.class, family, split, pool, family, release, source, release, digest, source),
-                409, "FAMILY_CONFLICT");
-        return jdbc.queryForObject("""
-                INSERT INTO suite_members (suite_id,family_key,release_id,release_digest,source_digest,
-                                           mapping_digest,grouping_digest)
-                VALUES (?,?,?,?,?,?,?) RETURNING member_id
-                """, UUID.class, suite, family, release, digest, source, pin(member, "mapping_digest"),
-                pin(member, "grouping_digest"));
+                """, split, pool, json);
+        // The catalog lock serializes other publications. Reject every row
+        // if a prior release or source would acquire a different identity.
+        int count = jdbc.update("""
+                INSERT INTO suite_members(member_id,suite_id,family_key,release_id,release_digest,source_digest,
+                                          mapping_digest,grouping_digest)
+                SELECT m.member_id,?,m.family_key,m.release_id,m.release_digest,m.source_digest,
+                       m.mapping_digest,m.grouping_digest
+                FROM jsonb_to_recordset(?::jsonb) AS m(member_id uuid,family_key text,release_id text,
+                    release_digest text,source_digest text,mapping_digest text,grouping_digest text)
+                JOIN document_families f USING(family_key)
+                WHERE f.split=? AND f.pool_id IS NOT DISTINCT FROM ?
+                  AND NOT EXISTS (SELECT FROM suite_members old WHERE old.release_id=m.release_id
+                      AND (old.family_key,old.release_digest,old.source_digest)
+                         <>(m.family_key,m.release_digest,m.source_digest))
+                  AND NOT EXISTS (SELECT FROM suite_members old WHERE old.source_digest=m.source_digest
+                      AND old.family_key<>m.family_key)
+                """, suite, json, split, pool);
+        require(count == members.size(), 409, "FAMILY_CONFLICT");
+        return ids;
     }
 
     ObjectNode available() {

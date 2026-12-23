@@ -39,7 +39,8 @@ class StudyQualification {
             require(research.path("synthetic").isBoolean() && research.get("synthetic").asBoolean() == rehearsal,
                     409, "MIXED_OR_UNVERIFIED_STUDY");
             ObjectNode policy = (ObjectNode) plan.required("policy");
-            policy.set("analysis", manifest.required("analysis"));
+            // The immutable analysis is common to all plans. approved_study_plans
+            // binds it to each dispatch at launch instead of duplicating it in the manifest.
             if (rehearsal) {
                 continue;
             }

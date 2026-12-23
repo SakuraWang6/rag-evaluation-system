@@ -10,11 +10,12 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.rageval.controlplane.api.GatewayException;
 import io.rageval.controlplane.gateway.CanonicalJson;
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.UUID;
 import org.springframework.stereotype.Component;
@@ -38,7 +39,9 @@ class StudyManifest {
     }
 
     static String fingerprint(JsonNode manifest) {
-        return ServiceTokens.digest(CanonicalJson.bytes(manifest));
+        byte[] encoded = CanonicalJson.bytes(manifest);
+        ReportCapacity.checkManifestSize(encoded.length);
+        return ServiceTokens.digest(encoded);
     }
 
     ObjectNode build(UUID study, String owner, JsonNode request) {
@@ -92,15 +95,21 @@ class StudyManifest {
                     """, suite);
             require(!members.isEmpty(), 409, "EMPTY_SUITE");
             frozen.put("family_count", members.size());
+            var byMember = new HashMap<UUID, Map<String, JsonNode>>();
+            store.jdbc.query("""
+                    SELECT member_id,arm_code,expected FROM suite_plans WHERE batch_id=? AND suite_id=?
+                    """, rs -> {
+                if (codes.contains(rs.getString(2))) {
+                    byMember.computeIfAbsent(rs.getObject(1, UUID.class), ignored -> new HashMap<>())
+                            .put(rs.getString(2), store.json(rs.getString(3)));
+                }
+            }, batch, suite);
             int primaryFamilies = 0;
             for (var memberRow : members) {
                 UUID member = (UUID) memberRow.get("member_id");
                 require(families.add(memberRow.get("family_key").toString()), 409, "DUPLICATE_FAMILY");
-                Map<String, JsonNode> choices = new TreeMap<>();
-                store.jdbc.query("SELECT arm_code,expected FROM suite_plans WHERE member_id=? AND batch_id=?", rs -> {
-                    choices.put(rs.getString(1), store.json(rs.getString(2)));
-                }, member, batch);
-                require(choices.keySet().containsAll(codes), 409, "INCOMPLETE_MATRIX");
+                var choices = byMember.get(member);
+                require(choices != null && choices.keySet().equals(codes), 409, "INCOMPLETE_MATRIX");
                 var baseline = choices.get(pair.getFirst());
                 protocol.validatePair(baseline, choices.get(pair.getLast()));
                 var scope = baseline.path("primary_scope");
@@ -178,10 +187,11 @@ class StudyManifest {
                 catalog.verify(suite, !"PUBLIC_HOLDOUT".equals(
                         manifest.at("/analysis/inference/data_kind").textValue()));
             }
-            for (var item : manifest.required("plans")) {
-                var expected = item.required("expected");
-                require(python.resolve(field(expected, "experiment_id")).equals(expected), 409, "PLAN_DRIFT");
-            }
+            var plans = manifest.required("plans");
+            var ids = new ArrayList<String>(plans.size());
+            plans.forEach(item -> ids.add(field(item.required("expected"), "experiment_id")));
+            python.resolveEach(ids, (index, actual) ->
+                    require(actual.equals(plans.get(index).required("expected")), 409, "PLAN_DRIFT"));
         } catch (IOException unavailable) {
             throw new GatewayException(503, "ENGINE_UNAVAILABLE");
         }

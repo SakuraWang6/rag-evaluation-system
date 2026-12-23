@@ -25,7 +25,7 @@ import org.springframework.stereotype.Service;
 @Service
 public class ServiceTokens {
     private static final Set<String> TO_ENGINE = Set.of(
-            "resolve", "resolve-suite", "dispatch", "status", "stop", "publication-receipt", "review",
+            "resolve", "resolve-suite", "resolve-batch", "dispatch", "status", "stop", "publication-receipt", "review",
             "freeze-report", "read-report");
     private static final Set<String> TO_CONTROL = Set.of(
             "admit", "heartbeat", "attempts", "receipt", "publish", "artifact");

@@ -53,6 +53,7 @@ class JobMigrationTest {
                 assertThat(config.target("8").load().migrate().migrationsExecuted).isOne();
                 insertV8Plan(statement);
                 assertThat(config.target("9").load().migrate().migrationsExecuted).isOne();
+                assertThat(config.target("10").load().migrate().migrationsExecuted).isOne();
                 assertThat(config.target("latest").load().migrate().migrationsExecuted).isZero();
                 statement.execute("CREATE DATABASE restored");
             }

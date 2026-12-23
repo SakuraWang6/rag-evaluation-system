@@ -57,14 +57,6 @@ class JobAdmission {
     }
 
     Job submit(UUID admissionId, UUID candidate, Actor actor) {
-        return submit(admissionId, candidate, actor, null);
-    }
-
-    Job startStudyMember(UUID admissionId, UUID study, String researcher) {
-        return submit(admissionId, UUID.randomUUID(), new Actor(researcher, false), study);
-    }
-
-    private Job submit(UUID admissionId, UUID candidate, Actor actor, UUID study) {
         // Serialize different idempotency keys targeting the same frozen admission.
         var rows = store.jdbc.queryForList("SELECT * FROM job_admissions WHERE admission_id = ? FOR UPDATE", admissionId);
         if (rows.isEmpty()) {
@@ -73,15 +65,10 @@ class JobAdmission {
         var row = rows.getFirst();
         UUID registration = (UUID) row.get("registration_id");
         UUID grant = (UUID) row.get("grant_id");
-        if (study == null) {
-            actor.authorize((String) row.get("owner_id"), grant);
-            require(!store.jdbc.queryForObject(
-                    "SELECT EXISTS (SELECT FROM experiment_registrations WHERE registration_id=?)",
-                    Boolean.class, registration), 403, "STUDY_START_REQUIRED");
-        } else {
-            require(grant != null && study.equals(row.get("study_id")) && actor.id().equals(row.get("owner_id")),
-                    403, "STUDY_FORBIDDEN");
-        }
+        actor.authorize((String) row.get("owner_id"), grant);
+        require(!store.jdbc.queryForObject(
+                "SELECT EXISTS (SELECT FROM experiment_registrations WHERE registration_id=?)",
+                Boolean.class, registration), 403, "STUDY_START_REQUIRED");
         require(store.authorized(registration, grant), 403, "GRANT_REVOKED");
         var previous = store.find("WHERE j.admission_id = ? FOR UPDATE OF j", admissionId);
         if (!previous.isEmpty()) {
@@ -89,16 +76,12 @@ class JobAdmission {
         }
 
         JsonNode plan = store.json(row.get("expected").toString());
-        require(study != null || !"sealed_test".equals(plan.path("split").asText()), 403, "STUDY_START_REQUIRED");
+        require(!"sealed_test".equals(plan.path("split").asText()), 403, "STUDY_START_REQUIRED");
         for (String key : List.of("experiment_id", "plan_ref", "plan_digest")) {
             require(field(plan, key).equals(row.get(key).toString()), 409, "PLAN_DRIFT");
         }
         JsonNode policy = store.json(row.get("execution_policy").toString());
-        if (study == null) {
-            developmentPlans.verifySubmission(plan, policy, actor.id(), actor.approver(), grant);
-        } else if (!plan.at("/research/synthetic").asBoolean(false)) {
-            ModelStages.resolve(plan, policy);
-        }
+        developmentPlans.verifySubmission(plan, policy, actor.id(), actor.approver(), grant);
         int total = validate(plan, policy);
         if (policy.hasNonNull("index_snapshot")) {
             validateSharing(policy.get("index_snapshot"), candidate, field(plan, "experiment_id"),
@@ -143,12 +126,18 @@ class JobAdmission {
         return repetitions.intValue() * cases.size();
     }
 
-    private void validateSharing(JsonNode snapshot, UUID jobId, String experimentId, UUID registration,
-                                 UUID member, UUID grant) {
+    static JsonNode sharingExperiments(JsonNode snapshot) {
         JsonNode ids = snapshot.path("experiment_ids");
         field(snapshot, "group_id");
         require(snapshot.isObject() && ids.isArray() && ids.path(0).isTextual()
-                && (ids.size() == 1 || ids.size() == 2 && ids.get(1).isTextual() && !ids.get(0).equals(ids.get(1))), 422, "INVALID_SHARING_GROUP");
+                && (ids.size() == 1 || ids.size() == 2 && ids.get(1).isTextual() && !ids.get(0).equals(ids.get(1))),
+                422, "INVALID_SHARING_GROUP");
+        return ids;
+    }
+
+    private void validateSharing(JsonNode snapshot, UUID jobId, String experimentId, UUID registration,
+                                 UUID member, UUID grant) {
+        JsonNode ids = sharingExperiments(snapshot);
         if (!snapshot.hasNonNull("source_job_id")) {
             // Both admissions can be frozen before the source Job gets its UUID.
             UUID source = jobId;

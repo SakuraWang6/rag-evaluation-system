@@ -3,6 +3,7 @@ package io.rageval.controlplane;
 import static java.util.UUID.randomUUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doAnswer;
 
@@ -38,6 +39,13 @@ abstract class GovernanceSupport extends ManagedTestSupport {
             var plan = plans.get(call.getArgument(0, String.class));
             return plan == null ? call.callRealMethod() : plan.deepCopy();
         }).when(stubPython).resolve(anyString());
+        doAnswer(call -> {
+            List<String> ids = call.getArgument(0);
+            if (!ids.stream().allMatch(plans::containsKey)) {
+                return call.callRealMethod();
+            }
+            return ids.stream().map(id -> plans.get(id).deepCopy()).toList();
+        }).when(stubPython).resolveBatch(anyList());
     }
 
     Map<String, String> headers(String principal, String role) {

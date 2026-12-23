@@ -15,6 +15,8 @@ final class ReportCapacity {
     // 64 KiB per domain for the summary. Case coordinates are added after verification.
     static final int MAX_FREEZE_BYTES = 48 * 1024 * 1024;
     static final int MAX_SUMMARY_BYTES = 32 * 1024 * 1024;
+    // Bound the canonical input before writing the JSONB registration.
+    static final int MAX_MANIFEST_BYTES = 128 * 1024 * 1024;
     private static final Pattern ID = Pattern.compile("[A-Za-z0-9_-]{1,128}");
 
     private ReportCapacity() {}
@@ -36,7 +38,15 @@ final class ReportCapacity {
         }
     }
 
+    static void checkManifestSize(int length) {
+        require(length <= MAX_MANIFEST_BYTES, 422, "REPORT_CAPACITY_EXCEEDED");
+    }
+
+    static boolean validId(String id) {
+        return id != null && ID.matcher(id).matches();
+    }
+
     private static void checkKey(JsonNode id) {
-        require(id.isTextual() && ID.matcher(id.textValue()).matches(), 422, "INVALID_REPORT_IDENTIFIER");
+        require(validId(id.textValue()), 422, "INVALID_REPORT_IDENTIFIER");
     }
 }
