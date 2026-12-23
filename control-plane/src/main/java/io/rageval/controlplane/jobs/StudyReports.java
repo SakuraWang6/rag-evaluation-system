@@ -209,12 +209,17 @@ class StudyReports {
                        AND p.mode=a.expected->>'query_mode'
                        AND p.profile=j.execution_policy->>'model_profile'
                     WHERE j.registration_id=?
-                ), queries AS (
-                    SELECT job_id,'query' AS phase,c.repetition,NULL::integer AS warmup_index,c.attempt_id,
-                           query_chats AS chats,embeds
-                    FROM jobs JOIN eval_case_checkpoints c USING(run_pk) WHERE c.status='VERIFIED'
+                ), checkpoints AS (
+                    -- Keep a null checkpoint for jobs with no verified attempts.
+                    -- Aggregate these rows directly, without joining counts back to
+                    -- a poorly estimated list of recently inserted jobs.
+                    SELECT j.job_id,j.total,j.profile,j.builds,j.query_chats,j.embeds,c.repetition,c.attempt_id
+                    FROM jobs j LEFT JOIN eval_case_checkpoints c
+                      ON c.run_pk=j.run_pk AND c.status='VERIFIED'
                 ), expected AS (
-                    SELECT * FROM queries
+                    SELECT job_id,'query' AS phase,repetition,NULL::integer AS warmup_index,attempt_id,
+                           query_chats AS chats,embeds
+                    FROM checkpoints WHERE attempt_id IS NOT NULL
                     UNION ALL
                     SELECT job_id,'ingestion',n,NULL,NULL,prep_chats,embeds
                     FROM jobs CROSS JOIN LATERAL generate_series(1,rounds) n WHERE builds
@@ -237,8 +242,12 @@ class StudyReports {
                 ), gaps AS (
                     SELECT e.job_id,e.phase,e.repetition,e.warmup_index,e.attempt_id,m.reason
                     FROM expected e LEFT JOIN covered c ON c.job_id=e.job_id AND c.phase=e.phase
-                       AND c.repetition=e.repetition AND c.warmup_index IS NOT DISTINCT FROM e.warmup_index
-                       AND c.attempt_id IS NOT DISTINCT FROM e.attempt_id
+                       AND c.repetition=e.repetition
+                       -- UUIDs and integer indexes never serialize to the empty string.
+                       -- Use the entire nullable coordinate as a join key, even when
+                       -- one repetition contains many thousands of queries.
+                       AND coalesce(c.warmup_index::text,'')=coalesce(e.warmup_index::text,'')
+                       AND coalesce(c.attempt_id::text,'')=coalesce(e.attempt_id::text,'')
                     CROSS JOIN LATERAL (VALUES ('MISSING_CHAT',coalesce(c.chat_calls,0)<e.chats),
                          ('MISSING_EMBEDDING',e.embeds AND c.embedded IS NOT TRUE)) m(reason,missing)
                     WHERE m.missing
@@ -269,9 +278,9 @@ class StudyReports {
                     HAVING count(*) FILTER (WHERE outcome='SUCCESS')>1 OR
                            count(DISTINCT (job_id,run_id,phase,repetition,warmup_index,attempt_id,route,binding))>1
                     UNION ALL
-                    SELECT job_id,NULL,NULL,NULL,NULL,'UNVERIFIED_PLAN' FROM jobs j
-                    LEFT JOIN (SELECT job_id,count(*) AS verified FROM queries GROUP BY job_id) q USING(job_id)
-                    WHERE profile IS NULL OR builds IS NULL OR total<>coalesce(q.verified,0)
+                    SELECT job_id,NULL,NULL,NULL,NULL,'UNVERIFIED_PLAN' FROM checkpoints
+                    GROUP BY job_id,total,profile,builds
+                    HAVING profile IS NULL OR builds IS NULL OR total<>count(attempt_id)
                     UNION ALL
                     SELECT NULL,NULL,NULL,NULL,NULL,'EMPTY_BATCH' WHERE NOT EXISTS (TABLE jobs)
                 )
