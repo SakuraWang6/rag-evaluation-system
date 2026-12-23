@@ -109,6 +109,13 @@ def main():
             len(before) == 2 and db() == "2|10|22|22|0|0",
             "unexpected counts after first run",
         )
+        subprocess.run(
+            [sys.executable, "demo/summary.py", "--check"],
+            cwd=ROOT,
+            env=env,
+            timeout=180,
+            check=True,
+        )
         compose("stop", "redis")
         deadline = time.monotonic() + 25
         while time.monotonic() < deadline:

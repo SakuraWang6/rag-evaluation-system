@@ -6,6 +6,10 @@ policy authority is [ADR 0004](../decisions/0004-native-v2-only-convergence.md);
 four-layer foundation but its migration and compatibility decisions are
 superseded.
 
+[ADR 0005](../decisions/0005-managed-evaluation.md) defines managed
+admission, quota accounting, recovery and disclosure. The two deployments
+share an evaluator and keep their data directories separate.
+
 ## Current authority
 
 | Document | Owner and scope |

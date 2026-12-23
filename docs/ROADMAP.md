@@ -8,7 +8,7 @@
 
 [历史实验](../adapters/lightrag/docs/historical-experiments.md)在一份已知文档的 42 道可回答题上，两种回答模型分别多通过 3 题（+7.14 个百分点）。这是经过事后 Gold 清理的离线结果，四项比较经 Holm 校正后的 p 值均为 1。它提供了待检验的假设。后续报告应将开发回归、留出验证和后端性能分开。
 
-本文记录下一阶段的工作。当前可运行能力见[项目首页](../README.md)，各项进度以 [GitHub Issues](https://github.com/SakuraWang6/rag-evaluation-system/issues) 为准。
+本文保留原排期和验收标准。2026-12-23 已完成[合成托管演示](../demo/README.md)、[公开开发预览](research/PUBLIC_DEV.md)和[后端压测](../benchmarks/README.md)。[两域留出验证](research/HOLDOUT.md)等待原报告映射和独立授权，保持封存。可运行能力见[项目首页](../README.md)，各项进度见 [GitHub Issues](https://github.com/SakuraWang6/rag-evaluation-system/issues)。
 
 ## V0.1 两周 MVP 交付边界
 

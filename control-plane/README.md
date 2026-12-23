@@ -4,13 +4,15 @@
 
 ## 本地验证
 
-准备 JDK 21、可访问的 Docker Engine 和已安装平台及测试依赖的 Python 环境。将 `JAVA_HOME` 指向本机 JDK 21 的根目录。跨语言测试优先选用仓库的 `.venv/bin/python`，找不到时使用 `python3`。在仓库根目录运行下列命令。
+准备 JDK 21、可访问的 Docker Engine 和 uv。工作区同步会安装平台、适配器及其测试依赖。将 `JAVA_HOME` 指向本机 JDK 21 的根目录。跨语言测试优先选用仓库的 `.venv/bin/python`，找不到时使用 `python3`。在仓库根目录运行下列命令。
 
 ```sh
 "$JAVA_HOME/bin/java" -version
+uv sync --locked --python 3.12.12 --all-packages --extra test
 ./mvnw -f control-plane/pom.xml clean test
-.venv/bin/python -m pytest -q platform/tests/rag_eval_platform/test_documentation_authority.py ci/tests
-.venv/bin/python ci/check_ruff_differential.py --ruff "$PWD/.venv/bin/ruff"
+.venv/bin/python -m pytest -q platform/tests/rag_eval_platform/test_documentation_authority.py
+uv run --no-project --python 3.11.15 --with pytest==9.1.1 --with pyyaml==6.0.3 pytest -q ci/tests
+uv run --no-project --python 3.11.15 --with ruff==0.16.1 --with pyyaml==6.0.3 python ci/check_ruff_differential.py
 ```
 
 在本目录可直接运行 `./mvnw test`。Wrapper 固定 Maven 3.9.9。JUnit 5 使用 Testcontainers 启动隔离的 PostgreSQL 18 和 Redis 8，MockWebServer 在回环地址模拟上游。测试不读取真实模型凭据。仅演练一条从 Worker 到用量记录的路径时，在本目录运行以下命令。

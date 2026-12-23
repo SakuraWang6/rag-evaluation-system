@@ -18,11 +18,18 @@ DECISION_DOCUMENTS = {
     "0002-architecture-change-envelope.md",
     "0003-native-document-evaluation-v2.md",
     "0004-native-v2-only-convergence.md",
+    "0005-managed-evaluation.md",
 }
 PLATFORM_GUIDES = {"BENCHMARK_AUTHORING.md", "QUICK_START.md"}
 AUDIT_DOCUMENTS = {"FINAL_NATIVE_V2_AUDIT.md"}
 ENTRY_DOCUMENTS = {
     Path("README.md"),
+    Path("control-plane/README.md"),
+    Path("demo/README.md"),
+    Path("benchmarks/README.md"),
+    Path("docs/ROADMAP.md"),
+    Path("docs/research/PUBLIC_DEV.md"),
+    Path("docs/research/HOLDOUT.md"),
     Path("platform/README.md"),
     Path("adapters/README.md"),
     Path("adapters/hybrid-rag/README.md"),
@@ -112,15 +119,23 @@ def test_maintained_documentation_links_are_portable_and_resolve() -> None:
     failures: list[str] = []
     for path in _maintained_documents():
         for target in MARKDOWN_LINK.findall(path.read_text(encoding="utf-8")):
-            if target.startswith(("https://", "http://", "mailto:", "#")):
+            if target.startswith(("https://", "http://", "mailto:")):
                 continue
-            target_path = target.split("#", maxsplit=1)[0]
-            if not target_path:
-                continue
+            target_path, _, anchor = target.partition("#")
             if target_path.startswith("/"):
                 failures.append(f"{path.relative_to(REPOSITORY_ROOT)}: absolute {target}")
                 continue
-            resolved = (path.parent / target_path).resolve()
+            resolved = (path.parent / target_path).resolve() if target_path else path
             if not resolved.is_relative_to(REPOSITORY_ROOT) or not resolved.exists():
                 failures.append(f"{path.relative_to(REPOSITORY_ROOT)}: missing {target}")
+            elif anchor and resolved.suffix == ".md":
+                headings = re.findall(
+                    r"^#{1,6} (.+)$", resolved.read_text(encoding="utf-8"), re.MULTILINE
+                )
+                anchors = {
+                    re.sub(r"[^\w -]", "", title.lower()).replace(" ", "-")
+                    for title in headings
+                }
+                if anchor not in anchors:
+                    failures.append(f"{path.relative_to(REPOSITORY_ROOT)}: broken {target}")
     assert failures == []

@@ -18,11 +18,51 @@ Original DOCX
 Both deployments share the same evaluation chain. They reuse the immutable
 Benchmark and preserve each target's native chunks.
 
-For [managed LightRAG Mix](../../control-plane/README.md#原生-lightrag-的模型调用),
+For [managed LightRAG Mix](../../control-plane/README.md#各阶段的模型调用),
 the native server sends model requests to a Worker-local listener. The Worker
 attaches the current operation's permit. The Java gateway selects the frozen
 provider, supplies credentials and meters each attempt. Snapshot mounts
 cannot call models.
+
+## Deployment and authority
+
+```mermaid
+flowchart TB
+    L[Standalone API] --> E[Python execution and scoring]
+    C[Custodian CLI] --> F[Releases and frozen plans]
+    F --> E
+    R[Researcher and approver] --> I[Trusted identity proxy]
+    I --> J[Java 21 admission and scheduler]
+    J -->|authorized progress via SSE| I
+    J <--> P[(PostgreSQL jobs, grants, events and audit)]
+    J <--> S[(Redis notifications, limits and dev cache)]
+    J <-->|signed dispatch and receipts| E
+    E <-->|Direct Worker 2.0| W[Independent adapter Worker]
+    W <-->|native calls| T[Target repository or service]
+    W -->|managed operation permit| G[Java model gateway]
+    G --> U[Configured model providers]
+    G --> P
+    G --> S
+    E -->|verify and publish atomically| A[(Artifact 2.0)]
+    A --> V[Verified Python read views]
+    V --> L
+    V -->|bound report and live disclosure| J
+```
+
+The standalone and managed paths use separate homes. The standalone API can
+manage local evaluations without a control plane. A managed home is accessible
+only to its custodian and signed internal service. PostgreSQL commits job state
+and events together. A Redis notification wakes stream readers, which can
+replay the durable sequence after reconnect. Java owns lease epochs, quota
+allocation, review, cancellation and the response visibility check. Python
+verifies the complete run and its checksums before confirming publication.
+[ADR 0005](../decisions/0005-managed-evaluation.md) records these decisions.
+
+The managed model gateway checks the Worker permit again before each send.
+Hybrid uses embedding and generation routes. Closed-Book uses only generation.
+For native LightRAG the Worker listener bridges calls originating in the
+target subprocess. A mounted B index emits no ingestion inference. The
+supplied adapters leave the target repository unchanged.
 
 ## Ownership
 
@@ -149,7 +189,13 @@ verify its plan and Artifact binding, then read Artifact 2.0. The WebUI renders
 the same persisted presentation schema. Neither layer imports an Adapter,
 provenance mapper or scorer.
 
-Missing Run IDs return `404`. A present but invalid Artifact is `corrupted` and
+For managed studies, the browser reads aggregate progress or a permitted
+report via Java. Case reads require a separate live disclosure bound to the
+report and recipient. Each read verifies the registered study, frozen decisions
+and Artifact digests. Revocation closes subsequent access. See the
+[control-plane API](../../control-plane/README.md) for access and recovery rules.
+
+Missing Run IDs on the standalone API return `404`. A present but invalid Artifact is `corrupted` and
 its result content is withheld. No alternate response format or dynamic
 projection is attempted.
 

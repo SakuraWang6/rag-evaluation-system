@@ -6,7 +6,7 @@ import unittest
 from contextlib import redirect_stderr
 from unittest.mock import patch
 
-from demo import mock, quick_demo, web
+from demo import mock, quick_demo, summary, web
 
 
 class DemoTest(unittest.TestCase):
@@ -45,6 +45,38 @@ class DemoTest(unittest.TestCase):
         self.assertNotEqual(first["embedding"], second["embedding"])
         with self.assertRaises(ValueError):
             mock.answer("/v1/chat/completions", body)
+
+    def test_examples_require_complete_billing_and_matching_artifacts(self):
+        def artifacts():
+            return {
+                run: {"artifact_digest": "sha256:" + run * 64, "suite": "suite-" + run}
+                for run in "ab"
+            }
+
+        ledger = "\n".join(
+            f"{run}|{item['artifact_digest']}|" + row
+            for run, item in artifacts().items()
+            for row in (
+                "ingestion|/v1/embeddings|1|21|0|t",
+                "query|/v1/embeddings|5|105|0|t",
+                "query|/v1/chat/completions|5|105|25|t",
+            )
+        )
+        report = summary.combine(artifacts(), ledger)
+        self.assertEqual(
+            report["suite-a"]["mock_usage"]["query"],
+            {"calls": 10, "input_tokens": 210, "output_tokens": 25},
+        )
+        self.assertNotIn("sha256:", str(report))
+        for invalid in (
+            ledger.replace("sha256:", "sha256:b", 1),
+            ledger.replace("|t", "|f", 1),
+            ledger.replace("|5|", "|4|", 1),
+            ledger + "\n" + ledger.splitlines()[0],
+            ledger.split("\n", 1)[1],
+        ):
+            with self.assertRaises(ValueError):
+                summary.combine(artifacts(), invalid)
 
     def test_demo_edge_has_no_mutation_or_admin_proxy(self):
         root = "/api/v1/"

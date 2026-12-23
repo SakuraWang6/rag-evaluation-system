@@ -52,7 +52,7 @@ uv pip install --python "$RAG_EVAL_LIGHTRAG_WORKER_PYTHON" \
 
 ### 控制面托管的原生查询
 
-单机也可选择 `managed_worker` 让适配器启动本地服务。经 [Java 控制面](../../control-plane/README.md#原生-lightrag-的模型调用) 调度时，Python 执行器额外启用网关并检查冻结的 Worker、目标源码、模型和计划。原生 A/B 使用配置 `1.1.0`、`managed_worker`、`mix` 和两条独立的 OpenAI 兼容路由。关闭重排，不在适配器中填写服务地址、模型主机或上游密钥。旧版 `naive` 镜像缺少所需能力。
+单机也可选择 `managed_worker` 让适配器启动本地服务。经 [Java 控制面](../../control-plane/README.md#各阶段的模型调用) 调度时，Python 执行器额外启用网关并检查冻结的 Worker、目标源码、模型和计划。原生 A/B 使用配置 `1.1.0`、`managed_worker`、`mix` 和两条独立的 OpenAI 兼容路由。关闭重排，不在适配器中填写服务地址、模型主机或上游密钥。旧版 `naive` 镜像缺少所需能力。
 
 1. Worker 仅接收经核验的模型绑定及当前操作的网关许可。[本地转发服务](src/rag_eval_lightrag_adapter/gateway_bridge.py) 在随机回环端口监听，使用临时凭据区分普通请求与回答请求。LightRAG 子进程无法从启动环境取得网关许可、提供方地址或密钥。
 2. 上传文档前核对基础模型、嵌入及抽取、关键词、回答和视觉角色的实际端点。建库和查询只走 `/v1/chat/completions` 与 `/v1/embeddings`。回答按准备阶段固定的温度和种子派发。未指定维度时沿用目标 OpenAI 绑定的 1536 维浮点向量。其他原生维度须在[部署与 Java 网关](../../control-plane/README.md#固定嵌入维度)同时登记。维度参与索引指纹，禁止将不匹配的向量载入快照。

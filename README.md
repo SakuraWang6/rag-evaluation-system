@@ -2,13 +2,27 @@
 
 一个独立的 RAG 评测平台。用同一份文档、同一组问题和同一套参考证据，比较不同系统或同一系统的不同版本。除了回答是否正确，还能检查证据在哪一步丢失，以及哪些结论有足够的观测数据支持。
 
-[快速开始](platform/docs/QUICK_START.md) · [编制基准](platform/docs/BENCHMARK_AUTHORING.md) · [接入新系统](adapters/README.md) · [架构与协议](docs/architecture/README.md) · [评分规则](docs/architecture/UNIFIED_EVALUATION_V2.md) · [两周计划与 Issue](docs/ROADMAP.md)
+[快速开始](platform/docs/QUICK_START.md) · [编制基准](platform/docs/BENCHMARK_AUTHORING.md) · [接入新系统](adapters/README.md) · [架构与协议](docs/architecture/README.md) · [评分规则](docs/architecture/UNIFIED_EVALUATION_V2.md) · [研究状态](docs/research/HOLDOUT.md) · [后端压测](benchmarks/README.md) · [原计划与 Issue](docs/ROADMAP.md)
 
 **平台负责测量，目标仓库负责改进。** 平台管理基准、任务、评分、复核和对比。每个被测系统由适配器接入，在独立的 Worker 进程或容器中执行。平台可以单独安装、启动和测试，无需克隆任何被测项目。
 
 ## 一键查看托管评测
 
-在仓库根目录运行 `python3 demo/quick_demo.py`，打开 [本机演示](http://127.0.0.1:4179)。Docker Compose 会启动 Java、Python、Hybrid Worker、PostgreSQL、Redis 和界面，使用模拟模型完成两域共 10 道合成开发题，自动校验两份产物。详见[演示环境、复验与清理](demo/README.md)。
+需要 Python 3.11+ 和带 BuildKit、Compose v2.24+ 的 Docker。建议至少 4 核、6 GiB 内存和 10 GiB 可用磁盘。首次构建需要联网，在仓库根目录执行以下命令。
+
+```bash
+python3 demo/quick_demo.py
+python3 demo/summary.py --check
+```
+
+打开 [本机演示](http://127.0.0.1:4179)。Java 调度 Hybrid Worker，Python 校验两份 Artifact，界面用 SSE 显示进度。演示使用合成素材和确定性模拟模型，不需要模型密钥。预期看到以下验收信息。
+
+```text
+PASS · 10/10 synthetic cases · 2 verified Artifacts
+PASS · verified demo progress, evidence, metrics and ledger
+```
+
+**10/10 指题次完成数。** 两域各完成 5 题。模拟生成器固定回复，合计 5 题判错、5 题待复核。[进度、表格证据和质量与用量示例](demo/README.md#核对进度证据和模拟用量)可从两份原件和 22 行账本重新生成。`docker compose down` 停止服务并保留数据。确认仅有可丢弃的演示数据后，用 `docker compose down --volumes` 删除本项目的卷。详见[演示环境、复验与清理](demo/README.md)。
 
 ## 先跑一次完整评测
 
@@ -44,27 +58,33 @@ export RAG_EVAL_ADAPTER_MANIFEST_DIR="$PWD/platform/examples/adapters"
 1. **固定基准。** 上传一份 DOCX，核对段落、表格和证据位置。审核问题、可接受答案和各条充分证据路径，发布不可变的 Benchmark Release。
 2. **建立基线。** 为目标仓库的提交 A 准备独立环境或镜像。保存连接并测试，执行评测，记录 Run ID，核对结果中的运行时版本。
 3. **定位问题。** 从失败案例回看候选、排序、最终上下文和回答。先排除观测缺失，再决定应调整检索、上下文组织还是生成逻辑。
-4. **在目标仓库改进。** 将改动提交为 B，在另一个环境安装 B。保持平台、适配器、基准和无关参数一致。切换解释器后重启平台，重新保存和测试连接，再创建新评测。
+4. **在目标仓库改进。** 将改动提交为 B，在另一个环境安装 B。为 B 保存独立的 `connection_id` 并测试连接，保留 A 的绑定。保持平台、适配器、基准和无关参数一致，再创建新评测。
 5. **按题复测。** 复用原题集、种子、重复次数和模型配置。检查运行时身份与指标可用性，比较同题得失。用独立的保留文档验证收益，避免把针对已知题库的调优当成普遍改善。
 
-两个内置适配器会在安装包提供 Git 提交元数据时记录完整提交号。普通发行包可能只有版本号，已有服务的远端版本和索引也可能无法核实。请保留部署记录、镜像摘要或安装清单。平台不会扫描目标仓库的分支、工作树或未提交修改。详见[版本复测指南](platform/docs/QUICK_START.md#按提交复测)。
+LightRAG 与 RAG-Anything 适配器会在安装包提供 Git 提交元数据时记录完整提交号。普通发行包可能只有版本号，已有服务的远端版本和索引也可能无法核实。请保留部署记录、镜像摘要或安装清单。平台不会扫描目标仓库的分支、工作树或未提交修改。详见[版本复测指南](platform/docs/QUICK_START.md#按提交复测)。
 
 ## 架构与边界
 
 ```mermaid
 flowchart TD
-    D[原始 DOCX] --> C[原文坐标与制题审核]
-    C --> B[不可变 Benchmark Release]
-    B --> P[运行计划与任务队列]
-    M[适配器声明和已保存连接] --> P
-    P -->|原文、查询与运行配置| W[独立 Worker]
-    W --> A[适配器]
-    A <-->|原生接口| T[被测系统或已有服务]
-    A --> R[回答与 UnifiedTrace]
-    B -->|标准答案和证据| E[证据核验与统一评分]
-    R --> E
-    E --> F[Artifact 2.0]
-    F --> V[结果查看、复核与比较]
+    D[原始 DOCX 与审核后的基准] --> F[不可变 Release 和运行计划]
+    L[单机 API] --> P[Python 执行器]
+    F --> P
+    R[受信入口与托管 WebUI] --> J[Java 准入、审批与调度]
+    J -->|SSE| R
+    J <--> DB[(PostgreSQL 队列、额度、事件和账本)]
+    J <--> K[(Redis 通知、限流与开发缓存)]
+    J <-->|签名派发与回执| P
+    P <-->|原文、配置与查询| W[独立适配器 Worker]
+    W <-->|原生调用| T[目标仓库或服务]
+    W -->|托管模型许可| G[Java 网关]
+    G --> M[生成与嵌入服务]
+    G --> DB
+    W -->|同次回答与阶段观测| E[Python 核验与评分]
+    F -->|Gold 仅在平台使用| E
+    E -->|原子发布| A[Artifact 2.0]
+    A --> V[核验后的单机视图或受控报告]
+    V -->|托管披露复查| J
 ```
 
 | 边界 | 负责的内容 |
@@ -75,7 +95,9 @@ flowchart TD
 | 观测 | `AdapterRunResultV2` 记录同次执行的回答与 `UnifiedTrace`，明确阶段缺失和来源映射限制 |
 | 评分与结果 | 统一评分器核验来源和证据，发布带完整性校验的 Artifact 2.0。人工与模型复核单独保存，保留原始结果 |
 
-当前正式评测以**单份原始 DOCX** 为输入。平台支持接入遵循 Direct Worker 2.0 的系统。普通 HTTP 问答接口也需要适配器，把请求、身份和可观测范围转换为统一协议。
+每份运行计划以**单份原始 DOCX** 为输入。多文档套件按成员绑定多个 Release。单机和托管各用独立目录。托管路径由保管员核定文档家族，研究者冻结比较，独立审批者分配批次与配置额度。取消或撤销保留已分配额度。接管从已核验检查点继续，调用结果不明时进入复核。执行授权只允许查看封存汇总进度，报告与案例须另获披露批准。见[控制面操作](control-plane/README.md)、[架构图](docs/architecture/CURRENT_ARCHITECTURE.md)和[决策记录](docs/decisions/0005-managed-evaluation.md)。
+
+平台支持接入遵循 Direct Worker 2.0 的系统。普通 HTTP 问答接口也需要适配器，把请求、身份和可观测范围转换为统一协议。
 
 ### 已有适配器
 
@@ -98,6 +120,15 @@ flowchart TD
 | `ranked_complete_evidence_mrr@5` | 前五项首次凑齐完整路径的倒数排名，跨题平均是多少？ |
 
 **零分与不可用要分开看。** `observed` 且值为 0 表示可以确认未命中。`unavailable` 表示观测不足，无法认定命中或未命中。只有能证明完整证据已进入最终上下文，才有依据将错误回答归为生成失败。比较前先检查指标定义和覆盖范围。
+
+## 验证结果与研究边界
+
+**两域留出对照仍在等待前置条件。** [#13 研究状态](docs/research/HOLDOUT.md)记录 QASPER 与 TAT-QA 的分母、配对规则、整文档重采样和 Holm 校正方案。财报原件映射与独立授权尚未就绪，保持封存。当前没有可报告的两域效应、区间或机制结论。
+
+- [公开开发预览](docs/research/PUBLIC_DEV.md)在 QASPER 的 1,005 题中保留 320 题，在 TAT-QA 的 1,668 题中保留 536 题。财报的 278 个上下文均缺已核实的原报告身份。这些开发数据不能计入留出分母。
+- [早期回顾性实验](adapters/lightrag/docs/historical-experiments.md)在一份已知文档的 42 道可回答题上观察到 +7.14 个百分点。经过事后 Gold 清理，四项比较经 Holm 校正后的 p 值均为 1。
+- [网关验收](control-plane/README.md#本机-bge-m3-集成验收)使用真实 LightRAG 和本机 1024 维 BGE-M3、合成文档与模拟生成，核对索引共享和调用账本。
+- [#16 后端实测](benchmarks/README.md)在 Apple M4、10 vCPU、11.73 GiB 的 Linux 容器环境运行，每次模拟调用增加 150 ms。4 任务共 20 题次，3 轮冷缓存批次耗时中位数从串行 17.646 秒降到并发 6.010 秒（2.936 倍）。三次中断后恢复均无已完成题次重放，每次另有两次建库嵌入。用 `python3 benchmarks/report.py` 复算[原始测量汇总](benchmarks/measurements.json)，用 `python3 benchmarks/run.py` 独立重跑。结果仅适用于本机模拟负载。
 
 ## 代码导航
 
@@ -131,17 +162,19 @@ flowchart TD
 
 ## 开发与验证
 
-只开发平台时，使用开头的安装命令即可。运行两个适配器的测试时才需要同步完整工作区。以下命令从仓库根目录执行。
+只开发平台时，使用开头的单机安装命令即可。跨进程回归需要相应的适配器，运行全部套件前请同步完整工作区。以下命令从仓库根目录执行。
 
 ```bash
 uv lock --check
-.venv/bin/python -m pytest -q -rs platform/tests
+npm ci --prefix webui
 npm test --prefix webui
 npm run build --prefix webui
+npm run build:managed --prefix webui
 
-# 同步适配器开发依赖，执行全仓库测试
+# 同步适配器开发依赖，执行 Python 套件和独立的 CI 工具检查
 uv sync --locked --python 3.12.12 --all-packages --extra test
-.venv/bin/python -m pytest -q -rs
+.venv/bin/python -m pytest -q -rs platform/tests adapters
+uv run --no-project --python 3.11.15 --with pytest==9.1.1 --with pyyaml==6.0.3 pytest -q ci/tests
 
 # 检查公开 Schema
 check_dir="$(mktemp -d)"
@@ -149,6 +182,6 @@ check_dir="$(mktemp -d)"
 diff -ru platform/schemas/2.0 "$check_dir/schemas"
 ```
 
-共享开发环境服务于测试。正式 Worker 各自安装指定的目标版本。CI 使用 Python 3.11.15 和 Node.js 24.12.0，另检查 Ruff 增量、独立安装包和 Linux ARM64 Worker。详见[检查基线](ci/known-baseline.yaml)。
+Java 与跨语言回归需要 JDK 21 和 Docker，见[控制面验证](control-plane/README.md#本地验证)。共享开发环境服务于测试。正式 Worker 各自安装指定的目标版本。CI 使用 Python 3.11.15 和 Node.js 24.12.0，另检查 Ruff 增量、独立安装包和 Linux ARM64 Worker。详见[检查基线](ci/known-baseline.yaml)。
 
 许可见 [Platform LICENSE](platform/LICENSE)、[Adapters LICENSE](adapters/LICENSE) 和 [WebUI LICENSE](webui/LICENSE)。第三方运行时、解析器和模型分别遵循各自的许可。
