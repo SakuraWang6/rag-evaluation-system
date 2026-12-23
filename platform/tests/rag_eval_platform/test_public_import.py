@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from rag_eval.contracts.canonical import CanonicalObjectType, canonical_json
+from rag_eval.datasets import public_import
 from rag_eval.datasets.formal import FormalDatasetReleaseService
 from rag_eval.datasets.public_import import (
     PublicSourceMetadata,
@@ -48,6 +49,7 @@ def _metadata(
         "distribution_terms": "redistributable",
         "source_split": "train",
         "annotations_available": True,
+        "synthetic": True,
         "reviewer": "fixture-custodian",
     }
     return PublicSourceMetadata(**(defaults | overrides))
@@ -292,6 +294,13 @@ def test_invalid_document_and_no_question_are_both_accounted_for(formal):
 
 def test_source_metadata_and_checksum_are_mandatory_before_writes(formal):
     original = json.dumps(_fixture("qasper")).encode()
+    metadata = _metadata(original, synthetic=False).model_dump(mode="json")
+    assert metadata.pop("synthetic") is False
+    with pytest.raises(ValueError, match="synthetic"):
+        PublicSourceMetadata.model_validate(metadata)
+    for value in (1, "false", None):
+        with pytest.raises(ValueError, match="synthetic"):
+            _metadata(original, synthetic=value)
     for key in (
         "revision",
         "license",
@@ -310,6 +319,61 @@ def test_source_metadata_and_checksum_are_mandatory_before_writes(formal):
         import_public_dataset(formal, source=duplicate, metadata=_metadata(duplicate))
     assert not (formal.releases.root / "public-imports").exists()
     assert formal.releases.list() == []
+
+
+@pytest.mark.parametrize("version", [1, 2, 3, None])
+def test_retired_or_incomplete_public_ledger_is_refused_without_disclosure(
+    formal, version
+):
+    original = _import(formal, "qasper", _fixture("qasper"))
+    assert original.converter == "public-docx-projection/3"
+    payload = original.model_dump(mode="json", exclude={"digest"})
+    if version is None:
+        payload.pop("converter")
+    elif version == 3:
+        payload["metadata"].pop("synthetic")
+    else:
+        payload["converter"] = f"public-docx-projection/{version}"
+    payload["metadata"]["reviewer"] = "PRIVATE_CUSTODIAN"
+    digest = hashlib.sha256(canonical_json(payload).encode()).hexdigest()
+    path = formal.releases.root / "public-imports" / f"{digest}.json"
+    archive = json.dumps(payload | {"digest": digest}).encode()
+    path.write_bytes(archive)
+    with pytest.raises(ValueError, match="review and reimport") as error:
+        verify_public_import(formal, digest)
+    assert "PRIVATE_CUSTODIAN" not in str(error.value)
+    assert path.read_bytes() == archive
+    assert verify_public_import(formal, original.digest) == original
+
+
+def test_changed_evidence_alone_starts_a_separate_public_release(formal, monkeypatch):
+    records = _fixture("tatqa")
+    original = _import(formal, "tatqa", records)
+    project = public_import.project_gold
+
+    def revised_evidence(*args, **kwargs):
+        gold = project(*args, **kwargs)
+        (dependency,) = gold.dependencies
+        changed = dependency.model_copy(
+            update={"description": "revised evidence " + dependency.description}
+        )
+        return gold.model_copy(update={"dependencies": (changed,)})
+
+    monkeypatch.setattr(public_import, "project_gold", revised_evidence)
+    with pytest.raises(ValueError, match="Gold changed"):
+        verify_public_import(formal, original.digest)
+    revised = _import(formal, "tatqa", records)
+    assert _import(formal, "tatqa", records) == revised
+    (before,) = original.documents
+    (after,) = revised.documents
+    assert before.conversion_digest == after.conversion_digest
+    assert before.release_id != after.release_id
+    old = formal.resolve_native_benchmark(before.release_id)
+    new = formal.resolve_native_benchmark(after.release_id)
+    assert old.dataset_id != new.dataset_id
+    assert [case.gold.answer for case in old.cases] == [
+        case.gold.answer for case in new.cases
+    ]
 
 
 def test_rehashed_ledger_cannot_reassign_a_report_or_rewrite_raw_input(formal):

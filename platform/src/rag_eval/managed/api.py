@@ -62,6 +62,8 @@ def _suite_metadata(service: PlatformService, body: bytes) -> dict:
             "suite_key": True,
             "revision": True,
             "domain": True,
+            "source_dataset": True,
+            "synthetic_source": True,
             "split": True,
             "manifest_digest": True,
             "pool_key": True,

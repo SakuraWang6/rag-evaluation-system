@@ -1,4 +1,4 @@
-"""Typed deterministic answer scorer v1.5.
+"""Typed deterministic answer scorer v1.6.
 
 The scorer owns only outcomes it can establish without interpretation.  Text
 answers which are neither an exact match nor a mechanical contradiction are
@@ -20,7 +20,7 @@ from pathlib import Path
 from rag_eval.contracts.benchmark import BenchmarkAnswerKindV2, BenchmarkAnswerV2
 
 ANSWER_SCORER_ID = "typed-answer"
-ANSWER_SCORER_VERSION = "1.5"
+ANSWER_SCORER_VERSION = "1.6"
 
 
 def scorer_source_digest() -> str:
@@ -199,12 +199,25 @@ _NUMBER_RE = re.compile(
 )
 _UNCERTAIN_AMOUNT = re.compile(
     r"\b(?:not|no|neither|nor|or|either|incorrect|wrong|false|untrue|invalid|except|excluding|"
-    r"less than|more than|at least|at most|under|over|approximately|maybe|possibly|"
+    r"less than|more than|at least|at most|under|over|approx(?:imate(?:ly)?|imation)?|"
+    r"maybe|possibly|estimat(?:e|es|ed|ion)|guess(?:es|ed)?|"
     r"negative|minus|never|cannot|[a-z]+n['’]t|unlikely|inaccurate|"
-    r"between|versus|vs|instead|doubt)\b|[≠<>?]|\(\s*[$€£¥]?\s*\d[^)]*\)|"
+    r"above|below|up to|short of|exceed(?:s|ed|ing)?|beyond|about|roughly|"
+    r"minimum|maximum|floor|ceiling|cap|limit|bounds?|threshold|nearly|almost|"
+    r"upper|lower|endpoint|range|boundar(?:y|ies)|target|forecast|possible|"
+    r"if|unless|assuming|suppose|would|could|might|may|whether|"
+    r"den(?:y|ies|ied|ying)|reject(?:s|ed)?|disput(?:e|es|ed)|"
+    r"between|versus|vs|instead|doubt)\b|[≠<>≤≥≲≳≈~?]|!\s*=|"
+    r"\(\s*[$€£¥]?\s*\d[^)]*\)|"
     r"[–—]\s*[$€£¥]?\s*\d|"
-    r"不是|并非|不正确|错误|有误|不对|否认|不是指|或|不足|超过|少于|至少|至多|不等于|负",
+    r"不是|并非|不正确|错误|有误|不对|否认|或|不足|超过|少于|至少|至多|不等于|负|"
+    r"上限|下限|上界|下界|最多|最少|高于|低于|大于|小于|不|假如|假设|如果|可能|约为|以上|以下",
     re.IGNORECASE,
+)
+_VALUE_INTRO = re.compile(
+    r"(?:^|[:=]|(?:^|\s)(?:is|was|were|are|equals?|equal to|"
+    r"audited|shows?|total(?:led|ed|s)?|amount(?:ed|s)? to|increased by|rose by|"
+    r"decreased by|fell by|grew by)|[是为共]|合计|总计|百分之)(?:\s*exactly)?$"
 )
 _CURRENCIES = {
     "$": "usd",
@@ -261,8 +274,19 @@ _SUFFIX = re.compile(
 )
 _PERCENT = re.compile(r"\s*(?:%|percent(?:age)?(?![a-z_])|per\s+cent(?![a-z_]))")
 _DIMENSION = re.compile(
-    r"(?:/|per\b|(?:percentage\s+)?points?\b|basis\s+points?\b|"
+    r"(?:/|per\b|each\b|(?:a|an|for each)\s+[a-z]+|"
+    r"(?:percentage\s+)?points?\b|basis\s+points?\b|"
     r"个百分点|(?:百?万|千|亿)?(?:元|美元|英镑|欧元|人民币))"
+)
+_PER_SHARE = re.compile(
+    r"(?:/\s*|\b(?:a|each|per|for each)[ -]+)(?:(?:common|ordinary) )?shares?\b|每股"
+)
+_SHARE_CONTEXT = re.compile(
+    r"\b(?:eps|share (?:price|value)|(?:price|value|cost) of (?:one|a single) "
+    r"(?:(?:common|ordinary) )?share|one share)\b|股价|一股"
+)
+_RATE_CONTEXT = re.compile(
+    r"/|\b(?:per|each)\b|\b(?:a|an) (?:year|month|week|day|hour|unit)\b|每"
 )
 
 
@@ -276,7 +300,87 @@ def _has_extra_unit(remainder: str) -> bool:
     )
 
 
-def _amount(text: str, match: re.Match[str], unit: str) -> Decimal | None:
+# An equality at the end of a premise, denial or quoted claim does not
+# establish an answer. Recognize simple subjects and defer other prose.
+_VALUE_SUBJECT = re.compile(
+    r"(?:the )?(?:(?:total|actual|reported|net|gross|annual|operating|cash|"
+    r"consolidated|combined|final|correct|exact|financial|fiscal|dollar) ){0,3}"
+    r"(?:it|this|that|answer|sum|result|total|amount|value|number|figure|price|"
+    r"table|report|company|revenue|sales|costs?|expenses?|income|earnings|"
+    r"profits?|loss(?:es)?|cash|reserves?|assets?|debt|equity|margin|balance|"
+    r"increase|decrease|growth|change|difference|gain|percentage|ratio|rate|"
+    r"growth rate|percentage change|percentage increase|percentage decrease|eps|"
+    r"share (?:price|value)|(?:price|value|cost) of (?:one|a single|a) share|"
+    r"(?:each|one) share)(?: per (?:(?:common|ordinary) )?share)?"
+    r"|(?:总|实际|净|营业)?(?:答案|金额|数额|收入|利润|成本|费用|增长率|数值|股价|每股收益)"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _Claim:
+    value: Decimal
+    before: str
+    after: str
+
+    def explicit(self) -> bool:
+        # Unknown comparisons and additional qualifications need review even
+        # when none of the familiar negation phrases occur in the response.
+        before = self.before.rstrip()
+        intro = _VALUE_INTRO.search(before)
+        if not intro or not _TRAILING_PUNCTUATION.fullmatch(self.after):
+            return False
+        subject = before[: intro.start()].strip()
+        return not subject or _VALUE_SUBJECT.fullmatch(subject) is not None
+
+
+def _count_claim(
+    value: Decimal, left: str, right: str, accepted: list[str]
+) -> _Claim | None:
+    if value < 0 or value != value.to_integral_value():
+        return None
+    # Count labels are frozen from the source question. A conflicting unit
+    # may occur in the subject ("Months: 2") as well as after the number.
+    labels = {"count"}
+    for alias in accepted:
+        number, _, label = normalize_text(alias).partition(" ")
+        if (
+            label
+            and _NUMBER_RE.fullmatch(number)
+            and Decimal(number.replace(",", "")) == value
+        ):
+            labels.add(label)
+    suffix = right.lstrip()
+    if not _TRAILING_PUNCTUATION.fullmatch(suffix) and not any(
+        suffix.startswith(label)
+        and _TRAILING_PUNCTUATION.fullmatch(suffix[len(label) :])
+        for label in labels
+    ):
+        return None
+    if operator := _VALUE_INTRO.search(left.rstrip()):
+        subject = (
+            left[: operator.start()]
+            .strip()
+            .removeprefix("the ")
+            .removeprefix("number of ")
+        )
+        if subject not in {
+            "",
+            "it",
+            "there",
+            "answer",
+            "number",
+            "total",
+            "table",
+            *labels,
+        }:
+            return None
+        return _Claim(value, "", "")
+    return _Claim(value, left, "")
+
+
+def _amount(
+    text: str, match: re.Match[str], unit: str, accepted: list[str]
+) -> _Claim | None:
     """Value in the Gold unit. Only consume markers touching this number."""
     raw = match[1].replace(",", "")
     left, right = text[: match.start()], text[match.end() :]
@@ -301,7 +405,12 @@ def _amount(text: str, match: re.Match[str], unit: str) -> Decimal | None:
     value = Decimal(sign + raw)
     suffix = _SUFFIX.match(right)
     scale, currency = suffix.groups()
-    declared = unit.split()
+    per_share = _PER_SHARE.search(unit)
+    declared = (
+        unit[: per_share.start()].split()
+        if per_share and per_share.end() == len(unit)
+        else unit.split()
+    )
     base = _CURRENCIES.get(declared[-1]) if declared else None
     if base and (
         len(declared) == 1
@@ -311,29 +420,40 @@ def _amount(text: str, match: re.Match[str], unit: str) -> Decimal | None:
             markers.append(currency)
         if not markers or any(_CURRENCIES.get(code) != base for code in markers):
             return None
-        if _has_extra_unit(right[suffix.end() :]):
+        tail = right[suffix.end() :].lstrip()
+        share_suffix = _PER_SHARE.match(tail)
+        share_prefix = _PER_SHARE.search(left) or _SHARE_CONTEXT.search(left)
+        if bool(share_prefix or share_suffix) != bool(per_share):
+            return None
+        if not share_prefix and _RATE_CONTEXT.search(left):
+            return None
+        if share_suffix:
+            tail = tail[share_suffix.end() :]
+        if _has_extra_unit(tail):
             return None
         given = _SCALES[scale.removesuffix("s")] if scale else 1
         expected = _SCALES[declared[0].removesuffix("s")] if len(declared) == 2 else 1
-        return value * given / expected
+        return _Claim(value * given / expected, left, tail)
 
     if markers:
         return None
+    if unit == "count":
+        return _count_claim(value, left, right, accepted)
     if unit in {"%", "percent", "percentage", "per cent"}:
         percent = _PERCENT.match(right)
         if percent or left.rstrip().endswith("百分之"):
             tail = right[percent.end() :] if percent else right
-            return None if _has_extra_unit(tail) else value
+            return None if _has_extra_unit(tail) else _Claim(value, left, tail)
         return None
     if not unit:
-        return None if _has_extra_unit(right) else value
+        return None if _has_extra_unit(right) else _Claim(value, left, right)
 
     # General units (kg, 万元, kWh, ...). Match the entire declared unit
     # before checking for an extra denominator or qualifier.
     end = r"(?![a-z0-9_])" if unit[-1].isascii() and unit[-1].isalnum() else ""
     found = re.match(r"\s*" + re.escape(unit) + end, right)
     if found and not _has_extra_unit(right[found.end() :]):
-        return value
+        return _Claim(value, left, right[found.end() :])
     return None
 
 
@@ -358,21 +478,28 @@ def _score_numeric(
         return AnswerScore(
             AnswerVerdict.NEEDS_REVIEW, "numeric expression exceeds supported precision"
         )
-    allowed = tolerance or Decimal(0)
+    normalized_unit = normalize_text(unit or "")
+    allowed = Decimal(0) if normalized_unit == "count" else tolerance or Decimal(0)
     with localcontext() as context:
         context.prec = 160
-        values = [_amount(text, m, normalize_text(unit or "")) for m in matches]
+        claims = [_amount(text, m, normalized_unit, accepted) for m in matches]
         correct = [
-            v is not None and any(abs(target - v) <= allowed for target in expected)
-            for v in values
+            claim is not None
+            and any(abs(target - claim.value) <= allowed for target in expected)
+            for claim in claims
         ]
     if not any(correct):
         return AnswerScore(
             AnswerVerdict.FAIL, "numeric value or local unit did not match"
         )
-    if not all(correct) or _UNCERTAIN_AMOUNT.search(text):
+    if (
+        not all(correct)
+        or _UNCERTAIN_AMOUNT.search(text)
+        or not all(claim and claim.explicit() for claim in claims)
+    ):
         return AnswerScore(
-            AnswerVerdict.NEEDS_REVIEW, "numeric claim is negated or ambiguous"
+            AnswerVerdict.NEEDS_REVIEW,
+            "numeric claim is qualified, negated or ambiguous",
         )
     return AnswerScore(AnswerVerdict.PASS, "unambiguous numeric value and unit matched")
 

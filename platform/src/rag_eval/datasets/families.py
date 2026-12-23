@@ -8,14 +8,18 @@ import unicodedata
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, StrictBool
 
 from rag_eval.contracts.canonical import canonical_json
 
 if TYPE_CHECKING:
-    from rag_eval.datasets.public_import import ImportedDocument, ProjectedSource
+    from rag_eval.datasets.public_import import (
+        ImportedDocument,
+        ProjectedSource,
+        PublicSourceMetadata,
+    )
 
 
 def _words(text: str) -> str:
@@ -56,13 +60,18 @@ class FamilyEvidence(BaseModel):
     """Private grouping inputs. No questions, annotations or split labels."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
+    dataset: Literal["qasper", "tatqa"]
+    synthetic: StrictBool
     primary: str
     identifiers: tuple[str, ...]
     title: str
     paragraphs: tuple[str, ...]
 
     @classmethod
-    def from_document(cls, dataset: str, doc: ProjectedSource) -> FamilyEvidence:
+    def from_document(
+        cls, metadata: PublicSourceMetadata, doc: ProjectedSource
+    ) -> FamilyEvidence:
+        dataset = metadata.dataset
         if not has_document_family(dataset, doc):
             raise ValueError("unknown document family; context-level exploration only")
         primary = _identity(doc.family_id)
@@ -100,6 +109,8 @@ class FamilyEvidence(BaseModel):
         if not paragraphs:
             raise ValueError("missing document content for family verification")
         return cls(
+            dataset=dataset,
+            synthetic=metadata.synthetic,
             primary=f"{dataset}:{primary}",
             identifiers=tuple(sorted(identifiers)),
             title=_identity(doc.title) if dataset == "qasper" else "",
@@ -108,7 +119,7 @@ class FamilyEvidence(BaseModel):
 
     @property
     def grouping_digest(self) -> str:
-        return _hash("document-family/1\n" + canonical_json(self))
+        return _hash("document-family/2\n" + canonical_json(self))
 
     def shingle_terms(self) -> list[str]:
         # A long sequence of identical accounting periods can swamp a small
@@ -140,9 +151,11 @@ class FamilyAssignments:
 
 
 def group_documents(
-    documents: Iterable[tuple[str, ImportedDocument]],
+    documents: Iterable[tuple[PublicSourceMetadata, ImportedDocument]],
     history: Iterable[tuple[str, FamilyEvidence]],
-    excluded_sources: Iterable[tuple[str, ProjectedSource]],
+    excluded_sources: Iterable[tuple[PublicSourceMetadata, ProjectedSource]],
+    *,
+    retained: Iterable[FamilyEvidence] = (),
 ) -> FamilyAssignments:
     """Take transitive closure over incoming and previously registered evidence.
 
@@ -151,14 +164,16 @@ def group_documents(
     """
     prior = {item: family for family, item in history}
     incoming = {
-        doc.release_id: FamilyEvidence.from_document(dataset, doc)
-        for dataset, doc in documents
+        doc.release_id: FamilyEvidence.from_document(metadata, doc)
+        for metadata, doc in documents
     }
     excluded = (
-        FamilyEvidence.from_document(dataset, doc) for dataset, doc in excluded_sources
+        FamilyEvidence.from_document(metadata, doc) for metadata, doc in excluded_sources
     )
     current = tuple(dict.fromkeys((*incoming.values(), *excluded)))
-    nodes = tuple(dict.fromkeys((*prior, *current)))
+    # A non-member source can connect later imports even before either end
+    # receives a family key. It is evidence, never a new split or pool by itself.
+    nodes = tuple(dict.fromkeys((*prior, *retained, *current)))
     parents = list(range(len(nodes)))
     keys: dict[str, int] = {}
     shingles: list[set[int]] = []
@@ -207,6 +222,10 @@ def group_documents(
         clusters[root(i)].append(item)
     by_evidence: dict[FamilyEvidence, str] = {}
     for cluster in clusters.values():
+        # Material provenance belongs to the whole family. Reformatting a
+        # file or combining sources into another batch cannot change it.
+        if len({(item.dataset, item.synthetic) for item in cluster}) != 1:
+            raise ValueError("one family cannot represent two datasets or material kinds")
         registered = {prior[item] for item in cluster if item in prior}
         if len(registered) > 1:
             raise ValueError(

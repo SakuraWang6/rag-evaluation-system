@@ -1755,21 +1755,10 @@ class FormalDatasetReleaseService:
             changes_from_parent=self._diff(parent, release),
         )
 
-    def resolve_native_benchmark(
-        self,
-        release_id: str,
-        *,
-        case_ids: tuple[str, ...] | None = None,
-        seed: int = 0,
-        expected_case_selection_id: str | None = None,
-    ) -> NativeBenchmarkReleaseV2:
-        """Resolve one Release directly into a verified Native v2 Benchmark.
-
-        This path intentionally requires every immutable Release sidecar.  It
-        never falls back to the editable Authoring Ledger or an exported
-        Bundle, so admission can fail closed without changing Benchmark Gold.
-        """
-
+    def _admit_native_release(
+        self, release_id: str
+    ) -> tuple[DatasetRelease, ValidationReport]:
+        """Apply one admission policy to catalog readiness and execution."""
         try:
             release = self.releases.get(release_id)
         except (OSError, ValueError) as exc:
@@ -1778,6 +1767,11 @@ class FormalDatasetReleaseService:
             ) from exc
         if self.releases.is_removed(release.release_id):
             raise FormalDatasetError("Benchmark Release was removed from the catalog")
+
+        if release.quality_profile == "public_projection":
+            from rag_eval.datasets.public_release import require_current_projection
+
+            require_current_projection(release)
 
         try:
             report = self.releases.reports.get(release.validation_report_digest)
@@ -1801,6 +1795,24 @@ class FormalDatasetReleaseService:
             raise FormalDatasetError(
                 "Benchmark Release validation report does not admit its exact payload"
             )
+        return release, report
+
+    def resolve_native_benchmark(
+        self,
+        release_id: str,
+        *,
+        case_ids: tuple[str, ...] | None = None,
+        seed: int = 0,
+        expected_case_selection_id: str | None = None,
+    ) -> NativeBenchmarkReleaseV2:
+        """Resolve one Release directly into a verified Native v2 Benchmark.
+
+        This path intentionally requires every immutable Release sidecar.  It
+        never falls back to the editable Authoring Ledger or an exported
+        Bundle, so admission can fail closed without changing Benchmark Gold.
+        """
+
+        release, report = self._admit_native_release(release_id)
 
         try:
             source_path = self.releases.source_snapshot(release.release_id)
@@ -1843,9 +1855,9 @@ class FormalDatasetReleaseService:
         gold_revisions = payload["gold"]
         assert isinstance(case_revisions, dict)
         assert isinstance(gold_revisions, dict)
-        if set(case_revisions) != set(expected_case_revisions) or set(
+        if set(case_revisions) != set(report.case_revision_ids) or set(
             gold_revisions
-        ) != set(expected_gold_revisions):
+        ) != set(report.gold_revision_ids):
             raise FormalDatasetError(
                 "Benchmark Release payload contains unpinned or missing revisions"
             )
@@ -2038,37 +2050,7 @@ class FormalDatasetReleaseService:
         execution gate.
         """
 
-        try:
-            release = self.releases.get(release_id)
-        except (OSError, ValueError) as exc:
-            raise FormalDatasetError(
-                "immutable Benchmark Release is unavailable or invalid"
-            ) from exc
-        if self.releases.is_removed(release.release_id):
-            raise FormalDatasetError("Benchmark Release was removed from the catalog")
-
-        try:
-            report = self.releases.reports.get(release.validation_report_digest)
-        except (OSError, ValueError) as exc:
-            raise FormalDatasetError(
-                "Benchmark Release validation report is unavailable or invalid"
-            ) from exc
-        expected_case_revisions = tuple(
-            sorted(item.case_revision_id for item in release.cases)
-        )
-        expected_gold_revisions = tuple(
-            sorted(item.gold_revision_id for item in release.gold)
-        )
-        if (
-            report.dataset_id != release.dataset_id
-            or report.report_digest != release.validation_report_digest
-            or report.case_revision_ids != expected_case_revisions
-            or report.gold_revision_ids != expected_gold_revisions
-            or report.has_errors
-        ):
-            raise FormalDatasetError(
-                "Benchmark Release validation report does not admit its exact payload"
-            )
+        release, _ = self._admit_native_release(release_id)
 
         source_path = self.releases.source_snapshot(release.release_id)
         if _file_digest(source_path) != release.document.source_digest:

@@ -16,11 +16,19 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StringConstraints,
+    ValidationError,
+)
 
 from rag_eval.authoring.canonical import DocxCanonicalizer
 from rag_eval.canonical.conformance import CanonicalConformanceSuite
 from rag_eval.contracts.canonical import CanonicalObject, canonical_json
+from rag_eval.datasets._derivation import DimensionConflict
 from rag_eval.datasets._public_docx import (
     DocxProjection,
     ImportIssue,
@@ -30,16 +38,20 @@ from rag_eval.datasets._public_docx import (
 from rag_eval.datasets._public_gold import project_gold
 from rag_eval.datasets.families import has_document_family
 from rag_eval.datasets.formal import FormalDatasetReleaseService
-from rag_eval.datasets.public_release import PublicCase, publish_public_release
+from rag_eval.datasets.public_release import (
+    PUBLIC_PROJECTION_VERSION,
+    PublicCase,
+    projection_dataset_id,
+    publish_public_release,
+)
 from rag_eval.storage.atomic import atomic_write_bytes
 
-_CONVERTER = "public-docx-projection/2"
 _Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 _RequiredText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
 class _ImportModel(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 
 
 class PublicSourceMetadata(_ImportModel):
@@ -51,12 +63,14 @@ class PublicSourceMetadata(_ImportModel):
     source_split: _RequiredText
     annotations_available: StrictBool
     reviewer: _RequiredText
+    synthetic: StrictBool
 
 
 class ImportExclusionRecord(_ImportModel):
     source_id: str
     question_id: str | None
     reason: str
+    evidence_paths: tuple[str, ...] = ()
 
 
 class ProjectedSource(_ImportModel):
@@ -85,9 +99,7 @@ class ImportedDocument(ProjectedSource):
 
 
 class PublicImportResult(_ImportModel):
-    converter: Literal["public-docx-projection/1", "public-docx-projection/2"] = (
-        _CONVERTER
-    )
+    converter: Literal[PUBLIC_PROJECTION_VERSION]
     metadata: PublicSourceMetadata
     documents: tuple[ImportedDocument, ...]
     excluded_sources: tuple[ProjectedSource, ...]
@@ -103,10 +115,10 @@ def _digest(payload: object) -> str:
     return hashlib.sha256(canonical_json(payload).encode()).hexdigest()
 
 
-def _conversion_digest(
-    metadata: PublicSourceMetadata, source_id: str, converter: str = _CONVERTER
-) -> str:
-    return _digest([converter, metadata.model_dump(mode="json"), source_id])
+def _conversion_digest(metadata: PublicSourceMetadata, source_id: str) -> str:
+    return _digest(
+        [PUBLIC_PROJECTION_VERSION, metadata.model_dump(mode="json"), source_id]
+    )
 
 
 def _unique_keys(items: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -140,10 +152,19 @@ def _records(
         raise ValueError("expected non-empty public dataset records")
     records = {}
     for record in data:
+        table = record.get("table")
+        if (
+            "qas" in record
+            and "questions" in record
+            and isinstance(table, dict)
+            and "uid" in table
+        ):
+            raise ValueError(
+                "ambiguous public dataset identity: mixed QASPER and TAT-QA record"
+            )
         if metadata.dataset == "qasper":
             source_id = record.get("id")
         else:
-            table = record.get("table")
             source_id = table.get("uid") if isinstance(table, dict) else None
         if (
             not isinstance(source_id, str)
@@ -265,6 +286,9 @@ def _cases(
                     source_id=source_id,
                     question_id=qid or f"index:{index}",
                     reason=str(exc),
+                    evidence_paths=exc.paths
+                    if isinstance(exc, DimensionConflict)
+                    else (),
                 )
             )
     return tuple(cases), question_ids
@@ -306,7 +330,6 @@ def _convert(
             source=source,
             canonical=canonical,
             cases=cases,
-            dataset_id=f"{metadata.dataset}-{conversion_digest[:24]}",
             dataset_name=metadata.dataset,
             source_id=source_id,
             display_name=identity.title or source_id,
@@ -436,6 +459,7 @@ def import_public_dataset(
                 documents.append(doc)
     excluded_sources = _excluded_sources(records, metadata.dataset, tuple(documents))
     result = PublicImportResult(
+        converter=PUBLIC_PROJECTION_VERSION,
         metadata=metadata,
         excluded_sources=excluded_sources,
         documents=tuple(documents),
@@ -454,21 +478,46 @@ def import_public_dataset(
     return result
 
 
-def verify_public_import(
+def load_pinned_import(
     service: FormalDatasetReleaseService, digest: str
 ) -> PublicImportResult:
-    """Re-open the ledger, raw source and every formal Release before partitioning."""
+    """Authenticate the import ledger alone for historical family recovery."""
     if not re.fullmatch(r"[a-f0-9]{64}", digest):
         raise ValueError("invalid public import digest")
     root = service.releases.root / "public-imports"
-    result = PublicImportResult.model_validate_json(
-        (root / f"{digest}.json").read_bytes()
-    )
+    try:
+        result = PublicImportResult.model_validate_json(
+            (root / f"{digest}.json").read_bytes()
+        )
+    except ValidationError:
+        # Validation errors may include private source content.
+        raise ValueError(
+            f"invalid public import, review and reimport with {PUBLIC_PROJECTION_VERSION}"
+        ) from None
     if (
         result.digest != digest
         or _digest(result.model_dump(mode="json", exclude={"digest"})) != digest
     ):
         raise ValueError("public import digest mismatch")
+    return result
+
+
+def verify_source_checksum(service: FormalDatasetReleaseService, checksum: str) -> None:
+    """Stream the pinned source without decoding records from other partitions."""
+    source = service.releases.root / "public-imports" / "sources" / f"{checksum}.json"
+    if source.is_symlink() or not source.is_file():
+        raise ValueError("missing or unsafe public dataset source")
+    with source.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != checksum:
+            raise ValueError("public dataset source checksum mismatch")
+
+
+def verify_public_import(
+    service: FormalDatasetReleaseService, digest: str
+) -> PublicImportResult:
+    """Re-open the ledger, raw source and every formal Release before partitioning."""
+    result = load_pinned_import(service, digest)
+    root = service.releases.root / "public-imports"
     source = (root / "sources" / f"{result.metadata.source_sha256}.json").read_bytes()
     records = _records(source, result.metadata)
     dataset = result.metadata.dataset
@@ -498,8 +547,7 @@ def verify_public_import(
         record = records[doc.source_id]
         projection = project(record, dataset)
         mapping, objects = projection.crosswalk(canonical.objects)
-        # Recheck eligibility even for older pinned conversions. An immutable
-        # digest authenticates the old projection, not the quality of its Gold.
+        # Recompute eligibility and the full reviewed payload from source.
         losses: list[ImportExclusionRecord] = []
         cases, ids = _cases(
             result.metadata,
@@ -511,6 +559,17 @@ def verify_public_import(
             losses,
         )
         by_id = {case.case_id: case for case in cases}
+        admitted = set(doc.question_ids.values())
+        for loss in losses:
+            if loss.question_id in admitted:
+                raise ValueError(
+                    f"formerly admitted Gold {loss.question_id} is now ineligible "
+                    f"({loss.reason}); review and reimport"
+                )
+        if benchmark.dataset_id != projection_dataset_id(
+            dataset, doc.conversion_digest, cases
+        ):
+            raise ValueError("reviewed question or Gold changed, review and reimport")
         if (
             ProjectedSource.model_validate(
                 doc.model_dump(include=set(ProjectedSource.model_fields))
@@ -536,7 +595,7 @@ def verify_public_import(
             != CanonicalConformanceSuite().evaluate(canonical).report_digest
             or doc.conversion_digest != canonical.manifest.configuration_digest
             or doc.conversion_digest
-            != _conversion_digest(result.metadata, doc.source_id, result.converter)
+            != _conversion_digest(result.metadata, doc.source_id)
             or doc.mapping != mapping
             or doc.mapping_digest
             != _digest([item.model_dump(mode="json") for item in mapping])

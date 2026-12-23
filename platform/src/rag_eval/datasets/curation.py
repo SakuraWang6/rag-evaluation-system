@@ -87,6 +87,8 @@ def _summary(suite: BenchmarkSuiteManifest) -> dict:
             "domain",
             "split",
             "provenance",
+            "source_dataset",
+            "synthetic_source",
             "manifest_digest",
             "pool_key",
             "policy_digest",

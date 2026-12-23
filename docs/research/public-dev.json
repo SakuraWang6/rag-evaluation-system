@@ -6,7 +6,7 @@
     "tatqa_dataset_dev.json": "8da095a819af6db3c14877c6df2d4d29960e41d1a63dd1fa853507bd2a616af5"
   },
   "qasper": {
-    "converter": "public-docx-projection/2",
+    "converter": "public-docx-projection/3",
     "coverage": {
       "logical_cell": 0,
       "negative_scope": 53,
@@ -20,7 +20,7 @@
       "missing_evidence": 28,
       "unmappable_evidence": 68
     },
-    "import_digest": "57a08e3a4a105225beec12901fa92bcb0405e04b25fec944399c27e9f127a30e",
+    "import_digest": "c18ebbeb1c089c829498ac1c1bb05e8144bb3b15414b7d1d50d7408f04dd1a8d",
     "inputs": 281,
     "projected_questions": 320,
     "questions": 1005,
@@ -29,34 +29,38 @@
   },
   "scope": "dev_preview_only",
   "tatqa": {
-    "converter": "public-docx-projection/2",
+    "converter": "public-docx-projection/3",
     "coverage": {
       "logical_cell": 0,
       "negative_scope": 0,
-      "paragraph": 453,
-      "table": 200
+      "paragraph": 450,
+      "table": 190
     },
     "exclusions": {
       "ambiguous_gold": 160,
       "answer_leakage": 5,
-      "arithmetic_mismatch": 173,
       "conflicting_evidence": 4,
+      "dimension_conflict_accounting_sign": 10,
+      "dimension_conflict_amount_as_percent": 1,
+      "dimension_conflict_denominator": 3,
+      "dimension_conflict_incompatible_operands": 6,
+      "dimension_conflict_percent_scale": 173,
       "duplicate_question": 4,
       "missing_gold": 1,
-      "missing_scale": 38,
+      "missing_scale": 39,
       "missing_unit": 679,
-      "unmappable_evidence": 29,
+      "unmappable_evidence": 19,
       "unverifiable_derivation": 39
     },
-    "import_digest": "16ea64c3bb54e00b5ecce03921f676e949beba8bbfd113545f7c683714abf97f",
+    "import_digest": "14e18996032fe560c75c36f8f0bd114e67a73cf7dba754ceab297733e29c480e",
     "inputs": 278,
-    "projected_questions": 536,
+    "projected_questions": 525,
     "questions": 1668,
     "review_flags": {
       "unknown_document_family": 278,
       "unverifiable_derivation": 39
     },
-    "verified_projections": 235
+    "verified_projections": 234
   },
   "tatqa_source_candidates": {
     "candidate_files": 118,

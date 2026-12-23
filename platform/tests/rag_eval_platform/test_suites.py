@@ -80,6 +80,7 @@ def _import(
             revision="fixture-1",
             source_sha256=hashlib.sha256(source).hexdigest(),
             license="synthetic",
+            synthetic=True,
             distribution_terms="redistributable",
             source_split=split,
             annotations_available=True,

@@ -16,7 +16,16 @@ from rag_eval.authoring.ledger import (
     MsesPath,
 )
 from rag_eval.contracts.canonical import CanonicalObject, canonical_json
-from rag_eval.datasets._derivation import normalize_witness_signs, verify_derivation
+from rag_eval.datasets._derivation import (
+    CURRENCY_TOKEN,
+    SCALE_WORD,
+    NumericWitness,
+    compatible_currencies,
+    currency_name,
+    normalize_witness_signs,
+    verify_derivation,
+    verify_numeric_span,
+)
 from rag_eval.datasets._public_docx import ImportIssue
 
 _Objects = dict[str, CanonicalObject]
@@ -211,7 +220,7 @@ def _qasper(
 
 def _tatqa_evidence(
     q: dict[str, Any], record: dict[str, Any], objects: _Objects
-) -> list[CanonicalObject]:
+) -> _Objects:
     cells = q.get("table_cells", [])
     refs = q.get("rel_paragraphs", [])
     if not isinstance(cells, list) or not isinstance(refs, list):
@@ -225,7 +234,7 @@ def _tatqa_evidence(
         raise ImportIssue("conflicting_evidence")
     if origin in ("text", "table-text") and not refs:
         raise ImportIssue("missing_evidence")
-    evidence = []
+    paths = []
     for ref in refs:
         matches = [
             i
@@ -236,7 +245,7 @@ def _tatqa_evidence(
             raise ImportIssue("unmappable_evidence")
         if len(matches) > 1:
             raise ImportIssue("ambiguous_evidence")
-        evidence.append(_required(objects, f"/paragraphs/{matches[0]}/text"))
+        paths.append(f"/paragraphs/{matches[0]}/text")
     if "table_uid" in q and q["table_uid"] != record["table"]["uid"]:
         raise ImportIssue("unmappable_evidence")
     for cell in cells:
@@ -246,89 +255,138 @@ def _tatqa_evidence(
             or any(type(v) is not int or v < 0 for v in cell)
         ):
             raise ImportIssue("unmappable_evidence")
-        evidence.append(_required(objects, f"/table/table/{cell[0]}/{cell[1]}"))
+        paths.append(f"/table/table/{cell[0]}/{cell[1]}")
     if not cells and (origin in ("table", "table-text") or "table_uid" in q):
         # Native TAT-QA supplies table-level evidence. Never infer cell
         # coordinates by scanning for a matching amount or derivation operand.
-        evidence.append(_required(objects, "/table/table"))
-    if not evidence:
+        paths.append("/table/table")
+    if not paths:
         raise ImportIssue("missing_evidence")
-    return evidence
+    return {path: _required(objects, path) for path in paths}
+
+
+def _numeric_witnesses(
+    mapped: _Objects, objects: _Objects, record: dict[str, Any]
+) -> dict[str, NumericWitness]:
+    # A table-wide annotation remains table-wide Gold. Resolve individual
+    # cells solely for checking operands and reporting conflicting labels.
+    cited = dict(mapped)
+    if "/table/table" in cited:
+        cited.pop("/table/table")
+        cited.update(
+            (path, obj)
+            for path, obj in objects.items()
+            if path.startswith("/table/table/") and obj.canonical_value
+        )
+    table = record["table"]
+    header_rows = table.get("header_rows", 1)
+    common = {
+        f"/{name}": str(record[name])
+        for name in ("currency", "scale")
+        if record.get(name)
+    }
+    table_defaults = {
+        f"/table/{name}": str(table[name])
+        for name in ("currency", "scale")
+        if table.get(name)
+    }
+    result = {}
+    for path, item in cited.items():
+        labels = common.copy()
+        if path.startswith("/table/table/"):
+            labels.update(table_defaults)
+            row, column = map(int, path.rsplit("/", 2)[-2:])
+            # A corner heading applies across columns. Column and row
+            # headings apply only at their intersection, including when
+            # multiple header rows are declared.
+            coordinates = {(row, 0)}
+            for i in range(min(header_rows, len(table["table"]))):
+                coordinates.update(((i, 0), (i, column)))
+            for i, j in coordinates:
+                heading = f"/table/table/{i}/{j}"
+                if heading != path and heading in objects:
+                    labels[heading] = objects[heading].canonical_value
+        result[path] = NumericWitness(item.canonical_value, labels)
+    return result
 
 
 _NUMBER = re.compile(
-    r"(?P<currency>[$€£¥]?)\s*(?P<number>[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(?P<percent>%?)"
-)
-
-
-_CURRENCY_NAMES = {"$": "USD", "€": "EUR", "£": "GBP", "%": "percent"}
-_CURRENCY_TOKEN = re.compile(
-    r"(?<![A-Za-z])(?:USD|EUR|GBP|JPY|CNY|CAD|AUD|HKD|INR|CHF|USDT|USDC)(?![A-Za-z])|[$€£¥]",
+    r"(?P<currency>(?:(?:us|ca?|au?|hk)?\$|[€£¥￥])?)\s*"
+    r"(?P<number>[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(?P<percent>%?)",
     re.IGNORECASE,
 )
-_SCALE_WORD = re.compile(r"\b(thousand|million|billion|trillion)s?\b", re.IGNORECASE)
+
+
 _SCALES = {"ones", "percent", "thousand", "million", "billion", "trillion"}
+_COUNT_NOUN = re.compile(
+    r"\b(?:how many|number of) ((?:[a-z]+[ -]){0,3}?[a-z]+)"
+    r"(?= (?:is|are|was|were|shown|did|do|does|has|have|had|in|for|of|with|"
+    r"at|from|to|that|which|during|between|before|after|listed|reported)\b|[?.,]|$)"
+)
 
 
-def _currency(name: str) -> str:
-    value = name.strip()
-    return _CURRENCY_NAMES.get(value, value).casefold()
-
-
-def _check_amount(
-    unit: str,
-    scale: str,
-    amount: re.Match[str],
-    q: dict[str, Any],
-    record: dict[str, Any],
-    evidence: list[CanonicalObject],
-) -> None:
-    expected = _currency(unit)
-    symbol = amount["currency"]
+def _count_aliases(
+    q: dict[str, Any], number: re.Match[str], unit: str, scale: str
+) -> tuple[str, ...]:
+    value = Decimal(number["number"].replace(",", ""))
+    if value < 0 or value != value.to_integral_value():
+        raise ImportIssue("invalid_count")
+    if scale not in ("", "ones"):
+        raise ImportIssue("invalid_count_scale")
+    # The scorer sees only the published answer. Freeze the counted noun
+    # from the question, never from the response. Unknown phrasing still
+    # supports the bare integer.
+    match = _COUNT_NOUN.search(_normalized(q["question"]))
+    labels = set()
+    if match:
+        phrase = match[1]
+        head = phrase.split()[-1]
+        if (
+            not CURRENCY_TOKEN.search(phrase)
+            and not SCALE_WORD.search(phrase)
+            and head not in {"dollar", "dollars", "percent", "percentage", "of"}
+        ):
+            labels.update((phrase, head))
+    if value == 1:
+        for label in tuple(labels):
+            if label.endswith("ies"):
+                labels.add(label[:-3] + "y")
+            elif label.endswith("s") and not label.endswith(("ss", "us", "is")):
+                labels.add(label[:-1])
     if (
-        symbol
-        and _currency(symbol) != expected
-        and not (symbol == "¥" and expected in {"cny", "jpy"})
+        number["currency"]
+        or number["percent"]
+        or q.get("currency")
+        or _normalized(unit) not in {"", "count", *labels}
     ):
+        raise ImportIssue("invalid_count_unit")
+    return tuple(f"{number['number']} {label}" for label in sorted(labels))
+
+
+def _check_amount_annotation(
+    unit: str, scale: str, symbol: str, question: str, mapped: _Objects
+) -> None:
+    """Check the requested unit and corroborating paragraphs independently."""
+    expected = currency_name(unit)
+    if symbol and not compatible_currencies({currency_name(symbol), expected}):
         raise ImportIssue("conflicting_annotations")
     if expected in {"percent", "count"}:
         return
-    # Do not derive a missing unit from the surrounding document. These
-    # declarations can disprove, but cannot supply, an annotation.
-    declarations = [record.get("scale")]
-    context = [q["question"], str(record.get("currency") or "")]
-    if (
-        q.get("answer_from") in ("table", "table-text")
-        or q.get("table_cells")
-        or "table_uid" in q
-    ):
-        table = record["table"]
-        declarations.append(table.get("scale"))
-        context.append(str(table.get("currency") or ""))
-        rows = table.get("header_rows", 1)
-        if type(rows) is int and rows > 0:
-            context.extend(str(c) for row in table["table"][:rows] for c in row)
-    # A table may give exact amounts in thousands while accompanying
-    # paragraphs quote rounded amounts in millions. Only an actual span
-    # witness constrains a quoted value. Headers still apply to all cells.
-    for declared in declarations:
-        if declared not in (None, "", scale):
-            raise ImportIssue("conflicting_annotations")
-    for text in [*context, *(item.canonical_value for item in evidence)]:
-        check_scale = (
-            text in context
-            or q["answer_type"] != "span"
-            or _supports_span(text, amount[0], numeric=True)
-        )
-        if check_scale and any(
-            word.casefold() != scale for word in _SCALE_WORD.findall(text)
+    if any(word.casefold() != scale for word in SCALE_WORD.findall(question)):
+        raise ImportIssue("conflicting_annotations")
+    # Rounded corroboration can have a different scale, but not a different
+    # currency. Table declarations are checked only at the cited positions.
+    paragraphs = [
+        obj.canonical_value
+        for path, obj in mapped.items()
+        if path.startswith("/paragraphs/")
+    ]
+    for text in (question, *paragraphs):
+        if any(
+            not compatible_currencies({currency_name(marker), expected})
+            for marker in CURRENCY_TOKEN.findall(text)
         ):
             raise ImportIssue("conflicting_annotations")
-        for marker in _CURRENCY_TOKEN.findall(text):
-            if marker == "¥" and expected in {"cny", "jpy"}:
-                continue
-            if _currency(marker) != expected:
-                raise ImportIssue("conflicting_annotations")
 
 
 def _supports_span(
@@ -381,8 +439,11 @@ def _tatqa(q: dict[str, Any], record: dict[str, Any], objects: _Objects) -> Gold
     if number:
         unit = (unit or number["currency"] or number["percent"]).strip()
         scale = (scale or "").strip()
+        aliases = ()
         if kind == "count":
-            unit, scale = unit or "count", scale or "ones"
+            aliases = _count_aliases(q, number, unit, scale)
+            unit = "count"
+            scale = "ones"
         elif scale == "percent":
             unit = unit or "%"
         if not unit:
@@ -395,26 +456,37 @@ def _tatqa(q: dict[str, Any], record: dict[str, Any], objects: _Objects) -> Gold
             (unit in ("%", "percent")) != (scale == "percent")
             or (number["percent"] and scale != "percent")
             or (scale == "percent" and (number["currency"] or q.get("currency")))
-            or (q.get("currency") and _currency(q["currency"]) != _currency(unit))
+            or (
+                q.get("currency")
+                and not compatible_currencies(
+                    {currency_name(q["currency"]), currency_name(unit)}
+                )
+            )
         ):
             raise ImportIssue("conflicting_annotations")
         if kind == "arithmetic" and not derivation.strip():
             raise ImportIssue("missing_derivation")
         typed_unit = unit if scale in ("ones", "percent") else f"{scale} {unit}"
-        answer = GoldAnswer(kind="numeric", canonical=number["number"], unit=typed_unit)
+        answer = GoldAnswer(
+            kind="numeric",
+            canonical=number["number"],
+            unit=typed_unit,
+            accepted_values=aliases,
+        )
     else:
         if any(_NUMBER.fullmatch(s) for s in spans):
             raise ImportIssue("ambiguous_gold")
         answer = _span_answer(spans)
-    evidence = _tatqa_evidence(q, record, objects)
-    if number:
-        _check_amount(unit, scale, number, q, record, evidence)
+    mapped = _tatqa_evidence(q, record, objects)
+    evidence = list(mapped.values())
     if kind == "arithmetic":
         verify_derivation(
             derivation,
             Decimal(number["number"].replace(",", "")),
-            [item.canonical_value for item in evidence],
-            percent=scale == "percent",
+            _numeric_witnesses(mapped, objects, record),
+            unit=unit,
+            question=q["question"],
+            scale=scale,
         )
     elif kind in ("span", "multi-span"):
         for span in spans:
@@ -428,6 +500,16 @@ def _tatqa(q: dict[str, Any], record: dict[str, Any], objects: _Objects) -> Gold
                 for item in evidence
             ):
                 raise ImportIssue("unmappable_evidence")
+        if number:
+            verify_numeric_span(
+                Decimal(number["number"].replace(",", "")),
+                _numeric_witnesses(mapped, objects, record),
+                unit=unit,
+                scale=scale,
+                question=q["question"],
+            )
+    if number:
+        _check_amount_annotation(unit, scale, number["currency"], q["question"], mapped)
     dependency = EvidenceDependency(
         dependency_id="tatqa-annotation",
         description=canonical_json(

@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from rag_eval.authoring.models import AuthoringState
+from rag_eval.datasets import public_release
 from rag_eval.datasets.formal import FormalDatasetError, RuleResult
 from rag_eval.datasets.public_release import PublicCase, publish_public_release
 from rag_eval.service import PlatformService
@@ -48,9 +49,8 @@ def test_projection_profile_cannot_approve_an_authoring_dataset(tmp_path: Path) 
     )
 
 
-def test_public_projection_replays_without_fabricating_authoring_assessments(
-    tmp_path: Path,
-) -> None:
+@pytest.fixture
+def projection(tmp_path: Path):
     import hashlib
 
     from rag_eval.authoring.canonical import DocxCanonicalizer
@@ -105,7 +105,6 @@ def test_public_projection_replays_without_fabricating_authoring_assessments(
             source=payload,
             canonical=canonical,
             cases=(item,),
-            dataset_id="qasper-1",
             dataset_name="qasper",
             source_id="abc",
             display_name="doc1",
@@ -113,6 +112,37 @@ def test_public_projection_replays_without_fabricating_authoring_assessments(
             reviewer=reviewer,
         )
 
+    return publish, source, case
+
+
+def test_standalone_development_copy_refuses_a_retired_projection(
+    tmp_path, projection, monkeypatch
+):
+    publish, _, _ = projection
+    home = PlatformPaths(tmp_path / "development")
+    formal = PlatformService(home).formal_datasets
+    with monkeypatch.context() as previous:
+        previous.setattr(public_release, "PUBLIC_PROJECTION_VERSION", "1")
+        retired = publish(formal)
+        formal.native_benchmark_catalog_readiness(retired.release_id)
+
+    # A development catalog has Release sidecars but no private import ledger.
+    reopened = PlatformService(home).formal_datasets
+    assert not (reopened.releases.root / "public-imports").exists()
+    for resolve in (
+        reopened.native_benchmark_catalog_readiness,
+        reopened.resolve_native_benchmark,
+    ):
+        with pytest.raises(FormalDatasetError, match="review and reimport"):
+            resolve(retired.release_id)
+    assert reopened.releases.get(retired.release_id) == retired
+    assert reopened.lineage(retired.release_id).origins == retired.origins
+
+
+def test_public_projection_replays_without_fabricating_authoring_assessments(
+    tmp_path: Path, projection
+) -> None:
+    publish, source, case = projection
     formal = PlatformService(PlatformPaths(tmp_path / "a")).formal_datasets
     with pytest.raises(FormalDatasetError, match="independent"):
         publish(formal, reviewer=" ")
@@ -122,6 +152,8 @@ def test_public_projection_replays_without_fabricating_authoring_assessments(
     assert formal.authoring_store.list() == []
     release = publish(formal)
     assert release == publish(formal)
+    assert release.origins[0].generator_version == "public-docx-projection/3"
+    formal.native_benchmark_catalog_readiness(release.release_id)
     fresh = PlatformService(PlatformPaths(tmp_path / "b")).formal_datasets
     assert publish(fresh).release_digest == release.release_digest
     assert formal.rebuild(release.release_id).reproducible

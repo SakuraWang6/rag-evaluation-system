@@ -315,6 +315,7 @@ def test_quick_demo_cannot_run_a_previously_sealed_family(tmp_path: Path) -> Non
             distribution_terms="Tests only",
             source_split="test",
             annotations_available=True,
+            synthetic=True,
             reviewer="test-custodian",
         ),
     )
@@ -336,4 +337,4 @@ def test_quick_demo_cannot_run_a_previously_sealed_family(tmp_path: Path) -> Non
     assert service.formal_datasets.releases.list() == []
     assert store.verify("sealed", 1, sealed.manifest_digest).pool_key == sealed.pool_key
     with pytest.raises((FileNotFoundError, ValueError)):
-        store.verify("quick-demo-qasper", 2)
+        store.verify("quick-demo-qasper", 3)

@@ -127,6 +127,7 @@ def project(dataset: str, data: bytes) -> dict:
         distribution_terms="Local development preview only. Do not redistribute article or report content.",
         source_split="dev",
         annotations_available=True,
+        synthetic=False,
         reviewer="automated-dev-preview-only",
     )
     with TemporaryDirectory() as root:

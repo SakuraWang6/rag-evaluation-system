@@ -10,10 +10,12 @@ import hashlib
 import re
 import sqlite3
 from collections import Counter
+from collections.abc import Iterator
 from contextlib import closing
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, computed_field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, computed_field
 
 from rag_eval.contracts.canonical import CanonicalObjectType, canonical_json
 from rag_eval.datasets.families import (
@@ -25,7 +27,9 @@ from rag_eval.datasets.public_import import (
     ImportedDocument,
     ImportExclusionRecord,
     PublicImportResult,
+    load_pinned_import,
     verify_public_import,
+    verify_source_checksum,
 )
 
 if TYPE_CHECKING:
@@ -46,6 +50,22 @@ class _Model(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
+_DOMAIN_SOURCES = {
+    "qasper": "qasper",
+    "papers": "qasper",
+    "science": "qasper",
+    "tatqa": "tatqa",
+    "finance": "tatqa",
+}
+
+
+def source_dataset(domain: str) -> str:
+    """Resolve the reviewed aliases shared by the registry and managed metadata."""
+    if domain not in _DOMAIN_SOURCES:
+        raise ValueError("unmapped domain requires a reviewed source mapping")
+    return _DOMAIN_SOURCES[domain]
+
+
 class SuiteRequest(_Model):
     suite_key: str = Field(min_length=1)
     revision: int = Field(gt=0)
@@ -54,6 +74,15 @@ class SuiteRequest(_Model):
     imports: tuple[PublicImportResult, ...] = Field(min_length=1)
     release_ids: tuple[str, ...] | None = Field(default=None, min_length=1)
     pool_key: str | None = Field(default=None, min_length=1)
+
+
+@dataclass(frozen=True)
+class SuitePosition:
+    suite_key: str
+    revision: int
+    manifest_digest: str
+    ordinal: int
+    member_count: int
 
 
 class SuiteCounts(_Model):
@@ -85,7 +114,9 @@ class SuiteMember(_Model):
 
 
 class BenchmarkSuiteManifest(_Model):
-    schema_version: Literal["benchmark-suite/1"] = "benchmark-suite/1"
+    schema_version: Literal["benchmark-suite/2"] = "benchmark-suite/2"
+    source_dataset: Literal["qasper", "tatqa"]
+    synthetic_source: StrictBool
     suite_key: str
     revision: int
     domain: str
@@ -93,10 +124,10 @@ class BenchmarkSuiteManifest(_Model):
     provenance: Literal["dev", "internal_holdout", "official_test"]
     pool_key: str | None
     policy_digest: str | None
-    import_digests: tuple[str, ...]
+    import_digests: tuple[str, ...] = Field(min_length=1)
     source_checksums: tuple[str, ...]
     candidate_release_ids: tuple[str, ...]
-    members: tuple[SuiteMember, ...]
+    members: tuple[SuiteMember, ...] = Field(min_length=1)
     pre_partition: SuiteCounts
     post_partition: SuiteCounts
     exclusions: tuple[ImportExclusionRecord, ...]
@@ -112,33 +143,34 @@ class BenchmarkSuiteManifest(_Model):
         return _digest(self.payload())
 
 
+_REGISTRY_VERSION = 2
 _SCHEMA = """
-CREATE TABLE IF NOT EXISTS holdout_pools(
+CREATE TABLE holdout_pools(
     pool_key TEXT PRIMARY KEY, policy_digest TEXT NOT NULL,
     batch_limit INTEGER NOT NULL DEFAULT 1 CHECK(batch_limit > 0),
     arm_limit INTEGER NOT NULL DEFAULT 1 CHECK(arm_limit > 0)
 );
-CREATE TABLE IF NOT EXISTS document_families(
+CREATE TABLE document_families(
     family_key TEXT PRIMARY KEY, split TEXT NOT NULL, pool_key TEXT REFERENCES holdout_pools,
     grouping_digest TEXT NOT NULL,
     CHECK ((split='dev' AND pool_key IS NULL) OR (split='sealed_test' AND pool_key IS NOT NULL))
 );
-CREATE TABLE IF NOT EXISTS family_evidence(
+CREATE TABLE family_evidence(
     grouping_digest TEXT PRIMARY KEY, family_key TEXT NOT NULL REFERENCES document_families,
     payload TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS development_contacts(
+CREATE TABLE development_contacts(
     family_key TEXT PRIMARY KEY REFERENCES document_families,
     recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
-CREATE TABLE IF NOT EXISTS benchmark_suites(
+CREATE TABLE benchmark_suites(
     suite_key TEXT, revision INTEGER CHECK(revision > 0), domain TEXT NOT NULL,
     split TEXT NOT NULL, pool_key TEXT REFERENCES holdout_pools,
     manifest_digest TEXT UNIQUE NOT NULL, manifest BLOB NOT NULL,
     frozen_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(suite_key, revision),
     CHECK ((split='dev' AND pool_key IS NULL) OR (split='sealed_test' AND pool_key IS NOT NULL))
 );
-CREATE TABLE IF NOT EXISTS suite_members(
+CREATE TABLE suite_members(
     manifest_digest TEXT REFERENCES benchmark_suites(manifest_digest),
     family_key TEXT REFERENCES document_families, document_id TEXT NOT NULL,
     release_id TEXT NOT NULL, release_digest TEXT NOT NULL,
@@ -150,8 +182,12 @@ CREATE TABLE IF NOT EXISTS suite_members(
 
 def _provenance(request: SuiteRequest) -> str:
     sources = {item.metadata.dataset for item in request.imports}
+    if len({item.metadata.synthetic for item in request.imports}) != 1:
+        raise ValueError("synthetic and public material cannot share one suite")
     if len(sources) != 1:
         raise ValueError("one source domain per suite is required")
+    if sources != {source_dataset(request.domain)}:
+        raise ValueError("suite domain conflicts with the pinned source dataset")
     provenance = set()
     for result in request.imports:
         if not result.metadata.annotations_available:
@@ -174,9 +210,7 @@ def _lineage(db: sqlite3.Connection) -> dict[str, tuple[str, str | None]]:
     return {key: (split, pool) for key, split, pool in rows}
 
 
-def _group(
-    db: sqlite3.Connection, results: tuple[PublicImportResult, ...]
-) -> FamilyAssignments:
+def _require_complete(results: tuple[PublicImportResult, ...]) -> None:
     for result in results:
         sources = (*result.documents, *result.excluded_sources)
         if (
@@ -187,6 +221,14 @@ def _group(
             raise ValueError(
                 "incomplete source provenance; review and reimport before grouping"
             )
+
+
+def _assign(
+    db: sqlite3.Connection,
+    results: tuple[PublicImportResult, ...],
+    retained: Iterator[FamilyEvidence],
+) -> FamilyAssignments:
+    _require_complete(results)
     if db.execute("PRAGMA foreign_key_check").fetchone():
         raise ValueError("missing historical family, suite or holdout pool")
     history = []
@@ -211,16 +253,17 @@ def _group(
         raise ValueError("family lineage or prior development contact mismatch")
     return group_documents(
         (
-            (result.metadata.dataset, doc)
+            (result.metadata, doc)
             for result in results
             for doc in result.documents
         ),
         history,
         (
-            (result.metadata.dataset, doc)
+            (result.metadata, doc)
             for result in results
             for doc in result.excluded_sources
         ),
+        retained=retained,
     )
 
 
@@ -302,8 +345,124 @@ class BenchmarkSuiteStore:
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         if self.path.parent.is_symlink() or self.path.parent.stat().st_mode & 0o077:
             raise ValueError("curation storage must be a private directory")
-        with closing(self._connect()) as db:
-            db.executescript(_SCHEMA)
+        fresh = not self.path.exists()
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            tables = {
+                row[0] for row in db.execute(
+                    "SELECT name FROM sqlite_schema WHERE type='table'"
+                )
+            }
+            if fresh and not version and not tables:
+                for statement in _SCHEMA.split(";"):
+                    if statement.strip():
+                        db.execute(statement)
+                db.execute(f"PRAGMA user_version={_REGISTRY_VERSION}")
+            elif version != _REGISTRY_VERSION or tables != set(
+                re.findall(r"CREATE TABLE (\w+)", _SCHEMA)
+            ):
+                raise ValueError(
+                    "unsupported or incomplete suite registry schema; preserve the "
+                    "archive and rebuild from reviewed sources and contact history"
+                )
+
+    def _group(
+        self,
+        db: sqlite3.Connection,
+        results: tuple[PublicImportResult, ...],
+    ) -> FamilyAssignments:
+        return _assign(db, results, self._history(db, results))
+
+    def _history(
+        self,
+        db: sqlite3.Connection,
+        results: tuple[PublicImportResult, ...],
+    ) -> Iterator[FamilyEvidence]:
+        """Check every historical member and derive omitted evidence from pinned ledgers."""
+        cache = {result.digest: result for result in results}
+        origins: dict[str, tuple[str, bool]] = {}
+
+        def check_origin(result: PublicImportResult) -> None:
+            metadata = result.metadata
+            origin = metadata.dataset, metadata.synthetic
+            if origins.setdefault(metadata.source_sha256, origin) != origin:
+                raise ValueError("one public source cannot represent two datasets or material kinds")
+
+        for result in results:
+            check_origin(result)
+        for key, raw in db.execute("SELECT manifest_digest, manifest FROM benchmark_suites"):
+            manifest = BenchmarkSuiteManifest.model_validate_json(raw)
+            if key != manifest.manifest_digest:
+                raise ValueError("historical suite manifest digest mismatch")
+            self._check_registration(db, manifest)
+            for digest in manifest.import_digests:
+                if digest not in cache:
+                    cache[digest] = load_pinned_import(self.formal, digest)
+                    check_origin(cache[digest])
+            pinned = tuple(cache[digest] for digest in manifest.import_digests)
+            _require_complete(pinned)
+            provenance = _provenance(
+                SuiteRequest(
+                    suite_key=manifest.suite_key,
+                    revision=manifest.revision,
+                    domain=manifest.domain,
+                    split=manifest.split,
+                    imports=pinned,
+                )
+            )
+            if (
+                provenance != manifest.provenance
+                or manifest.source_dataset != pinned[0].metadata.dataset
+                or manifest.synthetic_source != pinned[0].metadata.synthetic
+                or manifest.source_checksums
+                != tuple(item.metadata.source_sha256 for item in pinned)
+            ):
+                raise ValueError("historical suite source provenance mismatch")
+            self._check_sources(manifest, pinned)
+        # Every source contributes to connectivity, including an unselected
+        # candidate or a damaged record with no admitted questions. The pinned
+        # ledgers are authoritative; never maintain a second copy of their text.
+        for result in cache.values():
+            for doc in (*result.documents, *result.excluded_sources):
+                yield FamilyEvidence.from_document(result.metadata, doc)
+
+    @staticmethod
+    def _check_sources(
+        manifest: BenchmarkSuiteManifest, pinned: tuple[PublicImportResult, ...]
+    ) -> None:
+        # Checking the manifest and ledger digests independently is insufficient:
+        # a different, valid ledger might omit the bridge from a member's batch.
+        documents = {
+            doc.release_id: (result, doc)
+            for result in pinned
+            for doc in result.documents
+        }
+        selected = set(manifest.candidate_release_ids)
+        if (
+            len(documents) != sum(len(item.documents) for item in pinned)
+            or len(selected) != len(manifest.candidate_release_ids)
+            or not selected <= documents.keys()
+        ):
+            raise ValueError("historical suite candidates differ from pinned imports")
+        for member in manifest.members:
+            if member.release_id not in selected:
+                raise ValueError("historical suite member absent from pinned imports")
+            result, doc = documents[member.release_id]
+            if (
+                member.import_digest != result.digest
+                or member.source_id != doc.source_id
+                or member.document_id != doc.document_id
+                or member.release_digest != doc.release_digest
+                or member.source_digest != doc.source_digest
+                or member.canonical_digest != doc.canonical_digest
+                or member.mapping_digest != doc.mapping_digest
+                or member.conversion_digest != doc.conversion_digest
+                or member.case_count != doc.case_count
+                or member.grouping_digest
+                != FamilyEvidence.from_document(result.metadata, doc).grouping_digest
+            ):
+                raise ValueError("historical suite member differs from pinned import")
 
     def _connect(self) -> sqlite3.Connection:
         if self.path.is_symlink():
@@ -332,7 +491,7 @@ class BenchmarkSuiteStore:
             verified = self._verified(results)
             if not verified:
                 raise ValueError("incomplete development contact provenance")
-            groups = _group(db, verified)
+            groups = self._group(db, verified)
             for family, evidence in groups.evidence.items():
                 _bind(db, family, "dev", None, evidence)
 
@@ -348,7 +507,7 @@ class BenchmarkSuiteStore:
         """Reserve untouched families by stable ID, rechecking history on freeze."""
         with closing(self._connect()) as db, db:
             db.execute("BEGIN")
-            groups = _group(db, self._verified((result,)))
+            groups = self._group(db, self._verified((result,)))
             prior = _lineage(db)
         all_keys = set(groups.by_release.values())
         held = {
@@ -389,7 +548,7 @@ class BenchmarkSuiteStore:
             results = self._verified(
                 tuple(item for r in requests for item in r.imports)
             )
-            groups = _group(db, results)
+            groups = self._group(db, results)
             manifests = []
             for request in requests:
                 manifest = self._build(db, request, groups)
@@ -450,7 +609,7 @@ class BenchmarkSuiteStore:
             ):
                 raise ValueError("suite member differs from formal Release")
             release = self.formal.releases.get(doc.release_id)
-            evidence = FamilyEvidence.from_document(result.metadata.dataset, doc)
+            evidence = FamilyEvidence.from_document(result.metadata, doc)
             members.append(
                 SuiteMember(
                     family_key=family,
@@ -490,6 +649,8 @@ class BenchmarkSuiteStore:
             suite_key=request.suite_key,
             revision=request.revision,
             domain=request.domain,
+            source_dataset=results[0].metadata.dataset,
+            synthetic_source=results[0].metadata.synthetic,
             split=request.split,
             provenance=provenance,
             pool_key=pool,
@@ -587,11 +748,12 @@ class BenchmarkSuiteStore:
 
     def release_split(
         self, release_id: str, release_digest: str, source_digest: str,
-        *, expected_suite: tuple[str, int, str] | None = None,
+        *, expected: SuitePosition | None = None,
     ) -> Split | None:
-        """Check frozen membership without opening a document, question or Gold."""
+        """Check membership and dev source digests without parsing any question or Gold."""
         with closing(self._connect()) as db, db:
             db.execute("BEGIN")
+            self._group(db, ())
             rows = db.execute(
                 """SELECT s.manifest, f.split, f.pool_key
                 FROM suite_members m
@@ -601,7 +763,7 @@ class BenchmarkSuiteStore:
                 (release_id,),
             ).fetchall()
             scope = None
-            matched = expected_suite is None
+            matched = expected is None
             for payload, split, pool in rows:
                 if payload is None:
                     raise ValueError("missing suite registration")
@@ -616,7 +778,20 @@ class BenchmarkSuiteStore:
                 ):
                     raise ValueError("release membership drift")
                 scope = manifest.split, manifest.pool_key
-                if expected_suite == (manifest.suite_key, manifest.revision, manifest.manifest_digest):
+                if expected and (
+                    manifest.suite_key == expected.suite_key
+                    and manifest.revision == expected.revision
+                    and manifest.manifest_digest == expected.manifest_digest
+                ):
+                    if (
+                        len(manifest.members) != expected.member_count
+                        or not 0 <= expected.ordinal < expected.member_count
+                        or manifest.members[expected.ordinal] != member
+                    ):
+                        raise ValueError("member position differs from frozen batch")
+                    if split == "dev":
+                        for checksum in manifest.source_checksums:
+                            verify_source_checksum(self.formal, checksum)
                     matched = True
             if not matched:
                 raise ValueError("plan no longer belongs to the registered suite revision")
@@ -653,6 +828,6 @@ class BenchmarkSuiteStore:
                 imports=results,
                 release_ids=manifest.candidate_release_ids,
             )
-            if self._build(db, request, _group(db, results)) != manifest:
+            if self._build(db, request, self._group(db, results)) != manifest:
                 raise ValueError("suite lineage or rebuilt manifest digest mismatch")
             return manifest

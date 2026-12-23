@@ -8,7 +8,7 @@ import shutil
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Literal
+from typing import Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -40,6 +40,7 @@ from rag_eval.datasets.formal import (
 )
 from rag_eval.storage.atomic import atomic_write_bytes, atomic_write_json
 
+PUBLIC_PROJECTION_VERSION: Final = "public-docx-projection/3"
 _IMPORTER = "public-annotation-projection"
 # Imported source records have no authoring event time. The normalization epoch
 # is part of the replay format. DatasetRelease.created_at records publication.
@@ -53,6 +54,36 @@ class PublicCase(BaseModel):
     question: str = Field(min_length=1)
     gold: GoldPayload
     language: str = Field(default="en", min_length=1)
+
+
+def projection_dataset_id(
+    dataset: str, conversion_digest: str, cases: tuple[PublicCase, ...]
+) -> str:
+    """Any change to a reviewed question, answer or evidence starts a new lineage."""
+    digest = canonical_digest(
+        [conversion_digest, [case.model_dump(mode="json") for case in cases]]
+    )
+    return f"{dataset}-{digest[:24]}"
+
+
+def require_current_projection(release: DatasetRelease) -> None:
+    """A copied development Release must carry its own projection provenance."""
+    if len(release.origins) != 1:
+        raise FormalDatasetError(
+            "invalid public projection origin, review and reimport"
+        )
+    origin = release.origins[0]
+    if (
+        origin.origin_kind != OriginKind.IMPORTED.value
+        or origin.generator_identity != _IMPORTER
+        or origin.generator_version != PUBLIC_PROJECTION_VERSION
+        or origin.source_world not in {"qasper", "tatqa"}
+        or not origin.source_document_ids
+        or origin.configuration_digest != release.document.configuration_digest
+    ):
+        raise FormalDatasetError(
+            f"expected {PUBLIC_PROJECTION_VERSION} origin, review and reimport"
+        )
 
 
 def _attestation(draft: CaseDraft, payload: GoldPayload, reviewer: str) -> str:
@@ -88,6 +119,7 @@ def projection_review_errors(
             or origin.source_world not in {"qasper", "tatqa"}
             or not origin.source_document_ids
             or origin.generator_identity != _IMPORTER
+            or origin.generator_version != PUBLIC_PROJECTION_VERSION
             or origin.configuration_digest != dataset.source.configuration_digest
             or case.draft.source_digest != dataset.source.sha256
             or case.draft.canonical_contract_digest != dataset.canonical_contract_digest
@@ -208,7 +240,6 @@ def publish_public_release(
     source: bytes,
     canonical: CanonicalizationResult,
     cases: tuple[PublicCase, ...],
-    dataset_id: str,
     dataset_name: Literal["qasper", "tatqa"],
     source_id: str,
     display_name: str,
@@ -226,11 +257,14 @@ def publish_public_release(
     source_sha256 = hashlib.sha256(source).hexdigest()
     if manifest.source_sha256 != source_sha256:
         raise FormalDatasetError("public DOCX differs from its Canonical source")
+    dataset_id = projection_dataset_id(
+        dataset_name, manifest.configuration_digest, cases
+    )
     origin = AuthoringOrigin(
         kind=OriginKind.IMPORTED,
         trust_level=TrustLevel.REVIEW_REQUIRED,
         generator_identity=_IMPORTER,
-        generator_version="1",
+        generator_version=PUBLIC_PROJECTION_VERSION,
         configuration_digest=manifest.configuration_digest,
         source_world=dataset_name,
         source_document_ids=(source_id,),

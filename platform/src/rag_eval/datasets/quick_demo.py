@@ -43,6 +43,7 @@ def build_quick_demo(service: PlatformService) -> tuple[BenchmarkSuiteManifest, 
                 distribution_terms="May be redistributed with this development demo.",
                 source_split="dev",
                 annotations_available=True,
+                synthetic=True,
                 reviewer="quick-demo-fixture",
             ),
         )
@@ -51,7 +52,7 @@ def build_quick_demo(service: PlatformService) -> tuple[BenchmarkSuiteManifest, 
         requests.append(
             SuiteRequest(
                 suite_key=f"quick-demo-{dataset}",
-                revision=2,
+                revision=3,
                 domain=dataset,
                 split="dev",
                 imports=(result,),

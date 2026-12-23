@@ -50,6 +50,7 @@ def _papers(
                 "dataset": "qasper",
                 "revision": "s1",
                 "license": "Synthetic",
+                "synthetic": True,
                 "distribution_terms": "Test fixtures",
                 "source_split": split,
                 "annotations_available": annotated,
@@ -100,6 +101,8 @@ def test_partition_cli_keeps_holdout_out_of_development_catalog(
     assert dev["post_partition"] == {"documents": 1, "cases": 1}
     assert sealed["pre_partition"] == {"documents": 2, "cases": 4}
     assert sealed["provenance"] == "internal_holdout"
+    assert sealed["source_dataset"] == dev["source_dataset"] == "qasper"
+    assert sealed["synthetic_source"] is dev["synthetic_source"] is True
     assert sealed["policy_digest"] and sealed["pool_key"]
     assert (
         not {"members", "exclusions", "release_ids", "candidate_release_ids"}
@@ -202,6 +205,7 @@ def test_financial_preview_quarantines_context_until_provenance_is_reviewed(
                     "dataset": "tatqa",
                     "revision": "finance-s1",
                     "license": "Synthetic",
+                    "synthetic": True,
                     "distribution_terms": "Test fixtures",
                     "source_split": "train",
                     "annotations_available": True,
