@@ -10,6 +10,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from rag_eval.authoring.storage import AuthoringWorkspaceStore
+from rag_eval.datasets.family_reviews import FamilyReview
 from rag_eval.datasets.formal import FormalDatasetReleaseService
 from rag_eval.datasets.public_import import PublicSourceMetadata, import_public_dataset
 from rag_eval.datasets.suites import (
@@ -103,6 +104,15 @@ def _summary(suite: BenchmarkSuiteManifest) -> dict:
     return summary
 
 
+def _write_private(output: Path, report: object) -> None:
+    with os.fdopen(
+        os.open(output, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600),
+        "w",
+        encoding="utf-8",
+    ) as stream:
+        json.dump(report, stream, ensure_ascii=False, indent=2)
+
+
 def _preview(source: bytes, metadata: PublicSourceMetadata, output: Path) -> dict:
     with TemporaryDirectory() as temp:
         store = _private_store(Path(temp))
@@ -118,12 +128,7 @@ def _preview(source: bytes, metadata: PublicSourceMetadata, output: Path) -> dic
                 for doc in result.documents
             },
         }
-        with os.fdopen(
-            os.open(output, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600),
-            "w",
-            encoding="utf-8",
-        ) as stream:
-            json.dump(report, stream, ensure_ascii=False, indent=2)
+        _write_private(output, report)
         return {
             "preview": str(output),
             "import_digest": result.digest,
@@ -144,7 +149,30 @@ def run_dataset_command(service: PlatformService, args: argparse.Namespace) -> o
             ]
         return run_quick_demo(service)
 
+    if args.command == "suite-conflicts":
+        store = curation_store(service)
+        records = store.family_conflicts(audit=bool(args.audit_output))
+        if args.audit_output:
+            _write_private(args.audit_output, records)
+            for record in records:
+                del record["finding"], record["review"]
+        return records
+
+    if args.command == "review-conflict":
+        return curation_store(service).review_conflict(
+            FamilyReview(
+                conflict_digest=args.conflict_digest,
+                decision=args.decision,
+                reviewer=args.reviewer,
+                reason=args.reason,
+            )
+        )
+
     if args.command == "verify-suite":
+        if args.history_only:
+            return curation_store(service).history(
+                args.suite_key, args.revision, args.digest
+            )
         suite = curation_store(service).verify(
             args.suite_key, args.revision, args.digest
         )
@@ -167,13 +195,9 @@ def run_dataset_command(service: PlatformService, args: argparse.Namespace) -> o
     if args.review_digest is not None and result.digest != args.review_digest:
         raise ValueError("review digest mismatch, review this source projection again")
     if not result.documents and not args.record_development_contact:
+        store.observe_rejected(result)
         raise ValueError(
             f"no admitted documents for import {result.digest}: {result.exclusion_counts}"
-        )
-    unresolved = {e.reason for e in result.needs_review if e.question_id is None}
-    if unresolved:
-        raise ValueError(
-            f"{', '.join(sorted(unresolved))} requires source review (import {result.digest})"
         )
     if args.record_development_contact:
         store.record_development_contact(result)

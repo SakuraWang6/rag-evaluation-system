@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import threading
 from contextlib import suppress
 from math import isfinite
@@ -17,6 +18,7 @@ from rag_eval.contracts.run import ExperimentSpec
 from rag_eval.datasets.admission import BenchmarkAdmissionService
 from rag_eval.datasets.formal import FormalDatasetReleaseService
 from rag_eval.datasets.portfolio import BenchmarkPortfolioService
+from rag_eval.datasets.suites import BenchmarkSuiteStore
 from rag_eval.execution import RunExecutor
 from rag_eval.execution_provider import ExecutionProviderRegistry, ExecutionRequest
 from rag_eval.jobs import JobRecord, JobStore
@@ -197,6 +199,7 @@ class PlatformService:
             self.formal_datasets,
             self.run_records,
             index_snapshots=PreparedIndexStore(paths.index_snapshots),
+            require_active_release=self.require_active_release,
         )
         self.semantic_review_coordinator = (
             SemanticReviewCoordinator(
@@ -333,6 +336,17 @@ class PlatformService:
             self.resolve_new_public_experiment(experiment)
         )
 
+    def require_active_release(self, release_id: str) -> None:
+        registry = self.paths.product / "curation" / "benchmark-suites.sqlite3"
+        if registry.exists() or registry.is_symlink():
+            try:
+                BenchmarkSuiteStore(self).require_active_release(release_id)
+            except (OSError, ValueError, sqlite3.Error):
+                # A local Job's error is public. Never copy private review metadata.
+                raise NewRunAdmissionError(
+                    "development Release is not eligible for execution"
+                ) from None
+
     def resolve_new_public_experiment(
         self,
         experiment: ExperimentSpec,
@@ -343,6 +357,7 @@ class PlatformService:
             raise NewRunAdmissionError(
                 "immutable Benchmark Releases are unavailable in this Platform mode"
             )
+        self.require_active_release(experiment.dataset_release_id)
         try:
             benchmark = self.formal_datasets.resolve_native_benchmark(
                 experiment.dataset_release_id,

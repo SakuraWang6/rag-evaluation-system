@@ -69,15 +69,23 @@ class FamilyEvidence(BaseModel):
 
     @classmethod
     def from_document(
-        cls, metadata: PublicSourceMetadata, doc: ProjectedSource
+        cls,
+        metadata: PublicSourceMetadata,
+        doc: ProjectedSource,
+        *,
+        observation_only: bool = False,
     ) -> FamilyEvidence:
         dataset = metadata.dataset
-        if not has_document_family(dataset, doc):
+        known = has_document_family(dataset, doc)
+        if not known and not observation_only:
             raise ValueError("unknown document family; context-level exploration only")
-        primary = _identity(doc.family_id)
+        # Even a failed projection may carry a bridge. Incomplete identities
+        # can signal an overlap but must never qualify a Release for admission.
+        family = doc.family_id if known else doc.source_id
+        primary = _identity(family)
         identifiers = {
             f"{dataset}:{key}"
-            for key in map(_identity, (doc.family_id, doc.source_id, *doc.aliases))
+            for key in map(_identity, (family, doc.source_id, *doc.aliases))
             if key
         }
         if dataset == "tatqa":
@@ -106,7 +114,7 @@ class FamilyEvidence(BaseModel):
                 ),
             )
         )
-        if not paragraphs:
+        if not paragraphs and not observation_only:
             raise ValueError("missing document content for family verification")
         return cls(
             dataset=dataset,
@@ -137,7 +145,8 @@ class FamilyEvidence(BaseModel):
         yield from self.identifiers
         if self.title:
             yield "title:" + self.title
-        yield "content:" + _hash(" ".join(self.paragraphs))
+        if self.paragraphs:
+            yield "content:" + _hash(" ".join(self.paragraphs))
         for paragraph in self.paragraphs:
             # Preserve long shared excerpts even if most surrounding text differs.
             if not paragraph.startswith("| ") and len(paragraph.split()) >= 10:
@@ -150,30 +159,20 @@ class FamilyAssignments:
     evidence: dict[str, tuple[FamilyEvidence, ...]]
 
 
-def group_documents(
-    documents: Iterable[tuple[PublicSourceMetadata, ImportedDocument]],
-    history: Iterable[tuple[str, FamilyEvidence]],
-    excluded_sources: Iterable[tuple[PublicSourceMetadata, ProjectedSource]],
+def family_components(
+    evidence: Iterable[FamilyEvidence],
     *,
-    retained: Iterable[FamilyEvidence] = (),
-) -> FamilyAssignments:
-    """Take transitive closure over incoming and previously registered evidence.
+    boundaries: Iterable[FamilyEvidence] = (),
+) -> Iterable[list[FamilyEvidence]]:
+    """Group stable evidence, reporting contact with disputed links without merging through them.
 
-    An alias bridging two previously distinct frozen families needs review. It
-    cannot safely rewrite already published family or access-pool identities.
+    A boundary can be adjacent to several components. It is never a basis
+    for joining those components, even when two outstanding reviews overlap.
     """
-    prior = {item: family for family, item in history}
-    incoming = {
-        doc.release_id: FamilyEvidence.from_document(metadata, doc)
-        for metadata, doc in documents
-    }
-    excluded = (
-        FamilyEvidence.from_document(metadata, doc) for metadata, doc in excluded_sources
-    )
-    current = tuple(dict.fromkeys((*incoming.values(), *excluded)))
-    # A non-member source can connect later imports even before either end
-    # receives a family key. It is evidence, never a new split or pool by itself.
-    nodes = tuple(dict.fromkeys((*prior, *retained, *current)))
+    nodes = tuple(dict.fromkeys(evidence))
+    ordinary = len(nodes)
+    nodes += tuple(dict.fromkeys(boundaries))
+    contacts: set[tuple[int, int]] = set()
     parents = list(range(len(nodes)))
     keys: dict[str, int] = {}
     shingles: list[set[int]] = []
@@ -186,11 +185,17 @@ def group_documents(
         return position
 
     def connect(left: int, right: int) -> None:
-        parents[root(left)] = root(right)
+        if left >= ordinary:
+            contacts.add((right, left))
+        else:
+            parents[root(left)] = root(right)
 
     for i, item in enumerate(nodes):
         for key in item.fingerprints():
-            connect(i, keys.setdefault(key, i))
+            if key in keys:
+                connect(i, keys[key])
+            elif i < ordinary:
+                keys[key] = i
         # For >= 75% overlap of the larger trigram set, the lowest
         # floor(n/4)+1 hashes of both sets must intersect. This prefix index
         # avoids comparing every pair of long, unrelated papers.
@@ -215,17 +220,43 @@ def group_documents(
                     and 4 * len(grams & candidate) >= required
                 ):
                     connect(i, other)
-            index[key].append(i)
+            if i < ordinary:
+                index[key].append(i)
 
     clusters: dict[int, list[FamilyEvidence]] = defaultdict(list)
-    for i, item in enumerate(nodes):
-        clusters[root(i)].append(item)
+    for i in range(ordinary):
+        clusters[root(i)].append(nodes[i])
+    for group, boundary in sorted({(root(i), j) for i, j in contacts}):
+        clusters[group].append(nodes[boundary])
+    return clusters.values()
+
+
+def group_documents(
+    documents: Iterable[tuple[PublicSourceMetadata, ImportedDocument]],
+    history: Iterable[tuple[str, FamilyEvidence]],
+    excluded_sources: Iterable[tuple[PublicSourceMetadata, ProjectedSource]],
+    *,
+    retained: Iterable[FamilyEvidence] = (),
+) -> FamilyAssignments:
+    """Assign one family to each component without rewriting frozen identities."""
+    prior = {item: family for family, item in history}
+    incoming = {
+        doc.release_id: FamilyEvidence.from_document(metadata, doc)
+        for metadata, doc in documents
+    }
+    excluded = (
+        FamilyEvidence.from_document(metadata, doc)
+        for metadata, doc in excluded_sources
+    )
+    current = tuple(dict.fromkeys((*incoming.values(), *excluded)))
     by_evidence: dict[FamilyEvidence, str] = {}
-    for cluster in clusters.values():
+    for cluster in family_components((*prior, *retained, *current)):
         # Material provenance belongs to the whole family. Reformatting a
         # file or combining sources into another batch cannot change it.
         if len({(item.dataset, item.synthetic) for item in cluster}) != 1:
-            raise ValueError("one family cannot represent two datasets or material kinds")
+            raise ValueError(
+                "one family cannot represent two datasets or material kinds"
+            )
         registered = {prior[item] for item in cluster if item in prior}
         if len(registered) > 1:
             raise ValueError(

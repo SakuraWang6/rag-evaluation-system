@@ -11,7 +11,7 @@ import re
 import sqlite3
 from collections import Counter
 from collections.abc import Iterator
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
@@ -22,6 +22,16 @@ from rag_eval.datasets.families import (
     FamilyAssignments,
     FamilyEvidence,
     group_documents,
+)
+from rag_eval.datasets.family_reviews import (
+    REVIEW_SCHEMA,
+    FamilyReview,
+    conflicts,
+    decide,
+    inspect_links,
+    install_review_guards,
+    observed_links,
+    require_clear,
 )
 from rag_eval.datasets.public_import import (
     ImportedDocument,
@@ -143,8 +153,9 @@ class BenchmarkSuiteManifest(_Model):
         return _digest(self.payload())
 
 
-_REGISTRY_VERSION = 2
-_SCHEMA = """
+_REGISTRY_VERSION = 3
+_SCHEMA = (
+    """
 CREATE TABLE holdout_pools(
     pool_key TEXT PRIMARY KEY, policy_digest TEXT NOT NULL,
     batch_limit INTEGER NOT NULL DEFAULT 1 CHECK(batch_limit > 0),
@@ -178,6 +189,8 @@ CREATE TABLE suite_members(
     PRIMARY KEY(manifest_digest, family_key), UNIQUE(manifest_digest, release_id)
 );
 """
+    + REVIEW_SCHEMA
+)
 
 
 def _provenance(request: SuiteRequest) -> str:
@@ -223,20 +236,15 @@ def _require_complete(results: tuple[PublicImportResult, ...]) -> None:
             )
 
 
-def _assign(
-    db: sqlite3.Connection,
-    results: tuple[PublicImportResult, ...],
-    retained: Iterator[FamilyEvidence],
-) -> FamilyAssignments:
-    _require_complete(results)
+def _registered(db: sqlite3.Connection) -> dict[FamilyEvidence, str]:
     if db.execute("PRAGMA foreign_key_check").fetchone():
         raise ValueError("missing historical family, suite or holdout pool")
-    history = []
+    history = {}
     for digest, family, payload in db.execute("SELECT * FROM family_evidence"):
         evidence = FamilyEvidence.model_validate_json(payload)
         if evidence.grouping_digest != digest:
             raise ValueError("historical grouping digest mismatch")
-        history.append((family, evidence))
+        history[evidence] = family
     if (
         db.execute("""
         SELECT 1 FROM document_families f
@@ -251,20 +259,7 @@ def _assign(
     """).fetchone()
     ):
         raise ValueError("family lineage or prior development contact mismatch")
-    return group_documents(
-        (
-            (result.metadata, doc)
-            for result in results
-            for doc in result.documents
-        ),
-        history,
-        (
-            (result.metadata, doc)
-            for result in results
-            for doc in result.excluded_sources
-        ),
-        retained=retained,
-    )
+    return history
 
 
 def _bind(
@@ -350,7 +345,8 @@ class BenchmarkSuiteStore:
             db.execute("BEGIN IMMEDIATE")
             version = db.execute("PRAGMA user_version").fetchone()[0]
             tables = {
-                row[0] for row in db.execute(
+                row[0]
+                for row in db.execute(
                     "SELECT name FROM sqlite_schema WHERE type='table'"
                 )
             }
@@ -358,6 +354,7 @@ class BenchmarkSuiteStore:
                 for statement in _SCHEMA.split(";"):
                     if statement.strip():
                         db.execute(statement)
+                install_review_guards(db)
                 db.execute(f"PRAGMA user_version={_REGISTRY_VERSION}")
             elif version != _REGISTRY_VERSION or tables != set(
                 re.findall(r"CREATE TABLE (\w+)", _SCHEMA)
@@ -371,8 +368,33 @@ class BenchmarkSuiteStore:
         self,
         db: sqlite3.Connection,
         results: tuple[PublicImportResult, ...],
+        *,
+        admission: bool = False,
     ) -> FamilyAssignments:
-        return _assign(db, results, self._history(db, results))
+        prior = _registered(db)
+        retained = (*self._history(db, results), *observed_links(db, self.formal))
+        if admission:
+            # No admission writes have occurred. A new overlap must survive
+            # rejection even though the entire publication rolls back.
+            inspect_links(db, self.formal, results, prior, retained)
+            unresolved = {
+                e.reason
+                for result in results
+                for e in result.needs_review
+                if e.question_id is None
+            }
+            if unresolved:
+                raise ValueError(
+                    f"{', '.join(sorted(unresolved))} requires source review; "
+                    "context-level exploration only"
+                )
+        _require_complete(results)
+        return group_documents(
+            ((r.metadata, doc) for r in results for doc in r.documents),
+            ((family, item) for item, family in prior.items()),
+            ((r.metadata, doc) for r in results for doc in r.excluded_sources),
+            retained=retained,
+        )
 
     def _history(
         self,
@@ -381,22 +403,28 @@ class BenchmarkSuiteStore:
     ) -> Iterator[FamilyEvidence]:
         """Check every historical member and derive omitted evidence from pinned ledgers."""
         cache = {result.digest: result for result in results}
+        frozen: set[str] = set()
         origins: dict[str, tuple[str, bool]] = {}
 
         def check_origin(result: PublicImportResult) -> None:
             metadata = result.metadata
             origin = metadata.dataset, metadata.synthetic
             if origins.setdefault(metadata.source_sha256, origin) != origin:
-                raise ValueError("one public source cannot represent two datasets or material kinds")
+                raise ValueError(
+                    "one public source cannot represent two datasets or material kinds"
+                )
 
         for result in results:
             check_origin(result)
-        for key, raw in db.execute("SELECT manifest_digest, manifest FROM benchmark_suites"):
+        for key, raw in db.execute(
+            "SELECT manifest_digest, manifest FROM benchmark_suites"
+        ):
             manifest = BenchmarkSuiteManifest.model_validate_json(raw)
             if key != manifest.manifest_digest:
                 raise ValueError("historical suite manifest digest mismatch")
             self._check_registration(db, manifest)
             for digest in manifest.import_digests:
+                frozen.add(digest)
                 if digest not in cache:
                     cache[digest] = load_pinned_import(self.formal, digest)
                     check_origin(cache[digest])
@@ -423,7 +451,8 @@ class BenchmarkSuiteStore:
         # Every source contributes to connectivity, including an unselected
         # candidate or a damaged record with no admitted questions. The pinned
         # ledgers are authoritative; never maintain a second copy of their text.
-        for result in cache.values():
+        for digest in sorted(frozen):
+            result = cache[digest]
             for doc in (*result.documents, *result.excluded_sources):
                 yield FamilyEvidence.from_document(result.metadata, doc)
 
@@ -469,6 +498,7 @@ class BenchmarkSuiteStore:
             raise ValueError("suite registry cannot be a symlink")
         db = sqlite3.connect(self.path, timeout=60)
         db.execute("PRAGMA foreign_keys=ON")
+        db.execute("PRAGMA recursive_triggers=ON")
         return db
 
     def _verified(
@@ -484,14 +514,38 @@ class BenchmarkSuiteStore:
                 raise ValueError("import digest or pinned document mismatch")
         return tuple(verified.values())
 
-    def record_development_contact(self, *results: PublicImportResult) -> None:
-        """Register pre-existing exposure even when no dev suite was frozen."""
+    @contextmanager
+    def _admission(
+        self, results: tuple[PublicImportResult, ...]
+    ) -> Iterator[tuple[sqlite3.Connection, FamilyAssignments]]:
+        """Keep incident evidence while rolling back every publication write."""
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             verified = self._verified(results)
             if not verified:
                 raise ValueError("incomplete development contact provenance")
-            groups = self._group(db, verified)
+            try:
+                groups = self._group(db, verified, admission=True)
+            except ValueError:
+                # At this point only conflict/observation rows can have changed.
+                db.commit()
+                raise
+            db.execute("SAVEPOINT publication")
+            try:
+                yield db, groups
+            except ValueError:
+                db.execute("ROLLBACK TO publication")
+                db.commit()
+                raise
+
+    def observe_rejected(self, result: PublicImportResult) -> None:
+        """Check even a verified import with no publishable cases for late links."""
+        with self._admission((result,)):
+            pass
+
+    def record_development_contact(self, *results: PublicImportResult) -> None:
+        """Register pre-existing exposure even when no dev suite was frozen."""
+        with self._admission(results) as (db, groups):
             for family, evidence in groups.evidence.items():
                 _bind(db, family, "dev", None, evidence)
 
@@ -505,9 +559,7 @@ class BenchmarkSuiteStore:
         holdout_families: int,
     ) -> tuple[SuiteRequest, SuiteRequest]:
         """Reserve untouched families by stable ID, rechecking history on freeze."""
-        with closing(self._connect()) as db, db:
-            db.execute("BEGIN")
-            groups = self._group(db, self._verified((result,)))
+        with self._admission((result,)) as (db, groups):
             prior = _lineage(db)
         all_keys = set(groups.by_release.values())
         held = {
@@ -543,12 +595,8 @@ class BenchmarkSuiteStore:
         """Serialize competing writers and publish the complete batch or nothing."""
         if not requests:
             raise ValueError("at least one suite is required")
-        with closing(self._connect()) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            results = self._verified(
-                tuple(item for r in requests for item in r.imports)
-            )
-            groups = self._group(db, results)
+        results = tuple(item for r in requests for item in r.imports)
+        with self._admission(results) as (db, groups):
             manifests = []
             for request in requests:
                 manifest = self._build(db, request, groups)
@@ -746,9 +794,46 @@ class BenchmarkSuiteStore:
             ).fetchone():
                 raise ValueError("suite member family registration mismatch")
 
+    def family_conflicts(self, *, audit: bool = False) -> list[dict]:
+        """List incidents. The custodian can also export the private decision log."""
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN")
+            result = []
+            for item in conflicts(db):
+                record = item.summary()
+                if audit:
+                    record["finding"] = item.finding.model_dump(mode="json")
+                    record["review"] = (
+                        item.review.model_dump(mode="json") if item.review else None
+                    )
+                result.append(record)
+            return result
+
+    def review_conflict(self, review: FamilyReview) -> dict:
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            return decide(db, self.formal, review).summary()
+
+    def require_active_release(self, release_id: str) -> None:
+        """Recheck published development copies before standalone experiments."""
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN")
+            rows = db.execute(
+                """SELECT m.family_key,f.split FROM suite_members m
+                LEFT JOIN document_families f USING(family_key) WHERE m.release_id=?""",
+                (release_id,),
+            ).fetchall()
+            if any(split != "dev" for _, split in rows):
+                raise ValueError("release is not available for development")
+            require_clear(db, {family for family, _ in rows})
+
     def release_split(
-        self, release_id: str, release_digest: str, source_digest: str,
-        *, expected: SuitePosition | None = None,
+        self,
+        release_id: str,
+        release_digest: str,
+        source_digest: str,
+        *,
+        expected: SuitePosition | None = None,
     ) -> Split | None:
         """Check membership and dev source digests without parsing any question or Gold."""
         with closing(self._connect()) as db, db:
@@ -770,6 +855,7 @@ class BenchmarkSuiteStore:
                 manifest = BenchmarkSuiteManifest.model_validate_json(payload)
                 self._check_registration(db, manifest)
                 member = next(m for m in manifest.members if m.release_id == release_id)
+                require_clear(db, {member.family_key})
                 if (
                     (manifest.split, manifest.pool_key) != (split, pool)
                     or (scope is not None and scope != (split, pool))
@@ -783,6 +869,7 @@ class BenchmarkSuiteStore:
                     and manifest.revision == expected.revision
                     and manifest.manifest_digest == expected.manifest_digest
                 ):
+                    require_clear(db, {m.family_key for m in manifest.members})
                     if (
                         len(manifest.members) != expected.member_count
                         or not 0 <= expected.ordinal < expected.member_count
@@ -794,8 +881,51 @@ class BenchmarkSuiteStore:
                             verify_source_checksum(self.formal, checksum)
                     matched = True
             if not matched:
-                raise ValueError("plan no longer belongs to the registered suite revision")
+                raise ValueError(
+                    "plan no longer belongs to the registered suite revision"
+                )
             return scope[0] if scope is not None else None
+
+    def _stored(
+        self,
+        db: sqlite3.Connection,
+        suite_key: str,
+        revision: int,
+        expected_digest: str | None,
+    ) -> BenchmarkSuiteManifest:
+        row = db.execute(
+            "SELECT manifest FROM benchmark_suites WHERE suite_key=? AND revision=?",
+            (suite_key, revision),
+        ).fetchone()
+        if row is None:
+            raise ValueError("suite revision not found")
+        manifest = BenchmarkSuiteManifest.model_validate_json(row[0])
+        if (suite_key, revision) != (manifest.suite_key, manifest.revision) or (
+            expected_digest is not None and manifest.manifest_digest != expected_digest
+        ):
+            raise ValueError("unexpected suite manifest digest")
+        self._check_registration(db, manifest)
+        return manifest
+
+    def history(
+        self, suite_key: str, revision: int, expected_digest: str | None = None
+    ) -> dict:
+        """Read an archival receipt only. Never return executable member pins."""
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN")
+            manifest = self._stored(db, suite_key, revision, expected_digest)
+            families = {m.family_key for m in manifest.members}
+            return {
+                "history_only": True,
+                "suite_key": suite_key,
+                "revision": revision,
+                "manifest_digest": manifest.manifest_digest,
+                "conflicts": [
+                    {"conflict_digest": item.finding.digest, "status": item.status}
+                    for item in conflicts(db)
+                    if families.intersection(item.finding.families)
+                ],
+            }
 
     def verify(
         self, suite_key: str, revision: int, expected_digest: str | None = None
@@ -803,19 +933,8 @@ class BenchmarkSuiteStore:
         """Rebuild from pinned imports, Releases and current isolation history."""
         with closing(self._connect()) as db, db:
             db.execute("BEGIN")
-            row = db.execute(
-                "SELECT manifest FROM benchmark_suites WHERE suite_key=? AND revision=?",
-                (suite_key, revision),
-            ).fetchone()
-            if row is None:
-                raise ValueError("suite revision not found")
-            manifest = BenchmarkSuiteManifest.model_validate_json(row[0])
-            if (
-                expected_digest is not None
-                and manifest.manifest_digest != expected_digest
-            ):
-                raise ValueError("unexpected suite manifest digest")
-            self._check_registration(db, manifest)
+            manifest = self._stored(db, suite_key, revision, expected_digest)
+            require_clear(db, {m.family_key for m in manifest.members})
             results = tuple(
                 verify_public_import(self.formal, digest)
                 for digest in manifest.import_digests

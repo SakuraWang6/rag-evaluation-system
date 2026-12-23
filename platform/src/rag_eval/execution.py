@@ -81,11 +81,13 @@ class RunExecutor:
         provider: ExecutionProvider | None = None,
         *,
         index_snapshots: PreparedIndexStore | None = None,
+        require_active_release: Callable[[str], None] | None = None,
     ) -> None:
         self.benchmark_service = benchmark_service
         self.run_records = run_records
         self.provider = provider or LocalProcessProvider()
         self.index_snapshots = index_snapshots
+        self.require_active_release = require_active_release
 
     def execute(
         self,
@@ -108,6 +110,10 @@ class RunExecutor:
                 "RunExecutor accepts only an admitted Native v2 resolved plan"
             )
 
+        # A late conflict must also block queued jobs and direct reuse of an
+        # earlier plan before opening the document or starting a Worker.
+        if self.require_active_release is not None:
+            self.require_active_release(experiment.dataset_release_id)
         benchmark = self._resolve_benchmark(experiment, resolved_plan)
         self._validate_plan_inputs(
             experiment,

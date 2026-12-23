@@ -332,6 +332,37 @@ percentages have different units. Bounds, negations, conditional claims
 and competing values cannot pass as an exact amount. Each judgment records
 the scorer version and source digest. Historical verdicts remain unchanged.
 
+### Resolve late family conflicts
+
+A custodian may discover a common source after two families have already
+been frozen. The registry rejects the entire attempted publication and
+records the specific evidence in a separate transaction scope. Neither
+the original memberships nor any access pool changes. Verified inputs
+without usable questions, including damaged records with recoverable
+identifiers, can also supply a link.
+
+Reopen the same home to inspect and adjudicate a link. Use `--managed`
+on each command for a controlled home. Keep the optional audit export
+private. It includes the witness references, reviewer and rationale and
+must point to a new file.
+
+```bash
+.venv/bin/rag-eval suite-conflicts --managed
+.venv/bin/rag-eval suite-conflicts --managed --audit-output "$NEW_PRIVATE_FILE"
+.venv/bin/rag-eval verify-suite "$KEY" "$REVISION" --managed --history-only
+.venv/bin/rag-eval review-conflict "$CONFLICT_DIGEST" --managed \
+  --decision "$DECISION" --reviewer "$REVIEWER" --reason "$REASON"
+```
+
+`pending` and `confirmed` both block new use, including renamed aliases,
+new plans and reusing a queued or saved plan. An archival receipt confirms
+only the historical digest and review status. It carries no executable
+member references. A verified `false_link` releases only the disputed link.
+Other overlapping cases still need their own decisions. Replaying an
+identical decision is safe. Changing one in place is forbidden. Correct
+the underlying source before submitting the dismissed evidence again.
+Never recreate a pool to work around a restriction.
+
 ### Reserve families before development
 
 The `benchmark-suite/2` manifest pins `source_dataset` and `synthetic_source`
@@ -387,7 +418,7 @@ The private `product/curation/` directory contains workspaces, the immutable
 freeze leaves no new family, pool, membership or suite rows. Private input
 ledgers remain available for review. Only selected development documents
 reach the standalone catalog. Renaming, splitting or revising a sealed suite
-retains its existing pool. The registry accepts schema version 2 only.
+retains its existing pool. The registry accepts SQLite schema version 3 only.
 Keep an incompatible or damaged registry intact. The custodian must rebuild
 from reviewed sources and reconcile all previous contacts, family and pool
 assignments and consumed allowances before further study use. A fresh

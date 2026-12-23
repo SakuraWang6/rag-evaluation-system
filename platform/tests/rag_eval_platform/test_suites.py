@@ -110,10 +110,11 @@ def _request(
     )
 
 
-def _assert_empty(store: BenchmarkSuiteStore) -> None:
+def _assert_empty(store: BenchmarkSuiteStore, *, observed_links: int = 0) -> None:
     with closing(sqlite3.connect(store.path)) as db:
         for (table,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'"):
-            assert db.execute(f"SELECT * FROM {table}").fetchall() == []
+            expected = observed_links if table == "observed_links" else 0
+            assert db.execute(f"SELECT count(*) FROM {table}").fetchone() == (expected,)
 
 
 _EXCERPT = (
@@ -274,8 +275,14 @@ def test_cross_pool_mixing_and_ambiguous_aliases_are_rejected(
     )
     with pytest.raises(ValueError, match="ambiguous"):
         store.freeze(_request(bridge, "bridge"))
-    assert store.verify("a", 1) == a
-    assert store.verify("b", 1) == b
+    for suite in (a, b):
+        with pytest.raises(ValueError, match="overlap pending"):
+            store.verify(suite.suite_key, 1)
+        receipt = store.history(suite.suite_key, 1)
+        assert (
+            receipt["history_only"]
+            and receipt["manifest_digest"] == suite.manifest_digest
+        )
 
 
 def test_changed_source_or_import_pin_blocks_freeze(store: BenchmarkSuiteStore) -> None:
@@ -446,14 +453,17 @@ def test_broken_source_cannot_hide_a_family_link_or_leave_pool_state(
         )
     with pytest.raises(ValueError, match="incomplete"):
         store.record_development_contact(broken)
-    _assert_empty(store)
+    _assert_empty(store, observed_links=1)
     bridge["full_text"] = []
     repaired = _import(store, one, bridge, two, excluded=1)
     assert not repaired.needs_review
     with pytest.raises(ValueError, match="independent"):
         store.partition(repaired, **options)
-    _assert_empty(store)
-    clean = _import(store, one, two)
+    # Omitting a known alias cannot turn the linked pair into two families.
+    with pytest.raises(ValueError, match="independent"):
+        store.partition(_import(store, one, two), **options)
+    _assert_empty(store, observed_links=1)
+    clean = _import(store, one, _paper("three", "Wetlands."))
     dev, sealed = store.freeze(*store.partition(clean, **options))
     for suite in (dev, sealed):
         assert store.verify(suite.suite_key, 1, suite.manifest_digest) == suite

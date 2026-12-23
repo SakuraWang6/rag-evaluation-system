@@ -30,6 +30,14 @@ def _registry(store):
         return tuple(db.iterdump())
 
 
+def _admissions(store):
+    with closing(sqlite3.connect(store.path)) as db:
+        return {
+            table: db.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+            for table in _ADMISSION_TABLES
+        }
+
+
 def _bridge(name="bridge", aliases=("one", "two")):
     return dict(_paper(name, f"Excluded {name}."), qas=[], family_aliases=list(aliases))
 
@@ -130,12 +138,25 @@ def test_ambiguous_or_incomplete_bridge_cannot_register_other_members(
         bridge["full_text"] = None
     conflict = _import(store, bridge, _paper("three", "Ferns."), excluded=1)
     clean = _import(store, _paper("four", "Coral."))
-    before = _registry(store)
-    with pytest.raises(ValueError):
+    before = _admissions(store)
+    with pytest.raises(ValueError, match="ambiguous"):
         store.freeze(_request(clean, "clean"), _request(conflict, "conflict"))
-    assert _registry(store) == before
-    assert store.verify("dev", 1) == dev
-    assert store.verify("sealed", 1) == sealed
+    assert _admissions(store) == before
+    (incident,) = _open(tmp_path).family_conflicts()
+    assert incident["status"] == "pending"
+    assert incident["family_count"] == 2 and incident["witness_count"] == 1
+    assert incident["import_digests"] == [conflict.digest]
+    for suite in (dev, sealed):
+        with pytest.raises(ValueError, match="overlap pending"):
+            _open(tmp_path).verify(suite.suite_key, 1)
+        with pytest.raises(ValueError, match="overlap pending"):
+            _membership(_open(tmp_path), suite.members[0])
+    with pytest.raises(ValueError):
+        _open(tmp_path).freeze(_request(other, "renamed"))
+    assert _admissions(store) == before
+    assert _open(tmp_path).family_conflicts() == [incident]
+    (independent,) = _open(tmp_path).freeze(_request(clean, "clean"))
+    assert _open(tmp_path).verify("clean", 1) == independent
 
 
 def test_partition_only_counts_untouched_families_after_an_excluded_bridge(tmp_path):
@@ -192,13 +213,19 @@ def test_unselected_source_can_bridge_future_imports(tmp_path, excluded):
     assert _registry(reopened) == before
 
 
-_REGISTRY_TABLES = (
+_ADMISSION_TABLES = (
     "holdout_pools",
     "document_families",
     "family_evidence",
     "development_contacts",
     "benchmark_suites",
     "suite_members",
+)
+_REGISTRY_TABLES = (
+    *_ADMISSION_TABLES,
+    "family_conflicts",
+    "family_reviews",
+    "observed_links",
 )
 
 
@@ -207,6 +234,7 @@ _REGISTRY_TABLES = (
     [
         "PRAGMA user_version=0",
         "PRAGMA user_version=1",
+        "PRAGMA user_version=2",
         "PRAGMA user_version=99",
         *(f"DROP TABLE {table}" for table in _REGISTRY_TABLES),
     ],
@@ -216,7 +244,7 @@ def test_incompatible_registry_is_neither_opened_nor_modified(tmp_path, corrupti
     one = _import(store, _paper("one", "Tides."))
     store.freeze(_request(one, "first"))
     with closing(sqlite3.connect(store.path)) as db, db:
-        assert db.execute("PRAGMA user_version").fetchone() == (2,)
+        assert db.execute("PRAGMA user_version").fetchone() == (3,)
         assert not db.execute(
             "SELECT 1 FROM sqlite_master WHERE name='suite_links'"
         ).fetchone()

@@ -64,11 +64,31 @@ def build_parser() -> argparse.ArgumentParser:
     suite.add_argument("suite_key")
     suite.add_argument("revision", type=int)
     suite.add_argument("--digest", help="expected manifest SHA-256")
+    suite.add_argument(
+        "--history-only",
+        action="store_true",
+        help="read the frozen receipt and conflict status without certifying eligibility",
+    )
+    incidents = subparsers.add_parser(
+        "suite-conflicts", help="list private family overlap incidents"
+    )
+    incidents.add_argument(
+        "--audit-output", type=Path, help="create a private custodian audit file"
+    )
+    review = subparsers.add_parser(
+        "review-conflict", help="record one immutable custodian decision"
+    )
+    review.add_argument("conflict_digest")
+    review.add_argument(
+        "--decision", required=True, choices=["false_link", "confirmed"]
+    )
+    review.add_argument("--reviewer", required=True)
+    review.add_argument("--reason", required=True)
 
     demo = subparsers.add_parser("quick-demo", help="build and verify ten synthetic development cases")
     demo.add_argument("--build-only", action="store_true", help="freeze suites without running the fake worker")
 
-    for command in (init, public, suite, demo):
+    for command in (init, public, suite, incidents, review, demo):
         command.add_argument("--managed", action="store_true", help="use a dedicated controlled home")
 
     system = subparsers.add_parser("register-system")
@@ -186,7 +206,13 @@ def _run(args: argparse.Namespace) -> int:
             return 2
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
-    if args.command in {"import-public", "verify-suite", "quick-demo"}:
+    if args.command in {
+        "import-public",
+        "verify-suite",
+        "suite-conflicts",
+        "review-conflict",
+        "quick-demo",
+    }:
         from rag_eval.datasets.curation import run_dataset_command
 
         try:

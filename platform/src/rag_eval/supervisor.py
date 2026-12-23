@@ -122,6 +122,7 @@ class JobSupervisor:
                 self.executor.benchmark_service,
                 self.run_records,
                 self.providers.get(resolved.provider),
+                require_active_release=self.executor.require_active_release,
             )
             record = executor.execute(
                 job.experiment,
