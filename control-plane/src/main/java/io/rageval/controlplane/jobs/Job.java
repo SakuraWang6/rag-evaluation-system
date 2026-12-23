@@ -2,7 +2,9 @@ package io.rageval.controlplane.jobs;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import io.rageval.controlplane.api.GatewayException;
+import io.rageval.controlplane.api.RequestDigest;
 import io.rageval.controlplane.security.ExecutionPermit;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.HashSet;
 import java.util.Set;
@@ -54,9 +56,16 @@ record Job(UUID id, UUID studyId, UUID registrationId, UUID grantId, String owne
         var research = plan.path("research");
         String generation = pinnedModels()
                 ? field(research, "generation_model") : null;
+        // Independent admissions may reuse deterministic responses only within an
+        // explicitly opted-in, immutable development plan belonging to the same owner.
+        boolean cache = grantId == null && !formal() && "dev".equals(plan.path("split").textValue())
+                && owner.equals(plan.path("suite_binding").path("owner_id").textValue())
+                && "OPT_IN_ENABLED".equals(policy.path("cache_policy").textValue());
+        String scope = cache ? RequestDigest.sha256("dev-cache/1\n" + owner, planDigest.getBytes(StandardCharsets.UTF_8))
+                : registrationId.toString();
         return new ExecutionPermit("MODEL_CALL", registrationId, id, runId(), checkpoint, caseId, attempt,
                 null, planDigest, epoch, phase, grantId == null ? "DEV" : "SEALED",
-                formal() ? "FORMAL_LATENCY" : "STANDARD", models(phase), registrationId.toString(), "DISABLED", expires,
+                formal() ? "FORMAL_LATENCY" : "STANDARD", models(phase), scope, cache ? "OPT_IN_ENABLED" : "DISABLED", expires,
                 repetition, warmupIndex, generation, pinnedModels() && !"query".equals(phase) ? version : null);
     }
 

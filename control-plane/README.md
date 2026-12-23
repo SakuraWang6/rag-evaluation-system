@@ -115,6 +115,8 @@ done
 
 开发套件必须指明研究者主体。将输出的每条 `{"experiment_id":"…","plan_digest":"sha256:…"}` 交给对应的研究者。本人经可信入口依次向 `POST /api/v1/development-admissions` 提交这条引用，再向 `POST /api/v1/jobs` 提交上一步返回的 `{"admission_id":"…"}`。两个请求各带独立的 `Idempotency-Key`。同键重放返回原资源。提交前会再次验证版本和主体。开发路径不申请封存授权，也不占额度。
 
+开发准入请求可增加 `"cache_policy":"OPT_IN_ENABLED"`。默认 `DISABLED`。仅当同一研究者在完全相同的冻结开发计划下显式启用时，新的独立准入才可复用确定性模型响应。网关根据计划摘要和所有者生成缓存范围，研究者无法指定范围。每次读取仍须通过实时许可校验，命中单独记账。正式时延协议拒绝启用，封存许可始终禁用。复现场景见[后端压测](../benchmarks/README.md)。
+
 **生成封存计划**时，保管员在同一受控目录对审核过的来源及元数据执行以下命令。示例中的 `SOURCE`、`METADATA` 由保管员提供，`REVIEW_DIGEST` 来自 `import-public --managed --review-output` 的私有预览。已分配的冻结版本无需重新导入。
 
 ```sh

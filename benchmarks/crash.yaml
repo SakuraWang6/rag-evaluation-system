@@ -1,0 +1,12 @@
+# Only the crash test directs callbacks through the synchronization point.
+services:
+  engine:
+    environment:
+      RAG_EVAL_CONTROL_URL: http://127.0.0.1:18080
+    configs:
+      - source: cutpoint
+        target: /opt/demo/cutpoint.py
+    entrypoint: ["python", "cutpoint.py"]
+configs:
+  cutpoint:
+    file: ./benchmarks/cutpoint.py

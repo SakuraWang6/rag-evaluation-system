@@ -95,6 +95,9 @@ class ControlledWorkflowTest extends MeteredStudySupport {
                 item.deepCopy().set("experiment_id", sealed.at("/plans/0/experiment_id")), 403);
         assertThat(count("SELECT count(*) FROM audit_logs WHERE action='development.admit' AND decision='DENY'"))
                 .isEqualTo(3);
+        postAs("owner", "researcher", endpoint, item.deepCopy().put("cache_policy", "AUTO"), 422);
+        postAs("owner", "researcher", endpoint, item.deepCopy().put("cache_policy", true), 422);
+        postAs("owner", "researcher", endpoint, item.deepCopy().put("auth_scope", "other"), 422);
         String key = UUID.randomUUID().toString();
         var admission = write("owner", "researcher", API + endpoint, item, key);
         assertThat(admission.status()).as(admission.body().toString()).isEqualTo(201);
@@ -133,6 +136,18 @@ class ControlledWorkflowTest extends MeteredStudySupport {
                 .isPositive();
         assertThat(count("SELECT count(*) FROM job_audit WHERE actor_id='engine' AND request_id<>'tr_1234abcd'"))
                 .isZero();
+        var cached = item.deepCopy().put("cache_policy", "OPT_IN_ENABLED");
+        for (int i = 0; i < 2; i++) {
+            var next = postAs("owner", "researcher", endpoint, cached, 201);
+            var nextJob = postAs("owner", "researcher", "jobs", next, 202).required("job_id").asText();
+            assertThat(nextJob).isNotEqualTo(job);
+            await().atMost(Duration.ofSeconds(30)).untilAsserted(() ->
+                    assertThat(exchange("GET", JOBS + "/" + nextJob, null, headers("owner", "researcher"))
+                            .body().path("status").asText()).isEqualTo("COMPLETED"));
+            ENGINE.verify(home, runId(UUID.fromString(nextJob)));
+            assertThat(requests).hasSize(6); // The default-off job did not populate the cache.
+            assertThat(count("SELECT count(*) FROM llm_usage_ledger WHERE outcome='CACHE_HIT'")).isEqualTo(i * 3);
+        }
         for (String table : List.of("job_grants", "sealed_test_grants", "grant_arms", "experiment_registrations")) {
             assertThat(count("SELECT count(*) FROM " + table)).isZero();
         }

@@ -1,0 +1,370 @@
+{
+  "environment": {
+    "arch": "aarch64",
+    "compose": "5.5.0",
+    "cpu": "Apple M4",
+    "docker": "29.8.2",
+    "docker_memory_gib": 11.73,
+    "engine": "Python 3.12.16",
+    "host": "macOS-27.2.1-arm64-arm-64bit",
+    "kernel": "7.2.12-orbstack-00394-gbecdd6130068",
+    "postgres": "postgres (PostgreSQL) 18.6",
+    "python_host": "3.11.16",
+    "redis": "redis-cli 8.10.1",
+    "vcpus": 10
+  },
+  "fixtures": [
+    {
+      "manifest": "34ceea4ff73b1988d806b680ab7bfd82fbd02aca40ee8a4d74de7d5306646479",
+      "revision": 2,
+      "suite": "quick-demo-qasper"
+    },
+    {
+      "manifest": "98eaabcff280281a272c6b9785fca3c1a1decf2d0e6baaa217229f8b3e517e94",
+      "revision": 2,
+      "suite": "quick-demo-tatqa"
+    }
+  ],
+  "gateway": {
+    "breaker": [
+      "OPEN",
+      "HALF_OPEN",
+      "CLOSED",
+      "OPEN",
+      "HALF_OPEN",
+      "CLOSED",
+      "OPEN",
+      "HALF_OPEN",
+      "CLOSED"
+    ],
+    "burst_429": {
+      "attempts": 300,
+      "calls": 100,
+      "http": {
+        "200": 100
+      },
+      "ledger": {
+        "SUCCESS": 100,
+        "UPSTREAM_429": 200
+      },
+      "p99_ms": 353.687,
+      "retries": 200
+    },
+    "jdk": "21.0.13.1+2-LTS",
+    "quota": {
+      "attempts": 335,
+      "bursts": [
+        {
+          "accepted": 4,
+          "ceiling": 4,
+          "initial_accepted_cumulative": 2,
+          "ms": 1064
+        },
+        {
+          "accepted": 4,
+          "ceiling": 4,
+          "initial_accepted_cumulative": 4,
+          "ms": 1061
+        },
+        {
+          "accepted": 4,
+          "ceiling": 4,
+          "initial_accepted_cumulative": 6,
+          "ms": 1057
+        },
+        {
+          "accepted": 4,
+          "ceiling": 4,
+          "initial_accepted_cumulative": 8,
+          "ms": 1048
+        },
+        {
+          "accepted": 4,
+          "ceiling": 4,
+          "initial_accepted_cumulative": 10,
+          "ms": 1045
+        }
+      ],
+      "calls": 120,
+      "http": {
+        "200": 20,
+        "429": 100
+      },
+      "ledger": {
+        "LOCAL_THROTTLE": 315,
+        "SUCCESS": 20
+      },
+      "p99_ms": 1060.035,
+      "retries": 215
+    },
+    "spike_504": {
+      "attempts": 24,
+      "calls": 24,
+      "http": {
+        "200": 6,
+        "503": 3,
+        "504": 15
+      },
+      "ledger": {
+        "CIRCUIT_OPEN": 3,
+        "INDETERMINATE": 15,
+        "SUCCESS": 6
+      },
+      "p99_ms": 306.129,
+      "retries": 0
+    }
+  },
+  "measured_at": "2026-12-23T11:59:40+00:00",
+  "recovery": [
+    {
+      "checked": 10,
+      "completed": 10,
+      "kill_to_completed_s": 4.553,
+      "non_success": 0,
+      "preparation_after_review": 2,
+      "preserved": 5,
+      "query_calls": 20,
+      "query_pairs": 10,
+      "recovered": 5,
+      "repeat_checkpoint_calls": 0,
+      "resolution": "NOT_DISPATCHED",
+      "resume_to_completed_s": 4.503,
+      "reviewed": true,
+      "signal": 9,
+      "verified_before_kill": 5,
+      "verify_run": "valid"
+    },
+    {
+      "checked": 10,
+      "completed": 10,
+      "kill_to_completed_s": 4.515,
+      "non_success": 0,
+      "preparation_after_review": 2,
+      "preserved": 5,
+      "query_calls": 20,
+      "query_pairs": 10,
+      "recovered": 5,
+      "repeat_checkpoint_calls": 0,
+      "resolution": "NOT_DISPATCHED",
+      "resume_to_completed_s": 4.452,
+      "reviewed": true,
+      "signal": 9,
+      "verified_before_kill": 5,
+      "verify_run": "valid"
+    },
+    {
+      "checked": 10,
+      "completed": 10,
+      "kill_to_completed_s": 4.538,
+      "non_success": 0,
+      "preparation_after_review": 2,
+      "preserved": 5,
+      "query_calls": 20,
+      "query_pairs": 10,
+      "recovered": 5,
+      "repeat_checkpoint_calls": 0,
+      "resolution": "NOT_DISPATCHED",
+      "resume_to_completed_s": 4.464,
+      "reviewed": true,
+      "signal": 9,
+      "verified_before_kill": 5,
+      "verify_run": "valid"
+    }
+  ],
+  "schema": 1,
+  "sealed": {
+    "arm_slots": 0,
+    "batch_slots": 0,
+    "grants": 0,
+    "non_dev_jobs": 0,
+    "registrations": 0,
+    "studies": 0
+  },
+  "summary": {
+    "bucket_utilization": 1.0,
+    "cold_concurrency_speedup": 2.936,
+    "combined_speedup": 4.075,
+    "kill_to_completion_s": {
+      "max": 4.553,
+      "median": 4.538,
+      "min": 4.515
+    },
+    "parallel_cache_speedup": 1.388,
+    "quota_violations": 0,
+    "resume_s": {
+      "max": 4.503,
+      "median": 4.464,
+      "min": 4.452
+    },
+    "wall_s": {
+      "parallel_cold": {
+        "max": 6.054,
+        "median": 6.01,
+        "min": 5.971
+      },
+      "parallel_warm": {
+        "max": 4.452,
+        "median": 4.33,
+        "min": 4.216
+      },
+      "serial_cold": {
+        "max": 18.339,
+        "median": 17.646,
+        "min": 17.463
+      },
+      "serial_warm": {
+        "max": 9.608,
+        "median": 9.606,
+        "min": 9.415
+      }
+    },
+    "warm_concurrency_speedup": 2.218,
+    "warm_hit_fraction": 1.0
+  },
+  "throughput": [
+    {
+      "cache": "cold",
+      "cache_hits": 0,
+      "calls": 44,
+      "cases": 20,
+      "jobs": 4,
+      "mode": "serial",
+      "peak": 1,
+      "seconds": 17.646,
+      "upstream": 44,
+      "verified": 4
+    },
+    {
+      "cache": "warm",
+      "cache_hits": 44,
+      "calls": 44,
+      "cases": 20,
+      "jobs": 4,
+      "mode": "serial",
+      "peak": 1,
+      "seconds": 9.606,
+      "upstream": 0,
+      "verified": 4
+    },
+    {
+      "cache": "cold",
+      "cache_hits": 0,
+      "calls": 44,
+      "cases": 20,
+      "jobs": 4,
+      "mode": "parallel",
+      "peak": 4,
+      "seconds": 6.054,
+      "upstream": 44,
+      "verified": 4
+    },
+    {
+      "cache": "warm",
+      "cache_hits": 44,
+      "calls": 44,
+      "cases": 20,
+      "jobs": 4,
+      "mode": "parallel",
+      "peak": 4,
+      "seconds": 4.216,
+      "upstream": 0,
+      "verified": 4
+    },
+    {
+      "cache": "cold",
+      "cache_hits": 0,
+      "calls": 44,
+      "cases": 20,
+      "jobs": 4,
+      "mode": "parallel",
+      "peak": 4,
+      "seconds": 6.01,
+      "upstream": 44,
+      "verified": 4
+    },
+    {
+      "cache": "warm",
+      "cache_hits": 44,
+      "calls": 44,
+      "cases": 20,
+      "jobs": 4,
+      "mode": "parallel",
+      "peak": 4,
+      "seconds": 4.452,
+      "upstream": 0,
+      "verified": 4
+    },
+    {
+      "cache": "cold",
+      "cache_hits": 0,
+      "calls": 44,
+      "cases": 20,
+      "jobs": 4,
+      "mode": "serial",
+      "peak": 1,
+      "seconds": 18.339,
+      "upstream": 44,
+      "verified": 4
+    },
+    {
+      "cache": "warm",
+      "cache_hits": 44,
+      "calls": 44,
+      "cases": 20,
+      "jobs": 4,
+      "mode": "serial",
+      "peak": 1,
+      "seconds": 9.415,
+      "upstream": 0,
+      "verified": 4
+    },
+    {
+      "cache": "cold",
+      "cache_hits": 0,
+      "calls": 44,
+      "cases": 20,
+      "jobs": 4,
+      "mode": "serial",
+      "peak": 1,
+      "seconds": 17.463,
+      "upstream": 44,
+      "verified": 4
+    },
+    {
+      "cache": "warm",
+      "cache_hits": 44,
+      "calls": 44,
+      "cases": 20,
+      "jobs": 4,
+      "mode": "serial",
+      "peak": 1,
+      "seconds": 9.608,
+      "upstream": 0,
+      "verified": 4
+    },
+    {
+      "cache": "cold",
+      "cache_hits": 0,
+      "calls": 44,
+      "cases": 20,
+      "jobs": 4,
+      "mode": "parallel",
+      "peak": 4,
+      "seconds": 5.971,
+      "upstream": 44,
+      "verified": 4
+    },
+    {
+      "cache": "warm",
+      "cache_hits": 44,
+      "calls": 44,
+      "cases": 20,
+      "jobs": 4,
+      "mode": "parallel",
+      "peak": 4,
+      "seconds": 4.33,
+      "upstream": 0,
+      "verified": 4
+    }
+  ]
+}

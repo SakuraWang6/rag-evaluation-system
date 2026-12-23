@@ -34,12 +34,16 @@ class JobAdmission {
     }
 
     ObjectNode development(UUID id, String owner, JsonNode request, boolean replay) {
-        require(request.size() == 2, 422, "INVALID_REQUEST");
+        require(request.size() == (request.has("cache_policy") ? 3 : 2), 422, "INVALID_REQUEST");
+        String cache = request.has("cache_policy") ? field(request, "cache_policy") : "DISABLED";
+        require(Set.of("DISABLED", "OPT_IN_ENABLED").contains(cache), 422, "INVALID_POLICY");
         String experiment = field(request, "experiment_id");
         String digest = Job.digest(request, "plan_digest");
         if (!replay) {
             var plan = resolveDevelopment(experiment, owner, digest);
-            var policy = store.mapper.createObjectNode().put("concurrency", 1).put("failure_policy", "fail");
+            require(!plan.path("formal_latency").asBoolean() || cache.equals("DISABLED"), 422, "INVALID_POLICY");
+            var policy = store.mapper.createObjectNode().put("concurrency", 1).put("failure_policy", "fail")
+                    .put("cache_policy", cache);
             policy.set("formal_latency", plan.required("formal_latency"));
             policy.set("warmup_queries", plan.required("warmup_queries"));
             policy.put("model_profile", ModelStages.resolve(plan, policy).profile());

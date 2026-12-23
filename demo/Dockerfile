@@ -53,6 +53,8 @@ RUN --mount=type=cache,target=/root/.cache uv sync --frozen --no-dev --compile-b
 
 # The managed engine spawns a fresh Worker over loopback HTTP. No Docker socket or sibling checkout.
 FROM base AS engine
+# Worker termination needs the process table to distinguish zombies and track detached children.
+RUN apt-get update && apt-get install -y --no-install-recommends procps && apt-get clean
 COPY --from=build-engine /opt/app/.venv/ /opt/app/.venv/
 ENV PATH="/opt/app/.venv/bin:${PATH}" RAG_EVAL_CONTROL_URL=http://127.0.0.1:8080 HOME=/tmp
 COPY demo/driver.py demo/deployment.json ./
