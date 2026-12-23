@@ -79,6 +79,8 @@ flowchart TD
 | --- | --- | --- |
 | [LightRAG](adapters/lightrag/README.md) | 托管 Worker，或本地桥接已有服务 | 托管模式支持 `naive` 和原生证据映射。直连模式只评回答，无法证明索引与参考文档一致 |
 | [RAG-Anything](adapters/rag-anything/README.md) | 托管 Worker | 原生 Office 解析依赖 LibreOffice 和 MinerU。文本检索观测受查询模式、视觉处理和重排配置限制 |
+| [C · Hybrid](adapters/hybrid-rag/README.md) | 托管 Worker | 无图 BM25 与向量融合、可选重排、原文和合并单元格映射，支持离线复现 |
+| [D · Closed-Book](adapters/closed-book/README.md) | 托管 Worker | 只核验文档身份，生成模型仅接收指令和问题，七项检索指标均不可用 |
 | [演示适配器](platform/examples/adapters/fake.json) | 显式加载的本地 Worker | 无需模型，用于检验接入流程和结果完整性 |
 
 ### 如何读分数

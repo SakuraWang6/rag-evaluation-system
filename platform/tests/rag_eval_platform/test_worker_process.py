@@ -124,6 +124,7 @@ def test_worker_prepends_selected_python_bin_to_path(
         "RAG_EVAL_OTHER_SOURCE",
         "OTHER_API_KEY",
         "OTHER_AUTH_TOKEN",
+        "RERANK_BINDING_HOST",
     }
     for key in platform_only:
         monkeypatch.setenv(key, "must-not-inherit")

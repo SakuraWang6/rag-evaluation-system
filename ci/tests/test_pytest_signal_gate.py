@@ -9,6 +9,14 @@ import yaml
 SCRIPT = Path(__file__).resolve().parents[1] / "pytest_signal_gate.py"
 BASELINE = SCRIPT.with_name("known-baseline.yaml")
 WORKFLOW = SCRIPT.parents[1] / ".github" / "workflows" / "required.yml"
+REQUIRED_PYTEST_SECTIONS = (
+    "adapter_pytest",
+    "lightrag_native_pytest",
+    "rag_anything_pytest",
+    "hybrid_rag_pytest",
+    "closed_book_pytest",
+    "platform_pytest",
+)
 SPEC = importlib.util.spec_from_file_location("pytest_signal_gate", SCRIPT)
 assert SPEC is not None and SPEC.loader is not None
 MODULE = importlib.util.module_from_spec(SPEC)
@@ -177,20 +185,12 @@ def test_known_baseline_contains_only_active_required_gates() -> None:
     assert set(baseline) == {
         "schema_version",
         "captured_at",
-        "adapter_pytest",
-        "lightrag_native_pytest",
-        "rag_anything_pytest",
-        "platform_pytest",
+        *REQUIRED_PYTEST_SECTIONS,
         "platform_ruff",
     }
 
     workflow = WORKFLOW.read_text(encoding="utf-8")
-    for section in (
-        "adapter_pytest",
-        "lightrag_native_pytest",
-        "rag_anything_pytest",
-        "platform_pytest",
-    ):
+    for section in REQUIRED_PYTEST_SECTIONS:
         assert f"--section {section}" in workflow
     assert "ci/check_ruff_differential.py" in workflow
     assert "lightrag_collection" not in workflow
@@ -214,10 +214,5 @@ def test_required_workflow_pins_one_local_toolchain_baseline() -> None:
     )
     assert node_step["with"]["node-version"] == "${{ env.NODE_BASELINE }}"
 
-    for section in (
-        "adapter_pytest",
-        "lightrag_native_pytest",
-        "rag_anything_pytest",
-        "platform_pytest",
-    ):
+    for section in REQUIRED_PYTEST_SECTIONS:
         assert baseline[section]["python"] == "3.11.15"

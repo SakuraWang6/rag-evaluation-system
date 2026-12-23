@@ -1,6 +1,6 @@
 {
   "additionalProperties": false,
-  "description": "Content-addressed record of managed ingestion or an explicit no-ingest bridge.",
+  "description": "Record of managed ingestion, an external pre-existing index, or no retrieval.\n\nZero ingestion requires ingestion_performed=false and exactly one true policy\nflag in details (external_preexisting_index or closed_book_no_retrieval).\nA closed-book receipt cannot identify an index artifact.",
   "properties": {
     "schema_version": {
       "const": "2.0",

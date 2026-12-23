@@ -1,0 +1,19 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "rag-eval-adapter-closed-book"
+version = "0.1.0"
+description = "Closed-book generation reference for rag-eval-platform"
+requires-python = ">=3.11"
+dependencies = [
+  "pydantic>=2.10",
+  "rag-eval-platform>=0.1.0",
+]
+
+[tool.uv.sources]
+rag-eval-platform = { workspace = true }
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/rag_eval_closed_book_adapter"]

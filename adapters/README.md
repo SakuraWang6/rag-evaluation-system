@@ -40,6 +40,7 @@ close()                                 -> 释放本次运行的资源
 | `versions` | 每个版本写出完整的 `adapter_config`、`query_config`、`metric_config`。新增默认值时发布新版本，保留已有版本 |
 | `query_modes`、`query_timeout_min_seconds` | 声明真正支持的查询模式和可选的超时下界 |
 | `model_binding` | `independent` 独立选择生成和嵌入服务，`shared_ollama` 共用同一 Ollama 提供者，`worker_managed` 由 Worker 管理模型 |
+| `retrieval_supported`、`offline_bindings` | 独立模型配置可声明无需检索（省略嵌入服务）以及支持的显式离线绑定。仅远程角色发起模型探测 |
 | `default_logical_endpoint` | 平台管理的模型默认使用 `ollama.local`。自管 Worker 使用 `worker.managed` |
 | `managed_credential_keys` | 托管模式可接收的凭据环境变量名，必须以 `_API_KEY` 结尾。不要在声明中写入值 |
 | `direct_service_supported`、`direct_service_credential_key` | 自愿启用直连，并按需指定独立的服务密钥名称。直连仅支持本地 Worker |
@@ -54,10 +55,13 @@ close()                                 -> 释放本次运行的资源
 | --- | --- | --- |
 | LightRAG | [托管和直连](lightrag/README.md) | [原生观测](lightrag/docs/observation.md) |
 | RAG-Anything | [原生文档解析](rag-anything/README.md) | [原生观测](rag-anything/docs/observation.md) |
+| C · Hybrid | [无图混合检索](hybrid-rag/README.md) | BM25、向量融合、可选重排和完整切片的来源映射 |
+| D · Closed-Book | [闭卷参考](closed-book/README.md) | 仅记录生成提示和回答，检索不可用 |
 
 内置适配器的测试在包内维护。安装完整开发环境后可分别运行。
 
 ```bash
+.venv/bin/python -m pytest -q adapters/hybrid-rag/tests adapters/closed-book/tests
 .venv/bin/python -m pytest -q adapters/lightrag/tests
 .venv/bin/python -m pytest -q adapters/rag-anything/tests
 ```

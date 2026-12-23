@@ -25,6 +25,8 @@ ENTRY_DOCUMENTS = {
     Path("README.md"),
     Path("platform/README.md"),
     Path("adapters/README.md"),
+    Path("adapters/hybrid-rag/README.md"),
+    Path("adapters/closed-book/README.md"),
     Path("adapters/lightrag/README.md"),
     Path("adapters/rag-anything/README.md"),
     Path("webui/README.md"),

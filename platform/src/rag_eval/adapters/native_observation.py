@@ -24,6 +24,7 @@ def unavailable_native_result(
     status: ObservationStatus,
     reason: str,
     answer: str | None,
+    rendered_prompt: str | None = None,
     telemetry: dict[str, Any] | None = None,
 ) -> AdapterRunResultV2:
     """Return a typed trace without inventing catalog, stage, or provenance facts."""
@@ -83,12 +84,22 @@ def unavailable_native_result(
             completeness=ObservationCompleteness.UNKNOWN,
             reason="answer capability is unsupported",
         )
-    prompt_status = capability_status(capabilities.prompt_trace)
-    prompt = ContentObservation(
-        observation_status=prompt_status,
-        completeness=ObservationCompleteness.UNKNOWN,
-        reason=reason,
-    )
+    if rendered_prompt is not None:
+        if not query.generate_answer or not capabilities.prompt_trace:
+            raise ValueError("a rendered prompt requires a requested, observable generation")
+        prompt = ContentObservation.observed(rendered_prompt)
+    elif not query.generate_answer and capabilities.prompt_trace:
+        prompt = ContentObservation(
+            observation_status=ObservationStatus.UNOBSERVED,
+            completeness=ObservationCompleteness.UNKNOWN,
+            reason="answer generation was not requested",
+        )
+    else:
+        prompt = ContentObservation(
+            observation_status=capability_status(capabilities.prompt_trace),
+            completeness=ObservationCompleteness.UNKNOWN,
+            reason=reason,
+        )
     trace = UnifiedTrace.build(
         case_id=query.case_id,
         source_identity=prepared.source_identity,

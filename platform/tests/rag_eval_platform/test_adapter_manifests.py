@@ -120,6 +120,8 @@ def test_only_declared_profiles_supply_images_and_capabilities(
         {"managed_credential_keys": ["PYTHONPATH"]},
         {"direct_service_credential_key": "SECRET_API_KEY"},
         {"model_binding": "unknown"},
+        {"retrieval_supported": False},
+        {"offline_bindings": ["deterministic_hash"]},
     ],
 )
 def test_ambiguous_or_unsafe_manifests_fail_at_startup(
@@ -165,3 +167,33 @@ def test_profile_and_mode_gate_credential_forwarding(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="does not support direct"):
         resolve(other)
+
+
+def test_model_capability_defaults_preserve_existing_profile_identities() -> None:
+    registry = SystemProfileRegistry()
+    for profile in registry.list():
+        if profile.profile_id in {"lightrag", "rag-anything"}:
+            assert profile.identity_payload() == profile.model_dump(
+                mode="json", exclude={"offline_bindings", "retrieval_supported"}
+            )
+    closed = registry.latest("closed-book").identity_payload()
+    hybrid = registry.latest("hybrid-rag").identity_payload()
+    assert closed["retrieval_supported"] is False
+    assert "deterministic_hash" in hybrid["offline_bindings"]
+
+
+def test_generation_only_worker_cannot_receive_retrieval_credentials(
+    tmp_path: Path,
+) -> None:
+    resolve = PlatformService(PlatformPaths(tmp_path)).system_resolver.resolve_candidate
+    closed, hybrid = (
+        connection().model_copy(
+            update={"profile_id": name, "system_id": name, "profile_version": "1.0.0"}
+        )
+        for name in ("closed-book", "hybrid-rag")
+    )
+    for key in ("EMBEDDING_BINDING_API_KEY", "RERANK_BINDING_API_KEY"):
+        with pytest.raises(ValueError, match="unsupported transient"):
+            resolve(closed, transient_secrets={key: "demo"})
+        resolved = resolve(hybrid, transient_secrets={key: "demo"})
+        assert resolved.command.environment[key] == "demo"

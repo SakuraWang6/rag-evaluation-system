@@ -25,12 +25,18 @@ class _AdapterDeclaration(BaseModel):
     query_modes: tuple[str, ...] = Field(min_length=1)
     query_timeout_min_seconds: int | None = Field(default=None, ge=1)
     model_binding: Literal["independent", "shared_ollama", "worker_managed"]
+    retrieval_supported: bool = True
+    offline_bindings: tuple[Literal["deterministic", "deterministic_hash"], ...] = ()
     managed_credential_keys: tuple[_CredentialKey, ...] = ()
     direct_service_supported: bool = False
     direct_service_credential_key: _CredentialKey | None = None
 
     @model_validator(mode="after")
     def validate_capabilities(self) -> _AdapterDeclaration:
+        if self.model_binding != "independent" and (
+            self.offline_bindings or not self.retrieval_supported
+        ):
+            raise ValueError("optional model roles require independent bindings")
         if (self.model_binding == "worker_managed") != (
             self.default_logical_endpoint == "worker.managed"
         ):
@@ -78,6 +84,15 @@ class SystemProfile(_AdapterDeclaration, _ProfileVersion):
 
     def uses_platform_models(self, mode: str) -> bool:
         return mode == "managed_worker" and self.model_binding != "worker_managed"
+
+    def identity_payload(self) -> dict[str, Any]:
+        # Preserve the immutable digests of profiles published before these flags.
+        payload = self.model_dump(mode="json")
+        if self.retrieval_supported:
+            payload.pop("retrieval_supported")
+        if not self.offline_bindings:
+            payload.pop("offline_bindings")
+        return payload
 
     def validate_mode(self, mode: str, provider: str) -> None:
         if mode == "direct_service" and not self.direct_service_supported:

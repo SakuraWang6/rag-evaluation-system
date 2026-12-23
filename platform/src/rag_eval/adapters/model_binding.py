@@ -51,33 +51,36 @@ def bind_adapter_models(
 
     model = adapter.get("model", {})
     if not isinstance(model, dict) or (not model and selection is None):
-        raise ValueError("generation model and embedding model are required")
+        if profile.retrieval_supported:
+            raise ValueError("generation model and embedding model are required")
+        raise ValueError("generation model is required")
     if selection is not None:
         model = model.copy()
         model["llm_model"] = selection.generation.model
-        model["embedding_model"] = selection.embedding.model
+        if profile.retrieval_supported:
+            model["embedding_model"] = selection.embedding.model
         if profile.model_binding == "shared_ollama":
             model["binding"] = "ollama"
         else:
             generation = (
                 "ollama" if selection.generation.provider_kind == "ollama" else "openai"
             )
-            embedding = (
-                "ollama" if selection.embedding.provider_kind == "ollama" else "openai"
-            )
             model.update(
                 llm_binding=generation,
                 query_llm_binding=generation,
                 query_llm_model=selection.generation.model,
-                embedding_binding=embedding,
             )
+            if profile.retrieval_supported:
+                model["embedding_binding"] = (
+                    "ollama" if selection.embedding.provider_kind == "ollama" else "openai"
+                )
         adapter["model"] = model
+    required = {"llm_model": "generation model"}
+    if profile.retrieval_supported:
+        required["embedding_model"] = "embedding model"
     missing = [
         label
-        for key, label in (
-            ("llm_model", "generation model"),
-            ("embedding_model", "embedding model"),
-        )
+        for key, label in required.items()
         if not isinstance(model.get(key), str) or not model[key].strip()
     ]
     if missing:
@@ -149,9 +152,19 @@ def model_probes(
             ),
             api_key=environment.get("EMBEDDING_BINDING_API_KEY"),
         )
+    if not profile.retrieval_supported:
+        embedding = None
+    if generation.binding == "deterministic" and generation.binding in profile.offline_bindings:
+        generation = None
+    if (
+        embedding is not None and embedding.binding == "deterministic_hash"
+        and embedding.binding in profile.offline_bindings
+    ):
+        embedding = None
     missing = [
         f"{probe.role} {name}"
         for probe in (generation, embedding)
+        if probe is not None
         for name in ("binding", "model", "endpoint")
         if not getattr(probe, name).strip()
     ]

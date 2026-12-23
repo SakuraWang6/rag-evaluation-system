@@ -86,13 +86,62 @@ rag_anything_pytest:
     missing_node: forbidden
     additional_failure: forbidden
 
+hybrid_rag_pytest:
+  gate_kind: adapter_pytest
+  python: "3.11.15"
+  pytest: "9.1.1"
+  pytest_asyncio: "1.4.0"
+  command: pytest -q --tb=short adapters/hybrid-rag/tests
+  test_paths:
+    - adapters/hybrid-rag/tests
+  expected_passed: 53
+  exact_failed_node_ids: []
+  required_passed_node_ids:
+    - adapters/hybrid-rag/tests/test_hybrid_adapter.py::test_hybrid_observation_tck
+    - adapters/hybrid-rag/tests/test_hybrid_adapter.py::test_observes_one_real_query_pipeline[openai]
+    - adapters/hybrid-rag/tests/test_hybrid_adapter.py::test_observes_one_real_query_pipeline[ollama]
+    - adapters/hybrid-rag/tests/test_hybrid_native.py::test_split_vertical_merge_requires_each_physical_footprint
+    - adapters/hybrid-rag/tests/test_hybrid_native.py::test_overlapping_text_windows_prove_ranges_without_double_counting
+    - adapters/hybrid-rag/tests/test_hybrid_retrieval.py::test_fusion_uses_both_ranks_and_breaks_ties_by_source_position[60]
+    - adapters/hybrid-rag/tests/test_hybrid_retrieval.py::test_whole_chunks_obey_count_and_token_cutoffs
+  policy:
+    xfail: forbidden
+    skip: forbidden
+    missing_node: forbidden
+    additional_failure: forbidden
+
+closed_book_pytest:
+  gate_kind: adapter_pytest
+  python: "3.11.15"
+  pytest: "9.1.1"
+  pytest_asyncio: "1.4.0"
+  command: pytest -q --tb=short adapters/closed-book/tests
+  test_paths:
+    - adapters/closed-book/tests
+  expected_passed: 10
+  exact_failed_node_ids: []
+  required_passed_node_ids:
+    - adapters/closed-book/tests/test_closed_book_adapter.py::test_closed_book_observation_tck
+    - adapters/closed-book/tests/test_closed_book_adapter.py::test_model_receives_only_instructions_and_question[openai]
+    - adapters/closed-book/tests/test_closed_book_adapter.py::test_model_receives_only_instructions_and_question[ollama]
+  policy:
+    xfail: forbidden
+    skip: forbidden
+    missing_node: forbidden
+    additional_failure: forbidden
+
 platform_pytest:
   python: "3.11.15"
   pytest: "9.1.1"
   test_paths:
     - platform/tests
-  expected_collected: 546
+  expected_collected: 571
   required_passed_node_ids:
+    - platform/tests/rag_eval_platform/test_contracts.py::test_all_public_contracts_emit_json_schema
+    - platform/tests/rag_eval_platform/test_contracts.py::test_zero_ingestion_receipts_bind_the_declared_policy[closed_book_no_retrieval]
+    - platform/tests/rag_eval_platform/test_adapter_manifests.py::test_generation_only_worker_cannot_receive_retrieval_credentials
+    - platform/tests/rag_eval_platform/test_adapter_manifests.py::test_model_capability_defaults_preserve_existing_profile_identities
+    - platform/tests/rag_eval_platform/test_webui_api_contract.py::test_webui_discovers_baselines_without_adapter_specific_branches
     - platform/tests/rag_eval_platform/test_curation_cli.py::test_partition_cli_keeps_holdout_out_of_development_catalog
     - platform/tests/rag_eval_platform/test_public_import.py::test_qasper_excludes_conflicts_missing_gold_and_inexact_evidence
     - platform/tests/rag_eval_platform/test_public_import.py::test_tatqa_excludes_losses_without_dropping_clean_siblings
@@ -150,12 +199,26 @@ platform_pytest:
     - platform/tests/rag_eval_platform/test_worker_process.py::test_worker_start_terminates_process_when_client_construction_fails
     - platform/tests/rag_eval_platform/test_worker_process.py::test_worker_start_cleans_process_client_and_log_when_readiness_fails
   required_passed_node_ids_ci:
+    - platform/tests/rag_eval_platform/test_baseline_lifecycle.py::test_offline_baselines_on_quick_demo[hybrid-rag]
+    - platform/tests/rag_eval_platform/test_baseline_lifecycle.py::test_offline_baselines_on_quick_demo[closed-book]
+    - platform/tests/rag_eval_platform/test_baseline_lifecycle.py::test_hybrid_merged_cell_requires_both_physical_rows
+    - platform/tests/rag_eval_platform/test_baseline_lifecycle.py::test_hybrid_observation_gaps_retain_uncertainty[unmapped]
+    - platform/tests/rag_eval_platform/test_baseline_lifecycle.py::test_hybrid_observation_gaps_retain_uncertainty[prefix]
+    - platform/tests/rag_eval_platform/test_baseline_lifecycle.py::test_hybrid_version_change_between_health_and_prepare_blocks_queries
+    - platform/tests/rag_eval_platform/test_baseline_lifecycle.py::test_same_generator_with_and_without_document_context
     - platform/tests/rag_eval_platform/test_worker_process.py::test_fake_adapter_runs_over_real_loopback_process
     - platform/tests/rag_eval_platform/test_worker_process.py::test_process_group_cancellation_ends_parser_descendants
     - platform/tests/rag_eval_platform/test_adapter_manifests.py::test_demo_manifest_runs_through_product_api_without_model_or_engine
     - platform/tests/rag_eval_platform/test_executor_integration.py::test_standalone_fake_adapter_run_is_reproducible_and_source_only
     - platform/tests/rag_eval_platform/test_executor_integration.py::test_query_protocol_error_is_persisted_as_unavailable_artifact_case
   allowed_local_skipped_node_ids:
+    - platform/tests/rag_eval_platform/test_baseline_lifecycle.py::test_offline_baselines_on_quick_demo[hybrid-rag]
+    - platform/tests/rag_eval_platform/test_baseline_lifecycle.py::test_offline_baselines_on_quick_demo[closed-book]
+    - platform/tests/rag_eval_platform/test_baseline_lifecycle.py::test_hybrid_merged_cell_requires_both_physical_rows
+    - platform/tests/rag_eval_platform/test_baseline_lifecycle.py::test_hybrid_observation_gaps_retain_uncertainty[unmapped]
+    - platform/tests/rag_eval_platform/test_baseline_lifecycle.py::test_hybrid_observation_gaps_retain_uncertainty[prefix]
+    - platform/tests/rag_eval_platform/test_baseline_lifecycle.py::test_hybrid_version_change_between_health_and_prepare_blocks_queries
+    - platform/tests/rag_eval_platform/test_baseline_lifecycle.py::test_same_generator_with_and_without_document_context
     - platform/tests/rag_eval_platform/test_worker_process.py::test_fake_adapter_runs_over_real_loopback_process
     - platform/tests/rag_eval_platform/test_worker_process.py::test_process_group_cancellation_ends_parser_descendants
     - platform/tests/rag_eval_platform/test_adapter_manifests.py::test_demo_manifest_runs_through_product_api_without_model_or_engine

@@ -53,6 +53,61 @@ def test_ingestion_receipt_cannot_mislabel_external_index_as_managed_ingestion()
         )
 
 
+@pytest.mark.parametrize("policy", ["external_preexisting_index", "closed_book_no_retrieval"])
+def test_zero_ingestion_receipts_bind_the_declared_policy(policy: str) -> None:
+    receipt = IngestionReceiptV2.build(
+        document_id="doc-1",
+        source_sha256="a" * 64,
+        index_fingerprint="no-ingest",
+        ingested_documents=0,
+        details={"ingestion_performed": False, policy: True},
+    )
+    assert IngestionReceiptV2.model_validate_json(receipt.model_dump_json()) == receipt
+    other = (
+        "closed_book_no_retrieval"
+        if policy == "external_preexisting_index"
+        else "external_preexisting_index"
+    )
+    with pytest.raises(ValidationError, match="digest does not match"):
+        IngestionReceiptV2.model_validate(
+            receipt.model_dump() | {"details": {"ingestion_performed": False, other: True}}
+        )
+
+
+@pytest.mark.parametrize(
+    ("count", "details", "artifact"),
+    [
+        (0, {"ingestion_performed": False}, None),
+        (0, {"closed_book_no_retrieval": True}, None),
+        (0, {"ingestion_performed": True, "closed_book_no_retrieval": True}, None),
+        (0, {"ingestion_performed": False, "closed_book_no_retrieval": 1}, None),
+        (
+            0,
+            {
+                "ingestion_performed": False,
+                "closed_book_no_retrieval": True,
+                "external_preexisting_index": True,
+            },
+            None,
+        ),
+        (0, {"ingestion_performed": False, "closed_book_no_retrieval": True}, "a" * 64),
+        (1, {"closed_book_no_retrieval": True}, None),
+    ],
+)
+def test_ingestion_receipt_rejects_ambiguous_or_contradictory_policies(
+    count: int, details: dict, artifact: str | None
+) -> None:
+    with pytest.raises(ValidationError, match="receipt|policy"):
+        IngestionReceiptV2.build(
+            document_id="doc-1",
+            source_sha256="a" * 64,
+            index_fingerprint="no-ingest",
+            ingested_documents=count,
+            details=details,
+            index_artifact_digest=artifact,
+        )
+
+
 def test_evidence_groups_are_non_empty_and_reference_known_ids() -> None:
     valid = _gold(("e-1",))
     assert valid.mses_paths[0].clauses[0].alternatives == ("e-1",)
@@ -117,11 +172,12 @@ def test_answer_kind_and_canonical_shape_cannot_diverge() -> None:
 
 
 def test_all_public_contracts_emit_json_schema() -> None:
+    schemas = EXAMPLES_ROOT.parent / "schemas" / "2.0"
     for name, model in PUBLIC_MODELS.items():
         schema = model.model_json_schema()
         assert schema["title"]
-        json.dumps(schema)
-        assert name
+        checked_in = schemas / f"{name}.schema.json"
+        assert json.loads(checked_in.read_text(encoding="utf-8")) == schema, name
 
 
 def test_platform_source_has_no_lightrag_or_raganything_imports() -> None:

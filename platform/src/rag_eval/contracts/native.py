@@ -111,7 +111,12 @@ class ResolvedAdapterConfigV2(NativeContractModel):
 
 
 class IngestionReceiptV2(NativeContractModel):
-    """Content-addressed record of managed ingestion or an explicit no-ingest bridge."""
+    """Record of managed ingestion, an external pre-existing index, or no retrieval.
+
+    Zero ingestion requires ingestion_performed=false and exactly one true policy
+    flag in details (external_preexisting_index or closed_book_no_retrieval).
+    A closed-book receipt cannot identify an index artifact.
+    """
 
     schema_version: Literal["2.0"] = NATIVE_ADAPTER_PROTOCOL_VERSION
     document_id: str = Field(min_length=1)
@@ -128,19 +133,23 @@ class IngestionReceiptV2(NativeContractModel):
 
     @model_validator(mode="after")
     def validate_receipt(self) -> IngestionReceiptV2:
-        if self.ingested_documents == 0 and not (
-            self.details.get("ingestion_performed") is False
-            and self.details.get("external_preexisting_index") is True
-        ):
+        performed = self.details.get("ingestion_performed", True)
+        external = self.details.get("external_preexisting_index", False)
+        closed_book = self.details.get("closed_book_no_retrieval", False)
+        if not all(isinstance(flag, bool) for flag in (performed, external, closed_book)):
+            raise ValueError("no-ingest policy flags must be boolean")
+        if self.ingested_documents == 0:
+            if performed is not False or external == closed_book:
+                raise ValueError(
+                    "a zero-ingestion receipt must declare ingestion_performed=false "
+                    "and exactly one external index or closed-book policy"
+                )
+            if closed_book and self.index_artifact_digest is not None:
+                raise ValueError("a closed-book receipt cannot claim an index artifact")
+        elif performed is not True or external or closed_book:
             raise ValueError(
-                "a zero-ingestion receipt must identify an external pre-existing index"
-            )
-        if self.ingested_documents == 1 and (
-            self.details.get("ingestion_performed") is False
-            or self.details.get("external_preexisting_index") is True
-        ):
-            raise ValueError(
-                "a managed-ingestion receipt cannot claim an external no-ingest policy"
+                "a managed-ingestion receipt cannot claim an external no-ingest policy "
+                "or closed-book mode"
             )
         payload = self.model_dump(
             mode="json",

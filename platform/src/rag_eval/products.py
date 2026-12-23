@@ -173,6 +173,9 @@ class SystemConnection(ProductModel):
     def provenance_capability(self) -> Literal["canonical", "answer_only"]:
         return "answer_only" if self.connection_mode == "direct_service" else "canonical"
 
+    def provenance_for(self, profile: SystemProfile) -> Literal["canonical", "answer_only"]:
+        return self.provenance_capability if profile.retrieval_supported else "answer_only"
+
     def configuration_digest(self) -> str:
         """Identity of all launch-affecting editable connection fields."""
 

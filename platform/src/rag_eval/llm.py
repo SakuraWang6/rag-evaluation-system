@@ -907,6 +907,7 @@ class LLMConfigurationService:
         *,
         execution_provider: str,
         secret_store: SecretStoreLike | None = None,
+        include_embedding: bool = True,
     ) -> ResolvedRuntimeModelEnvironment:
         """Resolve a frozen logical selection into launch-only Worker values."""
 
@@ -996,7 +997,8 @@ class LLMConfigurationService:
             }
 
         apply("generation", selection.generation)
-        apply("embedding", selection.embedding)
+        if include_embedding:
+            apply("embedding", selection.embedding)
         return ResolvedRuntimeModelEnvironment(
             environment=environment,
             identity=identity,

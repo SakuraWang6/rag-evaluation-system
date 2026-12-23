@@ -1,0 +1,40 @@
+{
+  "profile_id": "closed-book",
+  "display_name": "D · Closed-Book",
+  "system_id": "closed-book",
+  "adapter_id": "closed-book",
+  "adapter_factory": "rag_eval_closed_book_adapter.adapter:create_worker_definition",
+  "docker_image": "rag-eval-adapter-closed-book:0.1.0",
+  "query_modes": ["closed_book"],
+  "model_binding": "independent",
+  "retrieval_supported": false,
+  "offline_bindings": ["deterministic"],
+  "managed_credential_keys": ["LLM_BINDING_API_KEY", "QUERY_LLM_BINDING_API_KEY"],
+  "versions": [
+    {
+      "profile_version": "1.0.0",
+      "defaults": {
+        "adapter_config": {
+          "query_mode": "closed_book",
+          "model": {
+            "llm_binding": "ollama",
+            "llm_model": "qwen3:4b-instruct"
+          },
+          "generation": {
+            "temperature": 0.0,
+            "max_tokens": 512,
+            "user_prompt": "Answer the question directly and concisely using your own knowledge. If you do not know the answer, say so."
+          }
+        },
+        "query_config": {
+          "generate_answer": true,
+          "retrieval_candidate_k": 20,
+          "final_context_k": 5,
+          "max_context_tokens": 12000,
+          "generation_options": {}
+        },
+        "metric_config": {"k_values": [1, 3, 5]}
+      }
+    }
+  ]
+}

@@ -477,8 +477,9 @@ class SystemResolver:
                         runtime_model_selection,
                         execution_provider=selected_provider,
                         secret_store=self.secrets,
+                        include_embedding=profile.retrieval_supported,
                     ).identity
-                profile_digest = digest_json(profile.model_dump(mode="json"))
+                profile_digest = digest_json(profile.identity_payload())
                 config_identity = {
                     "system_id": connection.system_id,
                     "profile_id": connection.profile_id,
@@ -486,7 +487,7 @@ class SystemResolver:
                     "execution_provider": selected_provider,
                     "connection_mode": connection.connection_mode,
                     "service_url": connection.service_url,
-                    "provenance_capability": connection.provenance_capability,
+                    "provenance_capability": connection.provenance_for(profile),
                     "logical_endpoint_ref": connection.logical_endpoint_ref,
                     "effective_endpoint_identity_digest": endpoint_metadata[
                         "effective_endpoint_identity_digest"
@@ -608,7 +609,8 @@ class SystemResolver:
             # fields or persisted raw endpoint artifacts.
             environment.setdefault("LLM_BINDING_HOST", endpoint)
             environment.setdefault("QUERY_LLM_BINDING_HOST", endpoint)
-            environment.setdefault("EMBEDDING_BINDING_HOST", endpoint)
+            if profile.retrieval_supported:
+                environment.setdefault("EMBEDDING_BINDING_HOST", endpoint)
         if connection.secret_bindings:
             if self.secrets is None:
                 raise RuntimeError("secret storage is unavailable")
@@ -624,6 +626,7 @@ class SystemResolver:
                 runtime_model_selection,
                 execution_provider=selected_provider,
                 secret_store=self.secrets,
+                include_embedding=profile.retrieval_supported,
             )
             environment.update(runtime_models.environment)
             runtime_model_identity = runtime_models.identity
@@ -646,7 +649,7 @@ class SystemResolver:
                 "profile_id": profile.profile_id,
                 "profile_version": profile.profile_version,
                 "connection_mode": connection.connection_mode,
-                "provenance_capability": connection.provenance_capability,
+                "provenance_capability": connection.provenance_for(profile),
                 "runtime_model_identity": runtime_model_identity,
                 **endpoint_metadata,
             },

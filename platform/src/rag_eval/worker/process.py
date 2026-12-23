@@ -58,12 +58,13 @@ class WorkerProcess:
                 self.log_path.parent.mkdir(parents=True, exist_ok=True)
                 self._log_file = self.log_path.open("a", encoding="utf-8")
                 # Only the chosen runtime and explicit launch configuration
-                # may supply import paths, platform options and API credentials.
+                # may supply import paths, platform options, model hosts and credentials.
                 environment = {
                     key: value
                     for key, value in os.environ.items()
                     if key not in {"PYTHONPATH", "PYTHONHOME"}
                     and not key.startswith("RAG_EVAL_")
+                    and not key.endswith("_BINDING_HOST")
                     and not key.endswith(("_API_KEY", "_AUTH_TOKEN", "_API_TOKEN", "_ACCESS_TOKEN"))
                 }
                 environment.update(self.command.environment)

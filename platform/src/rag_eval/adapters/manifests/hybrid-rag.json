@@ -1,0 +1,51 @@
+{
+  "profile_id": "hybrid-rag",
+  "display_name": "C · Hybrid",
+  "system_id": "hybrid-rag",
+  "adapter_id": "hybrid-rag",
+  "adapter_factory": "rag_eval_hybrid_rag_adapter.adapter:create_worker_definition",
+  "docker_image": "rag-eval-adapter-hybrid-rag:0.1.0",
+  "query_modes": ["hybrid"],
+  "model_binding": "independent",
+  "offline_bindings": ["deterministic", "deterministic_hash"],
+  "managed_credential_keys": [
+    "LLM_BINDING_API_KEY",
+    "QUERY_LLM_BINDING_API_KEY",
+    "EMBEDDING_BINDING_API_KEY",
+    "RERANK_BINDING_API_KEY"
+  ],
+  "versions": [
+    {
+      "profile_version": "1.0.0",
+      "defaults": {
+        "adapter_config": {
+          "query_mode": "hybrid",
+          "chunk_size": 512,
+          "chunk_overlap": 32,
+          "rrf_k": 60,
+          "enable_rerank": false,
+          "rerank_binding": "lexical_overlap",
+          "model": {
+            "llm_binding": "ollama",
+            "llm_model": "qwen3:4b-instruct",
+            "embedding_binding": "ollama",
+            "embedding_model": "bge-m3:latest"
+          },
+          "generation": {
+            "temperature": 0.0,
+            "max_tokens": 512,
+            "user_prompt": "Answer the question concisely using only the context. If the evidence is insufficient, say so. Preserve units."
+          }
+        },
+        "query_config": {
+          "generate_answer": true,
+          "retrieval_candidate_k": 20,
+          "final_context_k": 5,
+          "max_context_tokens": 12000,
+          "generation_options": {}
+        },
+        "metric_config": {"k_values": [1, 3, 5]}
+      }
+    }
+  ]
+}

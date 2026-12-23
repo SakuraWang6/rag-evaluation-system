@@ -1179,9 +1179,12 @@ def test_or_alternative_and_path_aggregation_use_best_verified_choice() -> None:
 
 
 def test_unified_scorer_has_no_rag_or_corpus_mode_branches() -> None:
-    root = Path(__file__).resolve().parents[2] / "src/rag_eval/evaluation/unified"
-    forbidden = {"lightrag", "rag_anything", "rag-anything", "evaluation_corpus"}
-    for path in root.glob("*.py"):
+    root = Path(__file__).resolve().parents[2] / "src/rag_eval/evaluation"
+    forbidden = {
+        "lightrag", "rag_anything", "rag-anything", "evaluation_corpus",
+        "hybrid-rag", "hybrid_rag", "closed-book", "closed_book",
+    }
+    for path in root.rglob("*.py"):
         tree = ast.parse(path.read_text(encoding="utf-8"))
         strings = {
             node.value.casefold()

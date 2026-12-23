@@ -193,10 +193,16 @@ def _authoring_analysis_job_api_view(job: Any) -> dict[str, Any]:
 
 
 def _product_system_api_view(
-    connection: SystemConnection, *, profile_available: bool = True
+    service: PlatformService, connection: SystemConnection
 ) -> dict[str, Any]:
     """Project one current, non-secret connection summary for every UI path."""
 
+    assert service.products is not None
+    try:
+        profile = service.products.profiles.get(connection.profile_id, connection.profile_version)
+    except FileNotFoundError:
+        profile = None
+    profile_available = profile is not None
     observation_current = connection.readiness_observation_is_current
     status = connection.connection_test_status if observation_current else "not_tested"
     not_tested = ConnectionComponentStatus.NOT_TESTED.value
@@ -208,7 +214,7 @@ def _product_system_api_view(
         "execution_provider": connection.execution_provider,
         "connection_mode": connection.connection_mode,
         "service_url": connection.service_url,
-        "provenance_capability": connection.provenance_capability,
+        "provenance_capability": connection.provenance_for(profile) if profile else "answer_only",
         "logical_endpoint_ref": connection.logical_endpoint_ref,
         "configuration_digest": connection.configuration_digest(),
         "secret_keys": sorted(connection.secret_bindings),
@@ -240,19 +246,6 @@ def _product_system_api_view(
         "readiness_current": profile_available and connection.readiness_is_current,
         "updated_at": connection.updated_at,
     }
-
-
-def _product_system_profile_available(
-    service: PlatformService, connection: SystemConnection
-) -> bool:
-    assert service.products is not None
-    try:
-        service.products.profiles.get(
-            connection.profile_id, connection.profile_version
-        )
-    except FileNotFoundError:
-        return False
-    return True
 
 
 def _run_product_system_readiness(
@@ -307,26 +300,27 @@ def _run_product_system_readiness(
             with suppress(Exception):
                 handle.stop()
 
-    if requirements.generation is None:
-        # Only the adapter knows how to probe a service-owned index. The
-        # existing three-component API reports availability, never model proof.
-        generation_status = embedding_status = worker_status
-        if connection.connection_mode == "direct_service":
-            generation_message = worker_message or (
-                "external service health passed; model identity is service-owned and unverified"
-            )
-            embedding_message = worker_message or (
-                "external index is service-owned; retrieval trace and canonical provenance are unavailable"
-            )
-        else:
-            generation_message = embedding_message = worker_message or (
-                "Worker manages its own models; no separate model probe was performed"
-            )
+    # Report readiness of a Worker-owned or unused role without claiming a
+    # successful network probe. Mixed local and remote roles are independent.
+    if connection.connection_mode == "direct_service":
+        generation_message = worker_message or (
+            "external service health passed; model identity is service-owned and unverified"
+        )
+        embedding_message = worker_message or (
+            "external index is service-owned; retrieval trace and canonical provenance are unavailable"
+        )
     else:
-        assert requirements.embedding is not None
+        generation_message = embedding_message = worker_message or (
+            "Worker manages its own models; no separate model probe was performed"
+        )
+        if requirements.system.execution_metadata["provenance_capability"] == "answer_only":
+            embedding_message = worker_message or "Retrieval disabled. No embedding model required."
+    generation_status = embedding_status = worker_status
+    if requirements.generation is not None:
         generation_status, generation_message = probe_model_requirement(
             requirements.generation
         )
+    if requirements.embedding is not None:
         embedding_status, embedding_message = probe_model_requirement(
             requirements.embedding
         )
@@ -2630,6 +2624,8 @@ def create_app(
                 "direct_service_credential_key": item.direct_service_credential_key,
                 "managed_credential_keys": item.managed_credential_keys,
                 "model_binding": item.model_binding,
+                "retrieval_supported": item.retrieval_supported,
+                "offline_bindings": item.offline_bindings,
                 "is_latest": service.products.profiles.is_latest(
                     item.profile_id, item.profile_version
                 ),
@@ -2645,14 +2641,7 @@ def create_app(
         for item in service.products.connections.list():
             connection = item
             assert isinstance(connection, SystemConnection)
-            values.append(
-                _product_system_api_view(
-                    connection,
-                    profile_available=_product_system_profile_available(
-                        service, connection
-                    ),
-                )
-            )
+            values.append(_product_system_api_view(service, connection))
         return values
 
     @app.post("/api/v1/product/systems")
@@ -2741,7 +2730,7 @@ def create_app(
                 )
         except (KeyError, OSError, RuntimeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return _product_system_api_view(saved, profile_available=True)
+        return _product_system_api_view(service, saved)
 
     @app.delete("/api/v1/product/systems/{system_id}/secrets/{environment_key}")
     async def remove_product_system_secret(
@@ -2788,10 +2777,7 @@ def create_app(
             # The binding is already revoked. Backend cleanup cannot undo it.
             with suppress(Exception):
                 service.secrets.delete(reference)
-        return _product_system_api_view(
-            saved,
-            profile_available=_product_system_profile_available(service, saved),
-        )
+        return _product_system_api_view(service, saved)
 
     @app.delete("/api/v1/product/systems/{system_id}")
     async def delete_product_system(

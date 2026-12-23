@@ -362,6 +362,56 @@ def test_candidate_resolution_and_model_probe_are_side_effect_free(
     assert "not advertised" in str(detail)
 
 
+@pytest.mark.parametrize(
+    ("profile_id", "model", "roles"),
+    [
+        ("closed-book", {}, ["generation"]),
+        ("hybrid-rag", {"llm_binding": "deterministic"}, ["embedding"]),
+        ("hybrid-rag", {"embedding_binding": "deterministic_hash"}, ["generation"]),
+        ("hybrid-rag", {}, ["generation", "embedding"]),
+    ],
+)
+def test_readiness_probes_only_required_remote_model_roles(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    profile_id: str,
+    model: dict[str, str],
+    roles: list[str],
+) -> None:
+    service = PlatformService(PlatformPaths(tmp_path))
+    identity = SimpleNamespace(system_id=profile_id, adapter_id=profile_id)
+    health = SimpleNamespace(identity=identity, ready=True)
+    handle = SimpleNamespace(client=SimpleNamespace(health=lambda: health), stop=lambda: None)
+    probes = []
+
+    def failed_probe(requirement: ModelReadinessRequirement):
+        probes.append(requirement.role)
+        return ConnectionComponentStatus.FAILED, "model unavailable"
+
+    monkeypatch.setattr(service.providers.get("local"), "start", lambda _request: handle)
+    monkeypatch.setattr("rag_eval.api.probe_model_requirement", failed_probe)
+    client = TestClient(create_app(service, start_supervisor=False))
+    result = client.post(
+        "/api/v1/product/systems/test-draft",
+        json={
+            "connection": {
+                "system_id": profile_id,
+                "profile_id": profile_id,
+                "profile_version": "1.0.0",
+                "display_name": profile_id,
+                "adapter_overrides": {"model": model},
+            }
+        },
+    )
+    assert result.status_code == 200, result.text
+    assert probes == roles
+    readiness = result.json()
+    assert readiness["worker"]["status"] == "passed"
+    assert readiness["status"] == "failed"
+    for check, role in (("model", "generation"), ("embedding", "embedding")):
+        assert readiness[check]["status"] == ("failed" if role in roles else "passed")
+
+
 def test_unsaved_secret_is_bound_to_draft_test_digest_without_being_exposed(
     tmp_path: Path,
 ) -> None:

@@ -58,6 +58,7 @@ curl --noproxy '*' -fsS http://127.0.0.1:8765/api/v1/product/systems
 | 场景 | 准备方法 |
 | --- | --- |
 | 测试平台本身 | 设置 `export RAG_EVAL_ADAPTER_MANIFEST_DIR="$PWD/platform/examples/adapters"`，选择 Demo · Synthetic Worker。它把整篇合成文本作为回答，不需要模型 |
+| 比较文本与闭卷基线 | 安装 [C · Hybrid](../../adapters/hybrid-rag/README.md) 和 [D · Closed-Book](../../adapters/closed-book/README.md)。两者可使用相同生成模型，也可在开发演示集上离线核验 |
 | 安装已有适配器 | 选择 [LightRAG](../../adapters/lightrag/README.md) 或 [RAG-Anything](../../adapters/rag-anything/README.md)，只安装所需的 Worker。按各自的指南准备依赖及模型服务 |
 | 评估已有索引 | 选支持直连的配置，并准备对应的本地桥接 Worker。输入服务根地址，凭据另填。确认索引对应的材料与基准一致。此模式只评估回答 |
 | 增加一个系统 | 参考[适配器接口](../../adapters/README.md)，配置受信任的声明文件目录和专用 Worker 解释器。启动平台无需导入被测系统 |
