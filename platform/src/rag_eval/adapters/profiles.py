@@ -103,15 +103,28 @@ class SystemProfile(_AdapterDeclaration, _ProfileVersion):
             raise ValueError("the selected profile has no Docker image")
 
 
+class _ManifestVersion(_ProfileVersion):
+    # A newer target can expose more modes without changing the identities
+    # of already-published profiles.
+    query_modes: tuple[str, ...] | None = Field(default=None, min_length=1)
+
+
 class AdapterManifest(_AdapterDeclaration):
-    versions: tuple[_ProfileVersion, ...] = Field(min_length=1)
+    versions: tuple[_ManifestVersion, ...] = Field(min_length=1)
 
     def profiles(self) -> list[SystemProfile]:
         declaration = self.model_dump(exclude={"versions"})
-        return [
-            SystemProfile(**declaration, **version.model_dump())
-            for version in self.versions
-        ]
+        profiles = []
+        for version in self.versions:
+            modes = version.query_modes or self.query_modes
+            if not set(modes).issubset(self.query_modes):
+                raise ValueError("version declares modes outside adapter capabilities")
+            profiles.append(
+                SystemProfile.model_validate(
+                    {**declaration, **version.model_dump(exclude_none=True)}
+                )
+            )
+        return profiles
 
 
 def _manifests() -> list[Path]:

@@ -1,4 +1,82 @@
 {
+  "$defs": {
+    "IndexSnapshotRequestV2": {
+      "additionalProperties": false,
+      "description": "Worker-visible pins for this round. The controlled store stays private.",
+      "properties": {
+        "preparation_mode": {
+          "enum": [
+            "fresh_build",
+            "snapshot_mount"
+          ],
+          "title": "Preparation Mode",
+          "type": "string"
+        },
+        "registration_digest": {
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "title": "Registration Digest",
+          "type": "string"
+        },
+        "source_run_id": {
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "title": "Source Run Id",
+          "type": "string"
+        },
+        "source_round": {
+          "minimum": 1,
+          "title": "Source Round",
+          "type": "integer"
+        },
+        "source_receipt_digest": {
+          "anyOf": [
+            {
+              "pattern": "^sha256:[0-9a-f]{64}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Source Receipt Digest"
+        },
+        "index_build_config_digest": {
+          "anyOf": [
+            {
+              "pattern": "^sha256:[0-9a-f]{64}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Index Build Config Digest"
+        },
+        "index_artifact_digest": {
+          "anyOf": [
+            {
+              "pattern": "^sha256:[0-9a-f]{64}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Index Artifact Digest"
+        }
+      },
+      "required": [
+        "preparation_mode",
+        "registration_digest",
+        "source_run_id",
+        "source_round"
+      ],
+      "title": "IndexSnapshotRequestV2",
+      "type": "object"
+    }
+  },
   "additionalProperties": false,
   "description": "Run-scoped, path-resolved Adapter configuration supplied at prepare.",
   "properties": {
@@ -46,6 +124,17 @@
       "pattern": "^sha256:[0-9a-f]{64}$",
       "title": "Adapter Config Digest",
       "type": "string"
+    },
+    "index_snapshot": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/IndexSnapshotRequestV2"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
     }
   },
   "required": [

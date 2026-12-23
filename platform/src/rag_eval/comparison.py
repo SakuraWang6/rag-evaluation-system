@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
+from rag_eval.contracts.native import IngestionReceiptV2
 from rag_eval.contracts.research import ComparisonSpec
 from rag_eval.contracts.run import ComparisonTier
 from rag_eval.runs.plans import ResolvedRunPlanV2
@@ -112,6 +113,27 @@ def validate_artifact_comparison_v2(
                 "ComparisonSpec experiment IDs do not match selected runs"
             )
         plan_configs = [_comparison_config(run.plan) for run in runs]
+        if requested == ComparisonTier.STRICT_CONTROLLED:
+            policy_comparison = any(
+                factor.rsplit(".", 1)[-1] in {"context_policy", "protected_text_tokens"}
+                for factor in spec.treatment_factors
+            )
+            reasons.extend(_index_equivalence_errors(
+                runs, summaries, require_match=policy_comparison
+            ))
+            if policy_comparison:
+                if "adapter" in spec.treatment_factors:
+                    reasons.append("a policy comparison must declare individual adapter fields")
+                for run, config in zip(runs, plan_configs, strict=True):
+                    fields = summaries.get(run.run_id, {}).get("adapter_field_digests")
+                    if (
+                        not isinstance(fields, dict)
+                        or not fields.get("context_policy")
+                        or not all(isinstance(k, str) and isinstance(v, str) for k, v in fields.items())
+                    ):
+                        reasons.append(f"{run.run_id} lacks verified adapter field differences")
+                    else:
+                        config["adapter"] = fields
         for factor in spec.controlled_factors:
             values = [lookup_factor(config, factor) for config in plan_configs]
             if any(value is _MISSING for value in values):
@@ -167,6 +189,62 @@ def validate_artifact_comparison_v2(
         ),
         metric_decisions,
     )
+
+
+def _index_equivalence_errors(
+    runs: Sequence[ArtifactComparisonRunV2],
+    summaries: dict[str, dict[str, Any]],
+    *,
+    require_match: bool,
+) -> list[str]:
+    """A shared lookup key alone says nothing about a nondeterministic build."""
+
+    errors: list[str] = []
+    pins: dict[int, tuple[object, ...]] = {}
+    for run in runs:
+        raw = summaries.get(run.run_id, {}).get("ingestion_receipts")
+        if not require_match and raw is None:
+            continue
+        if not isinstance(raw, (tuple, list)) or len(raw) != run.plan.repetitions:
+            errors.append(f"{run.run_id} lacks a verified index receipt for every round")
+            continue
+        for number, value in enumerate(raw, start=1):
+            try:
+                receipt = IngestionReceiptV2.model_validate(value)
+            except ValueError:
+                errors.append(f"{run.run_id} has an invalid index receipt")
+                continue
+            details = receipt.details
+            if details.get("external_preexisting_index"):
+                errors.append(f"{run.run_id} cannot verify its external index")
+            if not require_match:
+                continue
+            if (
+                details.get("preparation_mode") not in ("fresh_build", "snapshot_mount")
+                or receipt.source_sha256 != run.plan.original_document.source_sha256
+                or receipt.document_id != run.plan.original_document.document_id
+                or details.get("source_round") != number
+                or details.get("build_seed") != run.plan.seed + number - 1
+                or (
+                    details["preparation_mode"] == "fresh_build"
+                    and details.get("source_run_id") != run.run_id
+                )
+            ):
+                errors.append(f"{run.run_id} has no verified index match for round {number}")
+                continue
+            pin = (
+                details["registration_digest"],
+                details["source_run_id"],
+                details.get("source_receipt_digest", receipt.receipt_digest),
+                details["index_build_config_digest"],
+                details["worker_identity_digest"],
+                details["requested_build_digest"],
+                receipt.index_fingerprint,
+                receipt.index_artifact_digest,
+            )
+            if pins.setdefault(number, pin) != pin:
+                errors.append(f"prepared index differs for round {number}")
+    return errors
 
 
 def _comparison_config(plan: ResolvedRunPlanV2) -> dict[str, Any]:

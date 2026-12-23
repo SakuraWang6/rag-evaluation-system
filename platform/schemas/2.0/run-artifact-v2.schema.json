@@ -281,6 +281,79 @@
       "title": "BenchmarkSourceIdentityV2",
       "type": "object"
     },
+    "IngestionReceiptV2": {
+      "additionalProperties": false,
+      "description": "Record of managed ingestion, an external pre-existing index, or no retrieval.\n\nZero ingestion requires ingestion_performed=false and one policy in details\n(external_preexisting_index, closed_book_no_retrieval or snapshot_mount).\nA closed-book receipt cannot identify an index artifact.",
+      "properties": {
+        "schema_version": {
+          "const": "2.0",
+          "default": "2.0",
+          "title": "Schema Version",
+          "type": "string"
+        },
+        "document_id": {
+          "minLength": 1,
+          "title": "Document Id",
+          "type": "string"
+        },
+        "source_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Source Sha256",
+          "type": "string"
+        },
+        "ingested_documents": {
+          "default": 1,
+          "enum": [
+            0,
+            1
+          ],
+          "title": "Ingested Documents",
+          "type": "integer"
+        },
+        "failed_documents": {
+          "const": 0,
+          "default": 0,
+          "title": "Failed Documents",
+          "type": "integer"
+        },
+        "index_fingerprint": {
+          "minLength": 1,
+          "title": "Index Fingerprint",
+          "type": "string"
+        },
+        "index_artifact_digest": {
+          "anyOf": [
+            {
+              "pattern": "^(sha256:)?[0-9a-f]{64}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Index Artifact Digest"
+        },
+        "details": {
+          "additionalProperties": true,
+          "title": "Details",
+          "type": "object"
+        },
+        "receipt_digest": {
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "title": "Receipt Digest",
+          "type": "string"
+        }
+      },
+      "required": [
+        "document_id",
+        "source_sha256",
+        "index_fingerprint",
+        "receipt_digest"
+      ],
+      "title": "IngestionReceiptV2",
+      "type": "object"
+    },
     "ObservationProfileIdentity": {
       "additionalProperties": false,
       "properties": {
@@ -446,6 +519,36 @@
       },
       "title": "Observation Profiles",
       "type": "array"
+    },
+    "ingestion_receipts": {
+      "anyOf": [
+        {
+          "items": {
+            "$ref": "#/$defs/IngestionReceiptV2"
+          },
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Ingestion Receipts"
+    },
+    "adapter_field_digests": {
+      "anyOf": [
+        {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Adapter Field Digests"
     },
     "cases": {
       "items": {

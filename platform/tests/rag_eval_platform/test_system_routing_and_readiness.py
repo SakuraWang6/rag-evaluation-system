@@ -94,9 +94,9 @@ def test_latest_profile_is_first_and_saved_version_is_never_rewritten(
         for item in product.profiles.list()
         if item.profile_id == "lightrag"
     ]
-    assert versions == ["1.0.2", "1.0.1", "1.0.0"]
-    assert product.profiles.latest("lightrag").profile_version == "1.0.2"
-    assert product.profiles.is_latest("lightrag", "1.0.2") is True
+    assert versions == ["1.1.0", "1.0.2", "1.0.1", "1.0.0"]
+    assert product.profiles.latest("lightrag").profile_version == "1.1.0"
+    assert product.profiles.is_latest("lightrag", "1.1.0") is True
     pinned = connection().model_copy(update={"profile_version": "1.0.1"})
     product.save_connection(pinned)
     assert product.get_connection("lightrag").profile_version == "1.0.1"

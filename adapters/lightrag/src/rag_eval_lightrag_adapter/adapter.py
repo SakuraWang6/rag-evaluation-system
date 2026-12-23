@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from time import monotonic
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
@@ -56,6 +56,8 @@ ADAPTER_VERSION = "0.1.0"
 QUERY_RESPONSE_GRACE_SECONDS = 15.0
 DIRECT_SERVICE_VERSION = "external-lightrag-unverified"
 DIRECT_SERVICE_READY_STATUSES = frozenset({"healthy", "ready", "ok", "running"})
+TokenBudget = Annotated[int, Field(strict=True, ge=1, le=1_000_000)]
+KG_TRACE_VERSION = "1.2"
 
 
 def lightrag_server_available() -> bool:
@@ -138,11 +140,18 @@ class LightRAGAdapterConfig(BaseModel):
     profile: Literal["legacy", "structured"] = "legacy"
     connection_mode: Literal["managed_worker", "direct_service"] = "managed_worker"
     service_url: str | None = None
-    query_mode: Literal["naive"] = "naive"
+    expected_target_source_digest: str | None = Field(
+        default=None, pattern=r"^sha256:[0-9a-f]{64}$"
+    )
+    query_mode: Literal["naive", "local", "global", "hybrid", "mix"] = "naive"
+    context_policy: Literal["native", "protected_text_kg"] = "native"
+    protected_text_tokens: TokenBudget | None = None
+    max_entity_tokens: TokenBudget | None = None
+    max_relation_tokens: TokenBudget | None = None
     chunking: ChunkingConfig = Field(default_factory=ChunkingConfig)
-    retrieval_candidate_k: int = Field(default=20, ge=1)
-    final_context_k: int = Field(default=5, ge=1)
-    max_context_tokens: int = Field(default=12000, ge=1)
+    retrieval_candidate_k: int = Field(default=20, ge=1, le=1000)
+    final_context_k: int = Field(default=5, ge=1, le=1000)
+    max_context_tokens: TokenBudget = 12000
     enable_rerank: bool = False
     rerank_model: str | None = None
     ranking_strategy: Literal["none", "structured"] = "none"
@@ -170,14 +179,38 @@ class LightRAGAdapterConfig(BaseModel):
     @model_validator(mode="after")
     def validate_connection(self) -> LightRAGAdapterConfig:
         if self.connection_mode == "direct_service":
+            if self.expected_target_source_digest is not None:
+                raise ValueError(
+                    "a direct service cannot verify a target source digest"
+                )
             if self.service_url is None:
                 raise ValueError("direct LightRAG service URL is required")
             self.service_url = normalize_service_url(self.service_url)
         elif self.service_url is not None:
             raise ValueError("managed Worker mode must not set a direct service URL")
+        self.validate_invariants()
         return self
 
+    @property
+    def uses_kg(self) -> bool:
+        return self.query_mode != "naive"
+
+    @property
+    def process_options(self) -> str:
+        # Fixed-token chunking with native extraction, or the historical
+        # skip-extraction directive for the chunk-only profile.
+        return "F" if self.uses_kg else "!"
+
     def validate_invariants(self) -> None:
+        if self.context_policy == "protected_text_kg" and not self.uses_kg:
+            raise ValueError("protected_text_kg is unavailable in naive mode")
+        if self.protected_text_tokens is not None:
+            if self.context_policy != "protected_text_kg":
+                raise ValueError("protected_text_tokens requires protected_text_kg")
+            if self.protected_text_tokens > self.max_context_tokens:
+                raise ValueError("protected_text_tokens exceeds max_context_tokens")
+        if self.final_context_k > self.retrieval_candidate_k:
+            raise ValueError("final_context_k exceeds retrieval_candidate_k")
         if self.chunking.chunk_overlap_token_size >= self.chunking.chunk_token_size:
             raise ValueError("chunk overlap must be smaller than chunk token size")
         invalid = [
@@ -205,9 +238,51 @@ def resolve_config(raw: dict[str, Any]) -> LightRAGAdapterConfig:
             "table_preceding_context": True,
             "entity_extraction_instruction_profile": "structured_fidelity",
         }
-    config = LightRAGAdapterConfig.model_validate({**defaults, **raw})
-    config.validate_invariants()
-    return config
+    return LightRAGAdapterConfig.model_validate({**defaults, **raw})
+
+
+def target_capabilities(
+    config: LightRAGAdapterConfig, health: dict[str, Any]
+) -> dict[str, Any]:
+    """Require affirmative support on the actual serving process before upload."""
+    reported = health.get("evaluation_capabilities")
+    if not isinstance(reported, dict):
+        reported = {}
+    capabilities: dict[str, Any] = {}
+    for key in (
+        "query_modes",
+        "context_policies",
+        "protected_text_modes",
+        "stage_trace_modes",
+    ):
+        values = reported.get(key)
+        if isinstance(values, list) and all(isinstance(v, str) for v in values):
+            capabilities[key] = values
+    if isinstance(reported.get("trace_schema_version"), str):
+        capabilities["trace_schema_version"] = reported["trace_schema_version"]
+    # Older naive-only installations predate capability discovery.
+    if not config.uses_kg and not reported:
+        return capabilities
+    required = {
+        "query_modes": config.query_mode,
+        "context_policies": config.context_policy,
+    }
+    if config.context_policy == "protected_text_kg":
+        required["protected_text_modes"] = config.query_mode
+    if config.uses_kg and config.connection_mode == "managed_worker":
+        required["stage_trace_modes"] = config.query_mode
+        if capabilities.get("trace_schema_version") != KG_TRACE_VERSION:
+            raise RuntimeError(
+                f"LightRAG prerequisite missing for {config.query_mode} / "
+                f"{config.context_policy}: single-query stage trace {KG_TRACE_VERSION}"
+            )
+    for key, value in required.items():
+        if value not in capabilities.get(key, []):
+            raise RuntimeError(
+                f"LightRAG prerequisite missing for {config.query_mode} / "
+                f"{config.context_policy}: {key} must include {value}"
+            )
+    return capabilities
 
 
 class LightRAGAdapter:
@@ -247,14 +322,10 @@ class LightRAGAdapter:
             resolved_config,
             dict(resolved_config.adapter_config),
         )
-        ingestion = await self._ingest_document(original_docx)
+        ingestion = await self._ingest_document(original_docx, prepared)
         source, runtime, observation = build_prepared_identities(
             document=original_docx,
-            runtime_config=(
-                prepared.effective_config
-                if self._require_prepared().connection_mode == "direct_service"
-                else self._require_prepared().model_dump(mode="json")
-            ),
+            runtime_config=prepared.effective_config,
             system_version=prepared.system_version,
             adapter_version=ADAPTER_VERSION,
         )
@@ -266,6 +337,24 @@ class LightRAGAdapter:
                 snapshot.observation_profile,
             ):
                 raise RuntimeError("LightRAG prepared identities drifted after ingest")
+        if resolved_config.index_snapshot is not None:
+            from rag_eval.runs.index_snapshots import snapshot_details
+
+            ingestion.details.update(
+                snapshot_details(
+                    resolved_config,
+                    original_docx,
+                    identity=WorkerIdentityV2(
+                        adapter_id="lightrag",
+                        adapter_version=ADAPTER_VERSION,
+                        system_id="lightrag",
+                        system_version=prepared.system_version,
+                    ),
+                    build_inputs=snapshot_build_inputs(
+                        self._require_prepared(), prepared.effective_config
+                    ),
+                )
+            )
         artifact_digest = ingestion.details.get("index_artifact_digest")
         receipt = IngestionReceiptV2.build(
             document_id=original_docx.document_id,
@@ -304,13 +393,22 @@ class LightRAGAdapter:
         ):
             raise ValueError("connection differs from Worker launch configuration")
         work_dir = Path(resolved_config.work_dir).resolve()
-        if work_dir.exists() and any(work_dir.iterdir()):
+        snapshot = resolved_config.index_snapshot
+        if snapshot and effective.connection_mode == "direct_service":
+            raise ValueError("unverified direct service cannot prepare index snapshots")
+        if snapshot and snapshot.preparation_mode == "snapshot_mount":
+            from rag_eval.runs.index_snapshots import verify_staged_index
+
+            verify_staged_index(resolved_config)
+            if {path.name for path in work_dir.iterdir()} != {"storage"}:
+                raise RuntimeError("unexpected files beside staged index")
+        elif work_dir.exists() and any(work_dir.iterdir()):
             raise RuntimeError(
                 "run work directory is not empty; refusing stale index reuse"
             )
         work_dir.mkdir(parents=True, exist_ok=True)
         (work_dir / "inputs").mkdir()
-        (work_dir / "storage").mkdir()
+        (work_dir / "storage").mkdir(exist_ok=True)
 
         self._resolved_config = resolved_config
         self._config = effective
@@ -322,13 +420,19 @@ class LightRAGAdapter:
             ).hexdigest()
             return _RuntimePreparation(
                 effective_config={
-                    **effective.model_dump(mode="json", exclude={"model", "service_url"}),
+                    **effective.model_dump(
+                        mode="json", exclude={"model", "service_url"}
+                    ),
                     "ingestion_policy": {
                         "ingestion_performed": False,
                         "external_preexisting_index": True,
                     },
                     "runtime": {
                         "connection_mode": "direct_service",
+                        "reported_core_version": health.get("core_version"),
+                        "evaluation_capabilities": target_capabilities(
+                            effective, health
+                        ),
                         "service_endpoint_digest": hashlib.sha256(
                             (effective.service_url or "").encode()
                         ).hexdigest(),
@@ -340,22 +444,76 @@ class LightRAGAdapter:
                     "cache_policy": {"answer": "external_service_owned"},
                     "isolation": "external_preexisting_service",
                     "provenance_capability": "answer_only",
-                    "code_identity": {"adapter": installed_identity("rag-eval-adapter-lightrag")},
+                    "code_identity": {
+                        "adapter": installed_identity("rag-eval-adapter-lightrag")
+                    },
                 },
                 system_version=DIRECT_SERVICE_VERSION,
             )
-        await self._start_server(work_dir)
-        runtime_identity = safe_runtime_identity(build_server_environment(effective, work_dir))
+        target_digest = package_source_digest("lightrag")
+        if (
+            effective.expected_target_source_digest is not None
+            and target_digest != effective.expected_target_source_digest
+        ):
+            raise RuntimeError(
+                "installed LightRAG target source digest differs from plan"
+            )
+        health = await self._start_server(work_dir)
+        capabilities = target_capabilities(effective, health)
+        target = code_identity()
+        core_version = health.get("core_version")
+        if core_version and core_version != target["lightrag"]["package_version"]:
+            raise RuntimeError("LightRAG server and installed version differ")
+        runtime_identity = safe_runtime_identity(
+            build_server_environment(effective, work_dir)
+        )
+        observed = health.get("configuration") or {}
+        for name in (
+            "llm_binding",
+            "llm_model",
+            "llm_binding_host",
+            "embedding_binding",
+            "embedding_model",
+            "embedding_binding_host",
+        ):
+            if isinstance(observed.get(name), str) and observed[name]:
+                runtime_identity[name] = observed[name]
         model_artifacts = await ollama_model_artifacts(runtime_identity)
+        kg_model = (
+            await extraction_model_identity(runtime_identity, model_artifacts)
+            if effective.uses_kg
+            else None
+        )
+        if snapshot:
+            required = {"embedding": model_artifacts.get("embedding")}
+            if effective.uses_kg:
+                required["KG extraction"] = kg_model
+            for role, model in required.items():
+                if (
+                    not model
+                    or not model.get("verified")
+                    or not model.get("resolved_digest")
+                ):
+                    raise RuntimeError(
+                        f"LightRAG snapshot requires a verified {role} model digest"
+                    )
         return _RuntimePreparation(
             effective_config={
                 **effective.model_dump(mode="json"),
                 "ingestion_policy": {
-                    "process_options": "!",
-                    "kg_extraction": False,
-                    "reason": "naive_query_mode_uses_chunk_embeddings_only",
+                    "parser": "native",
+                    "process_options": effective.process_options,
+                    "kg_extraction": effective.uses_kg,
+                    "kg_extraction_model": kg_model,
                 },
                 "runtime": runtime_identity,
+                "evaluation_capabilities": capabilities,
+                "target_source_digest": target_digest,
+                "tokenizer": {
+                    "package": "tiktoken",
+                    "version": installed_version("tiktoken"),
+                    "model": observed.get("tiktoken_model_name"),
+                },
                 "model_digests": model_digests(model_artifacts),
                 "model_artifacts": model_artifacts,
                 "prompt_digests": {
@@ -363,7 +521,7 @@ class LightRAGAdapter:
                 },
                 "cache_policy": {"answer": False, "query": False, "llm": False},
                 "isolation": "run_scoped_managed_process",
-                "code_identity": code_identity(),
+                "code_identity": target,
             },
             system_version=system_version(),
         )
@@ -432,7 +590,7 @@ class LightRAGAdapter:
         )
 
     async def _ingest_document(
-        self, document: OriginalDocumentV2
+        self, document: OriginalDocumentV2, prepared: _RuntimePreparation
     ) -> _IngestionOutcome:
         config = self._require_prepared()
         self._source_by_file = {}
@@ -495,21 +653,23 @@ class LightRAGAdapter:
             digest.update(native_docx.canonical_sidecar_sha256.encode())
             digest.update(b"\0")
 
-        try:
-            response = await self._post_document(
-                source_name,
-                source_bytes,
-                document.media_type,
-            )
-            track_id = response.get("track_id")
-            if not isinstance(track_id, str) or not track_id:
-                raise RuntimeError("LightRAG ingestion did not return a track_id")
-            await self._wait_for_ingestion(track_id)
-        except Exception as exc:  # noqa: BLE001
-            raise RuntimeError(
-                "LightRAG ingestion failed: "
-                f"{type(exc).__name__}: {exception_diagnostic(exc)}"
-            ) from exc
+        snapshot = self._require_resolved_config().index_snapshot
+        if snapshot is None or snapshot.preparation_mode == "fresh_build":
+            try:
+                response = await self._post_document(
+                    source_name,
+                    source_bytes,
+                    document.media_type,
+                )
+                track_id = response.get("track_id")
+                if not isinstance(track_id, str) or not track_id:
+                    raise RuntimeError("LightRAG ingestion did not return a track_id")
+                await self._wait_for_ingestion(track_id)
+            except Exception as exc:
+                raise RuntimeError(
+                    "LightRAG ingestion failed: "
+                    f"{type(exc).__name__}: {exception_diagnostic(exc)}"
+                ) from exc
         provenance_manifest = self._build_ingestion_provenance_manifest()
         provenance_path = self._require_work_dir() / "canonical-provenance-map.json"
         self._provenance_map_digest = write_provenance_manifest(
@@ -528,8 +688,8 @@ class LightRAGAdapter:
                     document=native_document,
                     stored_chunks=self._runtime_chunk_store,
                     provenance_manifest=self._native_provenance_manifest,
-                    runtime_config=config.model_dump(mode="json"),
-                    system_version=system_version(),
+                    runtime_config=prepared.effective_config,
+                    system_version=prepared.system_version,
                     adapter_version=ADAPTER_VERSION,
                 )
                 self._native_observation_status = ObservationStatus.OBSERVED
@@ -550,9 +710,25 @@ class LightRAGAdapter:
             provenance_statuses[status] = provenance_statuses.get(status, 0) + 1
         details: dict[str, Any] = {
             "failed_documents": 0,
-            "index_artifact_digest": directory_digest(
-                self._require_work_dir() / "storage"
-            ),
+            "system_version": prepared.system_version,
+            **{
+                key: prepared.effective_config[key]
+                for key in (
+                    "code_identity",
+                    "target_source_digest",
+                    "tokenizer",
+                    "evaluation_capabilities",
+                    "ingestion_policy",
+                    "model_digests",
+                    "query_mode",
+                    "context_policy",
+                    "protected_text_tokens",
+                    "max_entity_tokens",
+                    "max_relation_tokens",
+                    "max_context_tokens",
+                )
+                if key in prepared.effective_config
+            },
             "canonical_provenance_map_digest": self._provenance_map_digest,
             "canonical_provenance_map_path": "canonical-provenance-map.json",
             "canonical_provenance_documents": len(
@@ -574,6 +750,10 @@ class LightRAGAdapter:
                 )
             },
         }
+        if snapshot is None:
+            details["index_artifact_digest"] = directory_digest(
+                self._require_work_dir() / "storage"
+            )
         return _IngestionOutcome(
             index_fingerprint=self._index_fingerprint,
             details=details,
@@ -590,9 +770,23 @@ class LightRAGAdapter:
         candidate_k = request.retrieval_candidate_k
         context_k = request.final_context_k
         max_tokens = request.max_context_tokens
+        if candidate_k > 1000 or max_tokens > 1_000_000:
+            raise ValueError("query exceeds LightRAG retrieval or token limits")
+        if config.protected_text_tokens and config.protected_text_tokens > max_tokens:
+            raise ValueError("protected_text_tokens exceeds query max_context_tokens")
+        policy = config.model_dump(
+            include={
+                "context_policy",
+                "protected_text_tokens",
+                "max_entity_tokens",
+                "max_relation_tokens",
+            },
+            exclude_none=True,
+        )
         payload = {
             "query": request.question,
             "mode": config.query_mode,
+            **policy,
             "retrieval_candidate_k": candidate_k,
             "chunk_top_k": context_k,
             "max_total_tokens": max_tokens,
@@ -635,7 +829,7 @@ class LightRAGAdapter:
                 },
             )
         trace = response.get("evaluation_trace")
-        if not isinstance(trace, dict):
+        if trace is not None and not isinstance(trace, dict):
             return unavailable_native_result(
                 prepared=prepared_system,
                 query=request,
@@ -651,6 +845,7 @@ class LightRAGAdapter:
                     "native_query_executions": 1,
                 },
             )
+        trace = trace or {}
         stages = trace.get("retrieval_stages")
         answer = response.get("response") if request.generate_answer else None
         if request.generate_answer and not isinstance(answer, str):
@@ -669,6 +864,10 @@ class LightRAGAdapter:
             "latency": {"native_query_latency": elapsed},
             "native_query_executions": 1,
             "query_mode": config.query_mode,
+            "retrieval_candidate_k": candidate_k,
+            "chunk_top_k": context_k,
+            **policy,
+            "max_total_tokens": max_tokens,
             "index_fingerprint": self._index_fingerprint,
             "core_trace_schema": trace.get("schema_version"),
             "token_usage": (
@@ -687,24 +886,48 @@ class LightRAGAdapter:
                 answer=answer,
                 telemetry=telemetry,
             )
-        if not isinstance(stages, dict):
-            return unavailable_native_result(
-                prepared=prepared_system,
-                query=request,
-                status=ObservationStatus.CORRUPTED,
-                reason="LightRAG evaluation trace lacks retrieval stages",
-                answer=answer,
-                telemetry=telemetry,
-            )
         try:
+            if trace.get("answer_cache_hit"):
+                raise ValueError("managed LightRAG returned a cached answer")
+            if (
+                "user_query" in trace
+                and trace["user_query"] != request.question.strip()
+            ):
+                raise ValueError("LightRAG trace differs from the submitted question")
+            if trace.get("status", "observed") != "observed":
+                stages = None
+            if trace:
+                expected = {
+                    "query_mode": config.query_mode,
+                    "max_total_tokens": max_tokens,
+                    "protected_text_tokens": config.protected_text_tokens,
+                    **policy,
+                }
+                if config.uses_kg:
+                    expected["schema_version"] = KG_TRACE_VERSION
+                for key, value in expected.items():
+                    # Legacy naive targets omitted these fields. An explicit
+                    # assertion must always agree with the one submitted query.
+                    if not config.uses_kg and key not in trace:
+                        continue
+                    if trace.get(key) != value:
+                        raise ValueError(
+                            f"LightRAG trace differs from request for {key}"
+                        )
+            if stages is not None and not isinstance(stages, dict):
+                raise TypeError("LightRAG retrieval stages are malformed")
+            # KG modes merge extra graph candidates with vector hits. The
+            # requested vector depth does not bound the merged chunk stream.
+            candidate_cutoff = None if config.uses_kg else candidate_k
             result = build_native_run_result_v2(
                 snapshot=snapshot,
                 case_id=request.case_id,
-                retrieval_stages=stages,
+                retrieval_stages=stages or {},
+                evaluation_trace=trace,
                 final_prompt=trace.get("final_prompt"),
                 answer=answer,
-                candidate_cutoff=candidate_k,
-                ranked_cutoff=context_k if config.enable_rerank else candidate_k,
+                candidate_cutoff=candidate_cutoff,
+                ranked_cutoff=context_k if config.enable_rerank else candidate_cutoff,
                 context_cutoff=context_k,
                 generate_answer=request.generate_answer,
             )
@@ -744,16 +967,20 @@ class LightRAGAdapter:
             self._server_log_path = None
             self._server_log_redactions = ()
 
-    async def _start_server(self, work_dir: Path) -> None:
+    async def _start_server(self, work_dir: Path) -> dict[str, Any]:
         assert self._config is not None
         port = reserve_loopback_port()
         self._endpoint = f"http://127.0.0.1:{port}"
         self._server_log_path = work_dir / "lightrag-server.log"
-        self._server_log = self._server_log_path.open(
-            "a", encoding="utf-8"
-        )
+        self._server_log = self._server_log_path.open("a", encoding="utf-8")
         environment = build_server_environment(self._config, work_dir)
         self._server_log_redactions = runtime_log_redactions(environment)
+        resolved = self._require_resolved_config()
+        # LightRAG embeds its workspace name in storage paths. Both arms
+        # must open the original namespace inside their own isolated copies.
+        workspace = (
+            "eval_index" if resolved.index_snapshot else f"eval_{resolved.run_id}"
+        )
         command = [
             sys.executable,
             "-P",
@@ -768,7 +995,7 @@ class LightRAGAdapter:
             "--input-dir",
             str(work_dir / "inputs"),
             "--workspace",
-            f"eval_{self._require_resolved_config().run_id}",
+            workspace,
             "--workers",
             "1",
         ]
@@ -800,7 +1027,7 @@ class LightRAGAdapter:
             try:
                 health = await self._get_json("/health", timeout=2.0)
                 if str(health.get("status", "")).lower() == "healthy":
-                    return
+                    return health
             except (httpx.HTTPError, ValueError):
                 pass
             await asyncio.sleep(0.2)
@@ -905,12 +1132,7 @@ class LightRAGAdapter:
         response = await self._client.post(
             "/documents/upload",
             files={"file": (filename, content, mime_type)},
-            # The adapter exposes only LightRAG's naive query mode.  Naive
-            # retrieval consumes chunk embeddings and never reads the KG, so
-            # entity/relation extraction is unnecessary ingestion work.  The
-            # documented `!` option keeps chunk insertion while skipping KG
-            # extraction and its unrelated LLM failure surface.
-            data={"process_options": "!"},
+            data={"process_options": config.process_options},
             timeout=config.ingestion_timeout_seconds,
         )
         response.raise_for_status()
@@ -1096,7 +1318,7 @@ def build_server_environment(
             "INPUT_DIR": str(work_dir / "inputs"),
             "CHUNK_SIZE": str(config.chunking.chunk_token_size),
             "CHUNK_OVERLAP_SIZE": str(config.chunking.chunk_overlap_token_size),
-            "LIGHTRAG_PARSER": "*:native-!",
+            "LIGHTRAG_PARSER": "*:native" if config.uses_kg else "*:native-!",
             "ENABLE_LLM_CACHE": "0",
             "ENABLE_LLM_CACHE_FOR_EXTRACT": "0",
             "LIGHTRAG_EXACT_ID_TYPES": ",".join(
@@ -1160,16 +1382,22 @@ def redact_runtime_endpoints_in_logs(directory: Path, values: Iterable[str]) -> 
 
 def ingestion_identity(config: LightRAGAdapterConfig) -> dict[str, Any]:
     return {
-        "process_options": "!",
+        "process_options": config.process_options,
         "chunking": config.chunking.model_dump(mode="json"),
-        "profile": config.profile,
-        "ranking_strategy": config.ranking_strategy,
-        "exact_id_types": config.exact_id_types,
         "table_preceding_context": config.table_preceding_context,
         "table_structured_envelope": config.table_structured_envelope,
         "table_view": config.table_view,
         "table_row_view": config.table_row_view,
-        "entity_extraction_instruction_profile": config.entity_extraction_instruction_profile,
+        **(
+            {
+                "entity_extraction_instruction_profile": config.entity_extraction_instruction_profile,
+                "llm_binding": config.model.llm_binding or os.getenv("LLM_BINDING"),
+                "llm_model": config.model.llm_model or os.getenv("LLM_MODEL"),
+                "llm_num_ctx": config.model.llm_num_ctx,
+            }
+            if config.uses_kg
+            else {}
+        ),
         "embedding_binding": config.model.embedding_binding
         or os.getenv("EMBEDDING_BINDING"),
         "embedding_model": config.model.embedding_model or os.getenv("EMBEDDING_MODEL"),
@@ -1177,6 +1405,31 @@ def ingestion_identity(config: LightRAGAdapterConfig) -> dict[str, Any]:
         or os.getenv("EMBEDDING_BINDING_HOST")
         or os.getenv("OLLAMA_HOST"),
         "system_version": system_version(),
+    }
+
+
+def snapshot_build_inputs(
+    config: LightRAGAdapterConfig, effective: dict[str, Any]
+) -> dict[str, Any]:
+    """Freeze index inputs without answer model, reranking or query policy."""
+    inputs = ingestion_identity(config)
+    runtime = effective["runtime"]
+    inputs.pop("embedding_host")
+    for role in ("embedding", "llm") if config.uses_kg else ("embedding",):
+        for suffix in ("model", "binding"):
+            key = f"{role}_{suffix}"
+            inputs[key] = runtime.get(key)
+        endpoint = runtime.get(f"{role}_binding_host") or runtime.get("ollama_host")
+        inputs[f"{role}_endpoint_digest"] = (
+            hashlib.sha256(endpoint.encode()).hexdigest() if endpoint else None
+        )
+    return {
+        **inputs,
+        "ingestion_policy": effective["ingestion_policy"],
+        "embedding_digest": effective["model_digests"].get("embedding"),
+        "tokenizer": effective["tokenizer"],
+        "code_identity": effective["code_identity"],
+        "target_source_digest": effective["target_source_digest"],
     }
 
 
@@ -1269,11 +1522,32 @@ async def ollama_model_artifacts(
 
 def model_digests(artifacts: dict[str, dict[str, Any]]) -> dict[str, str]:
     return {
-        role: str(value.get("resolved_digest") or identity_digest(
-            str(value.get("resolver")), str(value.get("requested_ref"))
-        ))
+        role: str(
+            value.get("resolved_digest")
+            or identity_digest(
+                str(value.get("resolver")), str(value.get("requested_ref"))
+            )
+        )
         for role, value in artifacts.items()
     }
+
+
+async def extraction_model_identity(
+    runtime: dict[str, str | None], artifacts: dict[str, dict[str, Any]]
+) -> dict[str, Any]:
+    """Extraction uses the base LLM, which can differ from the query role."""
+    if any(
+        runtime.get(f"query_{name}") not in (None, runtime.get(name))
+        for name in ("llm_binding", "llm_model", "llm_binding_host")
+    ):
+        artifacts = await ollama_model_artifacts(
+            {
+                k: v
+                for k, v in runtime.items()
+                if k.startswith("llm_") or k == "ollama_host"
+            }
+        )
+    return {k: v for k, v in artifacts.get("llm", {}).items() if k != "resolved_at"}
 
 
 def normalize_ollama_digest(value: str | None) -> str | None:
@@ -1328,9 +1602,9 @@ def apply_generation_environment(
     if str(binding or "").lower() != "ollama":
         return
     if generation.temperature is not None:
-        environment["OLLAMA_LLM_TEMPERATURE"] = str(generation.temperature)
+        environment["QUERY_OLLAMA_LLM_TEMPERATURE"] = str(generation.temperature)
     if generation.seed is not None:
-        environment["OLLAMA_LLM_SEED"] = str(generation.seed)
+        environment["QUERY_OLLAMA_LLM_SEED"] = str(generation.seed)
 
 
 def generation_payload(
@@ -1393,18 +1667,21 @@ def normalize_service_url(value: str) -> str:
 
 
 def identity_digest(binding: str, model: str) -> str:
-    return "identity-sha256:" + hashlib.sha256(
-        f"{binding}\0{model}".encode()
-    ).hexdigest()
+    return (
+        "identity-sha256:" + hashlib.sha256(f"{binding}\0{model}".encode()).hexdigest()
+    )
 
 
-def package_prompt_digest(package: str) -> str:
+def package_source_digest(package: str, *, prompts_only: bool = False) -> str:
+    """Also pin editable builds, whose distribution metadata lacks a commit."""
     spec = importlib.util.find_spec(package)
     if spec is None or spec.origin is None:
-        return identity_digest("package", package)
+        raise RuntimeError(f"cannot inspect installed package {package}")
     root = Path(spec.origin).parent
     files = sorted(
-        path for path in root.rglob("*.py") if "prompt" in path.name.lower()
+        path
+        for path in root.rglob("*.py")
+        if not prompts_only or "prompt" in path.name.lower()
     )
     digest = hashlib.sha256()
     for path in files:
@@ -1413,6 +1690,10 @@ def package_prompt_digest(package: str) -> str:
         digest.update(path.read_bytes())
         digest.update(b"\n")
     return "sha256:" + digest.hexdigest()
+
+
+def package_prompt_digest(package: str) -> str:
+    return package_source_digest(package, prompts_only=True)
 
 
 def safe_source_name(index: int, document_id: str, suffix: str = ".txt") -> str:

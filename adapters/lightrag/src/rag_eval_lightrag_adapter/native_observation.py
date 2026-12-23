@@ -26,6 +26,7 @@ from rag_eval.contracts.observation import (
     ContentObservation,
     ExtentUnit,
     IngestionCatalogObservation,
+    LineageIntegrityStatus,
     MappingDiagnostic,
     MappingDiagnosticStatus,
     MappingTier,
@@ -43,10 +44,12 @@ from rag_eval.contracts.observation import (
     RuntimeChunkRecord,
     RuntimeProfileIdentity,
     SourceIdentity,
+    StageItemReference,
     StageName,
     StageObservation,
     StageTransitionDeclaration,
     StageTransitionMode,
+    TransformationRecord,
     UnifiedTrace,
     ValidationReceipt,
 )
@@ -305,8 +308,9 @@ def _runtime_capabilities(runtime_config: Mapping[str, Any]) -> AdapterCapabilit
             ),
         )
     candidate_transition = StageTransitionMode.IDENTITY_SUBSET
+    uses_kg = runtime_config.get("query_mode", "naive") != "naive"
     if (
-        runtime_config.get("ranking_strategy") != "none"
+        runtime_config.get("ranking_strategy", "none") != "none"
         or runtime_config.get("exact_id_types")
         or runtime_config.get("enable_rerank")
     ):
@@ -323,7 +327,7 @@ def _runtime_capabilities(runtime_config: Mapping[str, Any]) -> AdapterCapabilit
         prompt_trace=True,
         answer=True,
         provenance=True,
-        transformation_lineage=False,
+        transformation_lineage=uses_kg,
         latency_breakdown=True,
         token_usage=False,
         transitions=(
@@ -335,8 +339,40 @@ def _runtime_capabilities(runtime_config: Mapping[str, Any]) -> AdapterCapabilit
             StageTransitionDeclaration(
                 source_stage=StageName.RANKED,
                 target_stage=StageName.CONTEXT,
-                mode=StageTransitionMode.IDENTITY_SUBSET,
+                mode=(
+                    StageTransitionMode.VERIFIED_DERIVATION
+                    if uses_kg
+                    else StageTransitionMode.IDENTITY_SUBSET
+                ),
             ),
+        ),
+    )
+
+
+def _runtime_profile(
+    runtime_config: Mapping[str, Any], system_version: str
+) -> RuntimeProfileIdentity:
+    # Lookup times can change on a checkpoint recovery with the same models.
+    stable = dict(runtime_config)
+    if "model_artifacts" in stable:
+        stable["model_artifacts"] = {
+            role: {k: v for k, v in artifact.items() if k != "resolved_at"}
+            for role, artifact in stable["model_artifacts"].items()
+        }
+    return RuntimeProfileIdentity(
+        profile_id=(
+            f"lightrag:{runtime_config.get('query_mode', 'naive')}:"
+            f"{runtime_config.get('context_policy', 'native')}:"
+            f"{runtime_config.get('profile', 'legacy')}:"
+            f"{'external-answer-only' if runtime_config.get('connection_mode') == 'direct_service' else 'native-docx'}"
+        ),
+        system_id=ADAPTER_ID,
+        system_version=system_version,
+        configuration_digest=_digest(
+            {
+                "runtime_config": stable,
+                "system_version": system_version,
+            }
         ),
     )
 
@@ -357,21 +393,7 @@ def build_prepared_identities(
         source_coordinate_schema=SOURCE_COORDINATE_SYSTEM,
         canonical_catalog_sha256=document.canonical_catalog_sha256,
     )
-    runtime_profile = RuntimeProfileIdentity(
-        profile_id=(
-            f"lightrag:{runtime_config.get('query_mode', 'naive')}:"
-            f"{runtime_config.get('profile', 'legacy')}:"
-            f"{'external-answer-only' if runtime_config.get('connection_mode') == 'direct_service' else 'native-docx'}"
-        ),
-        system_id=ADAPTER_ID,
-        system_version=system_version,
-        configuration_digest=_digest(
-            {
-                "runtime_config": dict(runtime_config),
-                "system_version": system_version,
-            }
-        ),
-    )
+    runtime_profile = _runtime_profile(runtime_config, system_version)
     observation_profile = ObservationProfileIdentity.build(
         profile_id=(
             "lightrag-external-answer-only/2.0"
@@ -571,18 +593,7 @@ def build_native_observation_snapshot(
         source_coordinate_schema=SOURCE_COORDINATE_SYSTEM,
         canonical_catalog_sha256=document.canonical_sidecar_sha256,
     )
-    config_digest = _digest(
-        {"runtime_config": dict(runtime_config), "system_version": system_version}
-    )
-    runtime_profile = RuntimeProfileIdentity(
-        profile_id=(
-            f"lightrag:{runtime_config.get('query_mode', 'naive')}:"
-            f"{runtime_config.get('profile', 'legacy')}:native-docx"
-        ),
-        system_id=ADAPTER_ID,
-        system_version=system_version,
-        configuration_digest=config_digest,
-    )
+    runtime_profile = _runtime_profile(runtime_config, system_version)
     capabilities = _runtime_capabilities(runtime_config)
     candidate_completeness = (
         ObservationCompleteness.PARTIAL
@@ -812,6 +823,9 @@ def build_native_observation_snapshot(
         )
     )
     reverse_records: list[CanonicalMappingRecord] = []
+    lineage_missing = any(
+        chunk.native_lineage is None for chunk in runtime_chunks.values()
+    )
     for item in sorted(document.objects, key=lambda value: value.object_id):
         item_edges = [
             edge for edge in ordered_edges if edge.canonical_object_id == item.object_id
@@ -828,10 +842,17 @@ def build_native_observation_snapshot(
         if item.representation_status != "complete" or not proof_supported:
             status = ReverseMappingStatus.UNSUPPORTED
             native_ids: tuple[str, ...] = ()
+        elif not item_edges and lineage_missing:
+            # A complete text store cannot prove absence when it lacks the
+            # native lineage needed to recognize a canonical object.
+            status = ReverseMappingStatus.UNSUPPORTED
+            native_ids = ()
         elif not item_edges:
             status = ReverseMappingStatus.MISSING
             native_ids = ()
-        elif physical_ids and not physical_ids.issubset(covered_ids):
+        elif lineage_missing or (
+            physical_ids and not physical_ids.issubset(covered_ids)
+        ):
             status = ReverseMappingStatus.PARTIAL
             native_ids = tuple(sorted({edge.native_chunk_id for edge in item_edges}))
         else:
@@ -929,7 +950,7 @@ def build_native_observation_snapshot(
 
 
 def _corrupted_stage(
-    stage: StageName, *, reason: str, configured_cutoff: int
+    stage: StageName, *, reason: str, configured_cutoff: int | None
 ) -> StageObservation:
     return StageObservation(
         stage=stage,
@@ -946,9 +967,18 @@ def _stage_observation(
     snapshot: NativeObservationSnapshot,
     stage: StageName,
     raw_items: Any,
-    configured_cutoff: int,
+    configured_cutoff: int | None,
     completeness: ObservationCompleteness = ObservationCompleteness.COMPLETE,
 ) -> StageObservation:
+    if raw_items is None:
+        return StageObservation(
+            stage=stage,
+            observation_status=ObservationStatus.UNOBSERVED,
+            completeness=ObservationCompleteness.UNKNOWN,
+            configured_cutoff=configured_cutoff,
+            items=(),
+            reason=f"lightrag_{stage.value}_stage_missing",
+        )
     if not isinstance(raw_items, list):
         return _corrupted_stage(
             stage,
@@ -973,7 +1003,7 @@ def _stage_observation(
                 reason=f"lightrag_{stage.value}_native_identity_invalid",
                 configured_cutoff=configured_cutoff,
             )
-        if rank != expected_rank:
+        if type(rank) is not int or rank != expected_rank:
             return _corrupted_stage(
                 stage,
                 reason=f"lightrag_{stage.value}_rank_prefix_invalid",
@@ -1060,7 +1090,11 @@ def _stage_observation(
                     "file_path": raw.get("file_path"),
                     "source_type": raw.get("source_type"),
                     "lineage_sha256": raw.get("lineage_sha256"),
-                    "output_coverage_proof": "provenance_edge_receipts",
+                    "output_coverage_proof": (
+                        "provenance_edge_receipts"
+                        if snapshot.provenance_edge_ids_by_chunk.get(native_id)
+                        else ObservationStatus.UNOBSERVED.value
+                    ),
                 },
             )
         )
@@ -1085,6 +1119,162 @@ def _stage_observation(
     )
 
 
+def _context_receipt(
+    item: ObservedStageItem,
+    sources: list[ObservedStageItem],
+    kind: str,
+) -> TransformationRecord:
+    return TransformationRecord.build(
+        source_stage=StageName.RANKED,
+        target_stage=StageName.CONTEXT,
+        source_item_references=tuple(
+            StageItemReference(
+                stage=StageName.RANKED,
+                native_chunk_id=source.native_chunk_id,
+                content_sha256=source.content_sha256,
+            )
+            for source in sources
+        ),
+        transformation_kind=kind,
+        output_native_chunk_id=item.native_chunk_id,
+        output_content_sha256=item.content_sha256,
+        lineage_integrity_status=LineageIntegrityStatus.VERIFIED,
+    )
+
+
+def _observe_kg_context(
+    *,
+    ranked: StageObservation,
+    chunks: StageObservation,
+    trace: Mapping[str, Any],
+) -> tuple[StageObservation, tuple[TransformationRecord, ...]]:
+    """Verify the target's rendered outputs. Graph lineage never implies coverage."""
+    if chunks.observation_status != ObservationStatus.OBSERVED:
+        return chunks, ()
+    kg = trace.get("kg_context")
+    rendered = trace.get("final_context")
+    if (
+        not isinstance(kg, dict)
+        or not isinstance(rendered, str)
+        or any(
+            not isinstance(kg.get(key), list)
+            for key in ("retained_entities", "retained_relations")
+        )
+    ):
+        return StageObservation(
+            stage=StageName.CONTEXT,
+            observation_status=ObservationStatus.UNOBSERVED,
+            completeness=ObservationCompleteness.UNKNOWN,
+            configured_cutoff=chunks.configured_cutoff,
+            items=(),
+            reason="lightrag_kg_context_missing",
+        ), ()
+    prompt = trace.get("final_prompt")
+    if prompt is not None and rendered not in prompt:
+        raise ValueError("rendered context differs from the final prompt")
+
+    # Inspect the JSON lines exactly as emitted by the native renderer. No
+    # input text or graph statement is regenerated from the source IDs.
+    graph_lines = []
+    text_lines = []
+    for line in rendered.split("\n"):
+        if not line.startswith("{"):
+            continue
+        value = json.loads(line)
+        if "reference_id" in value:
+            text_lines.append(value.get("content"))
+        else:
+            if text_lines:
+                raise ValueError("unexpected graph statement after raw context")
+            graph_lines.append(line)
+    if text_lines != [item.content for item in chunks.items]:
+        raise ValueError("rendered chunks differ from context stage")
+
+    sources = {item.native_chunk_id: item for item in ranked.items}
+    outputs: list[ObservedStageItem] = []
+    records: list[TransformationRecord] = []
+    unresolved: list[int] = []
+    rank = 0
+    for kind, key in (
+        ("entity", "retained_entities"),
+        ("relation", "retained_relations"),
+    ):
+        for row in kg[key]:
+            rank += 1
+            if (
+                not isinstance(row, dict)
+                or rank > len(graph_lines)
+                or (row.get("content") != graph_lines[rank - 1])
+            ):
+                raise ValueError("rendered KG differs from context stage")
+            source_ids = row.get("source_chunk_ids")
+            if (
+                not isinstance(source_ids, list)
+                or not source_ids
+                or row.get("source_ids_truncated")
+                or any(not isinstance(s, str) or s not in sources for s in source_ids)
+                or len(set(source_ids)) != len(source_ids)
+            ):
+                # A graph statement can refer to a chunk that never ranked.
+                # Preserve its exact bytes in the diagnostics. Wire 2.0 does
+                # not allow a transformation receipt for unobserved inputs.
+                unresolved.append(rank)
+                continue
+            digest = sha256_text(row["content"])
+            item = ObservedStageItem(
+                native_chunk_id=f"kg:{kind}:{rank}:{digest}",
+                native_rank=rank,
+                content=row["content"],
+                content_sha256=digest,
+                metadata={
+                    "source_type": kind,
+                    "source_chunk_ids": source_ids,
+                    "canonical_provenance": ObservationStatus.UNOBSERVED.value,
+                },
+            )
+            outputs.append(item)
+            records.append(
+                _context_receipt(item, [sources[s] for s in source_ids], f"kg_{kind}")
+            )
+    if rank != len(graph_lines):
+        raise ValueError("rendered KG has unreported statements")
+    for chunk in chunks.items:
+        rank += 1
+        outputs.append(
+            chunk.model_copy(
+                update={
+                    "native_rank": rank,
+                    "metadata": {
+                        **chunk.metadata,
+                        "native_chunk_rank": chunk.native_rank,
+                    },
+                }
+            )
+        )
+        if ranked.observation_status == ObservationStatus.OBSERVED:
+            source = sources.get(chunk.native_chunk_id)
+            if source is None or source.content_sha256 != chunk.content_sha256:
+                raise ValueError("retained chunk differs from ranked items")
+            records.append(_context_receipt(chunk, [source], "identity_subset"))
+    context = StageObservation(
+        stage=StageName.CONTEXT,
+        observation_status=ObservationStatus.OBSERVED,
+        completeness=(
+            ObservationCompleteness.PARTIAL
+            if unresolved
+            else ObservationCompleteness.COMPLETE
+        ),
+        items=tuple(outputs),
+        reason="lightrag_kg_sources_unobserved" if unresolved else None,
+        diagnostics={
+            "kg_context": kg,
+            "unobserved_kg_source_ranks": unresolved,
+            "native_chunk_cutoff": chunks.configured_cutoff,
+        },
+    )
+    return context, tuple(records)
+
+
 def build_native_run_result_v2(
     *,
     snapshot: NativeObservationSnapshot,
@@ -1092,10 +1282,11 @@ def build_native_run_result_v2(
     retrieval_stages: Mapping[str, Any],
     final_prompt: Any,
     answer: Any,
-    candidate_cutoff: int,
-    ranked_cutoff: int,
+    candidate_cutoff: int | None,
+    ranked_cutoff: int | None,
     context_cutoff: int,
     generate_answer: bool,
+    evaluation_trace: Mapping[str, Any] | None = None,
 ) -> AdapterRunResultV2:
     """Build Wire 2.0 from the already-returned LightRAG response."""
 
@@ -1118,6 +1309,43 @@ def build_native_run_result_v2(
         raw_items=retrieval_stages.get("final_context"),
         configured_cutoff=context_cutoff,
     )
+    native = evaluation_trace or {}
+    transformations: tuple[TransformationRecord, ...] = ()
+    if snapshot.observation_profile.capabilities.transformation_lineage:
+        try:
+            context, transformations = _observe_kg_context(
+                ranked=ranked, chunks=context, trace=native
+            )
+        except (TypeError, ValueError) as exc:
+            context = _corrupted_stage(
+                StageName.CONTEXT, reason=str(exc), configured_cutoff=context_cutoff
+            )
+    if native:
+        diagnostics = {
+            **context.diagnostics,
+            **{
+                key: native[key]
+                for key in (
+                    "query_mode",
+                    "context_policy",
+                    "protected_text_tokens",
+                    "max_entity_tokens",
+                    "max_relation_tokens",
+                    "max_total_tokens",
+                    "truncation",
+                    "final_context",
+                    "answer_cache_hit",
+                    "reason",
+                )
+                if key in native
+            },
+            **{
+                key: retrieval_stages[key]
+                for key in ("selected_chunks", "dropped_chunks")
+                if key in retrieval_stages
+            },
+        }
+        context = context.model_copy(update={"diagnostics": diagnostics})
     prompt = (
         ContentObservation.observed(final_prompt)
         if isinstance(final_prompt, str) and final_prompt.strip()
@@ -1153,7 +1381,7 @@ def build_native_run_result_v2(
         raw_retrieval=raw,
         ranked_retrieval=ranked,
         final_context=context,
-        transformations=(),
+        transformations=transformations,
         prompt_trace=prompt,
         answer=answer_observation,
         validation_receipts=snapshot.validation_receipts,

@@ -962,6 +962,54 @@ def test_verified_stage_gain_is_recorded_separately_from_loss() -> None:
     assert _metric(result, "candidate_to_ranked_stage_gain").value == 1
 
 
+@pytest.mark.parametrize("include_summary", [False, True])
+def test_retained_catalog_item_preserves_proved_miss_in_mixed_transition(
+    include_summary: bool,
+) -> None:
+    gold_chunk, noise, summary = _chunk("gold"), _chunk("noise"), _chunk("summary")
+    extent = _text_extent("gold-a")
+    edge = _edge(gold_chunk, "gold-a", extent, extent)
+    retained = _item(noise, 1, ())
+    outputs = (retained, _item(summary, 2, ())) if include_summary else (retained,)
+    source = StageItemReference(
+        stage=StageName.RANKED,
+        native_chunk_id=noise.native_chunk_id,
+        content_sha256=noise.content_sha256,
+    )
+    trace = _trace(
+        chunks=(gold_chunk, noise),
+        edges=(edge,),
+        mapping_statuses={"gold-a": ReverseMappingStatus.COMPLETE},
+        candidate=(retained,),
+        ranked=(retained,),
+        context=outputs,
+        ranked_to_context=StageTransitionMode.VERIFIED_DERIVATION,
+        transformations=tuple(
+            TransformationRecord.build(
+                source_stage=StageName.RANKED,
+                target_stage=StageName.CONTEXT,
+                source_item_references=(source,),
+                transformation_kind="identity_subset" if item == retained else "summary",
+                output_native_chunk_id=item.native_chunk_id,
+                output_content_sha256=item.content_sha256,
+                lineage_integrity_status=LineageIntegrityStatus.VERIFIED,
+            )
+            for item in outputs
+        ),
+    )
+    result = evaluate_unified_trace(_gold(("gold-a",)), trace, profile=_profile(1))
+    ranked = result.metric("ranked_complete_evidence_recall@1")
+    assert ranked.status == EvaluationMetricStatus.OBSERVED and ranked.value == 0
+    context = next(item for item in result.localizations if item.stage == StageName.CONTEXT)
+    assert context.complete_recall_lower == 0
+    if include_summary:
+        assert context.status == EvaluationMetricStatus.UNAVAILABLE
+        assert context.complete_recall_upper == 1
+    else:
+        assert context.status == EvaluationMetricStatus.OBSERVED
+        assert context.complete_recall_upper == 0
+
+
 def test_derived_context_without_output_coverage_proof_is_unavailable() -> None:
     source_chunk = _chunk("source")
     derived_chunk = _chunk("compressed-context")

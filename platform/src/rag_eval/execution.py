@@ -21,6 +21,7 @@ from rag_eval.contracts.benchmark import (
     native_canonical_catalog_bytes,
 )
 from rag_eval.contracts.native import (
+    IngestionReceiptV2,
     NativeQueryV2,
     OriginalDocumentV2,
     PreparedSystemV2,
@@ -51,12 +52,15 @@ from rag_eval.runs import (
     TraceValidator,
     benchmark_identity_from_release,
 )
+from rag_eval.runs.checkpoints import RoundCheckpoints
+from rag_eval.runs.index_snapshots import IndexRegistration, PreparedIndexStore
 from rag_eval.runs.plans import (
     ResolvedRunPlanReferenceV2,
     ResolvedRunPlanV2,
+    digest_json,
     formal_metric_descriptors,
 )
-from rag_eval.runs.records import RunRecordStoreV2, RunRecordV2
+from rag_eval.runs.records import RunRecordStateV2, RunRecordStoreV2, RunRecordV2
 from rag_eval.worker.client import WorkerProtocolError, WorkerRemoteError
 from rag_eval.worker.process import WorkerCommand
 
@@ -69,10 +73,13 @@ class RunExecutor:
         benchmark_service: FormalDatasetReleaseService | None,
         run_records: RunRecordStoreV2,
         provider: ExecutionProvider | None = None,
+        *,
+        index_snapshots: PreparedIndexStore | None = None,
     ) -> None:
         self.benchmark_service = benchmark_service
         self.run_records = run_records
         self.provider = provider or LocalProcessProvider()
+        self.index_snapshots = index_snapshots
 
     def execute(
         self,
@@ -84,6 +91,8 @@ class RunExecutor:
         worker_started: Callable[[str, int], None] | None = None,
         resolved_plan: ResolvedRunPlanV2 | None = None,
         resolved_plan_reference: ResolvedRunPlanReferenceV2 | None = None,
+        index_registration: IndexRegistration | None = None,
+        resume: bool = False,
     ) -> RunRecordV2:
         run_id = run_id or uuid.uuid4().hex
         cancelled = cancelled or (lambda: False)
@@ -108,13 +117,46 @@ class RunExecutor:
                 for offset in range(experiment.repetitions)
             )
         }
-        self.run_records.create(
-            run_id=run_id,
-            experiment_id=experiment.experiment_id,
-            resolved_plan=resolved_plan_reference,
-        )
+        if index_registration and self.index_snapshots is None:
+            raise ValueError("registered index reuse requires a controlled index store")
+        if index_registration:
+            members = set(index_registration.experiment_ids)
+            if experiment.experiment_id not in members:
+                raise ValueError("experiment is outside the index registration")
+            if experiment.formal and (
+                experiment.comparison_spec is None
+                or not members.issubset(experiment.comparison_spec.experiment_ids)
+            ):
+                raise ValueError("index registration exceeds the frozen ComparisonSpec")
+        if resume:
+            existing = self.run_records.get(run_id)
+            if (
+                not index_registration
+                or existing.state != RunRecordStateV2.RUNNING
+                or existing.resolved_plan_digest != resolved_plan_reference.digest
+                or existing.experiment_id != experiment.experiment_id
+            ):
+                raise ValueError("recovery requires the same running plan and registered index")
+        else:
+            self.run_records.create(
+                run_id=run_id,
+                experiment_id=experiment.experiment_id,
+                resolved_plan=resolved_plan_reference,
+            )
+
+        checkpoint_dir = None
+        if index_registration:
+            assert self.index_snapshots is not None
+            checkpoint_dir = self.index_snapshots.bind_run(
+                index_registration,
+                run_id=run_id,
+                experiment_id=experiment.experiment_id,
+                plan_digest=resolved_plan_reference.digest,
+                resume=resume,
+            )
 
         artifact_cases: list[RunArtifactCaseV2] = []
+        ingestion_receipts: list[IngestionReceiptV2] = []
         first_worker_identity: WorkerIdentityV2 | None = None
         validation_effective_config: dict[str, object] | None = None
         cancelled_run = False
@@ -132,6 +174,9 @@ class RunExecutor:
                 repetition_seed = experiment.seed + repetition - 1
                 worker_run_id = f"{run_id}-rep-{repetition:04d}"
                 seeded_command = command_for_seed(command, repetition_seed)
+                work_dir = run_dir / "work" / f"rep-{repetition:04d}"
+                if resume:
+                    work_dir = work_dir.with_name(f"{work_dir.name}-{uuid.uuid4().hex}")
                 handle = self.provider.start(
                     ExecutionRequest(
                         command=seeded_command,
@@ -142,7 +187,7 @@ class RunExecutor:
                             / f"rep-{repetition:04d}.worker.log"
                         ),
                         source_dir=source_dir,
-                        work_dir=run_dir / "work" / f"rep-{repetition:04d}",
+                        work_dir=work_dir,
                     )
                 )
                 watcher_done = Event()
@@ -167,22 +212,32 @@ class RunExecutor:
                     )
                     if first_worker_identity is None:
                         first_worker_identity = worker_identity
-                        self.run_records.mark_running(run_id)
+                        if not resume:
+                            self.run_records.mark_running(run_id)
 
-                    direct_config = handle.resolve_adapter_config(
-                        ResolvedAdapterConfigV2(
-                            run_id=worker_run_id,
-                            work_dir=str(
-                                run_dir / "work" / f"rep-{repetition:04d}"
-                            ),
-                            source_dir=str(source_dir),
-                            platform_version=__version__,
-                            seed=repetition_seed,
-                            repetition=repetition,
-                            adapter_config=resolved_adapter_config,
-                            adapter_config_digest=resolved_plan.adapter_config_digest,
-                        )
+                    host_config = ResolvedAdapterConfigV2(
+                        run_id=worker_run_id,
+                        work_dir=str(work_dir),
+                        source_dir=str(source_dir),
+                        platform_version=__version__,
+                        seed=repetition_seed,
+                        repetition=repetition,
+                        adapter_config=resolved_adapter_config,
+                        adapter_config_digest=resolved_plan.adapter_config_digest,
                     )
+                    if index_registration:
+                        assert self.index_snapshots is not None
+                        request = self.index_snapshots.stage(
+                            index_registration,
+                            run_id=run_id,
+                            experiment_id=experiment.experiment_id,
+                            original=original_docx,
+                            config=host_config,
+                            identity=worker_identity,
+                            resume=resume,
+                        )
+                        host_config = host_config.model_copy(update={"index_snapshot": request})
+                    direct_config = handle.resolve_adapter_config(host_config)
                     prepared = client.prepare(
                         original_docx,
                         direct_config,
@@ -196,8 +251,28 @@ class RunExecutor:
                         experiment,
                         validation_effective_config,
                     )
+                    ingestion_receipts.append(prepared.ingestion_receipt)
+                    effective = stable_effective_config(prepared.effective_config)
+                    checkpoints = None
+                    if index_registration:
+                        assert self.index_snapshots is not None and checkpoint_dir is not None
+                        self.index_snapshots.verify_prepared(
+                            index_registration,
+                            config=host_config,
+                            original=original_docx,
+                            identity=worker_identity,
+                            prepared=prepared,
+                        )
+                        checkpoints = RoundCheckpoints(
+                            checkpoint_dir,
+                            plan_digest=resolved_plan_reference.digest,
+                            prepared=prepared,
+                            effective_config=effective,
+                            repetition=repetition,
+                            seed=repetition_seed,
+                        )
                     current_effective = {
-                        "adapter": prepared.effective_config,
+                        "adapter": effective,
                         "query": experiment.query_config,
                         "metrics": experiment.metric_config,
                         "execution": {
@@ -223,6 +298,11 @@ class RunExecutor:
                         if cancelled():
                             cancelled_run = True
                             break
+                        if checkpoints:
+                            previous = checkpoints.start(benchmark_case)
+                            if previous is not None:
+                                artifact_cases.append(previous)
+                                continue
                         artifact_case = execute_native_case(
                             client,
                             prepared,
@@ -234,6 +314,8 @@ class RunExecutor:
                             profile=resolved_plan.evaluation_profile,
                             expected_identity=worker_identity,
                         )
+                        if checkpoints:
+                            checkpoints.finish(artifact_case)
                         artifact_cases.append(artifact_case)
                         if artifact_case.status == "cancelled":
                             cancelled_run = True
@@ -269,6 +351,8 @@ class RunExecutor:
                 cases=tuple(artifact_cases),
                 started_at=running.started_at,
                 completed_at=datetime.now(UTC),
+                ingestion_receipts=tuple(ingestion_receipts),
+                adapter_field_digests=adapter_field_digests(resolved_adapter_config, effective),
             )
             # The store verifies the atomically published Artifact and its
             # immutable plan binding before exposing COMPLETED.
@@ -369,6 +453,35 @@ def validate_worker_identity(
         raise ValueError("worker identity changed across repetitions")
 
 
+def stable_effective_config(config: dict[str, object]) -> dict[str, object]:
+    """Ignore model observation times while retaining actual revisions and flags."""
+
+    artifacts = config.get("model_artifacts")
+    if not isinstance(artifacts, dict):
+        return config
+    stable = {
+        role: {key: value for key, value in item.items() if key != "resolved_at"}
+        if isinstance(item, dict) else item
+        for role, item in artifacts.items()
+    }
+    return {**config, "model_artifacts": stable}
+
+
+def adapter_field_digests(
+    requested: dict[str, object], effective: dict[str, object]
+) -> dict[str, str]:
+    """Compare requested and measured fields without persisting raw parameters."""
+
+    return {
+        key: digest_json({
+            label: config[key]
+            for label, config in (("requested", requested), ("effective", effective))
+            if key in config
+        })
+        for key in sorted(set(requested) | set(effective))
+    }
+
+
 def validate_prepared_v2(
     prepared: PreparedSystemV2,
     experiment: ExperimentSpec,
@@ -383,7 +496,9 @@ def validate_prepared_v2(
         )
     if previous_effective is not None:
         previous_adapter = previous_effective.get("adapter")
-        if prepared.effective_config != previous_adapter:
+        if not isinstance(previous_adapter, dict) or stable_effective_config(
+            prepared.effective_config
+        ) != stable_effective_config(previous_adapter):
             raise ValueError("adapter effective config changed across repetitions")
     if experiment.formal:
         raw_artifacts = prepared.effective_config.get("model_artifacts")

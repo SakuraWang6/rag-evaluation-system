@@ -20,6 +20,7 @@ from rag_eval.contracts.benchmark import (
     NativeBenchmarkReleaseV2,
 )
 from rag_eval.contracts.canonical import canonical_json
+from rag_eval.contracts.native import IngestionReceiptV2
 from rag_eval.contracts.observation import (
     AdapterRunResultV2,
     ObservationProfileIdentity,
@@ -470,6 +471,8 @@ class RunArtifactManifestV2(ArtifactV2Model):
     benchmark_identity: BenchmarkIdentityV2
     runtime_profiles: tuple[RuntimeProfileIdentity, ...] = ()
     observation_profiles: tuple[ObservationProfileIdentity, ...] = ()
+    ingestion_receipts: tuple[IngestionReceiptV2, ...] | None = None
+    adapter_field_digests: dict[str, str] | None = None
     cases: tuple[ArtifactCaseReferenceV2, ...] = Field(min_length=1)
     case_index_path: Literal["case-index.json"] = "case-index.json"
     summary_path: Literal["summary.json"] = "summary.json"
@@ -483,6 +486,23 @@ class RunArtifactManifestV2(ArtifactV2Model):
         case_keys = [(item.case_id, item.repetition) for item in self.cases]
         if len(case_keys) != len(set(case_keys)):
             raise ValueError("Artifact manifest repeats case executions")
+        if self.ingestion_receipts is not None:
+            source = self.benchmark_identity.source_identity
+            if {item.repetition for item in self.cases} != set(
+                range(1, len(self.ingestion_receipts) + 1)
+            ):
+                raise ValueError("Artifact must bind one ingestion receipt per round")
+            for number, receipt in enumerate(self.ingestion_receipts, start=1):
+                if (
+                    receipt.document_id != source.document_id
+                    or receipt.source_sha256 != source.source_sha256
+                    or receipt.details.get("source_round", number) != number
+                    or (
+                        receipt.details.get("preparation_mode") == "fresh_build"
+                        and receipt.details.get("source_run_id") != self.run_id
+                    )
+                ):
+                    raise ValueError("Artifact ingestion receipt belongs to another source or round")
         if len(self.runtime_profiles) != len(
             {
                 (item.profile_id, item.configuration_digest)

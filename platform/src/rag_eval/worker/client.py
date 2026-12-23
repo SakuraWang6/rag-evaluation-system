@@ -83,7 +83,7 @@ class WorkerClient:
             "/prepare",
             {
                 "original_docx": original_docx.model_dump(mode="json"),
-                "resolved_config": resolved_config.model_dump(mode="json"),
+                "resolved_config": resolved_config.model_dump(mode="json", exclude_none=True),
             },
             PreparedSystemV2,
             timeout=timeout,

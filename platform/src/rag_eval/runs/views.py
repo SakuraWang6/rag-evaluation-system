@@ -335,15 +335,22 @@ class ArtifactPresentationReader:
         """Adapt persisted aggregates to the comparison validator's read shape."""
 
         overview = self.overview()
-        if overview.summary is None:
+        if overview.summary is None or overview.manifest is None:
             return {
                 "artifact_contract_version": "2.0",
                 "availability": overview.availability.value,
                 "metrics": {},
             }
+        manifest = overview.manifest
         return {
             "artifact_contract_version": "2.0",
             "availability": overview.availability.value,
+            "ingestion_receipts": (
+                [receipt.model_dump(mode="json") for receipt in manifest.ingestion_receipts]
+                if manifest.ingestion_receipts is not None
+                else None
+            ),
+            "adapter_field_digests": manifest.adapter_field_digests,
             "metrics": {
                 metric.metric_id: {
                     "status": metric.status.value,

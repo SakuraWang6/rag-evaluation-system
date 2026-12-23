@@ -13,6 +13,7 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from rag_eval.artifact_contract import canonical_artifact_bytes
+from rag_eval.contracts.native import IngestionReceiptV2
 from rag_eval.contracts.observation import (
     ObservationProfileIdentity,
     RuntimeProfileIdentity,
@@ -113,6 +114,8 @@ class ArtifactWriter:
         cases: tuple[RunArtifactCaseV2, ...],
         started_at: datetime,
         completed_at: datetime,
+        ingestion_receipts: tuple[IngestionReceiptV2, ...] | None = None,
+        adapter_field_digests: dict[str, str] | None = None,
     ) -> RunArtifactManifestV2:
         if not cases:
             raise ValueError("Artifact 2.0 requires at least one case execution")
@@ -132,6 +135,8 @@ class ArtifactWriter:
                 cases=cases,
                 started_at=started_at,
                 completed_at=completed_at,
+                ingestion_receipts=ingestion_receipts,
+                adapter_field_digests=adapter_field_digests,
             )
             verification = ArtifactV2Reader(staging).verify()
             if not verification.valid:
@@ -161,6 +166,8 @@ class ArtifactWriter:
         cases: tuple[RunArtifactCaseV2, ...],
         started_at: datetime,
         completed_at: datetime,
+        ingestion_receipts: tuple[IngestionReceiptV2, ...] | None,
+        adapter_field_digests: dict[str, str] | None,
     ) -> RunArtifactManifestV2:
         ordered = tuple(
             sorted(cases, key=lambda item: (item.repetition, item.case_id))
@@ -215,6 +222,8 @@ class ArtifactWriter:
             benchmark_identity=benchmark_identity,
             runtime_profiles=runtime_profiles,
             observation_profiles=observation_profiles,
+            ingestion_receipts=ingestion_receipts,
+            adapter_field_digests=adapter_field_digests,
             cases=tuple(case_references),
             checksum_graph=graph,
             started_at=started_at,

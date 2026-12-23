@@ -13,7 +13,7 @@ from rag_eval.contracts.benchmark import (
     benchmark_case_selection_id,
 )
 from rag_eval.contracts.run import ExperimentSpec
-from rag_eval.execution import RunExecutor
+from rag_eval.execution import RunExecutor, stable_effective_config
 from rag_eval.jobs import JobStatus
 from rag_eval.products import SystemConnection
 from rag_eval.runtime_admission import NewRunAdmissionError
@@ -126,6 +126,36 @@ def test_admission_rejects_invalid_query_values_before_freezing(
         service.admit_new_public_experiment(invalid)
 
     assert service.resolved_run_plans.list() == []
+
+
+def test_admission_checks_text_reservation_against_query_override(tmp_path: Path) -> None:
+    service, experiment, _benchmark = _native_experiment(tmp_path)
+    config = {
+        **experiment.adapter_config,
+        "query_mode": "mix",
+        "context_policy": "protected_text_kg",
+        "protected_text_tokens": 2048,
+        "max_context_tokens": 4096,
+    }
+    invalid = experiment.model_copy(update={
+        "adapter_config": config,
+        "query_config": {**experiment.query_config, "max_context_tokens": 2047},
+    })
+    with pytest.raises(NewRunAdmissionError, match="protected_text_tokens"):
+        service.admit_new_public_experiment(invalid)
+    assert service.resolved_run_plans.list() == []
+
+
+def test_effective_model_comparison_ignores_only_resolution_time() -> None:
+    def effective(timestamp: str, digest: str) -> dict[str, object]:
+        return {"model_artifacts": {"llm": {"resolved_at": timestamp, "resolved_digest": digest}}}
+
+    original = effective("first", "original")
+    baseline = stable_effective_config(original)
+    assert original == effective("first", "original")
+    assert baseline == stable_effective_config(effective("second", "original"))
+    assert baseline != stable_effective_config(effective("second", "different"))
+    assert baseline != stable_effective_config({**original, "context_policy": "changed"})
 
 
 def test_admission_rejects_missing_query_value_even_when_adapter_has_a_default(

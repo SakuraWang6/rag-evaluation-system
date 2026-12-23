@@ -69,6 +69,15 @@ def admit_new_public_experiment(
         query_config = NativeQueryConfigV2.model_validate(experiment.query_config)
     except ValidationError as exc:
         raise NewRunAdmissionError(f"invalid query_config: {exc}") from exc
+    # The resolved query can override the adapter's default budget. Reject an
+    # impossible reservation before prepare can invoke an indexing model.
+    protected = experiment.adapter_config.get("protected_text_tokens")
+    if protected is not None and (
+        type(protected) is not int or not 0 < protected <= query_config.max_context_tokens
+    ):
+        raise NewRunAdmissionError(
+            "protected_text_tokens must be between 1 and the resolved max_context_tokens"
+        )
     try:
         metric_config = NativeMetricConfigV2.model_validate(experiment.metric_config)
     except ValidationError as exc:

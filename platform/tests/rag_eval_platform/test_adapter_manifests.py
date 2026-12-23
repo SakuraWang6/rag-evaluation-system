@@ -13,6 +13,7 @@ from rag_eval.adapters.profiles import SystemProfileRegistry
 from rag_eval.api import create_app
 from rag_eval.jobs import JobStatus
 from rag_eval.runs import ArtifactV2Reader
+from rag_eval.runs.plans import digest_json
 from rag_eval.service import PlatformService
 from rag_eval.storage.layout import PlatformPaths
 from tests.rag_eval_platform.test_bundle_v3 import _release_context
@@ -100,11 +101,16 @@ def test_only_declared_profiles_supply_images_and_capabilities(
     assert demo["docker_available"] and demo["direct_service_supported"]
     assert demo["direct_service_credential_key"] == "DEMO_API_KEY"
     assert service.providers.get("docker").image_by_adapter["fake"] == "example/demo:1"
-    assert all(
-        item["query_modes"] == ["naive"]
+    assert {
+        item["profile_version"]: item["query_modes"]
         for item in profiles
         if item["adapter_id"] == "lightrag"
-    )
+    } == {
+        "1.0.0": ["naive"],
+        "1.0.1": ["naive"],
+        "1.0.2": ["naive"],
+        "1.1.0": ["naive", "local", "global", "hybrid", "mix"],
+    }
     assert all(
         not item["managed_credential_keys"]
         for item in profiles
@@ -167,6 +173,21 @@ def test_profile_and_mode_gate_credential_forwarding(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="does not support direct"):
         resolve(other)
+
+
+def test_lightrag_modes_preserve_previously_admitted_profile_digests() -> None:
+    registry = SystemProfileRegistry()
+    assert {
+        version: digest_json(registry.get("lightrag", version).identity_payload())
+        for version in ("1.0.0", "1.0.1", "1.0.2")
+    } == {
+        "1.0.0": "sha256:7b47379f8c44259a5c2a94c73a7be4b84a43cb23acd1c1d157a0957393e6ed32",
+        "1.0.1": "sha256:3535114b1fca78c472b95f1a5443711e380be8e7b74992d91fcbd6a576d682a0",
+        "1.0.2": "sha256:54375fb4a3d92c913ce93b9a97fd2e43c4fde8c9f7f4d8044e363c4c6b5ffdef",
+    }
+    latest = registry.latest("lightrag").defaults["adapter_config"]
+    assert latest["query_mode"] == "naive"
+    assert latest["context_policy"] == "native"
 
 
 def test_model_capability_defaults_preserve_existing_profile_identities() -> None:

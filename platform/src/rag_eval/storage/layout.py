@@ -21,6 +21,10 @@ class PlatformPaths:
         return self.home / "runs"
 
     @property
+    def index_snapshots(self) -> Path:
+        return self.home / "prepared-index-snapshots"
+
+    @property
     def jobs(self) -> Path:
         return self.home / "jobs"
 

@@ -25,6 +25,7 @@ from rag_eval.reviews import (
 )
 from rag_eval.run_presentations import RunPresentationStore
 from rag_eval.runs.history import RunArtifactHistory
+from rag_eval.runs.index_snapshots import PreparedIndexStore
 from rag_eval.runs.plans import (
     ResolvedRunPlanReferenceV2,
     ResolvedRunPlanStore,
@@ -181,6 +182,7 @@ class PlatformService:
         self.executor = RunExecutor(
             self.formal_datasets,
             self.run_records,
+            index_snapshots=PreparedIndexStore(paths.index_snapshots),
         )
         self.semantic_review_coordinator = (
             SemanticReviewCoordinator(

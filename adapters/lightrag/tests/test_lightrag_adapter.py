@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 import rag_eval_lightrag_adapter.adapter as adapter_module
+from rag_eval.adapters.profiles import SystemProfileRegistry
 from rag_eval.contracts.native import OriginalDocumentV2, ResolvedAdapterConfigV2
 from rag_eval.runs.plans import digest_json
 from rag_eval_lightrag_adapter.adapter import (
@@ -86,6 +87,18 @@ def test_ollama_resolver_requires_an_exact_requested_tag() -> None:
 
     assert exact_ollama_model_digest(rows, "qwen3:4b-instruct") == "four"
     assert exact_ollama_model_digest(rows, "qwen3") is None
+
+
+@pytest.mark.parametrize("version", ["1.0.0", "1.0.1", "1.0.2", "1.1.0"])
+def test_published_profiles_load_with_native_naive_defaults(version: str) -> None:
+    profile = SystemProfileRegistry().get("lightrag", version)
+    config = resolve_config(profile.defaults["adapter_config"])
+    assert config.query_mode == "naive" and config.context_policy == "native"
+    assert config.protected_text_tokens is None and config.process_options == "!"
+    assert config.max_context_tokens == profile.defaults["query_config"]["max_context_tokens"]
+    assert config.generation.user_prompt == (
+        profile.defaults["adapter_config"]["generation"].get("user_prompt")
+    )
 
 
 def test_legacy_profile_preserves_original_defaults(tmp_path) -> None:

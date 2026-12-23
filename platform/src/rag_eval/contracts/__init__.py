@@ -35,6 +35,7 @@ from rag_eval.contracts.canonical import (
 from rag_eval.contracts.native import (
     DOCX_MEDIA_TYPE,
     NATIVE_ADAPTER_PROTOCOL_VERSION,
+    IndexSnapshotRequestV2,
     IngestionReceiptV2,
     NativeHealthReportV2,
     NativeQueryV2,
@@ -138,6 +139,7 @@ __all__ = [
     "ContentObservation",
     "ExperimentSpec",
     "ExtentUnit",
+    "IndexSnapshotRequestV2",
     "IngestionCatalogObservation",
     "IngestionReceiptV2",
     "LineageIntegrityStatus",

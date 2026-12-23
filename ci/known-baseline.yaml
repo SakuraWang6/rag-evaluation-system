@@ -1,5 +1,5 @@
 schema_version: 2
-captured_at: "2026-09-12T00:00:00+08:00"
+captured_at: "2026-12-23T13:20:00+08:00"
 
 adapter_pytest:
   python: "3.11.15"
@@ -12,13 +12,14 @@ adapter_pytest:
   test_paths:
     - adapters/lightrag/tests/test_canonical_provenance.py
     - adapters/lightrag/tests/test_lightrag_adapter.py
-  expected_passed: 24
+  expected_passed: 28
   exact_failed_node_ids: []
   required_passed_node_ids:
     - adapters/lightrag/tests/test_canonical_provenance.py::test_structure_bridge_preserves_hierarchy_table_topology_and_round_trips
     - adapters/lightrag/tests/test_lightrag_adapter.py::test_capabilities_claim_object_provenance_and_prompt_trace
     - adapters/lightrag/tests/test_lightrag_adapter.py::test_server_ignores_external_sources_and_uses_only_explicit_tokenizer_cache
     - adapters/lightrag/tests/test_lightrag_adapter.py::test_managed_worker_reports_the_installed_git_commit_without_scanning_repos
+    - adapters/lightrag/tests/test_lightrag_adapter.py::test_published_profiles_load_with_native_naive_defaults[1.1.0]
   policy:
     xfail: forbidden
     skip: forbidden
@@ -37,13 +38,15 @@ lightrag_native_pytest:
     adapters/lightrag/tests/test_runtime_docx_and_trace.py
     adapters/lightrag/tests/test_runtime_secret_forwarding.py
     adapters/lightrag/tests/test_direct_service_worker.py
+    adapters/lightrag/tests/test_lightrag_modes.py
   test_paths:
     - adapters/lightrag/tests/test_native_input_contract.py
     - adapters/lightrag/tests/test_native_unified_trace.py
     - adapters/lightrag/tests/test_runtime_docx_and_trace.py
     - adapters/lightrag/tests/test_runtime_secret_forwarding.py
     - adapters/lightrag/tests/test_direct_service_worker.py
-  expected_passed: 23
+    - adapters/lightrag/tests/test_lightrag_modes.py
+  expected_passed: 83
   exact_failed_node_ids: []
   required_passed_node_ids:
     - adapters/lightrag/tests/test_native_unified_trace.py::test_native_snapshot_projects_one_chunk_to_paragraph_and_text_span
@@ -56,6 +59,20 @@ lightrag_native_pytest:
     - adapters/lightrag/tests/test_direct_service_worker.py::test_direct_worker_probes_before_prepare_and_keeps_external_identity
     - adapters/lightrag/tests/test_direct_service_worker.py::test_direct_launch_requires_a_service_endpoint
     - adapters/lightrag/tests/test_native_input_contract.py::test_lightrag_native_input_contract_rejects_non_docx_source
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_one_native_query_passes_tck[naive-native]
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_one_native_query_passes_tck[local-native]
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_one_native_query_passes_tck[local-protected_text_kg]
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_one_native_query_passes_tck[global-native]
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_one_native_query_passes_tck[global-protected_text_kg]
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_one_native_query_passes_tck[hybrid-native]
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_one_native_query_passes_tck[hybrid-protected_text_kg]
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_one_native_query_passes_tck[mix-native]
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_one_native_query_passes_tck[mix-protected_text_kg]
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_unchanged_release_version_cannot_mask_target_source_drift
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_target_trace_drift_does_not_produce_evidence_or_a_second_query[naive-query_mode]
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_adapter_reopens_staged_index_without_native_upload[none]
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_unknown_graph_or_source_coverage_never_scores_as_a_miss[graph-only]
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_unknown_graph_or_source_coverage_never_scores_as_a_miss[no-recall]
 
 rag_anything_pytest:
   gate_kind: adapter_pytest
@@ -135,12 +152,20 @@ platform_pytest:
   pytest: "9.1.1"
   test_paths:
     - platform/tests
-  expected_collected: 571
+  expected_collected: 585
   required_passed_node_ids:
     - platform/tests/rag_eval_platform/test_contracts.py::test_all_public_contracts_emit_json_schema
     - platform/tests/rag_eval_platform/test_contracts.py::test_zero_ingestion_receipts_bind_the_declared_policy[closed_book_no_retrieval]
     - platform/tests/rag_eval_platform/test_adapter_manifests.py::test_generation_only_worker_cannot_receive_retrieval_credentials
     - platform/tests/rag_eval_platform/test_adapter_manifests.py::test_model_capability_defaults_preserve_existing_profile_identities
+    - platform/tests/rag_eval_platform/test_adapter_manifests.py::test_lightrag_modes_preserve_previously_admitted_profile_digests
+    - platform/tests/rag_eval_platform/test_resolved_run_plan_v2.py::test_admission_checks_text_reservation_against_query_override
+    - platform/tests/rag_eval_platform/test_index_snapshots.py::test_query_only_changes_do_not_move_snapshot_lookup_key
+    - platform/tests/rag_eval_platform/test_index_snapshots.py::test_registered_workers_mount_one_nondeterministic_graph_and_query_independently
+    - platform/tests/rag_eval_platform/test_index_snapshots.py::test_interrupted_same_round_uses_isolated_mount_and_verified_case_checkpoint[verified]
+    - platform/tests/rag_eval_platform/test_index_snapshots.py::test_interrupted_same_round_uses_isolated_mount_and_verified_case_checkpoint[pending]
+    - platform/tests/rag_eval_platform/test_index_snapshots.py::test_worker_and_controller_reject_changed_bindings_before_query
+    - platform/tests/rag_eval_platform/test_index_snapshots.py::test_mounted_identity_drift_blocks_queries_and_strict_comparison
     - platform/tests/rag_eval_platform/test_webui_api_contract.py::test_webui_discovers_baselines_without_adapter_specific_branches
     - platform/tests/rag_eval_platform/test_curation_cli.py::test_partition_cli_keeps_holdout_out_of_development_catalog
     - platform/tests/rag_eval_platform/test_public_import.py::test_qasper_excludes_conflicts_missing_gold_and_inexact_evidence

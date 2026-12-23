@@ -12,6 +12,7 @@ from rag_eval.contracts.benchmark import (
 )
 from rag_eval.contracts.observation import (
     CanonicalMappingRecord,
+    LineageIntegrityStatus,
     MappingDiagnosticStatus,
     ObservationCompleteness,
     ObservationStatus,
@@ -134,8 +135,20 @@ def _selected_proof(
         edge_id for item in items for edge_id in item.provenance_edge_ids
     }
     selected_chunks = {item.native_chunk_id for item in items}
+    # A mixed transition can both retain catalog items and produce new ones.
+    # An unchanged, verified catalog copy still has the original reverse map.
+    # Classifying it as a new output would even invalidate upstream misses.
+    catalog_ids = {item.native_chunk_id for item in trace.ingestion_catalog.items}
     derived_chunks = {
-        item.output_native_chunk_id for item in trace.transformations
+        item.output_native_chunk_id
+        for item in trace.transformations
+        if not (
+            item.output_native_chunk_id in catalog_ids
+            and item.lineage_integrity_status == LineageIntegrityStatus.VERIFIED
+            and len(item.source_item_references) == 1
+            and item.source_item_references[0].native_chunk_id == item.output_native_chunk_id
+            and item.source_item_references[0].content_sha256 == item.output_content_sha256
+        )
     }
     selected_edges_by_object: dict[str, list[ProvenanceEdge]] = {}
     for edge_id in selected_edge_ids:

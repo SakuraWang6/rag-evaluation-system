@@ -69,9 +69,39 @@ When that relation cannot be proved, candidate observation is partial and the
 candidate-to-ranked transition is `unobservable`. Ranked and context stages
 may still be evaluated independently.
 
-Any future merged, summarized, expanded or compressed context identity must
-declare `verified_derivation` and provide a transformation receipt plus
-canonical coverage over the actual output content.
+The four graph modes use a `verified_derivation` transition into context.
+An unchanged chunk carries an `identity_subset` receipt with matching source
+and output IDs and content hashes. A graph statement can have a verified
+derivation from ranked chunks while its canonical coverage remains unknown.
+The adapter checks the exact rendered JSON line and its native source IDs.
+It never copies the sources' evidence edges to generated text. A missing,
+truncated or unranked source leaves the statement in the context diagnostics
+and the stage partial. The diagnostics retain the selected and dropped
+chunks, retained and dropped statements, policy, budgets and rendered context.
+
+A complete observed search with no hits and a verified reverse map can prove
+zero recall. A missing retrieval hook, incomplete provenance or an unproved
+derived output cannot prove a miss. In those cases the affected metrics stay
+`unavailable`. An absent prompt stays unobserved, including a retrieval-only
+request which never rendered an answer prompt.
+
+## Registered prepared indexes
+
+The [Python store](../../../platform/src/rag_eval/runs/index_snapshots.py)
+uses source bytes and the build configuration for lookup. It also pins the
+original build receipt and the digest of a sorted file manifest per registered
+round. A second build with identical inputs can produce different graph bytes.
+Each mount verifies the original receipt and files, copies the index into a
+fresh Worker directory and rechecks its digest. A Worker opens the isolated
+copy, verifies the target and model identities and rebuilds the observation
+map from the persisted native chunk catalog. Cache files are excluded.
+
+Artifact 2.0 retains one ingestion receipt per round. A mounted receipt
+records zero ingested documents and binds the original receipt digest,
+source Run and round. Only the controller can read saved case checkpoints.
+It validates completed cases against the plan, seed, source build, runtime
+and case bytes before resuming. An uncertain in-flight query blocks replay.
+Each A/B arm still has its own Worker and query results.
 
 ## Neutrality and conformance
 
