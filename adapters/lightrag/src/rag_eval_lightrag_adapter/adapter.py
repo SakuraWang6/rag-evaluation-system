@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from time import monotonic
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, get_args
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
@@ -60,6 +60,23 @@ ADAPTER_VERSION = "0.1.0"
 QUERY_RESPONSE_GRACE_SECONDS = 15.0
 DIRECT_SERVICE_VERSION = "external-lightrag-unverified"
 DIRECT_SERVICE_READY_STATUSES = frozenset({"healthy", "ready", "ok", "running"})
+DIRECT_SERVICE_STATUSES = DIRECT_SERVICE_READY_STATUSES | {
+    "degraded",
+    "unhealthy",
+    "failed",
+    "starting",
+    "stopped",
+    "error",
+}
+QueryMode = Literal["naive", "local", "global", "hybrid", "mix"]
+ContextPolicy = Literal["native", "protected_text_kg"]
+DIRECT_CAPABILITY_VALUES = {
+    "query_modes": get_args(QueryMode),
+    "context_policies": get_args(ContextPolicy),
+    "protected_text_modes": tuple(
+        mode for mode in get_args(QueryMode) if mode != "naive"
+    ),
+}
 TokenBudget = Annotated[int, Field(strict=True, ge=1, le=1_000_000)]
 KG_TRACE_VERSION = "1.2"
 
@@ -157,8 +174,8 @@ class LightRAGAdapterConfig(BaseModel):
     expected_target_source_digest: str | None = Field(
         default=None, pattern=r"^sha256:[0-9a-f]{64}$"
     )
-    query_mode: Literal["naive", "local", "global", "hybrid", "mix"] = "naive"
-    context_policy: Literal["native", "protected_text_kg"] = "native"
+    query_mode: QueryMode = "naive"
+    context_policy: ContextPolicy = "native"
     protected_text_tokens: TokenBudget | None = None
     max_entity_tokens: TokenBudget | None = None
     max_relation_tokens: TokenBudget | None = None
@@ -255,11 +272,39 @@ def resolve_config(raw: dict[str, Any]) -> LightRAGAdapterConfig:
     return LightRAGAdapterConfig.model_validate({**defaults, **raw})
 
 
+def _direct_status(health: dict[str, Any]) -> str:
+    value = health.get("status")
+    status = value.lower() if isinstance(value, str) else "unknown"
+    return status if status in DIRECT_SERVICE_STATUSES else "unknown"
+
+
+def _direct_capabilities(health: dict[str, Any]) -> dict[str, list[str]]:
+    """Only the external service's query options are meaningful for answer-only runs."""
+    declared = health.get("evaluation_capabilities", {})
+    if declared == {}:
+        return {}
+    # An invalid declaration cannot qualify as the absence of capability discovery.
+    if not isinstance(declared, dict) or any(
+        not isinstance(values, list) or not all(isinstance(v, str) for v in values)
+        for key, values in declared.items()
+        if key in DIRECT_CAPABILITY_VALUES
+    ):
+        return {key: [] for key in DIRECT_CAPABILITY_VALUES}
+    return {
+        key: [value for value in allowed if value in declared.get(key, [])]
+        for key, allowed in DIRECT_CAPABILITY_VALUES.items()
+    }
+
+
 def target_capabilities(
     config: LightRAGAdapterConfig, health: dict[str, Any]
 ) -> dict[str, Any]:
     """Require affirmative support on the actual serving process before upload."""
-    reported = health.get("evaluation_capabilities")
+    reported = (
+        _direct_capabilities(health)
+        if config.connection_mode == "direct_service"
+        else health.get("evaluation_capabilities")
+    )
     if not isinstance(reported, dict):
         reported = {}
     capabilities: dict[str, Any] = {}
@@ -274,7 +319,7 @@ def target_capabilities(
             capabilities[key] = values
     if isinstance(reported.get("trace_schema_version"), str):
         capabilities["trace_schema_version"] = reported["trace_schema_version"]
-    # Older naive-only installations predate capability discovery.
+    # Only naive/native can run without a capability declaration.
     if not config.uses_kg and not reported:
         return capabilities
     required = {
@@ -456,8 +501,13 @@ class LightRAGAdapter:
         self._work_dir = work_dir
         if effective.connection_mode == "direct_service":
             health = await self._connect_direct_service(effective)
+            capabilities = target_capabilities(effective, health)
+            observation = {
+                "status": _direct_status(health),
+                "evaluation_capabilities": capabilities,
+            }
             health_digest = hashlib.sha256(
-                json.dumps(health, sort_keys=True, separators=(",", ":")).encode()
+                json.dumps(observation, sort_keys=True, separators=(",", ":")).encode()
             ).hexdigest()
             return _RuntimePreparation(
                 effective_config={
@@ -471,10 +521,7 @@ class LightRAGAdapter:
                     },
                     "runtime": {
                         "connection_mode": "direct_service",
-                        "reported_core_version": health.get("core_version"),
-                        "evaluation_capabilities": target_capabilities(
-                            effective, health
-                        ),
+                        "evaluation_capabilities": capabilities,
                         "service_endpoint_digest": hashlib.sha256(
                             (effective.service_url or "").encode()
                         ).hexdigest(),
@@ -605,8 +652,8 @@ class LightRAGAdapter:
                     ready=False,
                     details={"reason": "external service health request failed"},
                 )
-            observed_status = str(payload.get("status") or "unknown")
-            ready = observed_status.casefold() in DIRECT_SERVICE_READY_STATUSES
+            observed_status = _direct_status(payload)
+            ready = observed_status in DIRECT_SERVICE_READY_STATUSES
             return NativeHealthReportV2(
                 status=observed_status,
                 ready=ready,
@@ -615,7 +662,7 @@ class LightRAGAdapter:
                     "prepared": self._prepared_system is not None,
                     "provenance_capability": "answer_only",
                     **(
-                        {}
+                        {"evaluation_capabilities": _direct_capabilities(payload)}
                         if ready
                         else {"reason": "external service health is not ready"}
                     ),
@@ -858,6 +905,7 @@ class LightRAGAdapter:
             },
             exclude_none=True,
         )
+        observe_stages = config.connection_mode == "managed_worker"
         payload = {
             "query": request.question,
             "mode": config.query_mode,
@@ -866,9 +914,9 @@ class LightRAGAdapter:
             "chunk_top_k": context_k,
             "max_total_tokens": max_tokens,
             "enable_rerank": config.enable_rerank,
-            "evaluation_trace": True,
-            "include_references": True,
-            "include_chunk_content": True,
+            "evaluation_trace": observe_stages,
+            "include_references": observe_stages,
+            "include_chunk_content": observe_stages,
             "stream": False,
         }
         payload.update(generation_payload(config, request.generation_options))
@@ -1139,11 +1187,13 @@ class LightRAGAdapter:
     async def _connect_direct_service(
         self, config: LightRAGAdapterConfig
     ) -> dict[str, Any]:
-        if self._client is None:
-            self._open_direct_client(config.service_url)
-        payload = await self._get_json("/health", timeout=5.0)
-        status = str(payload.get("status") or "").casefold()
-        if status not in DIRECT_SERVICE_READY_STATUSES:
+        try:
+            if self._client is None:
+                self._open_direct_client(config.service_url)
+            payload = await self._get_json("/health", timeout=5.0)
+        except (httpx.HTTPError, TypeError, ValueError, RuntimeError):
+            raise RuntimeError("external LightRAG health request failed") from None
+        if _direct_status(payload) not in DIRECT_SERVICE_READY_STATUSES:
             raise RuntimeError("external LightRAG health response is not ready")
         return payload
 

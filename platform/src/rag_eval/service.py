@@ -4,18 +4,29 @@ from __future__ import annotations
 
 import os
 import threading
+from contextlib import suppress
 from math import isfinite
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import uuid4
 
+from rag_eval.adapters.profiles import SystemProfile
+from rag_eval.adapters.target import check_lightrag_target
 from rag_eval.authoring import AuthoringService
 from rag_eval.contracts.run import ExperimentSpec
 from rag_eval.datasets.admission import BenchmarkAdmissionService
 from rag_eval.datasets.formal import FormalDatasetReleaseService
 from rag_eval.datasets.portfolio import BenchmarkPortfolioService
 from rag_eval.execution import RunExecutor
-from rag_eval.execution_provider import ExecutionProviderRegistry
+from rag_eval.execution_provider import ExecutionProviderRegistry, ExecutionRequest
 from rag_eval.jobs import JobRecord, JobStore
 from rag_eval.llm import LLMConfigurationService
-from rag_eval.products import ProductResources
+from rag_eval.products import (
+    EvaluationSubmission,
+    ProductResources,
+    SystemConnection,
+    effective_query_settings,
+)
 from rag_eval.reviews import (
     AnswerSupportReviewStore,
     CaseReviewStore,
@@ -41,7 +52,7 @@ from rag_eval.storage.experiments import ExperimentStore
 from rag_eval.storage.home_access import HomeAccess
 from rag_eval.storage.layout import PlatformPaths
 from rag_eval.supervisor import JobSupervisor
-from rag_eval.systems import SystemRegistry, SystemResolver
+from rag_eval.systems import ResolvedSystem, SystemRegistry, SystemResolver
 
 
 class PlatformService:
@@ -227,6 +238,91 @@ class PlatformService:
             ),
         )
 
+    def check_product_worker(
+        self,
+        connection: SystemConnection,
+        system: ResolvedSystem,
+        config: dict[str, object],
+    ) -> None:
+        """Probe identity and capabilities without sending a document or query."""
+        run_id = f"connection-test-{uuid4().hex}"
+        self.paths.product_uploads.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(
+            prefix=run_id, dir=self.paths.product_uploads, ignore_cleanup_errors=True
+        ) as name:
+            root = Path(name)
+            source, work = root / "source", root / "work"
+            source.mkdir()
+            work.mkdir()
+            handle = self.providers.get(system.provider).start(
+                ExecutionRequest(
+                    system.command, run_id, root / "worker.log", source, work
+                )
+            )
+            try:
+                health = handle.client.health()
+                if not health.ready:
+                    raise ValueError("Worker health check failed")
+                if health.identity.system_id != connection.system_id:
+                    raise ValueError(
+                        "Worker health identity does not match the selected system"
+                    )
+                if health.identity.adapter_id != system.command.adapter_id:
+                    raise ValueError(
+                        "Worker health identity does not match the selected adapter"
+                    )
+                if health.identity.adapter_id == "lightrag":
+                    check_lightrag_target(
+                        config,
+                        getattr(health, "details", {}),
+                        direct=connection.connection_mode == "direct_service",
+                    )
+            finally:
+                with suppress(Exception):
+                    handle.stop()
+
+    def _verify_query_target(
+        self, experiment: ExperimentSpec, profile: SystemProfile
+    ) -> None:
+        """Validate a standalone experiment against its actual selected profile."""
+        if profile.adapter_id != "lightrag":
+            return
+        assert self.products is not None
+        connection = self.products.get_connection(experiment.connection_key)
+        selected = experiment.adapter_config
+        if (
+            selected.get("connection_mode", "managed_worker")
+            != connection.connection_mode
+        ):
+            raise NewRunAdmissionError(
+                "LightRAG connection mode differs from the selected system"
+            )
+        if selected.get("service_url") != connection.service_url:
+            raise NewRunAdmissionError(
+                "LightRAG service_url differs from the selected system"
+            )
+        tested, _ = effective_query_settings(connection, profile)
+        # Reuse a live connection test only for the same capability requirements.
+        defaults = {
+            "query_mode": "naive",
+            "context_policy": "native",
+            "expected_target_source_digest": None,
+        }
+        if connection.readiness_is_current and all(
+            tested.get(key, default) == selected.get(key, default)
+            for key, default in defaults.items()
+        ):
+            return
+        try:
+            system = self.system_resolver.resolve_candidate(
+                connection, runtime_model_selection=experiment.runtime_model_selection
+            )
+            self.check_product_worker(connection, system, selected)
+        except Exception as exc:
+            raise NewRunAdmissionError(
+                "LightRAG Worker capability check failed"
+            ) from exc
+
     def admit_new_public_experiment(
         self,
         experiment: ExperimentSpec,
@@ -268,15 +364,28 @@ class PlatformService:
                 expected_adapter_id=experiment.adapter_id,
                 runtime_model_selection=experiment.runtime_model_selection,
             )
+            profile = None
+            if system_identity.worker_profile_kind == "product_profile":
+                if self.products is None:
+                    raise ValueError("product profiles are unavailable")
+                profile = self.products.profiles.get(
+                    system_identity.worker_profile_id,
+                    system_identity.worker_profile_version,
+                )
         except (KeyError, OSError, RuntimeError, ValueError) as exc:
             raise NewRunAdmissionError(
                 "selected System/Adapter worker profile is unavailable or invalid"
             ) from exc
-        return admit_new_public_experiment(
+        plan = admit_new_public_experiment(
             experiment,
             benchmark,
             system_identity=system_identity,
+            profile=profile,
         )
+        self.resolved_run_plans.check_binding(plan)
+        if profile is not None:
+            self._verify_query_target(experiment, profile)
+        return plan
 
     def queue_new_public_experiment(
         self,
@@ -289,13 +398,36 @@ class PlatformService:
         self.home_access.standalone()
         with self.configuration_mutation_lock:
             reference = self.admit_new_public_experiment(experiment)
-            plan = self.resolved_run_plans.get(reference)
-            return self.jobs.create_or_get_active(
-                experiment,
-                resolved_plan=reference,
-                execution_provider=plan.system.execution_provider,
-                idempotency_key=submission_id,
-            )
+            return self._enqueue(experiment, reference, submission_id)
+
+    def submit_evaluation(self, submission: EvaluationSubmission) -> JobRecord | None:
+        """Resolve once before persisting the immutable draft or queueing its job."""
+        self.home_access.standalone()
+        if self.products is None:
+            raise ValueError("product layer is disabled")
+        with self.configuration_mutation_lock, self.products.submission_transaction():
+            experiment = submission.experiment
+            plan = self.resolve_new_public_experiment(experiment)
+            self.products.create_submission(submission)
+            reference = self.resolved_run_plans.create(plan)
+            self.experiments.create(experiment)
+            if not submission.queue_requested:
+                return None
+            return self._enqueue(experiment, reference, submission.submission_id)
+
+    def _enqueue(
+        self,
+        experiment: ExperimentSpec,
+        reference: ResolvedRunPlanReferenceV2,
+        submission_id: str | None,
+    ) -> JobRecord:
+        plan = self.resolved_run_plans.get(reference)
+        return self.jobs.create_or_get_active(
+            experiment,
+            resolved_plan=reference,
+            execution_provider=plan.system.execution_provider,
+            idempotency_key=submission_id,
+        )
 
     def _schedule_post_run_reviews(self, run_id: str) -> None:
         """Start independent answer-equivalence and answer-support proposals."""

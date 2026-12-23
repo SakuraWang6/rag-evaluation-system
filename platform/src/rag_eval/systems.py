@@ -17,6 +17,7 @@ from rag_eval.adapters.model_binding import (
     model_probes,
     validate_selection,
 )
+from rag_eval.adapters.profiles import requires_product_profile
 from rag_eval.contracts.run import ExperimentSpec, RuntimeModelSelection
 from rag_eval.execution_provider import runtime_endpoint
 from rag_eval.llm import LLMConfigurationService
@@ -24,8 +25,8 @@ from rag_eval.products import (
     ConnectionComponentStatus,
     ProductResources,
     SystemConnection,
-    deep_merge,
     direct_service_endpoint_metadata,
+    effective_query_settings,
 )
 from rag_eval.runs.plans import ResolvedSystemIdentityV2, digest_json
 from rag_eval.secrets import SecretStore
@@ -47,7 +48,16 @@ class SystemRegistration(BaseModel):
     request_timeout_seconds: float = Field(default=180.0, gt=0)
     description: str = ""
 
+    def require_custom_worker(self) -> None:
+        if requires_product_profile(
+            self.system_id, self.adapter_id, self.adapter_factory
+        ):
+            raise ValueError(
+                "a bundled Worker requires a versioned product profile connection"
+            )
+
     def worker_command(self) -> WorkerCommand:
+        self.require_custom_worker()
         return WorkerCommand(
             adapter_id=self.adapter_id,
             adapter_factory=self.adapter_factory,
@@ -63,6 +73,7 @@ class SystemRegistry:
         self.root.mkdir(parents=True, exist_ok=True)
 
     def register(self, registration: SystemRegistration) -> Path:
+        registration.require_custom_worker()
         executable = Path(registration.python_executable)
         if not executable.is_absolute() or not executable.is_file():
             raise ValueError("python_executable must be an existing absolute file")
@@ -72,12 +83,25 @@ class SystemRegistry:
 
     def get(self, system_id: str) -> SystemRegistration:
         path = self.root / f"{safe_id(system_id)}.json"
-        return SystemRegistration.model_validate_json(path.read_text(encoding="utf-8"))
+        registration = SystemRegistration.model_validate_json(
+            path.read_text(encoding="utf-8")
+        )
+        if registration.system_id != system_id:
+            raise ValueError("registered system identity differs from its filename")
+        registration.require_custom_worker()
+        return registration
 
     def list(self) -> list[SystemRegistration]:
-        return [
+        registrations = (
             SystemRegistration.model_validate_json(path.read_text(encoding="utf-8"))
             for path in sorted(self.root.glob("*.json"))
+        )
+        return [
+            item
+            for item in registrations
+            if not requires_product_profile(
+                item.system_id, item.adapter_id, item.adapter_factory
+            )
         ]
 
 
@@ -103,6 +127,7 @@ class SystemReadinessRequirements:
     configuration_digest: str
     effective_endpoint_identity_digest: str
     system: ResolvedSystem
+    adapter_config: dict[str, object]
     generation: ModelReadinessRequirement | None
     embedding: ModelReadinessRequirement | None
 
@@ -357,7 +382,7 @@ def _probe_openai_model(
 
 
 class SystemResolver:
-    """Resolves product connections first, then retains every legacy registration."""
+    """Resolve versioned product connections or custom local Workers."""
 
     def __init__(
         self,
@@ -697,10 +722,11 @@ class SystemResolver:
             provider=candidate.execution_provider,
             transient_secrets=transient_secrets,
         )
+        adapter_config, _ = effective_query_settings(candidate, profile)
         generation, embedding = model_probes(
             profile,
             candidate.connection_mode,
-            deep_merge(profile.defaults["adapter_config"], candidate.adapter_overrides),
+            adapter_config,
             resolved.command.environment,
         )
         return SystemReadinessRequirements(
@@ -712,6 +738,7 @@ class SystemResolver:
                 resolved.execution_metadata["effective_endpoint_identity_digest"]
             ),
             system=resolved,
+            adapter_config=adapter_config,
             generation=generation,
             embedding=embedding,
         )

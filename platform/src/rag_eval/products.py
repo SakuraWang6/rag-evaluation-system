@@ -24,6 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from rag_eval.adapters.model_binding import bind_adapter_models
 from rag_eval.adapters.profiles import SystemProfile, SystemProfileRegistry
+from rag_eval.adapters.target import validate_query_policy
 from rag_eval.contracts.benchmark import benchmark_case_selection_id
 from rag_eval.contracts.run import ExperimentSpec, RuntimeModelSelection
 from rag_eval.evaluation.unified.scorer import scorer_source_digest
@@ -206,6 +207,9 @@ class SystemConnection(ProductModel):
             "metric_overrides": self.metric_overrides,
             "request_timeout_seconds": self.request_timeout_seconds,
         }
+        # Older observations did not check effective mode and policy together.
+        if self.profile_id == "lightrag":
+            payload["target_check_version"] = 2
         encoded = json.dumps(
             payload,
             ensure_ascii=False,
@@ -375,6 +379,29 @@ def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]
     return result
 
 
+def effective_query_settings(
+    connection: SystemConnection,
+    profile: SystemProfile,
+    draft: EvaluationDraft | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Apply the same profile limits to a connection and its final draft."""
+    adapter = deep_merge(
+        profile.defaults["adapter_config"], connection.adapter_overrides
+    )
+    query = deep_merge(profile.defaults["query_config"], connection.query_overrides)
+    if draft is not None:
+        adapter = deep_merge(adapter, draft.adapter_overrides)
+        query = deep_merge(query, draft.query_overrides)
+    validate_query_policy(
+        profile.adapter_id,
+        adapter,
+        query,
+        profile=profile,
+        connection_mode=connection.connection_mode,
+    )
+    return adapter, query
+
+
 def canonical_experiment(
     draft: EvaluationDraft,
     connection: SystemConnection,
@@ -393,17 +420,12 @@ def canonical_experiment(
     profile.validate_mode(connection.connection_mode, connection.execution_provider)
     if draft.formal:
         raise ValueError("formal experiments must be created in Advanced with frozen research artifacts")
-    adapter = deep_merge(profile.defaults["adapter_config"], connection.adapter_overrides)
-    adapter = deep_merge(adapter, draft.adapter_overrides)
-    if "query_mode" in adapter and adapter["query_mode"] not in profile.query_modes:
-        raise ValueError("query mode is not supported by the selected adapter")
+    adapter, query = effective_query_settings(connection, profile, draft)
     adapter["connection_mode"] = connection.connection_mode
     bind_adapter_models(adapter, profile, connection.connection_mode, draft.runtime_model_selection)
     if connection.connection_mode == "direct_service":
         adapter["service_url"] = connection.service_url
     require_no_public_corpus_selector(adapter)
-    query = deep_merge(profile.defaults["query_config"], connection.query_overrides)
-    query = deep_merge(query, draft.query_overrides)
     metrics = deep_merge(profile.defaults["metric_config"], connection.metric_overrides)
     metrics = deep_merge(metrics, draft.metric_overrides)
     selected_case_ids = None if draft.case_ids is None else sorted(draft.case_ids)
@@ -728,6 +750,7 @@ class ProductResources:
                 + ", ".join(forbidden_route_keys)
             )
         require_no_public_corpus_selector(connection.adapter_overrides)
+        effective_query_settings(connection, profile)
         return connection
 
     def get_connection(self, system_id: str) -> SystemConnection:

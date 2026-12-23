@@ -22,7 +22,7 @@ from rag_eval.products import (
     SystemConnection,
     SystemConnectionReadiness,
 )
-from rag_eval.runtime_admission import NewRunAdmissionError
+from rag_eval.runtime_admission import NewRunAdmissionError, admit_new_public_experiment
 from rag_eval.service import PlatformService
 from rag_eval.storage.layout import PlatformPaths
 from tests.rag_eval_platform.test_bundle_v3 import _release_context
@@ -110,6 +110,41 @@ def _preview_native_experiment(client: TestClient, release_id: str) -> Experimen
     )
     assert preview.status_code == 200
     return ExperimentSpec.model_validate(preview.json())
+
+
+def test_immutable_plan_requires_the_exact_admitted_profile(tmp_path: Path) -> None:
+    service, client, release_id = _native_product_service(tmp_path)
+    experiment = _preview_native_experiment(client, release_id)
+    assert service.formal_datasets is not None and service.products is not None
+    benchmark = service.formal_datasets.resolve_native_benchmark(
+        release_id,
+        seed=experiment.seed,
+        expected_case_selection_id=experiment.case_selection_id,
+    )
+    identity = service.resolve_new_public_experiment(experiment).system
+    profile = service.products.profiles.get(
+        identity.worker_profile_id, identity.worker_profile_version
+    )
+    assert "mix" not in profile.query_modes
+    unversioned = identity.model_copy(
+        update={"worker_profile_kind": "registered_system"}
+    )
+    with pytest.raises(NewRunAdmissionError, match="product profile"):
+        admit_new_public_experiment(experiment, benchmark, system_identity=unversioned)
+    changed = experiment.model_copy(
+        update={"adapter_config": {**experiment.adapter_config, "query_mode": "mix"}}
+    )
+    expanded = profile.model_copy(update={"query_modes": (*profile.query_modes, "mix")})
+    for invalid in (None, expanded):
+        with pytest.raises(NewRunAdmissionError, match="worker profile"):
+            admit_new_public_experiment(
+                changed, benchmark, system_identity=identity, profile=invalid
+            )
+    with pytest.raises(NewRunAdmissionError, match="query mode"):
+        admit_new_public_experiment(
+            changed, benchmark, system_identity=identity, profile=profile
+        )
+    assert service.resolved_run_plans.list() == []
 
 
 def test_formal_release_preview_and_staging_use_only_the_original_docx(

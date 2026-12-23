@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sys
 from collections import Counter
 from datetime import UTC, datetime
@@ -17,7 +18,6 @@ from threading import Thread
 
 import pytest
 from rag_eval.adapters.observation_tck import assert_unified_observation_tck
-from rag_eval.adapters.profiles import SystemProfileRegistry
 from rag_eval.artifact_contract import artifact_digest
 from rag_eval.comparison import compare_persisted_runs_v2
 from rag_eval.contracts.observation import ObservationStatus
@@ -30,11 +30,11 @@ from rag_eval.contracts.research import (
 )
 from rag_eval.contracts.run import ComparisonTier, ExperimentSpec
 from rag_eval.datasets.quick_demo import build_quick_demo
+from rag_eval.products import SystemConnection
 from rag_eval.runs.checkpoints import RoundCheckpoints
 from rag_eval.runs.index_snapshots import IndexRegistration
 from rag_eval.service import PlatformService
 from rag_eval.storage.layout import PlatformPaths
-from rag_eval.systems import SystemRegistration
 from rag_eval_lightrag_adapter.adapter import package_source_digest
 
 MODELS = ("fixture-chat:v1", "fixture-embed:v1")
@@ -43,7 +43,7 @@ TIGHT_MIX_BUDGET = 1120
 
 
 @pytest.fixture
-def ollama():
+def ollama(monkeypatch):
     calls = Counter()
 
     class Models(BaseHTTPRequestHandler):
@@ -101,10 +101,14 @@ def ollama():
             self.respond(message={"role": "assistant", "content": content}, done=True)
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Models) as server:
+        monkeypatch.setenv(
+            "RAG_EVAL_LOGICAL_ENDPOINT_LIGHTRAG_FIXTURE",
+            f"http://127.0.0.1:{server.server_port}",
+        )
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            yield f"http://127.0.0.1:{server.server_port}", calls
+            yield calls
         finally:
             server.shutdown()
             thread.join()
@@ -112,12 +116,15 @@ def ollama():
 
 def _setup(root: Path):
     service = PlatformService(PlatformPaths(root), automatic_semantic_reviews=False)
-    profile = SystemProfileRegistry().get("lightrag", "1.1.0")
-    service.systems.register(
-        SystemRegistration(
+    assert service.products is not None
+    profile = service.products.profiles.get("lightrag", "1.1.0")
+    service.products.save_connection(
+        SystemConnection(
             system_id=profile.system_id,
-            adapter_id=profile.adapter_id,
-            adapter_factory=profile.adapter_factory,
+            display_name=profile.display_name,
+            profile_id=profile.profile_id,
+            profile_version=profile.profile_version,
+            logical_endpoint_ref="lightrag.fixture",
             python_executable=sys.executable,
         )
     )
@@ -128,7 +135,7 @@ def _setup(root: Path):
     return service, profile, benchmark
 
 
-def _experiment(profile, benchmark, host, mode, policy, *, budget=BUDGET):
+def _experiment(profile, benchmark, mode, policy, *, budget=BUDGET):
     config = dict(profile.defaults["adapter_config"])
     config.update(
         query_mode=mode,
@@ -137,10 +144,8 @@ def _experiment(profile, benchmark, host, mode, policy, *, budget=BUDGET):
         model={
             "llm_binding": "ollama",
             "llm_model": MODELS[0],
-            "llm_host": host,
             "embedding_binding": "ollama",
             "embedding_model": MODELS[1],
-            "embedding_host": host,
         },
         **budget,
     )
@@ -158,12 +163,24 @@ def _experiment(profile, benchmark, host, mode, policy, *, budget=BUDGET):
 
 
 def _run(service, experiment, reference, **options):
+    plan = service.resolved_run_plans.get(reference)
+    assert plan.system.worker_profile_kind == "product_profile"
+    assert plan.system.worker_profile_id == "lightrag"
+    assert plan.system.worker_profile_version == "1.1.0"
     command = service.system_resolver.resolve(experiment.system_id).command
+    fixture_host = os.environ["RAG_EVAL_LOGICAL_ENDPOINT_LIGHTRAG_FIXTURE"]
+    for key in (
+        "OLLAMA_HOST",
+        "LLM_BINDING_HOST",
+        "QUERY_LLM_BINDING_HOST",
+        "EMBEDDING_BINDING_HOST",
+    ):
+        assert command.environment[key] == fixture_host
     record = service.executor.execute(
         experiment,
         command,
         run_id=experiment.experiment_id,
-        resolved_plan=service.resolved_run_plans.get(reference),
+        resolved_plan=plan,
         resolved_plan_reference=reference,
         **options,
     )
@@ -229,9 +246,9 @@ def _run(service, experiment, reference, **options):
 
 
 def test_naive(tmp_path, ollama):
-    host, calls = ollama
+    calls = ollama
     service, profile, benchmark = _setup(tmp_path)
-    experiment = _experiment(profile, benchmark, host, "naive", "native")
+    experiment = _experiment(profile, benchmark, "naive", "native")
     _run(service, experiment, service.admit_new_public_experiment(experiment))
     assert calls["answer"] == 5
     assert calls["extract"] == calls["keywords"] == 0
@@ -246,7 +263,7 @@ def test_naive(tmp_path, ollama):
     + [("mix", TIGHT_MIX_BUDGET)],
 )
 def test_registered_policy_pair(tmp_path, ollama, mode, limit):
-    host, calls = ollama
+    calls = ollama
     service, profile, benchmark = _setup(tmp_path)
     assert mode in profile.query_modes
     models = ModelLock(
@@ -265,7 +282,7 @@ def test_registered_policy_pair(tmp_path, ollama, mode, limit):
     analysis = AnalysisContract(analysis_seed=0)
     budget = {**BUDGET, "max_context_tokens": limit}
     pair = [
-        _experiment(profile, benchmark, host, mode, policy, budget=budget)
+        _experiment(profile, benchmark, mode, policy, budget=budget)
         for policy in ("native", "protected_text_kg")
     ]
     spec = ComparisonSpec(
@@ -333,9 +350,9 @@ def test_registered_policy_pair(tmp_path, ollama, mode, limit):
 
 
 def test_recovery_after_one_verified_case(tmp_path, ollama, monkeypatch):
-    host, calls = ollama
+    calls = ollama
     service, profile, benchmark = _setup(tmp_path)
-    arm = _experiment(profile, benchmark, host, "mix", "protected_text_kg")
+    arm = _experiment(profile, benchmark, "mix", "protected_text_kg")
     reference = service.admit_new_public_experiment(arm)
     registration = IndexRegistration(
         group_id="development-recovery",

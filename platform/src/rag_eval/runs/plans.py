@@ -242,17 +242,28 @@ class ResolvedRunPlanStore:
         self.root.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
 
+    @staticmethod
+    def _already_bound(path: Path, payload: bytes) -> bool:
+        if not path.exists():
+            return False
+        if path.read_bytes() != payload:
+            raise ValueError(
+                "experiment ID already has a different immutable resolved plan"
+            )
+        return True
+
+    def check_binding(self, plan: ResolvedRunPlanV2) -> None:
+        """Refuse a conflicting snapshot before probing a different Worker."""
+        path = self.root / f"{plan.experiment_id}.json"
+        with self._lock:
+            self._already_bound(path, canonical_artifact_bytes(plan))
+
     def create(self, plan: ResolvedRunPlanV2) -> ResolvedRunPlanReferenceV2:
         filename = f"{plan.experiment_id}.json"
         path = self.root / filename
         payload = canonical_artifact_bytes(plan)
         with self._lock:
-            if path.exists():
-                if path.read_bytes() != payload:
-                    raise ValueError(
-                        "experiment ID already has a different immutable resolved plan"
-                    )
-            else:
+            if not self._already_bound(path, payload):
                 atomic_write_bytes(path, payload)
         return ResolvedRunPlanReferenceV2(
             path=(PurePosixPath(self.root.name) / filename).as_posix(),

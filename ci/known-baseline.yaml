@@ -1,5 +1,5 @@
 schema_version: 2
-captured_at: "2026-12-23T23:37:01+08:00"
+captured_at: "2026-12-24T00:06:36+08:00"
 
 adapter_pytest:
   python: "3.11.15"
@@ -48,7 +48,7 @@ lightrag_native_pytest:
     - adapters/lightrag/tests/test_direct_service_worker.py
     - adapters/lightrag/tests/test_lightrag_modes.py
     - adapters/lightrag/tests/test_gateway_bridge.py
-  expected_passed: 115
+  expected_passed: 118
   exact_failed_node_ids: []
   required_passed_node_ids:
     - adapters/lightrag/tests/test_gateway_bridge.py::test_invalid_native_call_never_reaches_control[resize]
@@ -62,6 +62,9 @@ lightrag_native_pytest:
     - adapters/lightrag/tests/test_runtime_secret_forwarding.py::test_binding_api_keys_reach_child_environment_but_not_runtime_identity
     - adapters/lightrag/tests/test_direct_service_worker.py::test_direct_worker_probes_before_prepare_and_keeps_external_identity
     - adapters/lightrag/tests/test_direct_service_worker.py::test_direct_launch_requires_a_service_endpoint
+    - adapters/lightrag/tests/test_direct_service_worker.py::test_direct_worker_exposes_only_supported_query_capabilities
+    - adapters/lightrag/tests/test_direct_service_worker.py::test_direct_worker_rejects_malformed_capability_declarations
+    - adapters/lightrag/tests/test_direct_service_worker.py::test_direct_worker_rechecks_policy_at_prepare
     - adapters/lightrag/tests/test_native_input_contract.py::test_lightrag_native_input_contract_rejects_non_docx_source
     - adapters/lightrag/tests/test_lightrag_modes.py::test_one_native_query_passes_tck[naive-native]
     - adapters/lightrag/tests/test_lightrag_modes.py::test_one_native_query_passes_tck[local-native]
@@ -163,8 +166,18 @@ platform_pytest:
   pytest: "9.1.1"
   test_paths:
     - platform/tests
-  expected_collected: 1063
+  expected_collected: 1125
   required_passed_node_ids:
+    - platform/tests/rag_eval_platform/test_cli_system_registration.py::test_register_system_requires_product_profile_for_bundled_adapter[product-off-factory]
+    - platform/tests/rag_eval_platform/test_cli_system_registration.py::test_saved_registration_cannot_bypass_product_profile[product-on-system-id]
+    - platform/tests/rag_eval_platform/test_cli_system_registration.py::test_saved_registration_cannot_bypass_product_profile[product-off-package-root]
+    - platform/tests/rag_eval_platform/test_cli_system_registration.py::test_custom_and_fake_systems_still_resolve_without_product_profiles[product-on]
+    - platform/tests/rag_eval_platform/test_native_formal_cutover.py::test_immutable_plan_requires_the_exact_admitted_profile
+    - platform/tests/rag_eval_platform/test_system_routing_and_readiness.py::test_mix_preflight_verifies_installed_source_and_capabilities[stage_trace_modes]
+    - platform/tests/rag_eval_platform/test_system_routing_and_readiness.py::test_lightrag_queue_rechecks_changed_target_requirements_only[query-budget-too-small]
+    - platform/tests/rag_eval_platform/test_system_routing_and_readiness.py::test_advanced_lightrag_experiment_cannot_bypass_naive_readiness[profile-forbids-mix-create]
+    - platform/tests/rag_eval_platform/test_system_routing_and_readiness.py::test_advanced_lightrag_checks_mix_on_create_and_again_at_queue[support-lost]
+    - platform/tests/rag_eval_platform/test_system_routing_and_readiness.py::test_advanced_lightrag_service_url_must_match_tested_connection[direct_service]
     - platform/tests/rag_eval_platform/test_suite_history.py::test_cli_reopens_and_reimports_a_bridge_without_losing_its_aliases
     - platform/tests/rag_eval_platform/test_suite_history.py::test_independent_registrations_conflicting_via_a_bridge_block_both_ends
     - platform/tests/rag_eval_platform/test_suite_history.py::test_material_kind_is_pinned_and_cannot_change_between_batches

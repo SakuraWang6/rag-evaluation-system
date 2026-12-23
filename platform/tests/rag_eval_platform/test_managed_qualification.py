@@ -67,7 +67,8 @@ def _route(name):
 @pytest.fixture
 def make_arm(tmp_path):
     service, base, benchmark = _native_experiment(tmp_path)
-    profile = service.resolve_new_public_experiment(base).system
+    template = service.resolve_new_public_experiment(base).system
+    assert service.products is not None
 
     def build(
         code, *, worker_overrides=None, spec_overrides=None, system_overrides=None
@@ -154,17 +155,25 @@ def make_arm(tmp_path):
                 "query_config": {**base.query_config, "generate_answer": True},
             }
         )
-        system = profile.model_copy(
+        profile = service.products.profiles.latest(adapter)
+        assert profile.adapter_factory == GATEWAY_FACTORIES[adapter]
+        system = template.model_copy(
             update={
-                "adapter_id": adapter,
-                "system_id": adapter,
-                "adapter_factory": GATEWAY_FACTORIES[adapter],
-                **(system_overrides or {}),
+                "adapter_id": profile.adapter_id,
+                "system_id": profile.system_id,
+                "adapter_factory": profile.adapter_factory,
+                "worker_profile_id": profile.profile_id,
+                "worker_profile_version": profile.profile_version,
+                "worker_profile_digest": digest_json(profile.model_dump(mode="json")),
             }
         )
         plan = admit_new_public_experiment(
-            experiment, benchmark, system_identity=system
+            experiment, benchmark, system_identity=system, profile=profile
         )
+        # Inject storage drift after valid admission to exercise dispatch independently.
+        if system_overrides:
+            system = system.model_copy(update=system_overrides)
+            plan = plan.model_copy(update={"system": system})
         ref = service.resolved_run_plans.create(plan)
         digest = digest_json(system.model_dump(mode="json"))
         pin = WorkerPin(

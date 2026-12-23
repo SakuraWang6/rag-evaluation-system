@@ -122,6 +122,8 @@ def test_only_declared_profiles_supply_images_and_capabilities(
     "changes",
     [
         {"system_id": "lightrag"},
+        {"adapter_factory": "rag_eval_lightrag_adapter.adapter:create_worker_definition"},
+        {"adapter_factory": "rag_eval_lightrag_adapter:create_worker_definition"},
         {"adapter_id": "fake", "profile_id": "rag_anything"},
         {"managed_credential_keys": ["PYTHONPATH"]},
         {"direct_service_credential_key": "SECRET_API_KEY"},

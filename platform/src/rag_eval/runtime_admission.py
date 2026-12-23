@@ -6,6 +6,8 @@ from collections.abc import Mapping
 
 from pydantic import ValidationError
 
+from rag_eval.adapters.profiles import SystemProfile, requires_product_profile
+from rag_eval.adapters.target import validate_query_policy
 from rag_eval.artifact_contract import artifact_digest
 from rag_eval.contracts.benchmark import (
     NativeBenchmarkReleaseV2,
@@ -47,6 +49,7 @@ def admit_new_public_experiment(
     benchmark: NativeBenchmarkReleaseV2,
     *,
     system_identity: ResolvedSystemIdentityV2,
+    profile: SystemProfile | None = None,
 ) -> ResolvedRunPlanV2:
     """Validate every public boundary and resolve its immutable Native v2 plan."""
 
@@ -78,6 +81,40 @@ def admit_new_public_experiment(
         raise NewRunAdmissionError(
             "protected_text_tokens must be between 1 and the resolved max_context_tokens"
         )
+    if (
+        system_identity.worker_profile_kind == "registered_system"
+        and requires_product_profile(
+            system_identity.system_id,
+            system_identity.adapter_id,
+            system_identity.adapter_factory,
+        )
+    ):
+        raise NewRunAdmissionError(
+            "a bundled Worker requires a versioned product profile"
+        )
+    if system_identity.worker_profile_kind == "product_profile" and (
+        profile is None
+        or profile.profile_id != system_identity.worker_profile_id
+        or profile.profile_version != system_identity.worker_profile_version
+        or profile.adapter_id != system_identity.adapter_id
+        or profile.system_id != system_identity.system_id
+        or profile.adapter_factory != system_identity.adapter_factory
+        or digest_json(profile.model_dump(mode="json"))
+        != system_identity.worker_profile_digest
+    ):
+        raise NewRunAdmissionError("missing or mismatched resolved worker profile")
+    try:
+        validate_query_policy(
+            experiment.adapter_id,
+            experiment.adapter_config,
+            experiment.query_config,
+            profile=profile,
+            connection_mode=experiment.adapter_config.get(
+                "connection_mode", "managed_worker"
+            ),
+        )
+    except ValueError as exc:
+        raise NewRunAdmissionError(str(exc)) from exc
     try:
         metric_config = NativeMetricConfigV2.model_validate(experiment.metric_config)
     except ValidationError as exc:

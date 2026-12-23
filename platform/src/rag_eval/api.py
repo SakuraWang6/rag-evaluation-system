@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import shutil
 import sys
 import zipfile
 from asyncio import CancelledError, Task, create_task, gather
@@ -21,7 +20,6 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
 from starlette.concurrency import run_in_threadpool
 
-from rag_eval.adapters.target import check_lightrag_target
 from rag_eval.api_requests import (
     AnswerSupportReviewRequest,
     APIModel,
@@ -71,7 +69,7 @@ from rag_eval.comparison import compare_persisted_runs_v2
 from rag_eval.contracts.run import ExperimentSpec, RuntimeModelSelection
 from rag_eval.datasets.docx_render import render_docx_html
 from rag_eval.datasets.formal import FormalDatasetError
-from rag_eval.execution_provider import ExecutionRequest, cleanup_managed_run
+from rag_eval.execution_provider import cleanup_managed_run
 from rag_eval.jobs import TERMINAL_JOB_STATUSES
 from rag_eval.llm import (
     LLMConfigurationConflict,
@@ -259,47 +257,17 @@ def _run_product_system_readiness(
         connection,
         transient_secrets=transient_secrets,
     )
-    test_run_id = f"connection-test-{safe_id(connection.key)}-{uuid4_hex()}"
-    sandbox = service.paths.product_uploads / test_run_id
-    source, work = sandbox / "source", sandbox / "work"
-    source.mkdir(parents=True, exist_ok=True)
-    work.mkdir(parents=True, exist_ok=True)
     worker_status = ConnectionComponentStatus.FAILED
     worker_message: str | None = None
-    handle = None
     try:
-        handle = service.providers.get(requirements.system.provider).start(
-            ExecutionRequest(
-                command=requirements.system.command,
-                run_id=test_run_id,
-                log_path=sandbox / "worker.log",
-                source_dir=source,
-                work_dir=work,
-            )
+        service.check_product_worker(
+            connection, requirements.system, requirements.adapter_config
         )
-        health = handle.client.health()
-        if not health.ready:
-            raise ValueError("Worker health check failed")
-        identity = health.identity
-        if identity.system_id != connection.system_id:
-            raise ValueError(
-                "Worker health identity does not match the selected system"
-            )
-        if identity.adapter_id != requirements.system.command.adapter_id:
-            raise ValueError(
-                "Worker health identity does not match the selected adapter"
-            )
-        if identity.adapter_id == "lightrag" and connection.connection_mode == "managed_worker":
-            check_lightrag_target(connection.adapter_overrides, getattr(health, "details", {}))
         worker_status = ConnectionComponentStatus.PASSED
     except Exception as exc:  # noqa: BLE001
         # Provider-specific startup or health failures must leave both model
         # probes runnable and the worker check marked as failed.
         worker_message = str(exc)[:500]
-    finally:
-        if handle is not None:
-            with suppress(Exception):
-                handle.stop()
 
     # Report readiness of a Worker-owned or unused role without claiming a
     # successful network probe. Mixed local and remote roles are independent.
@@ -325,7 +293,6 @@ def _run_product_system_readiness(
         embedding_status, embedding_message = probe_model_requirement(
             requirements.embedding
         )
-    shutil.rmtree(sandbox, ignore_errors=True)
     return (
         SystemConnectionReadiness(
             configuration_digest=requirements.configuration_digest,
@@ -1928,7 +1895,7 @@ def create_app(
         ]
 
     @app.post("/api/v1/experiments")
-    async def create_experiment(experiment: ExperimentSpec) -> dict[str, Any]:
+    def create_experiment(experiment: ExperimentSpec) -> dict[str, Any]:
         try:
             service.admit_new_public_experiment(experiment)
             if not service.system_resolver.exists(experiment.connection_key):
@@ -1939,7 +1906,7 @@ def create_app(
         return experiment.model_dump(mode="json")
 
     @app.post("/api/v1/experiments/{experiment_id}/runs")
-    async def queue_run(experiment_id: str) -> dict[str, Any]:
+    def queue_run(experiment_id: str) -> dict[str, Any]:
         try:
             experiment = service.experiments.get(experiment_id)
             job = service.queue_new_public_experiment(experiment)
@@ -2968,17 +2935,19 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/v1/product/evaluation-drafts/{draft_id}/preview")
-    async def preview_evaluation_draft(draft_id: str) -> dict[str, Any]:
+    def preview_evaluation_draft(draft_id: str) -> dict[str, Any]:
         require_product()
         try:
-            return _canonical_draft(service, draft_id).model_dump(mode="json")
+            experiment = _canonical_draft(service, draft_id)
+            service.resolve_new_public_experiment(experiment)
+            return experiment.model_dump(mode="json")
         except (OSError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     default_evaluation_finalize = EvaluationFinalizeRequest()
 
     @app.post("/api/v1/product/evaluation-drafts/{draft_id}/finalize")
-    async def finalize_evaluation_draft(
+    def finalize_evaluation_draft(
         draft_id: str,
         request: EvaluationFinalizeRequest = default_evaluation_finalize,
     ) -> dict[str, Any]:
@@ -3010,21 +2979,13 @@ def create_app(
                             else None
                         ),
                     )
-                    submission = service.products.create_submission(
-                        submission
-                    )
                 spec = submission.experiment
-                service.admit_new_public_experiment(spec)
-                service.experiments.create(spec)
+                job = service.submit_evaluation(submission)
                 response: dict[str, Any] = {
                     "submission": submission.model_dump(mode="json"),
                     "experiment": spec.model_dump(mode="json"),
                 }
-                if submission.queue_requested:
-                    job = service.queue_new_public_experiment(
-                        spec,
-                        submission_id=submission.submission_id,
-                    )
+                if job is not None:
                     if job.job_id != submission.job_id:
                         raise ValueError(
                             "evaluation submission resolved to an unexpected Job"
@@ -3098,7 +3059,6 @@ def _canonical_draft(service: PlatformService, draft_id: str) -> ExperimentSpec:
         case_ids=list(benchmark.case_ids),
         system_config_digest=system_identity.system_config_digest,
     )
-    service.resolve_new_public_experiment(experiment)
     return experiment
 
 

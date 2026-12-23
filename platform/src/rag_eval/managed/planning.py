@@ -116,7 +116,7 @@ def _build(
     ):
         raise ValueError("system configuration drift")
     plan = admit_new_public_experiment(
-        experiment, benchmark, system_identity=arm.system
+        experiment, benchmark, system_identity=arm.system, profile=profile
     )
     if any(m.scorer_digest != batch.scorer_digest for m in plan.metric_descriptors):
         raise ValueError("scorer changed during suite planning")

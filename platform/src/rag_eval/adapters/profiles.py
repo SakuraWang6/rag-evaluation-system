@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from functools import cache
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -117,8 +118,32 @@ class AdapterManifest(_AdapterDeclaration):
         return profiles
 
 
-def _manifests() -> list[Path]:
+@cache
+def _bundled_manifests() -> tuple[tuple[Path, AdapterManifest], ...]:
     sources = sorted(Path(__file__).with_name("manifests").glob("*.json"))
+    return tuple(
+        (path, AdapterManifest.model_validate_json(path.read_bytes()))
+        for path in sources
+    )
+
+
+def requires_product_profile(
+    system_id: str, adapter_id: str, adapter_factory: str
+) -> bool:
+    """Bundled Workers use their versioned profile even with the product UI disabled."""
+    # The Workers re-export their factory at the package root. Reserve the
+    # package, without importing a Worker or executing an untrusted factory.
+    package = adapter_factory.partition(":")[0].partition(".")[0]
+    return any(
+        system_id == manifest.system_id
+        or adapter_id == manifest.adapter_id
+        or package == manifest.adapter_factory.partition(":")[0].partition(".")[0]
+        for _, manifest in _bundled_manifests()
+    )
+
+
+def _manifests() -> list[tuple[Path, AdapterManifest]]:
+    sources = list(_bundled_manifests())
     extra = os.environ.get("RAG_EVAL_ADAPTER_MANIFEST_DIR")
     if extra:
         directory = Path(extra).expanduser()
@@ -126,7 +151,15 @@ def _manifests() -> list[Path]:
             raise ValueError(
                 "RAG_EVAL_ADAPTER_MANIFEST_DIR must be an absolute directory"
             )
-        sources.extend(sorted(directory.glob("*.json")))
+        for path in sorted(directory.glob("*.json")):
+            manifest = AdapterManifest.model_validate_json(path.read_bytes())
+            if requires_product_profile(
+                manifest.system_id, manifest.adapter_id, manifest.adapter_factory
+            ):
+                raise ValueError(
+                    f"cannot replace a bundled product profile in {path.name}"
+                )
+            sources.append((path, manifest))
     return sources
 
 
@@ -137,8 +170,7 @@ class SystemProfileRegistry:
         self._profiles: dict[tuple[str, str], SystemProfile] = {}
         self._images: dict[str, str] = {}
         seen: set[tuple[str, str]] = set()
-        for source in _manifests():
-            manifest = AdapterManifest.model_validate_json(source.read_bytes())
+        for source, manifest in _manifests():
             # A profile selects the interpreter, a system owns a connection,
             # and an adapter selects the image. Never allow plugins to shadow
             # these identities (including normalized interpreter variable names).

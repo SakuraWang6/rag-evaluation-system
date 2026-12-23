@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 
 from rag_eval.api import create_app
 from rag_eval.authoring.providers import DEFAULT_OLLAMA_MODEL
+from rag_eval.contracts.run import ExperimentSpec
 from rag_eval.execution_provider import runtime_endpoint, runtime_service_endpoint
 from rag_eval.llm import (
     STAGE_ORDER,
@@ -38,6 +39,10 @@ from rag_eval.systems import (
     SystemRegistry,
     SystemResolver,
     probe_model_requirement,
+)
+from tests.rag_eval_platform.test_native_formal_cutover import (
+    _native_draft,
+    _native_product_service,
 )
 
 
@@ -889,37 +894,103 @@ def test_direct_system_api_exposes_boundary_and_rejects_platform_models(
     assert "owns its model configuration" in draft.json()["detail"]
 
 
-@pytest.mark.parametrize("missing", [
-    "target_source_digest", "query_modes", "stage_trace_modes", "context_policies",
-    "protected_text_modes", "trace_schema_version", None,
-])
-def test_mix_preflight_verifies_installed_source_and_capabilities(tmp_path, monkeypatch, missing):
-    service = PlatformService(PlatformPaths(tmp_path))
-    pin = "sha256:" + "a" * 64
-    capabilities = {
-        "query_modes": ["mix"], "stage_trace_modes": ["mix"], "protected_text_modes": ["mix"],
-        "context_policies": ["protected_text_kg"], "trace_schema_version": "1.2",
-    }
-    capabilities.pop(missing, None)
-    health = SimpleNamespace(
-        ready=True,
-        identity=SimpleNamespace(system_id="lightrag", adapter_id="lightrag"),
-        details={"target_source_digest": pin if missing != "target_source_digest" else "sha256:" + "b" * 64,
-                 "evaluation_capabilities": capabilities},
+def _lightrag_worker(service, monkeypatch, details):
+    checks = []
+
+    def health():
+        checks.append(True)
+        return SimpleNamespace(
+            ready=True,
+            identity=SimpleNamespace(system_id="lightrag", adapter_id="lightrag"),
+            details=details,
+        )
+
+    handle = SimpleNamespace(
+        client=SimpleNamespace(
+            health=health, query=lambda *_: pytest.fail("unexpected query")
+        ),
+        stop=lambda: None,
     )
-    asked = []
-    handle = SimpleNamespace(client=SimpleNamespace(health=lambda: health, query=asked.append),
-                             stop=lambda: None)
-    monkeypatch.setattr(service.providers.get("local"), "start", lambda _request: handle)
-    monkeypatch.setattr("rag_eval.api.probe_model_requirement", lambda _: (ConnectionComponentStatus.PASSED, None))
-    response = TestClient(create_app(service, start_supervisor=False)).post(
-        "/api/v1/product/systems/test-draft",
-        json={"connection": {
-            "connection_id": "target-B", "system_id": "lightrag", "profile_id": "lightrag",
-            "profile_version": "1.1.0", "display_name": "B",
-            "adapter_overrides": {"query_mode": "mix", "context_policy": "protected_text_kg",
-                                  "expected_target_source_digest": pin},
-        }},
+    monkeypatch.setattr(
+        service.providers.get("local"), "start", lambda _request: handle
+    )
+    monkeypatch.setattr(
+        "rag_eval.api.probe_model_requirement",
+        lambda _: (ConnectionComponentStatus.PASSED, None),
+    )
+    return checks
+
+
+def _mix_target(*, protected=True):
+    return {
+        "target_source_digest": "sha256:" + "a" * 64,
+        "evaluation_capabilities": {
+            "query_modes": ["naive", "mix"],
+            "stage_trace_modes": ["mix"],
+            "protected_text_modes": ["mix"] if protected else [],
+            "context_policies": ["native", "protected_text_kg"],
+            "trace_schema_version": "1.2",
+        },
+    }
+
+
+def _protected_mix(**overrides):
+    return {"query_mode": "mix", "context_policy": "protected_text_kg", **overrides}
+
+
+def _lightrag_preflight(tmp_path, monkeypatch, target, **settings):
+    service = PlatformService(PlatformPaths(tmp_path))
+    checks = _lightrag_worker(service, monkeypatch, target)
+    candidate = {
+        **connection().model_dump(mode="json"),
+        "profile_version": "1.1.0",
+        **settings,
+    }
+    client = TestClient(create_app(service, start_supervisor=False))
+    response = client.post(
+        "/api/v1/product/systems/test-draft", json={"connection": candidate}
+    )
+    if response.status_code == 200 and response.json()["status"] == "passed":
+        assert len(checks) == 1
+    return response
+
+
+def _preflight_rejection_reason(response):
+    if response.status_code == 200:
+        result = response.json()
+        assert result["status"] == result["worker"]["status"] == "failed"
+        return result["worker"]["message"]
+    assert response.status_code in (400, 422), response.text
+    return str(response.json()["detail"])
+
+
+@pytest.mark.parametrize(
+    "missing",
+    [
+        "target_source_digest",
+        "query_modes",
+        "stage_trace_modes",
+        "context_policies",
+        "protected_text_modes",
+        "trace_schema_version",
+        None,
+    ],
+)
+def test_mix_preflight_verifies_installed_source_and_capabilities(
+    tmp_path, monkeypatch, missing
+):
+    target = _mix_target()
+    pin = target["target_source_digest"]
+    if missing == "target_source_digest":
+        target[missing] = "sha256:" + "b" * 64
+    elif missing:
+        del target["evaluation_capabilities"][missing]
+    response = _lightrag_preflight(
+        tmp_path,
+        monkeypatch,
+        target,
+        connection_id="target-B",
+        adapter_overrides=_protected_mix(expected_target_source_digest=pin),
     )
     assert response.status_code == 200, response.text
     assert response.json()["connection_id"] == "target-B"
@@ -927,4 +998,379 @@ def test_mix_preflight_verifies_installed_source_and_capabilities(tmp_path, monk
     assert worker["status"] == ("failed" if missing else "passed")
     if missing:
         assert "LightRAG" in worker["message"]
-    assert asked == []
+
+
+@pytest.mark.parametrize(
+    "missing",
+    ["query_modes", "context_policies", "protected_text_modes", None],
+)
+def test_direct_lightrag_mix_requires_query_support_without_provenance(
+    tmp_path, monkeypatch, missing
+):
+    capabilities = {
+        "query_modes": ["mix"],
+        "context_policies": ["protected_text_kg"],
+        "protected_text_modes": ["mix"],
+    }
+    if missing:
+        del capabilities[missing]
+    target = {
+        "endpoint": "external_service",
+        "provenance_capability": "answer_only",
+        "evaluation_capabilities": capabilities,
+    }
+    response = _lightrag_preflight(
+        tmp_path,
+        monkeypatch,
+        target,
+        connection_mode="direct_service",
+        service_url="http://127.0.0.1:49153",
+        adapter_overrides=_protected_mix(),
+    )
+    if missing:
+        assert "LightRAG" in _preflight_rejection_reason(response)
+    else:
+        assert response.status_code == 200, response.text
+        assert response.json()["status"] == "passed"
+        assert "unverified" in response.json()["model"]["message"]
+
+
+@pytest.mark.parametrize("version", ["1.0.2", "1.1.0"])
+def test_lightrag_default_naive_accepts_target_without_graph_capabilities(
+    tmp_path, monkeypatch, version
+):
+    response = _lightrag_preflight(tmp_path, monkeypatch, {}, profile_version=version)
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "passed"
+
+
+@pytest.mark.parametrize(
+    ("modes", "overrides"),
+    [(["mix"], {}), (["mix", 0], _protected_mix())],
+    ids=["advertised-modes-exclude-naive", "malformed-mode-list"],
+)
+def test_lightrag_preflight_honors_declared_modes(
+    tmp_path, monkeypatch, modes, overrides
+):
+    target = _mix_target()
+    target["evaluation_capabilities"]["query_modes"] = modes
+    response = _lightrag_preflight(
+        tmp_path, monkeypatch, target, adapter_overrides=overrides
+    )
+    assert "LightRAG" in _preflight_rejection_reason(response)
+
+
+@pytest.mark.parametrize(
+    ("version", "overrides"),
+    [
+        ("1.1.0", {"context_policy": "protected_text_kg"}),
+        ("1.1.0", {"query_mode": "naive", "context_policy": "protected_text_kg"}),
+        ("1.0.2", {"query_mode": "mix"}),
+        ("1.1.0", {"query_mode": "mix", "protected_text_tokens": 128}),
+        ("1.1.0", _protected_mix(protected_text_tokens=True)),
+        ("1.1.0", _protected_mix(protected_text_tokens=0)),
+        ("1.1.0", _protected_mix(protected_text_tokens=129, max_context_tokens=128)),
+    ],
+    ids=[
+        "implicit-naive",
+        "explicit-naive",
+        "retired-mode",
+        "native-reservation",
+        "boolean-reservation",
+        "empty-reservation",
+        "oversize-reservation",
+    ],
+)
+def test_lightrag_preflight_rejects_invalid_effective_policy(
+    tmp_path, monkeypatch, version, overrides
+):
+    # Even an installation that supports Mix cannot expand an older profile.
+    response = _lightrag_preflight(
+        tmp_path,
+        monkeypatch,
+        _mix_target(),
+        profile_version=version,
+        adapter_overrides=overrides,
+    )
+    message = _preflight_rejection_reason(response)
+    assert message and any(
+        word in message.lower() for word in ("mode", "protected", "policy")
+    )
+
+
+@pytest.mark.parametrize(("budget", "expected"), [(127, "failed"), (128, "passed")])
+def test_lightrag_preflight_checks_reservation_against_query_budget(
+    tmp_path, monkeypatch, budget, expected
+):
+    response = _lightrag_preflight(
+        tmp_path,
+        monkeypatch,
+        _mix_target(),
+        adapter_overrides=_protected_mix(protected_text_tokens=128),
+        query_overrides={"max_context_tokens": budget},
+    )
+    if expected == "failed":
+        assert "protected_text_tokens" in _preflight_rejection_reason(response)
+    else:
+        assert response.status_code == 200, response.text
+        assert response.json()["status"] == "passed"
+
+
+@pytest.mark.parametrize(
+    ("saved", "draft"),
+    [
+        ({}, {"context_policy": "protected_text_kg"}),
+        (_protected_mix(), {"query_mode": "naive"}),
+        (_protected_mix(protected_text_tokens=128), {"context_policy": "native"}),
+        (_protected_mix(protected_text_tokens=128), {"max_context_tokens": 127}),
+    ],
+    ids=["implicit-naive", "changed-mode", "inherited-reservation", "changed-budget"],
+)
+def test_lightrag_product_draft_rejects_invalid_merged_policy(tmp_path, saved, draft):
+    profile = resources(tmp_path).profiles.get("lightrag", "1.1.0")
+    candidate = connection().model_copy(
+        update={"profile_version": "1.1.0", "adapter_overrides": saved}
+    )
+    evaluation = EvaluationDraft(
+        dataset_release_id="release",
+        system_id="lightrag",
+        profile_id="lightrag",
+        profile_version="1.1.0",
+        display_name="Policy",
+        adapter_overrides=draft,
+    )
+    with pytest.raises(ValueError, match="(?i)naive|protected|policy"):
+        canonical_experiment(evaluation, candidate, profile, case_ids=["case-1"])
+
+
+def _ready_lightrag_service(
+    tmp_path, monkeypatch, target, version, saved_overrides, **settings
+):
+    service, client, release_id = _native_product_service(tmp_path)
+    checks = _lightrag_worker(service, monkeypatch, target)
+    candidate = {
+        **connection().model_dump(mode="json"),
+        "profile_version": version,
+        "adapter_overrides": saved_overrides,
+        **settings,
+    }
+    assert service.products is not None
+    previous = service.products.get_connection("lightrag")
+    saved = client.post(
+        "/api/v1/product/systems",
+        json={
+            "connection": candidate,
+            "expected_updated_at": previous.updated_at.isoformat(),
+        },
+    )
+    assert saved.status_code == 200, saved.text
+    ready = client.post("/api/v1/product/systems/lightrag/test")
+    assert ready.status_code == 200 and ready.json()["status"] == "passed", ready.text
+    assert len(checks) == 1
+    return service, client, release_id, checks
+
+
+def _naive_lightrag_preview(client, release_id, version):
+    draft = client.post(
+        "/api/v1/product/evaluation-drafts",
+        json={**_native_draft(release_id), "profile_version": version},
+    )
+    assert draft.status_code == 200, draft.text
+    preview = client.get(
+        f"/api/v1/product/evaluation-drafts/{draft.json()['draft_id']}/preview"
+    )
+    assert preview.status_code == 200, preview.text
+    spec = preview.json()
+    assert spec["adapter_config"]["query_mode"] == "naive"
+    return spec
+
+
+@pytest.mark.parametrize("mode", ["managed_worker", "direct_service"])
+def test_advanced_lightrag_service_url_must_match_tested_connection(
+    tmp_path, monkeypatch, mode
+):
+    approved = "http://127.0.0.1:49153" if mode == "direct_service" else None
+    service, client, release_id, _ = _ready_lightrag_service(
+        tmp_path,
+        monkeypatch,
+        {},
+        "1.1.0",
+        {},
+        connection_mode=mode,
+        service_url=approved,
+    )
+    spec = _naive_lightrag_preview(client, release_id, "1.1.0")
+    assert spec["adapter_config"].get("service_url") == approved
+    altered = {**spec["adapter_config"], "service_url": "http://127.0.0.1:49154"}
+    rejected = client.post(
+        "/api/v1/experiments", json={**spec, "adapter_config": altered}
+    )
+    assert rejected.status_code in (400, 422), rejected.text
+    assert rejected.json()["detail"]
+    assert service.experiments.list() == []
+    assert service.resolved_run_plans.list() == []
+    accepted = client.post("/api/v1/experiments", json=spec)
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["adapter_config"].get("service_url") == approved
+
+
+@pytest.mark.parametrize("already_saved", [False, True], ids=["create", "queue"])
+@pytest.mark.parametrize(
+    ("version", "target"),
+    [("1.0.2", _mix_target()), ("1.1.0", {})],
+    ids=["profile-forbids-mix", "target-lacks-mix"],
+)
+def test_advanced_lightrag_experiment_cannot_bypass_naive_readiness(
+    tmp_path, monkeypatch, version, target, already_saved
+):
+    service, client, release_id, _ = _ready_lightrag_service(
+        tmp_path, monkeypatch, target, version, {}
+    )
+    spec = _naive_lightrag_preview(client, release_id, version)
+    spec["adapter_config"]["query_mode"] = "mix"
+    if already_saved:
+        # Persisted experiments from before the fix must face the same checks at queue time.
+        service.experiments.create(ExperimentSpec.model_validate(spec))
+        response = client.post(f"/api/v1/experiments/{spec['experiment_id']}/runs")
+    else:
+        response = client.post("/api/v1/experiments", json=spec)
+    assert response.status_code in (400, 422), response.text
+    assert response.json()["detail"]
+    assert service.jobs.list() == []
+    assert service.resolved_run_plans.list() == []
+    if not already_saved:
+        assert service.experiments.list() == []
+
+
+@pytest.mark.parametrize(
+    "target_changed", [False, True], ids=["supported", "support-lost"]
+)
+def test_advanced_lightrag_checks_mix_on_create_and_again_at_queue(
+    tmp_path, monkeypatch, target_changed
+):
+    target = _mix_target()
+    service, client, release_id, checks = _ready_lightrag_service(
+        tmp_path, monkeypatch, target, "1.1.0", {}
+    )
+    spec = _naive_lightrag_preview(client, release_id, "1.1.0")
+    spec["adapter_config"]["query_mode"] = "mix"
+    assert len(checks) == 1
+    created = client.post("/api/v1/experiments", json=spec)
+    assert created.status_code == 200, created.text
+    assert created.json()["adapter_config"]["query_mode"] == "mix"
+    assert len(checks) == 2
+    if target_changed:
+        target["evaluation_capabilities"]["query_modes"] = ["naive"]
+    queued = client.post(f"/api/v1/experiments/{spec['experiment_id']}/runs")
+    if target_changed:
+        assert queued.status_code in (400, 422), queued.text
+        assert queued.json()["detail"]
+        assert service.jobs.list() == []
+    else:
+        assert queued.status_code == 200, queued.text
+        assert queued.json()["status"] == "queued"
+        assert len(service.jobs.list()) == 1
+    assert len(checks) == 3
+
+
+@pytest.mark.parametrize(
+    (
+        "saved_overrides",
+        "draft_overrides",
+        "query",
+        "target",
+        "checks_expected",
+        "error",
+    ),
+    [
+        pytest.param({}, {}, {}, {}, 1, None, id="unchanged-naive"),
+        pytest.param({}, {"query_mode": "mix"}, {}, {}, 2, "LightRAG", id="mode-only"),
+        pytest.param(
+            {}, _protected_mix(), {}, {}, 2, "LightRAG", id="unsupported-change"
+        ),
+        pytest.param(
+            {}, _protected_mix(), {}, _mix_target(), 2, None, id="supported-change"
+        ),
+        pytest.param(
+            {},
+            {"expected_target_source_digest": "sha256:" + "b" * 64},
+            {},
+            _mix_target(),
+            2,
+            "LightRAG",
+            id="digest-only",
+        ),
+        pytest.param(
+            {"query_mode": "mix"},
+            {"context_policy": "protected_text_kg"},
+            {},
+            _mix_target(protected=False),
+            2,
+            "LightRAG",
+            id="policy-only",
+        ),
+        pytest.param(
+            _protected_mix(protected_text_tokens=128, max_context_tokens=128),
+            {},
+            {"max_context_tokens": 128},
+            _mix_target(),
+            1,
+            None,
+            id="exact-budget",
+        ),
+        pytest.param(
+            _protected_mix(protected_text_tokens=128),
+            {},
+            {"max_context_tokens": 127},
+            _mix_target(),
+            1,
+            "protected_text_tokens",
+            id="query-budget-too-small",
+        ),
+    ],
+)
+def test_lightrag_queue_rechecks_changed_target_requirements_only(
+    tmp_path,
+    monkeypatch,
+    saved_overrides,
+    draft_overrides,
+    query,
+    target,
+    checks_expected,
+    error,
+):
+    service, client, release_id, checks = _ready_lightrag_service(
+        tmp_path, monkeypatch, target, "1.1.0", saved_overrides
+    )
+    draft = client.post(
+        "/api/v1/product/evaluation-drafts",
+        json={
+            **_native_draft(release_id),
+            "profile_version": "1.1.0",
+            "adapter_overrides": draft_overrides,
+            "query_overrides": query,
+        },
+    )
+    assert draft.status_code == 200, draft.text
+    response = client.post(
+        f"/api/v1/product/evaluation-drafts/{draft.json()['draft_id']}/finalize",
+        json={"queue": True},
+    )
+    if error:
+        assert response.status_code in (400, 422), response.text
+        assert error in response.json()["detail"]
+        assert service.jobs.list() == []
+        assert service.experiments.list() == []
+        with pytest.raises(FileNotFoundError):
+            service.products.get_submission(draft.json()["draft_id"])
+    else:
+        assert response.status_code == 200, response.text
+        assert response.json()["job"]["status"] == "queued"
+        settings = response.json()["experiment"]["adapter_config"]
+        for key, value in {**saved_overrides, **draft_overrides}.items():
+            assert settings[key] == value
+        assert len(service.jobs.list()) == 1
+    assert len(checks) == checks_expected
+    assert (
+        service.products.get_connection("lightrag").adapter_overrides == saved_overrides
+    )
