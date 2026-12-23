@@ -42,6 +42,14 @@ RunId = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
 Identifier = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]+$")]
 Classification = Literal["EXPLORATORY", "CONFIRMATORY"]
 
+# Keep the new publication envelope in step with Java ReportCapacity. Archived
+# disclosures still verify their own frozen matrix, without a new admission.
+MAX_FREEZE_BYTES = 48 * 1024 * 1024
+MAX_DOMAINS = 16
+MAX_DOCUMENTS = 12_000
+MAX_EXECUTIONS = 120_000
+MAX_IDENTIFIER = 128
+
 
 class _Model(BaseModel):
     model_config = ConfigDict(
@@ -82,28 +90,19 @@ class _Batch(_Model):
             or len({run.experiment_id for run in self.runs}) != len(self.runs)
         ):
             raise ValueError("incomplete or duplicate batch")
-        arms = {run.arm_code for run in self.runs}
-        members = {run.member_id for run in self.runs}
-        self.protocol.validate_codes(arms)
-        if any(
-            len(
-                {
-                    getattr(run, attribute)
-                    for run in self.runs
-                    if getattr(run, key) == value
-                }
-            )
-            != 1
-            for attribute, key, values in (
-                ("domain", "member_id", members),
-                ("config_digest", "arm_code", arms),
-            )
-            for value in values
-        ):
-            raise ValueError("inconsistent domain or configuration")
-        if len({(run.member_id, run.arm_code) for run in self.runs}) != len(
-            self.runs
-        ) or len(members) * len(arms) != len(self.runs):
+        members = {}
+        configs = {}
+        pairs = set()
+        for run in self.runs:
+            if (
+                members.setdefault(run.member_id, run.domain) != run.domain
+                or configs.setdefault(run.arm_code, run.config_digest)
+                != run.config_digest
+            ):
+                raise ValueError("inconsistent domain or configuration")
+            pairs.add((run.member_id, run.arm_code))
+        self.protocol.validate_codes(set(configs))
+        if len(pairs) != len(self.runs) or len(members) * len(configs) != len(pairs):
             raise ValueError("incomplete arm matrix")
         return self
 
@@ -111,7 +110,14 @@ class _Batch(_Model):
 class FreezeRequest(_Batch):
     @model_validator(mode="after")
     def check_registration(self):
-        plan_for(self.analysis, {run.domain for run in self.runs})
+        domains = {run.domain for run in self.runs}
+        plan_for(self.analysis, domains)
+        if (
+            len(domains) > MAX_DOMAINS
+            or len({run.member_id for run in self.runs}) > MAX_DOCUMENTS
+            or any(len(run.experiment_id) > MAX_IDENTIFIER for run in self.runs)
+        ):
+            raise ValueError("report capacity exceeded")
         return self
 
 
@@ -216,6 +222,7 @@ def _verified_cases(service: PlatformService, batch: _Batch):
     sources = {}
     analysis_digest = digest_json(batch.analysis)
     protocol = batch.protocol
+    executions = 0
     for run in batch.runs:
         record = service.run_records.get(run.run_id)
         binding = service.paths.home / "managed" / run.run_id / "dispatch.json"
@@ -250,6 +257,12 @@ def _verified_cases(service: PlatformService, batch: _Batch):
             raise ValueError("unverified study model profile")
         publication(service.run_history, record)
         plan = service.run_history.plan(run.run_id)
+        executions += len(plan.case_ids) * plan.repetitions
+        if isinstance(batch, FreezeRequest) and (
+            executions > MAX_EXECUTIONS
+            or any(len(key) > MAX_IDENTIFIER for key in plan.case_ids)
+        ):
+            raise ValueError("report capacity exceeded")
         if isinstance(batch, FreezeRequest) and (
             not plan.primary_scope
             or plan.primary_scope.model_dump(mode="json")
@@ -701,7 +714,7 @@ def freeze_report(service: PlatformService, request: FreezeRequest) -> dict:
     )
     snapshot = _freeze_projection(service, batch, decisions)
     raw = canonical_artifact_bytes(snapshot)
-    digest = artifact_digest(snapshot)
+    digest = "sha256:" + hashlib.sha256(raw).hexdigest()
     destination = _path(service, batch.study_id, digest)
     destination.parent.mkdir(mode=0o700, exist_ok=True, parents=True)
     # Concurrent freezes can converge on an existing version, never replace it.

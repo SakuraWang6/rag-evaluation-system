@@ -146,6 +146,7 @@ class StudyManifest {
         }
         var identities = new HashSet<String>();
         configs.forEach(value -> require(identities.add(value.asText()), 409, "DUPLICATE_CONFIGURATION"));
+        ReportCapacity.check(manifest);
         qualification.qualify(manifest);
         StudyComparison.project(manifest);
         return manifest.put("queries", queries).put("prepare_upper_bound", preparations);
@@ -168,6 +169,7 @@ class StudyManifest {
 
     void revalidate(JsonNode manifest) {
         StudyProtocol.frozen(manifest.required("analysis"));
+        ReportCapacity.check(manifest);
         StudyQualification.verifyHoldout(manifest);
         StudyComparison.project(manifest);
         qualification.verifyRoutes(manifest);

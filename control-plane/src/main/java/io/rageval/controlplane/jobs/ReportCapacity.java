@@ -1,0 +1,42 @@
+package io.rageval.controlplane.jobs;
+
+import static io.rageval.controlplane.jobs.Job.require;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import java.util.regex.Pattern;
+
+/** Bound the full report and the case index before an execution slot can be allocated. */
+final class ReportCapacity {
+    static final int MAX_DOMAINS = 16;
+    static final int MAX_DOCUMENTS = 12_000;
+    static final int MAX_EXECUTIONS = 120_000;
+    // Each current role is a fixed, short code. The longest domain is 80 ASCII bytes.
+    // Allow 1 KiB per run for the freeze request, 2 KiB per document and
+    // 64 KiB per domain for the summary. Case coordinates are added after verification.
+    static final int MAX_FREEZE_BYTES = 48 * 1024 * 1024;
+    static final int MAX_SUMMARY_BYTES = 32 * 1024 * 1024;
+    private static final Pattern ID = Pattern.compile("[A-Za-z0-9_-]{1,128}");
+
+    private ReportCapacity() {}
+
+    static void check(JsonNode manifest) {
+        var plans = manifest.required("plans");
+        int arms = manifest.required("arms").size();
+        int domains = manifest.at("/analysis/inference/domains").size();
+        require(arms >= 2 && arms <= 4 && domains <= MAX_DOMAINS && plans.size() <= arms * MAX_DOCUMENTS,
+                422, "REPORT_CAPACITY_EXCEEDED");
+        long executions = 0;
+        for (var item : plans) {
+            var plan = item.required("expected");
+            var cases = plan.required("case_ids");
+            executions += (long) cases.size() * plan.required("repetitions").intValue();
+            require(executions <= MAX_EXECUTIONS, 422, "REPORT_CAPACITY_EXCEEDED");
+            checkKey(plan.required("experiment_id"));
+            cases.forEach(ReportCapacity::checkKey);
+        }
+    }
+
+    private static void checkKey(JsonNode id) {
+        require(id.isTextual() && ID.matcher(id.textValue()).matches(), 422, "INVALID_REPORT_IDENTIFIER");
+    }
+}

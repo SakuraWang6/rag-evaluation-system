@@ -304,6 +304,14 @@ managed_eval create-suite-plans papers-internal-holdout 1 --digest "$digest" \
 - [#35](https://github.com/SakuraWang6/rag-evaluation-system/issues/35) 的 `PUBLIC_HOLDOUT` 必须由受控来源证明材料真实，且使用真实 Worker、经核验的模型和两个独立来源。`qasper`、`papers`、`science` 归属 QASPER，`tatqa`、`finance` 归属 TAT-QA。未知或来源不符的领域返回 `409 UNVERIFIED_DOMAIN`，同一来源拆成两个领域返回 `409 DEPENDENT_DOMAINS`。修改标签无法升级合成材料。
 - 同域多个套件按独立原文档家族合计。重复家族或额度池禁止入选。每份成员计划用 `primary_scope` 固定可答题数和逐题适用性摘要。各臂的题目、适用性和重复次数须完全一致。预览只展示总家族数 `family_count`、至少含一道可答题的家族数 `primary_family_count` 和仅拒答家族数 `refusal_only_family_count`。预览、登记和批准前按域核对主指标适用家族数，低于门槛返回 `409 INSUFFICIENT_DOCUMENTS_<大写领域名>`，不占用额度。达到门槛仍须在报告中复核实际完整配对数。
 
+#### 报告容量与复核
+
+单批最多 16 个领域、12,000 篇文档、4 个实验组，所有组和重复合计最多 120,000 个执行题次。实验及题目标识限定 1 至 128 位 ASCII 字母、数字、下划线或连字符。预览、登记、授权与启动前核对同一矩阵。超限返回 `422 REPORT_CAPACITY_EXCEEDED`，标识不合格返回 `422 INVALID_REPORT_IDENTIFIER`。按真实完整矩阵另定预登记规模，避免事后截断分母。
+
+Java 向受控引擎提交的冻结正文上限为 48 MiB。读取完整报告和复验套件时的内部响应上限为 32 MiB，覆盖每篇 2 KiB 加每域 64 KiB 的投影预算。Java 随后用已核验检查点追加逐题索引。超出内部响应上限返回 `502 ENGINE_RESPONSE_TOO_LARGE`。单任务交接仍限制为 4 MiB、20 秒。整批复验、冻结和报告读取允许 2 小时，报告超时返回 `504 REPORT_TIMEOUT`。部署方应为这些路由配置足够的代理时限。延长计算时限不延长授权，读取仍须兑换一次性凭证并在交付前复查有效期和撤销状态。
+
+`./mvnw -f control-plane/pom.xml -Dtest=ReportTransportTest,St024Test test` 可从仓库根目录复核。其中前者以合成裁决代替真实作业和身份探测，通过签名 HTTP 请求执行冻结、授权回调、摘要校验、拒绝重放及撤销后读取。每域 5,110 篇、2,000 次重采样的两域结果超过 4 MiB，每域 1,789 篇另测 50,000 次重采样。后者用隔离数据库和模拟 Worker 验证实际审批、作业、披露与审计。两种测试都不访问正式封存材料。
+
 #### 判读报告
 
 `managed-report/3` 将文档分母、配对统计、计算结果、诊断和已计量查询成本纳入冻结摘要。每次读取复验整批原始产物。历史报告保留原冻结内容。详见[文档等权分析](../docs/design/02-evaluation.md)和[合成校准记录](../docs/research/inference-calibration.json)。

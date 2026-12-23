@@ -31,6 +31,12 @@ public class PythonClient {
             .retryOnConnectionFailure(false).connectTimeout(Duration.ofSeconds(3))
             .callTimeout(Duration.ofSeconds(20)).build();
 
+    // Whole-batch verification and the predeclared bootstrap run before the
+    // first response byte. Keep the short handoff deadlines for single jobs.
+    private final OkHttpClient batchClient = client.newBuilder()
+            .callTimeout(Duration.ofHours(2)).readTimeout(Duration.ofHours(2))
+            .writeTimeout(Duration.ofMinutes(2)).build();
+
     PythonClient(@Value("${jobs.python-url:http://127.0.0.1:8765}") URI endpoint,
                  ObjectMapper mapper, ServiceTokens tokens) {
         if (endpoint.getHost() == null || endpoint.getUserInfo() != null || endpoint.getQuery() != null
@@ -68,9 +74,14 @@ public class PythonClient {
     }
 
     ObjectNode report(boolean freeze, byte[] body) {
+        if (freeze && body.length > ReportCapacity.MAX_FREEZE_BYTES) {
+            throw new GatewayException(422, "REPORT_CAPACITY_EXCEEDED");
+        }
         try {
             return exchange("POST", freeze ? "/reports/freeze" : "/reports/read",
                     freeze ? "freeze-report" : "read-report", null, ServiceTokens.digest(body), 0, body);
+        } catch (java.io.InterruptedIOException timeout) {
+            throw new GatewayException(504, "REPORT_TIMEOUT");
         } catch (IOException unavailable) {
             throw new GatewayException(503, "ENGINE_UNAVAILABLE");
         }
@@ -128,7 +139,10 @@ public class PythonClient {
                 .header("Authorization", "Bearer " + bearer)
                 .method(method, method.equals("GET") ? null : RequestBody.create(body, MediaType.get("application/json")))
                 .build();
-        try (var response = client.newCall(request).execute()) {
+        boolean bulkRead = purpose.equals("read-report") || purpose.equals("resolve-suite");
+        int limit = bulkRead ? ReportCapacity.MAX_SUMMARY_BYTES : MAX_RESPONSE;
+        var transport = bulkRead || purpose.equals("freeze-report") ? batchClient : client;
+        try (var response = transport.newCall(request).execute()) {
             if (!response.isSuccessful()) {
                 if (purpose.equals("read-report") && (response.code()==403 || response.code()==401)) {
                     throw new GatewayException(403, "DISCLOSURE_FORBIDDEN");
@@ -142,8 +156,14 @@ public class PythonClient {
             if (purpose.equals("stop")) {
                 return mapper.createObjectNode();
             }
-            byte[] bytes = response.body().byteStream().readNBytes(MAX_RESPONSE + 1);
-            if (bytes.length > MAX_RESPONSE || !(mapper.readTree(bytes) instanceof ObjectNode result)) {
+            if (response.body().contentLength() > limit) {
+                throw new GatewayException(502, "ENGINE_RESPONSE_TOO_LARGE");
+            }
+            byte[] bytes = response.body().byteStream().readNBytes(limit + 1);
+            if (bytes.length > limit) {
+                throw new GatewayException(502, "ENGINE_RESPONSE_TOO_LARGE");
+            }
+            if (!(mapper.readTree(bytes) instanceof ObjectNode result)) {
                 throw new IOException("Malformed engine reply");
             }
             return result;

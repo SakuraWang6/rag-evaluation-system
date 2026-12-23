@@ -87,6 +87,32 @@ def _client(service):
     )
 
 
+def test_freeze_rejects_an_oversized_body_before_parsing_or_storage(
+    tmp_path, monkeypatch
+):
+    from rag_eval.managed import api
+
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    service = fixture(tmp_path)
+    monkeypatch.setattr(api, "MAX_FREEZE_BYTES", 8)
+    with _client(service) as client:
+        response = _post(client, "freeze", {"runs": []})
+        assert response.status_code == 413
+        assert "REPORT_CAPACITY_EXCEEDED" in response.text
+        assert not (tmp_path / "managed" / "reports").exists()
+
+
+def test_freeze_capacity_applies_to_new_batches_only(monkeypatch):
+    batch, _ = _paired_study("AB", size=8)
+    body = batch.model_dump_json()
+    monkeypatch.setattr(reports, "MAX_DOCUMENTS", 16)
+    assert FreezeRequest.model_validate_json(body) == batch
+    monkeypatch.setattr(reports, "MAX_DOCUMENTS", 15)
+    with pytest.raises(ValueError, match="capacity"):
+        FreezeRequest.model_validate_json(body)
+    assert reports._ArchivedBatch.model_validate_json(body).runs == batch.runs
+
+
 def test_read_requires_distinct_scope_and_successful_one_time_authorization(
     tmp_path, monkeypatch
 ):

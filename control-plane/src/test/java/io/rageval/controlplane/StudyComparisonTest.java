@@ -22,6 +22,30 @@ class StudyComparisonTest extends MeteredStudySupport {
     }
 
     @Test
+    void rejectAnUndeliverableBatchBeforeAnyStudyOrQuotaIsCreated() throws Exception {
+        var invalid = suiteBody("bad", 1);
+        for (String code : List.of("A", "B", "C")) {
+            plans.get("bad-1-" + code).withArray("case_ids").add("q".repeat(129));
+        }
+        var invalidId = postAs("owner", "researcher", "studies", publish(invalid), 422);
+        assertThat(invalidId.path("code").asText()).isEqualTo("INVALID_REPORT_IDENTIFIER");
+        var tooLarge = suiteBody("papers", 1);
+        var bounded = suiteBody("finance", 1);
+        for (String code : List.of("A", "B", "C")) {
+            plans.get("papers-1-" + code).put("repetitions", 8001);
+            plans.get("finance-1-" + code).put("repetitions", 8000);
+        }
+        var rejected = postAs("owner", "researcher", "studies", publish(tooLarge), 422);
+        assertThat(rejected.path("code").asText()).isEqualTo("REPORT_CAPACITY_EXCEEDED");
+        assertThat(count("SELECT count(*) FROM eval_studies")).isZero();
+        var atLimit = propose(publish(bounded));
+        assertThat(atLimit.required("queries").intValue()).isEqualTo(120000);
+        assertThat(count("SELECT count(*) FROM sealed_test_grants")).isZero();
+        assertThat(count("SELECT count(*) FROM grant_arms")).isZero();
+        assertThat(count("SELECT count(*) FROM eval_jobs")).isZero();
+    }
+
+    @Test
     void scopeMustBePresentAndIdenticalOnEverySelectedArm() throws Exception {
         var catalog = suiteBody("papers", 1);
         plans.get("papers-1-A").remove("primary_scope");
@@ -167,7 +191,7 @@ class StudyComparisonTest extends MeteredStudySupport {
         var catalog = suiteBody("papers", 1);
         suites.get("papers").put("source_dataset", "qasper").put("synthetic_source", true);
         var references = catalog.putArray("plans");
-        String batch = baseline + "-" + candidate;
+        String batch = (baseline + "-" + candidate).replace('.', '_');
         for (String code : List.of("baseline", "candidate")) {
             String build = code.equals("baseline") ? baseline : candidate;
             String id = batch + "-" + code;

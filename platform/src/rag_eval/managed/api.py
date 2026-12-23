@@ -20,6 +20,7 @@ from rag_eval.managed.admission import Attempt, Dispatch, resolve
 from rag_eval.managed.engine import ManagedEngine, preflight
 from rag_eval.managed.receipts import publication
 from rag_eval.managed.reports import (
+    MAX_FREEZE_BYTES,
     FreezeRequest,
     ReadRequest,
     freeze_report,
@@ -149,13 +150,21 @@ def create_managed_app(
 
     @app.post("/internal/v1/reports/freeze")
     async def freeze(request: Request):
-        body = await request.body()
+        payload = bytearray()
+        async for chunk in request.stream():
+            if len(payload) + len(chunk) > MAX_FREEZE_BYTES:
+                raise HTTPException(413, "REPORT_CAPACITY_EXCEEDED")
+            payload.extend(chunk)
+        body = bytes(payload)
+        del payload
         engine.tokens.verify(
             request.headers.get("Authorization"), "freeze-report", None, body
         )
-        return await run_in_threadpool(
-            freeze_report, service, FreezeRequest.model_validate_json(body)
-        )
+
+        def publish():
+            return freeze_report(service, FreezeRequest.model_validate_json(body))
+
+        return await run_in_threadpool(publish)
 
     @app.post("/internal/v1/reports/read")
     async def read(request: Request):
@@ -182,7 +191,13 @@ def create_managed_app(
                     raise HTTPException(403, "DISCLOSURE_DENIED")
         except (httpx.HTTPError, ValueError):
             raise HTTPException(503, "DISCLOSURE_UNAVAILABLE") from None
-        return await run_in_threadpool(read_report, service, query)
+
+        def deliver():
+            # Build the large JSON response off the event loop. The signed
+            # projection has already been validated and contains only JSON data.
+            return JSONResponse(read_report(service, query))
+
+        return await run_in_threadpool(deliver)
 
     @app.put(route, status_code=202)
     async def dispatch(job_id: UUID, request: Request):
