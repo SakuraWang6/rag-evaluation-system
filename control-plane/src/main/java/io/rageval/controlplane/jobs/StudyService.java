@@ -7,7 +7,6 @@ import static io.rageval.controlplane.jobs.Job.uuid;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import java.util.List;
 import java.util.UUID;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
@@ -58,15 +57,42 @@ class StudyService {
     ObjectNode preview(UUID id, String owner) {
         JsonNode manifest = study(id, owner);
         var result = store.mapper.createObjectNode().put("study_id", id.toString())
-                .put("preview_digest", StudyManifest.fingerprint(manifest))
-                .put("run_count", manifest.required("plans").size())
+                .put("preview_digest", StudyManifest.fingerprint(manifest));
+        describe(result, manifest);
+        var current = jdbc.queryForList("""
+                SELECT study_classification(registration_id) FROM experiment_registrations WHERE study_id=?
+                """, String.class, id);
+        result.put("classification", current.isEmpty()
+                ? manifest.required("classification").textValue() : current.getFirst());
+        return result;
+    }
+
+    private void describe(ObjectNode result, JsonNode manifest) {
+        result.put("run_count", manifest.required("plans").size())
                 .put("queries", manifest.required("queries").longValue())
                 .put("prepare_upper_bound", manifest.required("prepare_upper_bound").longValue());
         result.set("arms", manifest.required("arms"));
-        result.set("protocol", StudyProtocol.frozen(manifest.required("analysis")).definition());
-        result.set("analysis", manifest.required("analysis"));
-        result.set("classification", manifest.required("classification"));
-        return result;
+        result.set("design_classification", manifest.required("classification"));
+        var comparison = StudyComparison.forRead(manifest);
+        if (!comparison.has("conflict")) {
+            result.set("protocol", StudyProtocol.frozen(manifest.required("analysis")).definition());
+            result.set("analysis", StudyComparison.analysis(manifest.required("analysis")));
+            result.set("execution_policy", StudyComparison.executionPolicy(manifest.required("execution_policy")));
+        }
+        result.set("comparison", comparison);
+
+        // Quota is a live balance. It may change independently of the signed-off comparison.
+        var domains = result.putArray("domains");
+        manifest.required("suites").forEach(s -> domains.add(s.required("domain")));
+        var budgets = result.putArray("budgets");
+        jdbc.query("""
+                SELECT s.suite_id,greatest(0,p.batch_limit-count(g.grant_id))
+                FROM jsonb_to_recordset(?::jsonb) AS s(suite_id uuid,pool_id uuid)
+                JOIN holdout_pools p USING(pool_id) LEFT JOIN sealed_test_grants g USING(pool_id)
+                GROUP BY s.suite_id,p.batch_limit ORDER BY s.suite_id
+                """, rs -> {
+            budgets.addObject().put("suite_id", rs.getString(1)).put("batches_remaining", rs.getInt(2));
+        }, manifest.required("suites").toString());
     }
 
     ObjectNode register(UUID id, String owner, JsonNode request, boolean replay) {
@@ -83,9 +109,10 @@ class StudyService {
             require(created == 1, 409, "STUDY_FROZEN");
             for (var suite : manifest.required("suites")) {
                 jdbc.update("""
-                        INSERT INTO registration_suites(registration_id,suite_id,pool_id,manifest_digest)
-                        VALUES (?,?,?,?)
-                        """, id, uuid(suite,"suite_id"), uuid(suite,"pool_id"), digest(suite,"manifest_digest"));
+                        INSERT INTO registration_suites(registration_id,suite_id,pool_id,manifest_digest,batch_id)
+                        VALUES (?,?,?,?,?)
+                        """, id, uuid(suite,"suite_id"), uuid(suite,"pool_id"), digest(suite,"manifest_digest"),
+                        uuid(suite,"batch_id"));
             }
         }
         return store.mapper.createObjectNode().put("study_id", study.toString())
@@ -120,26 +147,14 @@ class StudyService {
                 .put("study_id", row.get("study_id").toString())
                 .put("registration_digest", row.get("registration_digest").toString())
                 .put("decision", row.get("decision") == null ? "PENDING" : row.get("decision").toString());
-        for (String key : List.of("arms", "analysis", "queries", "prepare_upper_bound", "execution_policy")) {
-            result.set(key, manifest.required(key));
-        }
-        var domains = result.putArray("domains");
-        manifest.required("suites").forEach(s -> domains.add(s.required("domain")));
-        var budgets = result.putArray("budgets");
-        jdbc.query("""
-                SELECT s.suite_id,greatest(0,p.batch_limit-count(g.grant_id))
-                FROM registration_suites s JOIN holdout_pools p USING(pool_id)
-                LEFT JOIN sealed_test_grants g USING(pool_id)
-                WHERE s.registration_id=? GROUP BY s.suite_id,p.batch_limit ORDER BY s.suite_id
-                """, rs -> {
-            budgets.addObject().put("suite_id", rs.getString(1)).put("batches_remaining", rs.getInt(2));
-        }, id);
+        require(StudyManifest.fingerprint(manifest).equals(row.get("registration_digest")), 409, "REGISTRATION_DRIFT");
+        describe(result, manifest);
         result.put("classification", row.get("classification").toString());
         jdbc.query("""
                 SELECT reference_registration_id,exception_reason,exception_digest
                 FROM exception_requests WHERE registration_id=?
                 """, rs -> {
-            result.put("reference_registration_id",rs.getString(1)).put("exception_reason",rs.getString(2))
+            result.put("reference_registration_id",rs.getString(1)).put("exception_reason", ExceptionService.displayReason(rs.getString(2)))
                     .put("exception_digest",rs.getString(3));
         }, id);
         return result;
@@ -191,11 +206,12 @@ class StudyService {
                 JOIN suite_members m ON m.suite_id = g.suite_id
                 JOIN suite_plans p ON p.member_id=m.member_id AND p.arm_code=a.arm_code
                 WHERE g.registration_id=? AND g.suite_id=? AND m.member_id=? AND a.arm_code=?
-                    AND a.config_digest=? AND p.expected=?::jsonb
+                    AND a.config_digest=? AND p.expected=?::jsonb AND p.batch_id=?
                 """, admissionId, owner, study, expected.required("experiment_id").asText(),
                 expected.required("plan_ref").asText(), digest(expected,"plan_digest"), item.required("policy").toString(),
                 registration, uuid(item,"suite_id"), uuid(item,"member_id"), item.required("arm_code").asText(),
-                digest(expected,"config_digest"), expected.toString());
+                digest(expected,"config_digest"), expected.toString(),
+                uuid(item, "batch_id"));
         require(inserted == 1, 409, "INVALID_ALLOCATION");
         admission.startStudyMember(admissionId, study, owner);
     }

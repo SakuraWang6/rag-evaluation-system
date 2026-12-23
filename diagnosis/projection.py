@@ -55,7 +55,8 @@ class Run(Record):
     run_id: RunId
     artifact_digest: Digest
     member_id: Identifier
-    domain: Literal["qasper", "tatqa"]
+    # Preserve the registered suite label for exact same-domain pairing.
+    domain: Literal["qasper", "tatqa", "papers", "science", "finance"]
     arm_code: Literal["A", "B", "C", "D", "baseline", "candidate"]
     answerable: Count
     judged: Count

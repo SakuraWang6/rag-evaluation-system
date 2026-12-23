@@ -15,6 +15,21 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 class ManagedPolicyTest extends ManagedTestSupport {
     @Test
+    void anUnboundStoredAdmissionCannotStartANewDevelopmentRun() throws Exception {
+        var plan = python.resolve("one");
+        plan.withObject("/research").put("synthetic", false);
+        var id = admit(plan, randomUUID(), null);
+        var body = mapper.createObjectNode().put("admission_id", id.toString());
+        var response = exchange("POST", JOBS, body, java.util.Map.of(
+                "X-Principal-Id", "researcher-1", "X-Role", "researcher",
+                "X-Proxy-Secret", PROXY, "Idempotency-Key", randomUUID().toString()));
+        assertThat(response.status()).isEqualTo(409);
+        assertThat(response.body().path("code").asText()).isEqualTo("UNPUBLISHED_PLAN");
+        assertThat(submit(id, randomUUID().toString()).status()).isEqualTo(403);
+        assertThat(count("SELECT count(*) FROM eval_jobs")).isZero();
+    }
+
+    @Test
     void acceptanceChecksTheOriginalGrantAndLiveLeaseBeforeBinding() throws Exception {
         seal();
         UUID job = submit(admit("one"));

@@ -7,7 +7,9 @@ import static io.rageval.controlplane.jobs.Job.uuid;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.text.Normalizer;
 import java.util.UUID;
+import java.util.regex.Pattern;
 import org.slf4j.MDC;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
@@ -19,6 +21,17 @@ import org.springframework.transaction.annotation.Transactional;
 @Component
 @Transactional(propagation = Propagation.MANDATORY)
 class ExceptionService {
+    private static final Pattern RESTRICTED = Pattern.compile(
+            "(?iu)[\\\\{}]|(?:^|[^a-z0-9])/\\S|(?:^|\\s)\\S+/\\S+/\\S+|%2f|%5c|\\.\\.|"
+                    + "密钥|口令|令牌|密码|私钥|private\\s+key|authorization|eyJ[\\w-]+\\.[\\w-]+\\.[\\w-]+|"
+                    + "(?:^|[^a-z0-9])(?:sk-|gh[oprsu]_|github_pat_|xox[baprs]-|(?:AKIA|ASIA)[A-Z0-9]{16}|"
+                    + "bearer|secret|passw(?:or)?d|token|api[\\s_-]*key)");
+
+    static String displayReason(String reason) {
+        String normalized = Normalizer.normalize(reason, Normalizer.Form.NFKC);
+        return RESTRICTED.matcher(normalized).find() ? null : reason;
+    }
+
     private final JobStore store;
     private final JdbcTemplate jdbc;
 
@@ -32,6 +45,7 @@ class ExceptionService {
         String expected = digest(body, "registration_digest");
         UUID reference = uuid(body, "reference_registration_id");
         String reason = field(body, "exception_reason");
+        require(replay || displayReason(reason) != null, 422, "PRIVATE_EXCEPTION_REASON");
         var registrations = jdbc.queryForList("""
                 SELECT registration_digest FROM experiment_registrations
                 WHERE registration_id=? AND registered_by=? FOR UPDATE
@@ -62,15 +76,18 @@ class ExceptionService {
 
     /** Called under the target registration lock and all pool locks, in the decision transaction. */
     boolean approveIfRequested(UUID id, String actor, JsonNode body) {
-        var requests = jdbc.queryForList("SELECT exception_digest FROM exception_requests WHERE registration_id=?",
-                String.class, id);
+        var requests = jdbc.queryForList("""
+                SELECT exception_digest,exception_reason FROM exception_requests WHERE registration_id=?
+                """, id);
         if (requests.isEmpty()) {
             require(!body.has("exception_digest"), 409, "EXCEPTION_NOT_REQUESTED");
             return false;
         }
         require(body.has("exception_digest"), 409, "EXCEPTION_APPROVAL_REQUIRED");
         String expected = digest(body, "exception_digest");
-        require(expected.equals(requests.getFirst()), 409, "EXCEPTION_DRIFT");
+        require(expected.equals(requests.getFirst().get("exception_digest")), 409, "EXCEPTION_DRIFT");
+        require(displayReason(requests.getFirst().get("exception_reason").toString()) != null,
+                409, "PRIVATE_EXCEPTION_REASON");
         require(jdbc.update("""
                 INSERT INTO exception_approvals (registration_id, reference_registration_id, exception_digest)
                 SELECT registration_id, reference_registration_id, exception_digest

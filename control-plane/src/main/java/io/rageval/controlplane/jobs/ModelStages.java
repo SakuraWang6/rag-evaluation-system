@@ -21,13 +21,18 @@ record ModelStages(String profile, String adapter, String mode, int preparationC
         return mapper.valueToTree(SUPPORTED).toString();
     }
 
-    static ModelStages resolve(JsonNode plan, JsonNode policy) {
+    static ModelStages forPlan(JsonNode plan) {
         var stages = Arrays.stream(SUPPORTED)
                 .filter(s -> s.adapter.equals(plan.path("research").path("adapter_id").asText())
                         && s.mode.equals(plan.path("query_mode").asText()))
                 .findFirst().orElse(null);
-        require(stages != null && stages.profile.equals(policy.path("model_profile").asText(stages.profile)),
-                409, "UNSUPPORTED_MODEL_PROFILE");
+        require(stages != null, 409, "UNSUPPORTED_MODEL_PROFILE");
+        return stages;
+    }
+
+    static ModelStages resolve(JsonNode plan, JsonNode policy) {
+        var stages = forPlan(plan);
+        require(stages.profile.equals(policy.path("model_profile").textValue()), 409, "UNSUPPORTED_MODEL_PROFILE");
         return stages;
     }
 

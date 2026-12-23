@@ -8,7 +8,6 @@ import java.time.Duration;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.validation.annotation.Validated;
 
@@ -38,8 +37,13 @@ public record GatewayProperties(
         }
         var identities = new HashSet<String>();
         for (ModelBinding binding : models) {
-            if (binding.dimensions() != null && !Set.of("/v1/embeddings").equals(binding.routes())) {
-                throw new IllegalArgumentException("Dimensions require a dedicated embedding route");
+            Integer width = binding.dimensions();
+            if (binding.routes().contains("/v1/embeddings")) {
+                if (binding.routes().size() != 1 || width == null || width < 1 || width > 65536) {
+                    throw new IllegalArgumentException("Embedding models require a dedicated route and a pinned width");
+                }
+            } else if (width != null) {
+                throw new IllegalArgumentException("Only embedding models accept dimensions");
             }
             if (!providers.containsKey(binding.provider())
                     || !identities.add(binding.provider() + "/" + binding.model())) {

@@ -24,21 +24,22 @@ class GatewayRoutingTest extends GatewayTestSupport {
             throws Exception {
         var permit = queryPermit();
         String token = activate(permit);
+        boolean embedding = EMBEDDINGS.equals(path);
         String body = switch (path) {
-            case EMBEDDINGS -> """
-                    {"model":"test-chat","input":"private-prompt"}
-                    """;
+            case EMBEDDINGS -> EMBEDDING_REQUEST;
             case RERANK -> """
                     {"model":"test-chat","query":"private-prompt","documents":["private-document"]}
                     """;
             default -> REQUEST;
         };
-        respondWith(i -> success().setHeader("X-Private", KEY).setHeader("Set-Cookie", KEY));
+        respondWith(i -> (embedding ? embeddingSuccess() : success())
+                .setHeader("X-Private", KEY).setHeader("Set-Cookie", KEY));
 
-        var reply = post(token, path, body, Map.of("X-Trace-Id", "tr_61ae", "X-Caller", "private-gold"));
+        var reply = post(token, path, body,
+                Map.of("X-Trace-Id", "tr_61ae", "X-Caller", "private-gold", "X-Provider", "mock"));
 
         assertThat(reply.status()).as(reply.body().toString()).isEqualTo(200);
-        assertThat(reply.body()).isEqualTo(mapper.readTree(ANSWER));
+        assertThat(reply.body()).isEqualTo(mapper.readTree(embedding ? EMBEDDING_ANSWER : ANSWER));
         assertThat(reply.header("X-Trace-Id")).isEqualTo("tr_61ae");
         assertThat(reply.header("Cache-Control")).contains("no-store");
         assertThat(reply.headers().toString()).doesNotContain(KEY, token);
@@ -65,10 +66,10 @@ class GatewayRoutingTest extends GatewayTestSupport {
                     .containsEntry("call_id", UUID.fromString(reply.header("X-Call-Id")))
                     .containsEntry("attempt_no", 1)
                     .containsEntry("provider", "mock")
-                    .containsEntry("model", "test-chat")
+                    .containsEntry("model", embedding ? "test-embed" : "test-chat")
                     .containsEntry("model_revision", "r1")
                     .containsEntry("input_tokens", 21L)
-                    .containsEntry("output_tokens", 5L)
+                    .containsEntry("output_tokens", embedding ? 0L : 5L)
                     .containsEntry("cache_hit", false)
                     .containsEntry("outcome", "SUCCESS");
             assertThat((long) row.get("latency_ms")).isNotNegative();

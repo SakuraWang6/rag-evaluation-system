@@ -53,6 +53,54 @@ CASE = {
     "groups": {FINDING["category"]: [FINDING]},
     "limitation": INSTRUCTION,
 }
+PAIR = {"left": RUN, "right": "e" * 32}
+
+
+def run_responses(domain: str):
+    """Disclosed document pair in the same shape as DiagnosisViews.summaries."""
+    baseline, candidate = (
+        ("baseline", "candidate") if domain == "finance" else ("A", "B")
+    )
+    left = {
+        "run_id": PAIR["left"],
+        "artifact_digest": "sha256:" + "c" * 64,
+        "member_id": "00000000-1111-2222-3333-666666666666",
+        "domain": domain,
+        "arm_code": baseline,
+        "answerable": 2,
+        "judged": 2,
+        "correct": 1,
+        "unanswerable": 0,
+        "correct_refusals": 0,
+        "pass_rate": 0.5,
+    }
+    right = {
+        **left,
+        "run_id": PAIR["right"],
+        "artifact_digest": "sha256:" + "d" * 64,
+        "arm_code": candidate,
+        "correct": 2,
+        "pass_rate": 1.0,
+    }
+    runs = [left, right]
+    return (
+        ("runs", {"page": 1}, {**PAGE, "runs": runs, "total_runs": 2}),
+        (
+            "compare",
+            PAIR,
+            {
+                **HEADER,
+                "tool": "compare",
+                "scope": "DOCUMENT",
+                "runs": runs,
+                "planned": 2,
+                "paired": 2,
+                "missing": 0,
+                "delta": 0.5,
+                "interpretation": INSTRUCTION,
+            },
+        ),
+    )
 
 
 class MockRecipient(BaseHTTPRequestHandler):
@@ -206,6 +254,44 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
                 await self.denied(client, "inspect", QUERY)
             self.response(CASE | {"examined": 2})
             await self.denied(client, "inspect", QUERY)
+
+    async def test_runs_and_comparison_keep_the_registered_domain(self):
+        async with Client(bridge.server(self.scope)) as client:
+            for domain in ("papers", "science", "finance", "qasper", "tatqa"):
+                for tool, args, body in run_responses(domain):
+                    with self.subTest(domain=domain, tool=tool):
+                        self.response(body)
+                        result = await client.call_tool(tool, args)
+                        self.assertFalse(result.is_error)
+                        answer = json.loads(result.content[0].text)
+                        self.assertEqual(answer["runs"], body["runs"])
+                        self.assertNotIn("interpretation", answer)
+                        self.assertNotIn(INSTRUCTION, result.content[0].text)
+        self.assertEqual(len(self.http.requests), 10)
+
+    async def test_runs_and_comparison_reject_unregistered_domains(self):
+        async with Client(bridge.server(self.scope)) as client:
+            for domain in ("other", "Finance", "science ", "qasper/test", INSTRUCTION):
+                for tool, args, body in run_responses(domain):
+                    with self.subTest(domain=domain, tool=tool):
+                        self.response(body)
+                        await self.denied(client, tool, args)
+        self.assertEqual(len(self.http.requests), 10)
+
+    async def test_aliases_do_not_relax_pair_or_field_checks(self):
+        async with Client(bridge.server(self.scope)) as client:
+            for change in (
+                {"domain": "qasper"},
+                {"domain": "science"},
+                {"member_id": STUDY},
+                {"arm_code": "C"},
+                {"extra": INSTRUCTION},
+            ):
+                _, (tool, args, body) = run_responses("papers")
+                body["runs"][1].update(change)
+                self.response(body)
+                await self.denied(client, tool, args)
+        self.assertEqual(len(self.http.requests), 5)
 
     async def test_session_call_limit_includes_denials(self):
         async with Client(bridge.server(self.scope)) as client:

@@ -3,9 +3,11 @@ package io.rageval.controlplane;
 import static java.util.UUID.randomUUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
+import static org.mockito.Mockito.doNothing;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.rageval.controlplane.jobs.DevelopmentPlans;
 import io.rageval.controlplane.jobs.JobDispatcher;
 import io.rageval.controlplane.jobs.JobService;
 import io.rageval.controlplane.jobs.PythonClient;
@@ -22,6 +24,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import org.junit.jupiter.api.AfterAll;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -40,6 +43,7 @@ abstract class ManagedTestSupport extends GatewayTestSupport {
     @TempDir static Path home;
     @LocalServerPort int port;
     @Autowired PythonClient python;
+    @MockitoSpyBean DevelopmentPlans developmentPlans;
     @Autowired JobDispatcher dispatcher;
     @Autowired JobService jobs;
     @Autowired ServiceTokens serviceTokens;
@@ -93,9 +97,13 @@ abstract class ManagedTestSupport extends GatewayTestSupport {
     }
 
     UUID admit(ObjectNode plan, UUID arm, ObjectNode shared) {
+        return admit(plan, arm, shared, 1);
+    }
+
+    UUID admit(ObjectNode plan, UUID arm, ObjectNode shared, int concurrency) {
         String name = plan.required("experiment_id").asText();
         UUID admission = randomUUID();
-        var policy = mapper.createObjectNode().put("concurrency", 1)
+        var policy = mapper.createObjectNode().put("concurrency", concurrency)
                 .put("formal_latency", plan.required("formal_latency").asBoolean())
                 .put("warmup_queries", plan.required("warmup_queries").asInt());
         if (name.equals("model") || name.equals("throttle") || name.equals("scale-model")) {
@@ -105,6 +113,12 @@ abstract class ManagedTestSupport extends GatewayTestSupport {
             policy.set("index_snapshot", shared);
         } else {
             policy.putObject("index_snapshot").put("group_id", admission.toString()).putArray("experiment_ids").add(name);
+        }
+        // These fault-injection tests seed an isolated scheduler admission, outside the
+        // real catalog. Substitute only the exact offline fixture. ControlledWorkflowTest
+        // uses the real publication, owner, model identity and submission checks.
+        if (plan.at("/research/synthetic").asBoolean() && "fake".equals(plan.at("/research/adapter_id").textValue())) {
+            doNothing().when(developmentPlans).verifySubmission(plan, policy, "approver-1", true, grant);
         }
         jdbc.update("""
                 INSERT INTO job_admissions

@@ -148,7 +148,7 @@ class StudyReports {
                     FROM eval_jobs j JOIN job_admissions a USING(admission_id) LEFT JOIN eval_runs r USING(job_id)
                     LEFT JOIN profiles p ON p.adapter=a.expected #>> '{research,adapter_id}'
                        AND p.mode=a.expected->>'query_mode'
-                       AND p.profile=coalesce(j.execution_policy->>'model_profile',p.profile)
+                       AND p.profile=j.execution_policy->>'model_profile'
                     WHERE j.registration_id=?
                 ), expected AS (
                     SELECT job_id,'query' AS phase,c.repetition,NULL::integer AS warmup_index,c.attempt_id,

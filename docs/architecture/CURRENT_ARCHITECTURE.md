@@ -58,7 +58,17 @@ allocation, review, cancellation and the response visibility check. Python
 verifies the complete run and its checksums before confirming publication.
 [ADR 0005](../decisions/0005-managed-evaluation.md) records these decisions.
 
+A suite fixes the original document families, source dataset and membership.
+Each new plan batch covers every member and arm. A registration pins one batch
+per suite. New seeds or scorer versions require a new batch and independent
+approval against the same allocation pool. The service checks the number of
+independent families per domain before granting execution. The [upgrade
+procedure](../../control-plane/README.md) requires drained jobs and stopped
+replicas. Historical allocations remain spent.
+
 The managed model gateway checks the Worker permit again before each send.
+An embedding binding explicitly pins the output dimension. Admission, dispatch
+and recovery verify it against the deployed route.
 Hybrid uses embedding and generation routes. Closed-Book uses only generation.
 For native LightRAG the Worker listener bridges calls originating in the
 target subprocess. A mounted B index emits no ingestion inference. The
@@ -189,8 +199,16 @@ verify its plan and Artifact binding, then read Artifact 2.0. The WebUI renders
 the same persisted presentation schema. Neither layer imports an Adapter,
 provenance mapper or scorer.
 
-For managed studies, the browser reads aggregate progress or a permitted
-report via Java. Case reads require a separate live disclosure bound to the
+A strict comparison verifies a separate completed run per formal experiment,
+the frozen comparison and protocol digests, and the definition, value and
+coverage of each primary metric.
+
+For managed studies, both reviewers can inspect the same bounded comparison
+of the frozen arms, versions, model bindings, seeds, repetitions and budgets.
+This view excludes individual documents, prompts and outputs. During review
+of a stopped study the browser refreshes the aggregate status until review
+ends. Report reads require authorization. Case reads require a separate live
+disclosure bound to the
 report and recipient. Each read verifies the registered study, frozen decisions
 and Artifact digests. Revocation closes subsequent access. See the
 [control-plane API](../../control-plane/README.md) for access and recovery rules.

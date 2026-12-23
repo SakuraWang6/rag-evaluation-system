@@ -69,6 +69,8 @@ abstract class GovernanceSupport extends ManagedTestSupport {
         String manifest = raw("manifest-" + key);
         var suite = mapper.createObjectNode().put("suite_key", key).put("revision", 1)
                 .put("domain", key).put("split", "sealed_test").put("pool_key", key)
+                .put("source_dataset", key.equals("finance") || key.equals("tatqa") ? "tatqa" : "qasper")
+                .put("synthetic_source", true)
                 .put("policy_digest", EVIDENCE).put("manifest_digest", manifest);
         suites.put(key, suite);
         var members = suite.putArray("members");
@@ -91,7 +93,11 @@ abstract class GovernanceSupport extends ManagedTestSupport {
                         .put("comparison_digest", pin("controls-" + system))
                         .put("context_policy", arm.equals("B") ? "protected_text_kg" : "native")
                         .put("query_mode", arm.equals("C") ? "hybrid" : "mix")
+                        .put("retrieval_candidate_k", 20).put("final_context_k", 5).put("max_context_tokens", 12000)
                         .put("seed", 17).put("repetitions", 2).put("formal_latency", true).put("warmup_queries", 1);
+                plan.putObject("suite_binding").put("suite_key", key).put("revision", 1)
+                        .put("arm_code", arm).put("plan_count", documents * 3)
+                        .put("manifest_digest", manifest).put("batch_digest", pin("batch-" + key));
                 plan.putObject("research").put("synthetic", true).put("formal", false).put("identity_pinned", false);
                 var cases = plan.putArray("case_ids");
                 for (int question = 1; question <= 5; question++) {
@@ -112,15 +118,15 @@ abstract class GovernanceSupport extends ManagedTestSupport {
     }
 
     ObjectNode studyBody(List<UUID> suiteIds) throws Exception {
-        var body = mapper.createObjectNode();
+        var body = mapper.createObjectNode().put("protocol_version", "native-context/1");
         var selected = body.putArray("suite_ids");
         suiteIds.forEach(id -> selected.add(id.toString()));
         body.putArray("arm_codes").add("A").add("B").add("C");
         var analysis = body.putObject("analysis").put("primary_metric", "answer_pass_rate")
                 .put("paired_comparison", "A:B").put("scoring_rubric", "v1")
                 .put("uncertainty", "document_bootstrap").put("correction", "holm");
-        var inference = analysis.putObject("inference").put("version", "document-bootstrap/1")
-                .put("data_kind", "SYNTHETIC").put("primary_test", "centered_bootstrap_greater")
+        var inference = analysis.putObject("inference").put("version", "document-bootstrap/2")
+                .put("data_kind", "SYNTHETIC").put("primary_test", "hoeffding_guarded_bootstrap_greater")
                 .put("correction_scope", "registered_domains").put("missing_policy", "complete_pairs")
                 .put("confidence_level", 0.95).put("resamples", 2000).put("seed", 17);
         var domains = inference.putObject("domains");

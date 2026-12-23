@@ -75,6 +75,12 @@ class ExceptionServiceTest extends GovernanceSupport {
         var other = registerStudy("someone-else", List.of(first, second));
         denied(request(other, original, "Change owner", "transfer"), 404, "REGISTRATION_NOT_FOUND");
         denied(request(next, original, " ", "blank"), 422, "INVALID_REQUEST");
+        for (String value : List.of("private /Users/fixture/data", "source C:\\private\\source",
+                "retry with Bearer fixture-only", "legacy token=private", "key sk-test-only",
+                "API key: hidden", "密钥为 123", "失效口令", "文件：/private/tmp/foo", "eyJhbGc.eyJu.xyz",
+                "ａｐｉ　ｋｅｙ", "source%2fkey", "path x/y/z", "paste {\"question\":\"hidden\"}")) {
+            denied(request(next, original, value, "sensitive"), 422, "PRIVATE_EXCEPTION_REASON");
+        }
         denied(write(REVIEWER, "approver", GRANTS, approval(next).put("exception_digest", EVIDENCE), "invented"),
                 409, "EXCEPTION_NOT_REQUESTED");
         denied(write(REVIEWER, "approver", GRANTS, approval(next), "ordinary"), 409, "QUOTA_EXHAUSTED");
@@ -92,6 +98,9 @@ class ExceptionServiceTest extends GovernanceSupport {
         var next = registerStudy(OWNER, suites);
         String pin = requestDigest(next, original, "request");
         assertThat(requestDigest(next, original, "request")).isEqualTo(pin);
+        var review = exchange("GET", "/api/v1/registrations/" + next.required("registration_id").asText(),
+                null, headers(REVIEWER, "approver"));
+        assertThat(review.body().path("exception_reason").textValue()).isEqualTo("Repeat after an interrupted collection");
         denied(request(next, original, "New basis", "changed"), 409, "EXCEPTION_CONFLICT");
         denied(write(REVIEWER, "approver", GRANTS, approval(next), "implicit"), 409, "EXCEPTION_APPROVAL_REQUIRED");
         denied(write(REVIEWER, "approver", GRANTS, approval(next).put("exception_digest", EVIDENCE), "wrong"),

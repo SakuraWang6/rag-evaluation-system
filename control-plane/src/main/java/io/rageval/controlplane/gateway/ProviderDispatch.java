@@ -113,8 +113,8 @@ final class ProviderDispatch {
             if (body.has("model_revision") && !binding.revision().equals(body.get("model_revision").textValue())) {
                 throw indeterminate(502);
             }
-            if (binding.dimensions() != null) {
-                if (!body.hasNonNull("model")) {
+            if ("/v1/embeddings".equals(call.route())) {
+                if (binding.dimensions() == null || !body.hasNonNull("model")) {
                     throw indeterminate(502);
                 }
                 validateEmbeddings(call.body().path("input"), body.path("data"), binding.dimensions());

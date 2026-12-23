@@ -8,7 +8,6 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.rageval.controlplane.api.CorrelationFilter;
 import io.rageval.controlplane.api.GatewayException;
-import java.io.IOException;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -22,13 +21,10 @@ class JobAdmission {
     private final JobStore store;
     private final int maxCases;
 
-    private final PythonClient python;
-    private final StudyQualification qualification;
+    private final DevelopmentPlans developmentPlans;
 
-    JobAdmission(JobStore store, PythonClient python, StudyQualification qualification,
-                 @Value("${jobs.max-cases:16}") int maxCases) {
-        this.python = python;
-        this.qualification = qualification;
+    JobAdmission(JobStore store, DevelopmentPlans developmentPlans, @Value("${jobs.max-cases:16}") int maxCases) {
+        this.developmentPlans = developmentPlans;
         this.store = store;
         this.maxCases = maxCases;
     }
@@ -40,13 +36,13 @@ class JobAdmission {
         String experiment = field(request, "experiment_id");
         String digest = Job.digest(request, "plan_digest");
         if (!replay) {
-            var plan = resolveDevelopment(experiment, owner, digest);
+            var plan = developmentPlans.resolve(experiment, owner, digest);
             require(!plan.path("formal_latency").asBoolean() || cache.equals("DISABLED"), 422, "INVALID_POLICY");
             var policy = store.mapper.createObjectNode().put("concurrency", 1).put("failure_policy", "fail")
                     .put("cache_policy", cache);
             policy.set("formal_latency", plan.required("formal_latency"));
             policy.set("warmup_queries", plan.required("warmup_queries"));
-            policy.put("model_profile", ModelStages.resolve(plan, policy).profile());
+            policy.put("model_profile", ModelStages.forPlan(plan).profile());
             policy.set("allowed_models", plan.required("research").required("required_models"));
             validate(plan, policy);
             // Development IDs are local scheduling coordinates. They confer no sealed authority.
@@ -58,29 +54,6 @@ class JobAdmission {
                     """, id, owner, experiment, field(plan, "plan_ref"), digest, policy.toString(), plan.toString());
         }
         return store.mapper.createObjectNode().put("admission_id", id.toString());
-    }
-
-    private ObjectNode resolveDevelopment(String experiment, String owner, String digest) {
-        ObjectNode plan;
-        try {
-            plan = python.resolve(experiment);
-        } catch (IOException unavailable) {
-            throw new GatewayException(503, "ENGINE_UNAVAILABLE");
-        }
-        require("dev".equals(plan.path("split").textValue())
-                && owner.equals(plan.path("suite_binding").path("owner_id").textValue()),
-                403, "DEVELOPMENT_FORBIDDEN");
-        require(digest.equals(Job.digest(plan, "plan_digest")), 409, "PLAN_DRIFT");
-        var research = plan.path("research");
-        var models = research.path("required_models");
-        var stages = ModelStages.resolve(plan, store.mapper.createObjectNode());
-        require(research.path("identity_pinned").isBoolean() && research.get("identity_pinned").asBoolean()
-                && !research.path("synthetic").asBoolean(true) && models.isArray()
-                && models.size() == (stages.embeds() ? 2 : 1)
-                && field(research, "generation_model").equals(models.get(0).textValue()),
-                409, "UNVERIFIED_IDENTITY");
-        qualification.verifyModels(research, new HashSet<>());
-        return plan;
     }
 
     Job submit(UUID admissionId, UUID candidate, Actor actor) {
@@ -120,12 +93,12 @@ class JobAdmission {
         for (String key : List.of("experiment_id", "plan_ref", "plan_digest")) {
             require(field(plan, key).equals(row.get(key).toString()), 409, "PLAN_DRIFT");
         }
-        if (study == null && plan.hasNonNull("suite_binding")) {
-            require(!actor.approver(), 403, "DEVELOPMENT_FORBIDDEN");
-            require(plan.equals(resolveDevelopment(field(plan, "experiment_id"), actor.id(), Job.digest(plan, "plan_digest"))),
-                    409, "PLAN_DRIFT");
-        }
         JsonNode policy = store.json(row.get("execution_policy").toString());
+        if (study == null) {
+            developmentPlans.verifySubmission(plan, policy, actor.id(), actor.approver(), grant);
+        } else if (!plan.at("/research/synthetic").asBoolean(false)) {
+            ModelStages.resolve(plan, policy);
+        }
         int total = validate(plan, policy);
         if (policy.hasNonNull("index_snapshot")) {
             validateSharing(policy.get("index_snapshot"), candidate, field(plan, "experiment_id"),

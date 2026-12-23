@@ -47,7 +47,19 @@ class StudyMeteringTest extends GatewayTestSupport {
     }
 
     private void addRun(String arm, UUID job, String adapter) {
-        var policy = mapper.createObjectNode();
+        addRun(arm, job, adapter, registration, true);
+    }
+
+    private void addRun(String arm, UUID job, String adapter, UUID registration, boolean includeProfile) {
+        var policy = mapper.createObjectNode().put("model_profile", switch (adapter) {
+            case "lightrag" -> "native-mix/1";
+            case "hybrid-rag" -> "hybrid/1";
+            case "closed-book" -> "answer-only/1";
+            default -> throw new IllegalArgumentException(adapter);
+        });
+        if (!includeProfile) {
+            policy.remove("model_profile");
+        }
         var allowed = policy.putArray("allowed_models").add("mock/test-chat@r1");
         if (!arm.equals("D")) {
             allowed.add("mock/shared@r1");
@@ -94,6 +106,14 @@ class StudyMeteringTest extends GatewayTestSupport {
                     ON c.run_pk=r.run_pk AND c.repetition=? AND ?='query' WHERE r.run_id=?
                 """, registration, phase, round, phase.equals("warmup") ? 1 : null, route,
                 chat ? "test-chat" : "shared", chat ? 2 : null, round, phase, arm);
+    }
+
+    @Test
+    void aMissingFrozenMeteringProfileCannotBeInferredFromTheAdapter() {
+        var incomplete = randomUUID();
+        addRun("X", randomUUID(), "lightrag", incomplete, false);
+        assertThat(reports.fullyMetered(incomplete)).isFalse();
+        assertThat(reports.meteringGaps(incomplete)).anyMatch(gap -> "UNVERIFIED_PLAN".equals(gap.reason()));
     }
 
     @Test

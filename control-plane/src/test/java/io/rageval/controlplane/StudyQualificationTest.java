@@ -14,7 +14,7 @@ import org.junit.jupiter.api.Test;
 /** Exercise pinned metadata and route permissions against a local mock upstream. */
 class StudyQualificationTest extends GovernanceSupport {
     private static final String CHAT = "mock/test-chat@r1";
-    private static final String EMBEDDING = "mock/shared@r1";
+    private static final String EMBEDDING = "mock/test-embed@r1";
 
     private ObjectNode proposal(String name, String embedding, String drift) throws Exception {
         var request = suiteBody(name, 1);
@@ -24,7 +24,8 @@ class StudyQualificationTest extends GovernanceSupport {
                     .put("adapter_id", arm.equals("C") ? "hybrid-rag" : "lightrag")
                     .put("comparison_spec_digest", EVIDENCE).put("analysis_contract_digest", EVIDENCE)
                     .put("worker_identity_digest", EVIDENCE).put("model_lock_digest", EVIDENCE)
-                    .put("latency_protocol_digest", EVIDENCE).put("generation_model", CHAT);
+                    .put("latency_protocol_digest", EVIDENCE).put("generation_model", CHAT)
+                    .put("embedding_dimension", 1536);
             research.putArray("required_models").add(CHAT).add(embedding);
             research.putArray("experiment_ids").add(name + "-1-A").add(name + "-1-B");
             if (arm.equals("B") && drift != null) {
@@ -70,13 +71,16 @@ class StudyQualificationTest extends GovernanceSupport {
         assertThat(tokens.authenticate("Bearer " + prep).expiresAt()).isEqualTo(expiry);
         var provider = Map.of("X-Provider", "mock");
         var vectors = """
-                {"model":"shared","input":"embedding request"}
+                {"model":"test-embed","input":"embedding request"}
                 """;
-        assertThat(post(prep, GatewayTestSupport.CHAT, vectors, provider).status()).isEqualTo(403);
-        assertThat(post(prep, EMBEDDINGS, REQUEST, provider).status()).isEqualTo(403);
+        // The provider itself only exposes these models on their dedicated routes.
+        assertThat(post(prep, GatewayTestSupport.CHAT, vectors, provider).status()).isEqualTo(404);
+        assertThat(post(prep, EMBEDDINGS, REQUEST, provider).status()).isEqualTo(404);
+        assertThat(post(prep, RERANK, REQUEST, provider).status()).isEqualTo(403);
         assertThat(post(prep, EMBEDDINGS, vectors, Map.of("X-Provider", "another")).status()).isEqualTo(403);
         assertThat(rows()).isEmpty();
         assertThat(requests).isEmpty();
+        respondWith(i -> i == 1 ? embeddingSuccess() : success());
         assertThat(post(prep, EMBEDDINGS, vectors, provider).status()).isEqualTo(200);
         var warm = mapper.createObjectNode().put("phase", "RUNNING").put("model_phase", "warmup").put("repetition", 1);
         assertThat(callback(job, "POST", "heartbeat", warm).status()).isEqualTo(422);
@@ -147,7 +151,7 @@ class StudyQualificationTest extends GovernanceSupport {
         assertThat(preview(proposal("pair", EMBEDDING, "comparison_spec_digest")).status()).isEqualTo(409);
         assertThat(preview(proposal("version", EMBEDDING, "worker_identity_digest")).status()).isEqualTo(409);
         assertThat(preview(proposal("lock", EMBEDDING, "model_lock_digest")).status()).isEqualTo(409);
-        assertThat(preview(proposal("route", "mock/shared@r2", null)).status()).isEqualTo(409);
+        assertThat(preview(proposal("route", "mock/test-embed@r2", null)).status()).isEqualTo(409);
         assertThat(count("SELECT count(*) FROM eval_studies")).isZero();
         assertThat(count("SELECT count(*) FROM eval_runs")).isZero();
     }

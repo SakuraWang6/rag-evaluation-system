@@ -27,7 +27,10 @@ class GrantService {
     private final JdbcTemplate jdbc;
     private final ExceptionService exceptions;
 
-    GrantService(JobStore store, ExceptionService exceptions) {
+    private final StudyManifest manifests;
+
+    GrantService(JobStore store, ExceptionService exceptions, StudyManifest manifests) {
+        this.manifests = manifests;
         this.store = store;
         this.jdbc = store.jdbc;
         this.exceptions = exceptions;
@@ -48,7 +51,7 @@ class GrantService {
         String reason = field(body, "reason");
         String decision = approve ? "APPROVED" : "REJECTED";
         var registrations = jdbc.queryForList("""
-                SELECT study_id, registered_by, registration_digest FROM experiment_registrations
+                SELECT study_id, registered_by, registration_digest, manifest FROM experiment_registrations
                 WHERE registration_id = ? FOR UPDATE
                 """, registrationId);
         require(!registrations.isEmpty(), 404, "REGISTRATION_NOT_FOUND");
@@ -69,6 +72,12 @@ class GrantService {
         int suites = jdbc.queryForObject("SELECT count(*) FROM registration_suites WHERE registration_id = ?",
                 Integer.class, registrationId);
         require(suites > 0, 409, "INVALID_SEALED_REGISTRATION");
+        if (approve) {
+            JsonNode manifest = store.json(registration.get("manifest").toString());
+            require(StudyManifest.fingerprint(manifest).equals(expected), 409, "REGISTRATION_DRIFT");
+            // Check live metadata before taking pool locks. A stale registration must not spend a slot.
+            manifests.revalidate(manifest);
+        }
         var pools = approve ? lockPools(registrationId) : List.<Pool>of();
         require(!approve || pools.size() == suites, 409, "INVALID_SEALED_REGISTRATION");
 

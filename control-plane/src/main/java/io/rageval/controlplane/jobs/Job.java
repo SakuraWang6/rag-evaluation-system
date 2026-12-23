@@ -39,12 +39,13 @@ record Job(UUID id, UUID studyId, UUID registrationId, UUID grantId, String owne
 
     boolean pinnedModels() {
         var research = plan.path("research");
-        return grantId != null ? research.path("formal").asBoolean()
-                : policy.hasNonNull("model_profile") && research.path("identity_pinned").asBoolean();
+        return research.path("identity_pinned").asBoolean() || research.path("formal").asBoolean();
     }
 
     Set<String> models(String phase) {
         if (!pinnedModels()) {
+            require(plan.at("/research/synthetic").isBoolean() && plan.at("/research/synthetic").booleanValue()
+                    || models().isEmpty(), 409, "UNVERIFIED_IDENTITY");
             return models();
         }
         return ModelStages.resolve(plan, policy).scope(phase, id, policy, models(),

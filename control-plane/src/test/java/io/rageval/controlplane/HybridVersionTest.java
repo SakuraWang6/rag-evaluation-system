@@ -15,6 +15,7 @@ class HybridVersionTest extends MeteredStudySupport {
         ENGINE.stop();
         Files.writeString(home.resolve("prepare-versions"), "");
         ENGINE.start(home, port);
+        expectedTemperature = 0;
         respondToRequest(this::upstream);
         var catalog = postAs("curator", "custodian", "suites",
                 (ObjectNode) mapper.readTree(home.resolve("version-suite.json").toFile()), 201);

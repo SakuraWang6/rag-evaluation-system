@@ -64,15 +64,7 @@ class ManagedCheckpointTest extends ManagedTestSupport {
     void throughputCapSurvivesParallelCallbacksAndConflictingProofIsQuarantined() throws Exception {
         seal();
         var plan = python.resolve("A");
-        var admission = randomUUID();
-        jdbc.update("""
-                INSERT INTO job_admissions (admission_id, owner_id, study_id, registration_id, suite_id,
-                    member_id, arm_id, grant_id, experiment_id, plan_ref, plan_digest, execution_policy, expected)
-                VALUES (?, 'researcher-1', ?, ?, ?, ?, ?, ?, 'A', ?, ?,
-                    '{"concurrency":2,"formal_latency":false,"warmup_queries":0}', ?::jsonb)
-                """, admission, study, registration, suite, member, randomUUID(), grant,
-                plan.required("plan_ref").asText(), plan.required("plan_digest").asText(), plan.toString());
-        var job = submit(admission);
+        var job = submit(admit(plan, randomUUID(), null, 2));
         assertThat(jobs.claim("first", 1).orElseThrow().jobId()).isEqualTo(job);
         assertThat(callback(job, "POST", "heartbeat", mapper.createObjectNode().put("phase", "PREPARING")).status())
                 .isEqualTo(200);

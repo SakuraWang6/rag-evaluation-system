@@ -71,8 +71,20 @@ class NativeLightRagGatewayIT extends MeteredStudySupport {
     }
 
     private ObjectNode startStudy(String arms) throws Exception {
-        var catalog = postAs("curator", "custodian", "suites",
-                (ObjectNode) mapper.readTree(inputs.resolve("suite.json").toFile()), 201);
+        var published = (ObjectNode) mapper.readTree(inputs.resolve("suite.json").toFile());
+        var reduced = published.deepCopy();
+        var refs = reduced.putArray("plans");
+        for (var ref : published.required("plans")) {
+            if (List.of("A", "B").contains(ref.required("arm_code").asText())) {
+                refs.add(ref);
+            }
+        }
+        if (refs.size() < published.required("plans").size()) {
+            assertThat(postAs("curator", "custodian", "suites", reduced, 409).path("code").textValue())
+                    .isEqualTo("INCOMPLETE_PLAN_BATCH");
+            assertThat(count("SELECT count(*) FROM suite_plan_batches")).isZero();
+        }
+        var catalog = postAs("curator", "custodian", "suites", published, 201);
         var study = studyBody(List.of(UUID.fromString(catalog.required("suite_id").asText())));
         var codes = study.putArray("arm_codes");
         arms.chars().forEach(code -> codes.add(Character.toString(code)));

@@ -132,7 +132,11 @@ class St024Test extends GovernanceSupport {
     }
 
     private String executeBatch(ObjectNode request) throws Exception {
-        var rows = jdbc.queryForList("SELECT job_id,experiment_id FROM eval_jobs ORDER BY created_at,job_id");
+        var rows = jdbc.queryForList("""
+                SELECT j.job_id, split_part(a.expected #>> '{case_ids,0}', '-', 1) || '-' || arm_code AS experiment_id
+                FROM eval_jobs j JOIN job_admissions a USING(admission_id) JOIN study_arms r ON r.arm_id=j.arm_id
+                ORDER BY j.created_at,j.job_id
+                """);
         assertThat(rows).hasSize(30);
         var byExperiment = new HashMap<String, UUID>();
         int builds = 0;
@@ -206,7 +210,8 @@ class St024Test extends GovernanceSupport {
         var progress = read(OWNER, path).body();
         assertThat(progress.required("visibility").asText()).isEqualTo(visibility);
         assertThat(progress.required("completed").asInt()).isEqualTo(300);
-        assertThat(progress.size()).isEqualTo(7);
+        assertThat(progress.size()).isEqualTo(8);
+        assertThat(progress.required("subscription_allowed").isBoolean()).isTrue();
     }
 
     private void denied(String principal, String report, String detail, String scope) throws Exception {

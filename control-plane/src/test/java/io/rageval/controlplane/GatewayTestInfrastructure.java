@@ -84,13 +84,12 @@ class GatewayTestInfrastructure {
         properties.add(prefix + "provider", () -> provider);
         properties.add(prefix + "model", () -> name);
         properties.add(prefix + "revision", () -> "r1");
-        if ("test-embed-1024".equals(name)) {
+        if ("test-embed-1024".equals(name) || "test-embed".equals(name)) {
             properties.add(prefix + "routes[0]", () -> GatewayTestSupport.EMBEDDINGS);
-            properties.add(prefix + "dimensions", () -> 1024);
+            properties.add(prefix + "dimensions", () -> "test-embed-1024".equals(name) ? 1024 : 1536);
         } else {
             properties.add(prefix + "routes[0]", () -> GatewayTestSupport.CHAT);
-            properties.add(prefix + "routes[1]", () -> GatewayTestSupport.EMBEDDINGS);
-            properties.add(prefix + "routes[2]", () -> GatewayTestSupport.RERANK);
+            properties.add(prefix + "routes[1]", () -> GatewayTestSupport.RERANK);
         }
         properties.add(prefix + "rps", () -> rps);
         properties.add(prefix + "tpm", () -> tpm);

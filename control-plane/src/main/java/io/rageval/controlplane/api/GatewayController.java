@@ -76,8 +76,8 @@ class GatewayController {
         tokens.requireDeclaredModel(permit, provider, model);
         var binding = settings.resolve(provider, model, route);
         tokens.requireModel(permit, binding.provider(), binding.model(), binding.revision(), route);
-        if (binding.dimensions() != null && body.has("dimensions")
-                && (!body.get("dimensions").isInt() || body.get("dimensions").intValue() != binding.dimensions())) {
+        if (body.has("dimensions") && (binding.dimensions() == null
+                || !body.get("dimensions").isInt() || body.get("dimensions").intValue() != binding.dimensions())) {
             throw new GatewayException(422, "EMBEDDING_DIMENSION_DRIFT");
         }
         var call = new ModelCall(callId, trace, permit, binding, route, body);

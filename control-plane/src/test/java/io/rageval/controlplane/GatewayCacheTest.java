@@ -2,6 +2,7 @@ package io.rageval.controlplane;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.util.Map;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -50,10 +51,12 @@ class GatewayCacheTest extends GatewayTestSupport {
     void deterministicNonChatCallsNeedNoTemperature(String path) throws Exception {
         String token = optIn("a");
         String body = path.equals(EMBEDDINGS)
-                ? "{\"model\":\"test-chat\",\"input\":\"private-prompt\"}"
+                ? EMBEDDING_REQUEST
                 : "{\"model\":\"test-chat\",\"query\":\"private-prompt\",\"documents\":[\"a\"]}";
-        assertThat(post(token, path, body).status()).isEqualTo(200);
-        assertThat(post(token, path, body).status()).isEqualTo(200);
+        var provider = Map.of("X-Provider", "mock");
+        respondWith(i -> path.equals(EMBEDDINGS) ? embeddingSuccess() : success());
+        assertThat(post(token, path, body, provider).status()).isEqualTo(200);
+        assertThat(post(token, path, body, provider).status()).isEqualTo(200);
         assertThat(requests).hasSize(1);
         assertThat(rows()).extracting("outcome").containsExactly("SUCCESS", "CACHE_HIT");
     }

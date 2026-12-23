@@ -6,10 +6,13 @@ import static io.rageval.controlplane.jobs.Job.require;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.rageval.controlplane.api.GatewayException;
 import io.rageval.controlplane.config.GatewayProperties;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
+import java.util.TreeMap;
 import org.springframework.stereotype.Component;
 
 /** Formal status is derived from the trusted plan identities, never a request flag. */
@@ -55,39 +58,30 @@ class StudyQualification {
                     checkPair(left, expected, protocol);
                 }
             }
-            var models = research.path("required_models");
-            require(models.isArray() && models.size() == ("none".equals(role.path("index").asText()) ? 1 : 2),
-                    409, "MODEL_LOCK_REQUIRED");
-            var names = new HashSet<String>();
-            for (var name : models) {
-                require(name.isTextual() && names.add(name.asText()), 409, "MODEL_LOCK_INVALID");
-            }
-            require(models.get(0).asText().equals(field(research, "generation_model")), 409, "GENERATION_MODEL_DRIFT");
-            required.addAll(names);
+            var models = lockedModels(expected);
+            models.forEach(name -> required.add(name.textValue()));
             policy.set("allowed_models", models);
             policy.set("model_profile", role.required("metering"));
             ModelStages.resolve(expected, policy);
         }
         var analysis = manifest.required("analysis");
         var inference = analysis.path("inference");
-        require(rehearsal || inference.isObject(), 422, "INFERENCE_PLAN_REQUIRED");
-        if (inference.isObject()) {
-            var domains = new HashSet<String>();
-            manifest.required("suites").forEach(suite -> domains.add(field(suite, "domain")));
-            var rules = inference.required("domains");
-            require(domains.size() == rules.size() && domains.stream().allMatch(rules::has),
-                    422, "INFERENCE_FAMILY_MISMATCH");
-            if ("PUBLIC_HOLDOUT".equals(field(inference, "data_kind"))) {
-                require(!rehearsal && required.stream().noneMatch(model -> model.startsWith("mock/")),
-                        409, "SYNTHETIC_STUDY");
-                require(domains.size() == 2, 422, "INFERENCE_FAMILY_MISMATCH");
-            }
+        boolean synthetic = "SYNTHETIC".equals(field(inference, "data_kind"));
+        var domains = new HashSet<String>();
+        for (var suite : manifest.required("suites")) {
+            require(suite.path("synthetic_source").isBoolean()
+                    && suite.get("synthetic_source").booleanValue() == synthetic, 409, "MATERIAL_KIND_MISMATCH");
+            domains.add(field(suite, "domain"));
+        }
+        var rules = inference.required("domains");
+        require(domains.size() == rules.size() && domains.stream().allMatch(rules::has),
+                422, "INFERENCE_FAMILY_MISMATCH");
+        if (!synthetic) {
+            require(!rehearsal && required.stream().noneMatch(model -> model.startsWith("mock/")),
+                    409, "SYNTHETIC_STUDY");
+            verifyHoldout(manifest);
         }
         if (!rehearsal) {
-            require("v1".equals(field(analysis, "scoring_rubric"))
-                    && "document_bootstrap".equals(field(analysis, "uncertainty"))
-                    && "holm".equals(field(analysis, "correction"))
-                    && analysis.required("exclusions").isEmpty(), 422, "UNSUPPORTED_ANALYSIS");
             var allowed = new HashSet<String>();
             execution.required("allowed_models").forEach(item -> allowed.add(item.textValue()));
             require(allowed.equals(required) && allowed.size() == execution.get("allowed_models").size(),
@@ -95,6 +89,36 @@ class StudyQualification {
             verifyRoutes(manifest);
         }
         manifest.put("classification", rehearsal ? "EXPLORATORY" : "CONFIRMATORY");
+    }
+
+    /** All selected members have distinct family keys, checked against the immutable catalog.
+     * Several suites may contribute to a domain. Two aliases for one source are not two domains. */
+    static void verifyHoldout(JsonNode manifest) {
+        var inference = manifest.path("analysis").path("inference");
+        if (!"PUBLIC_HOLDOUT".equals(inference.path("data_kind").textValue())) {
+            return;
+        }
+        var rules = inference.required("domains");
+        require(rules.size() == 2, 422, "INFERENCE_FAMILY_MISMATCH");
+        var counts = new TreeMap<String, Long>();
+        var sources = new HashSet<String>();
+        for (var suite : manifest.required("suites")) {
+            String domain = field(suite, "domain");
+            String source = switch (domain) {
+                case "papers", "science", "qasper" -> "qasper";
+                case "finance", "tatqa" -> "tatqa";
+                default -> throw new GatewayException(409, "UNVERIFIED_DOMAIN");
+            };
+            require(source.equals(suite.path("source_dataset").textValue()) && rules.has(domain)
+                    && suite.path("synthetic_source").isBoolean() && !suite.get("synthetic_source").asBoolean()
+                    && suite.path("family_count").isInt() && suite.get("family_count").asInt() > 0,
+                    409, "UNVERIFIED_DOMAIN");
+            sources.add(source);
+            counts.merge(domain, suite.get("family_count").longValue(), Long::sum);
+        }
+        require(counts.size() == 2 && sources.size() == 2, 409, "DEPENDENT_DOMAINS");
+        counts.forEach((domain, count) -> require(count >= rules.required(domain).required("minimum_documents").asInt(),
+                409, "INSUFFICIENT_DOCUMENTS_" + domain.toUpperCase(Locale.ROOT)));
     }
 
     private void checkPair(JsonNode left, JsonNode right, StudyProtocol protocol) {
@@ -119,15 +143,35 @@ class StudyQualification {
         }
         var checked = new HashSet<String>();
         for (var plan : manifest.required("plans")) {
-            verifyModels(plan.required("expected").required("research"), checked);
+            verifyModels(plan.required("expected"), checked);
         }
     }
 
-    void verifyModels(JsonNode research, Set<String> checked) {
-        for (var id : research.required("required_models")) {
-            String model = id.asText();
-            boolean chat = model.equals(field(research, "generation_model"));
-            var dimension = research.path("embedding_dimension");
+    /** The adapter determines the roles. A duplicate chat entry cannot satisfy the embedding slot. */
+    private static JsonNode lockedModels(JsonNode plan) {
+        boolean embeds = ModelStages.forPlan(plan).embeds();
+        var research = plan.path("research");
+        var models = research.path("required_models");
+        require(models.isArray() && models.size() == (embeds ? 2 : 1), 409, "MODEL_LOCK_REQUIRED");
+        require(models.get(0).isTextual() && (!embeds
+                || models.get(1).isTextual() && !models.get(1).equals(models.get(0))), 409, "MODEL_LOCK_INVALID");
+        require(models.get(0).textValue().equals(field(research, "generation_model")), 409, "GENERATION_MODEL_DRIFT");
+        return models;
+    }
+
+    void verifyModels(JsonNode plan) {
+        verifyModels(plan, new HashSet<>());
+    }
+
+    void verifyModels(JsonNode plan, Set<String> checked) {
+        var models = lockedModels(plan);
+        var dimension = plan.at("/research/embedding_dimension");
+        require(models.size() == 1 ? dimension.isMissingNode() : dimension.isInt()
+                        && dimension.intValue() >= 1 && dimension.intValue() <= 65536,
+                409, "EMBEDDING_DIMENSION_DRIFT");
+        for (int i = 0; i < models.size(); i++) {
+            String model = models.get(i).textValue();
+            boolean chat = i == 0;
             String key = model + ":" + (chat ? "chat" : "embed:" + dimension);
             if (checked.contains(key)) {
                 continue;
@@ -137,8 +181,7 @@ class StudyQualification {
             require(binding.isPresent(), 409, "MODEL_NOT_CONFIGURED");
             var target = binding.get();
             if (!chat) {
-                require(target.dimensions() == null ? dimension.isMissingNode()
-                        : dimension.isInt() && target.dimensions() == dimension.intValue(),
+                require(target.dimensions() != null && target.dimensions() == dimension.intValue(),
                         409, "EMBEDDING_DIMENSION_DRIFT");
             }
             gateway.resolve(target.provider(), target.model(),

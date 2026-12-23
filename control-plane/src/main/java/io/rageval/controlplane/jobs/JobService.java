@@ -21,14 +21,16 @@ import org.springframework.transaction.annotation.Transactional;
 public class JobService {
     private final JobStore store;
     private final JdbcTemplate jdbc;
+    private final StudyQualification qualification;
     private final int leaseSeconds;
 
-    JobService(JobStore store, @Value("${jobs.lease-seconds:90}") int leaseSeconds) {
+    JobService(JobStore store, StudyQualification qualification, @Value("${jobs.lease-seconds:90}") int leaseSeconds) {
         if (leaseSeconds <= 0) {
             throw new IllegalArgumentException("Lease duration must be positive");
         }
         this.store = store;
         this.jdbc = store.jdbc;
+        this.qualification = qualification;
         this.leaseSeconds = leaseSeconds;
     }
 
@@ -186,6 +188,13 @@ public class JobService {
             require(permit.equals(scope), 403, "INVALID_SCOPE");
             String phase = permit.phase().equals("ingestion") ? "PREPARING" : "RUNNING";
             require(job.status().equals(phase), 403, "INVALID_PHASE");
+            if (job.pinnedModels()) {
+                // A different gateway replica may handle a queued job or retry. Check its
+                // routes against the immutable admission even if the request omits dimensions.
+                require(job.plan().at("/research/required_models").equals(job.policy().path("allowed_models")),
+                        409, "MODEL_SCOPE_MISMATCH");
+                qualification.verifyModels(job.plan());
+            }
             if (query) {
                 require(jdbc.queryForObject("""
                         SELECT EXISTS (SELECT FROM eval_case_checkpoints JOIN eval_runs USING (run_pk)

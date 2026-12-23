@@ -36,12 +36,7 @@ class StudyLifecycleTest extends GovernanceSupport {
         ENGINE.stop();
         Files.writeString(home.resolve("prepare-sealed"), "");
         ENGINE.start(home, port);
-        var request = mapper.createObjectNode().put("suite_key", "sealed-paper").put("revision", 1)
-                .put("manifest_digest", Files.readString(home.resolve("sealed-pin")));
-        var refs = request.putArray("plans");
-        for (String code : List.of("A", "B")) {
-            refs.addObject().put("arm_code", code).put("experiment_id", "sealed-" + code);
-        }
+        var request = mapper.readTree(home.resolve("sealed-plans.json").toFile());
         var catalog = write("curator", "custodian", API + "suites", request, "real");
         assertThat(catalog.status()).as(catalog.body().toString()).isEqualTo(201);
         var body = studyBody(List.of(UUID.fromString(catalog.body().required("suite_id").asText())));
@@ -67,13 +62,15 @@ class StudyLifecycleTest extends GovernanceSupport {
     void authenticatedPythonCatalogAndWorkerCompleteARealSyntheticPair(boolean expiry) throws Exception {
         var registered = startPair();
         String id = registered.remove("study_id").asText();
-        for (String name : List.of("sealed-A", "sealed-B")) {
-            UUID job = jdbc.queryForObject("SELECT job_id FROM eval_jobs WHERE experiment_id=?", UUID.class, name);
+        for (String name : List.of("A", "B")) {
+            UUID job = jdbc.queryForObject("""
+                    SELECT job_id FROM eval_jobs JOIN study_arms USING(arm_id) WHERE arm_code=?
+                    """, UUID.class, name);
             dispatch(job);
             expect(job, "COMPLETED");
             ENGINE.verify(home, runId(job));
             assertThat(queries(job)).hasSize(1);
-            assertThat(files(run(job), "built")).hasSize(name.equals("sealed-A") ? 1 : 0);
+            assertThat(files(run(job), "built")).hasSize(name.equals("A") ? 1 : 0);
         }
         var progress = exchange("GET", API + "studies/" + id, null, headers(OWNER, ROLE));
         assertThat(progress.body().required("completed").intValue()).isEqualTo(2);
@@ -150,7 +147,7 @@ class StudyLifecycleTest extends GovernanceSupport {
     void cancellationFencesAllJobsButRetainsEvidenceForReview(String failure) throws Exception {
         var registered = startPair();
         String path = API + "studies/" + registered.remove("study_id").asText();
-        UUID job = jdbc.queryForObject("SELECT job_id FROM eval_jobs WHERE experiment_id='sealed-A'", UUID.class);
+        UUID job = jdbc.queryForObject("SELECT job_id FROM eval_jobs JOIN study_arms USING(arm_id) WHERE arm_code='A'", UUID.class);
         interrupt(job, failure, 1);
         boolean publication = failure.equals("artifact");
         var original = publication ? artifact(job) : null;
@@ -162,7 +159,7 @@ class StudyLifecycleTest extends GovernanceSupport {
         var response = write(OWNER, ROLE, url, body, "stop");
         assertThat(response.status()).as(response.body().toString()).isEqualTo(200);
         assertThat(response.body().required("cancellation").asText()).isEqualTo("STOPPED_PENDING_REVIEW");
-        assertThat(response.body().toString()).doesNotContain("job_id", "case", "score", "sensitive", "sealed-A", "run_id");
+        assertThat(response.body().toString()).doesNotContain("job_id", "case", "score", "sensitive", "mp-", "run_id");
         int events = count("SELECT count(*) FROM run_events");
         for (var key : List.of("stop", "retry")) {
             assertThat(write(OWNER, ROLE, url, body, key).body()).isEqualTo(response.body());
@@ -390,7 +387,8 @@ class StudyLifecycleTest extends GovernanceSupport {
                 """)).isEqualTo(10);
         var progress = exchange("GET", path, null, headers(OWNER, ROLE));
         assertThat(progress.header("Cache-Control")).isEqualTo("no-store");
-        assertThat(progress.body().size()).isEqualTo(7);
+        assertThat(progress.body().size()).isEqualTo(8);
+        assertThat(progress.body().required("subscription_allowed").booleanValue()).isTrue();
         assertThat(progress.body().required("visibility").asText()).isEqualTo("SEALED_PROGRESS_ONLY");
         assertThat(progress.body().required("total").intValue()).isEqualTo(300);
         assertThat(read(path + "/events?after=1").status()).isEqualTo(403);

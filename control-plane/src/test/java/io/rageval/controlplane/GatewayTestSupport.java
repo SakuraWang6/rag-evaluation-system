@@ -51,6 +51,13 @@ public abstract class GatewayTestSupport {
     protected static final String ANSWER = """
             {"choices":[{"message":{"content":"private-answer"}}],"usage":{"prompt_tokens":21,"completion_tokens":5}}
             """;
+    protected static final String EMBEDDING_REQUEST = """
+            {"model":"test-embed","input":"private-prompt"}
+            """;
+    protected static final String EMBEDDING_ANSWER = """
+            {"model":"test-embed","data":[{"index":0,"embedding":[%s]}],
+            "usage":{"prompt_tokens":21,"completion_tokens":0}}
+            """.formatted("0.5,".repeat(1535) + "0.5");
 
     @Autowired protected JdbcTemplate jdbc;
     @Autowired protected StringRedisTemplate redis;
@@ -85,7 +92,7 @@ public abstract class GatewayTestSupport {
                 UUID.randomUUID(), "case-205", UUID.randomUUID(), null, "sha256:" + "a".repeat(64),
                 1L, "query", mode, protocol,
                 Set.of("mock/test-chat@r1", "mock/rps@r1", "mock/tpm@r1", "mock/slow@r1",
-                        "mock/shared@r1", "another/shared@r1"),
+                        "mock/shared@r1", "another/shared@r1", "mock/test-embed@r1"),
                 scope, cachePolicy, Instant.now().plusSeconds(180));
     }
 
@@ -96,6 +103,10 @@ public abstract class GatewayTestSupport {
 
     protected static MockResponse success() {
         return new MockResponse().setBody(ANSWER);
+    }
+
+    protected static MockResponse embeddingSuccess() {
+        return new MockResponse().setBody(EMBEDDING_ANSWER);
     }
 
     protected void respondWith(IntFunction<MockResponse> script) {
