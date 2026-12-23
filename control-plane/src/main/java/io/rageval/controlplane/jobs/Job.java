@@ -60,8 +60,14 @@ record Job(UUID id, UUID studyId, UUID registrationId, UUID grantId, String owne
     }
 
     static UUID uuid(JsonNode node, String key) {
+        return uuid(field(node, key));
+    }
+
+    static UUID uuid(String value) {
         try {
-            return UUID.fromString(field(node, key));
+            UUID id = UUID.fromString(value);
+            require(id.toString().equalsIgnoreCase(value), 422, "INVALID_ID");
+            return id;
         } catch (IllegalArgumentException invalid) {
             throw new GatewayException(422, "INVALID_ID");
         }

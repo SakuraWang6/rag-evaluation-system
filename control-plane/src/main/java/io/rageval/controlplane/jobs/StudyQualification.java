@@ -1,0 +1,119 @@
+package io.rageval.controlplane.jobs;
+
+import static io.rageval.controlplane.jobs.Job.digest;
+import static io.rageval.controlplane.jobs.Job.field;
+import static io.rageval.controlplane.jobs.Job.require;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.rageval.controlplane.config.GatewayProperties;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import org.springframework.stereotype.Component;
+
+/** Formal status is derived from the trusted plan identities, never a request flag. */
+@Component
+class StudyQualification {
+    private static final Map<String, String> ADAPTERS = Map.of(
+            "A", "lightrag", "B", "lightrag", "C", "hybrid-rag", "D", "closed-book");
+    private final GatewayProperties gateway;
+
+    StudyQualification(GatewayProperties gateway) {
+        this.gateway = gateway;
+    }
+
+    void qualify(ObjectNode manifest) {
+        var execution = manifest.required("execution_policy");
+        var plans = manifest.required("plans");
+        var required = new HashSet<String>();
+        boolean rehearsal = plans.get(0).path("expected").path("research").path("synthetic").asBoolean(false);
+        JsonNode left = null;
+        for (var plan : plans) {
+            String arm = field(plan, "arm_code");
+            var expected = plan.required("expected");
+            var research = expected.path("research");
+            require(research.path("synthetic").isBoolean() && research.get("synthetic").asBoolean() == rehearsal,
+                    409, "MIXED_OR_UNVERIFIED_STUDY");
+            ObjectNode policy = (ObjectNode) plan.required("policy");
+            policy.set("analysis", manifest.required("analysis"));
+            if (rehearsal) {
+                continue;
+            }
+            require(execution.get("share_index").asBoolean()
+                    && research.path("formal").isBoolean() && research.path("formal").asBoolean()
+                    && research.path("identity_pinned").isBoolean() && research.path("identity_pinned").asBoolean()
+                    && ADAPTERS.get(arm).equals(field(research, "adapter_id")), 409, "UNVERIFIED_IDENTITY");
+            digest(research, "worker_identity_digest");
+            if ("A".equals(arm)) {
+                left = expected;
+            } else {
+                require(left != null && field(left.required("research"), "generation_model")
+                        .equals(field(research, "generation_model")), 409, "GENERATION_MODEL_DRIFT");
+                if ("B".equals(arm)) {
+                    checkPair(left, expected);
+                }
+            }
+            var models = research.path("required_models");
+            require(models.isArray() && models.size() == ("D".equals(arm) ? 1 : 2),
+                    409, "MODEL_LOCK_REQUIRED");
+            var names = new HashSet<String>();
+            for (var name : models) {
+                require(name.isTextual() && names.add(name.asText()), 409, "MODEL_LOCK_INVALID");
+            }
+            require(models.get(0).asText().equals(field(research, "generation_model")), 409, "GENERATION_MODEL_DRIFT");
+            required.addAll(names);
+            policy.set("allowed_models", models);
+        }
+        if (!rehearsal) {
+            var analysis = manifest.required("analysis");
+            require("v1".equals(field(analysis, "scoring_rubric"))
+                    && "document_bootstrap".equals(field(analysis, "uncertainty"))
+                    && "holm".equals(field(analysis, "correction"))
+                    && analysis.required("exclusions").isEmpty(), 422, "UNSUPPORTED_ANALYSIS");
+            var allowed = new HashSet<String>();
+            execution.required("allowed_models").forEach(item -> allowed.add(item.textValue()));
+            require(allowed.equals(required) && allowed.size() == execution.get("allowed_models").size(),
+                    409, "MODEL_SCOPE_MISMATCH");
+            verifyRoutes(manifest);
+        }
+        manifest.put("classification", rehearsal ? "EXPLORATORY" : "CONFIRMATORY");
+    }
+
+    private void checkPair(JsonNode left, JsonNode right) {
+        var a = left.required("research");
+        var b = right.required("research");
+        for (String key : List.of("comparison_spec_digest", "analysis_contract_digest", "worker_identity_digest",
+                "latency_protocol_digest", "model_lock_digest")) {
+            require(digest(a, key).equals(digest(b, key)), 409, "COMPARISON_DRIFT");
+        }
+        var ids = a.path("experiment_ids");
+        require(a.path("required_models").equals(b.path("required_models"))
+                && ids.isArray() && ids.size() == 2 && ids.equals(b.path("experiment_ids"))
+                && ids.get(0).equals(left.required("experiment_id")) && ids.get(1).equals(right.required("experiment_id")),
+                409, "COMPARISON_DRIFT");
+    }
+
+    void verifyRoutes(JsonNode manifest) {
+        if ("EXPLORATORY".equals(manifest.path("classification").asText())) {
+            return;
+        }
+        var checked = new HashSet<String>();
+        for (var plan : manifest.required("plans")) {
+            var research = plan.required("expected").required("research");
+            for (var id : research.required("required_models")) {
+                String model = id.asText();
+                boolean chat = model.equals(field(research, "generation_model"));
+                if (!checked.add(model + ":" + chat)) {
+                    continue;
+                }
+                var binding = gateway.models().stream().filter(m -> model.equals(
+                        m.provider() + "/" + m.model() + "@" + m.revision())).findFirst();
+                require(binding.isPresent(), 409, "MODEL_NOT_CONFIGURED");
+                var target = binding.get();
+                gateway.resolve(target.provider(), target.model(),
+                        chat ? "/v1/chat/completions" : "/v1/embeddings");
+            }
+        }
+    }
+}

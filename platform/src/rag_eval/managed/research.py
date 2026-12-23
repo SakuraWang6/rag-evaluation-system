@@ -1,0 +1,279 @@
+"""Sealed-study capabilities resolved from the controlled home, never request flags."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from rag_eval.contracts.run import ExperimentSpec
+from rag_eval.contracts.wire import WorkerIdentityV2
+from rag_eval.runs.plans import ResolvedRunPlanV2, digest_json
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from rag_eval.contracts.native import IngestionReceiptV2, PreparedSystemV2
+    from rag_eval.contracts.wire import WorkerHealthV2
+    from rag_eval.managed.admission import Policy
+
+
+class _Thresholds(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    minimum_gain: float = Field(ge=0, le=1)
+    evidence_coverage: float = Field(ge=0, le=1)
+
+
+class _StudyAnalysis(BaseModel):
+    """Domain plan, separate from the per-document AnalysisContract.
+
+    The scoring policy freezes the human/automatic/rule precedence. No
+    post-registration exclusions or future BlindProtocol events are accepted.
+    """
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    primary_metric: Literal["answer_pass_rate"]
+    paired_comparison: Literal["A:B"]
+    scoring_rubric: Literal["v1"]
+    thresholds: _Thresholds
+    uncertainty: Literal["document_bootstrap"]
+    correction: Literal["holm"]
+    exclusions: list[str] = Field(max_length=0)
+
+
+class WorkerPin(BaseModel):
+    """Operator-reviewed deployment. Replacing a Worker or route invalidates admission."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    system_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    worker: WorkerIdentityV2
+    model_transport: Literal["gateway"]
+    required_models: tuple[str, ...] = Field(min_length=1)
+
+    @property
+    def worker_digest(self) -> str:
+        return digest_json(self.worker.model_dump(mode="json"))
+
+    def check_reference_receipt(self, receipt: IngestionReceiptV2) -> None:
+        if self.worker.adapter_id == "closed-book" and (
+            not receipt.details.get("closed_book_no_retrieval")
+            or receipt.index_artifact_digest is not None
+        ):
+            raise ValueError("closed-book reference must not use retrieval")
+        if self.worker.adapter_id == "hybrid-rag" and (
+            receipt.ingested_documents != 1 or not receipt.index_artifact_digest
+        ):
+            raise ValueError("hybrid reference requires an observed local build")
+
+    def check_health(self, health: WorkerHealthV2) -> None:
+        if (
+            not health.ready
+            or health.identity != self.worker
+            or health.details.get("model_transport") != self.model_transport
+        ):
+            raise ValueError(
+                "worker identity or model transport differs from admission"
+            )
+
+    def check_prepared(
+        self,
+        experiment: ExperimentSpec,
+        prepared: PreparedSystemV2,
+        effective: dict[str, object],
+    ) -> None:
+        runtime = prepared.runtime_profile
+        observation = prepared.observation_profile
+        expected = measured_fields(experiment)
+        if (
+            runtime.system_id != self.worker.system_id
+            or runtime.system_version != self.worker.system_version
+            or observation.adapter_id != self.worker.adapter_id
+            or observation.adapter_version != self.worker.adapter_version
+            or any(effective.get(k) != v for k, v in expected.items())
+        ):
+            raise ValueError("prepared worker differs from the frozen study")
+        if self.worker.adapter_id != "lightrag":
+            self.check_reference_receipt(prepared.ingestion_receipt)
+
+
+def measured_fields(experiment: ExperimentSpec) -> dict[str, object]:
+    """Additional mandatory observations beyond the ordinary formal model lock."""
+    models = {
+        role: artifact.model_dump(mode="json", exclude={"resolved_at"})
+        for role, artifact in experiment.model_artifacts.items()
+    }
+    if experiment.adapter_id != "lightrag":
+        return {"model_artifacts": models}
+    config = experiment.adapter_config
+    return {
+        "model_artifacts": models,
+        "query_mode": config["query_mode"],
+        "context_policy": config["context_policy"],
+        "target_source_digest": config["expected_target_source_digest"],
+    }
+
+
+def _versioned(version: str | None) -> bool:
+    return bool(
+        version
+        and not any(char.isspace() for char in version)
+        and version.casefold()
+        not in {
+            "unversioned",
+            "unknown",
+            "latest",
+            "main",
+            "head",
+            "dev",
+            "none",
+            "n/a",
+            "master",
+        }
+    )
+
+
+def _models(experiment: ExperimentSpec) -> tuple[str, ...]:
+    selection = experiment.runtime_model_selection
+    if selection is None:
+        return ()
+    bindings = {"llm": selection.generation}
+    if experiment.adapter_id != "closed-book":
+        bindings["embedding"] = selection.embedding
+    if bindings.keys() != experiment.model_artifacts.keys():
+        return ()
+    required = []
+    for role, route in bindings.items():
+        model = experiment.model_artifacts[role]
+        if (
+            route.provider_kind != "openai_compatible"
+            or route.logical_endpoint_ref != f"llm-provider.{route.provider_id}"
+            or not model.verified
+            or not _versioned(model.identity)
+            or model.requested_ref != route.model
+        ):
+            return ()
+        required.append(f"{route.provider_id}/{route.model}@{model.identity}")
+    return tuple(required) if len(set(required)) == len(required) else ()
+
+
+def _eligible(experiment: ExperimentSpec, plan: ResolvedRunPlanV2) -> bool:
+    system = plan.system
+    config = experiment.adapter_config
+    spec = experiment.comparison_spec
+    if (
+        not experiment.formal
+        or spec is None
+        or system.worker_profile_kind != "product_profile"
+        or not _versioned(system.worker_profile_version)
+        or not plan.query_config.generate_answer
+        or config.get("connection_mode", "managed_worker") != "managed_worker"
+        or spec.analysis_contract_digest != experiment.analysis_contract_digest
+        or spec.latency_protocol_digest != experiment.latency_protocol_digest
+    ):
+        return False
+    if experiment.adapter_id != "lightrag":
+        return experiment.adapter_id in {"hybrid-rag", "closed-book"}
+    # The bundled native process starts its own model clients outside the
+    # gateway. A config flag or even an operator pin cannot retrofit metering.
+    return (
+        system.adapter_factory
+        != "rag_eval_lightrag_adapter.adapter:create_worker_definition"
+        and spec.tier == "strict_controlled"
+        and spec.model_lock_digest == experiment.model_lock_digest
+        and spec.primary_metrics == ["answer_pass_rate"]
+        and spec.treatment_factors == ["adapter.context_policy"]
+        and len(spec.experiment_ids) == 2
+        and experiment.experiment_id in spec.experiment_ids
+        and config.get("context_policy")
+        == ("native", "protected_text_kg")[
+            spec.experiment_ids.index(experiment.experiment_id)
+        ]
+        and config.get("query_mode") == "mix"
+        and re.fullmatch(
+            r"sha256:[0-9a-f]{64}", str(config.get("expected_target_source_digest"))
+        )
+        is not None
+    )
+
+
+@dataclass(frozen=True)
+class Research:
+    synthetic: bool = False
+    pin: WorkerPin | None = None
+
+    @classmethod
+    def resolve(
+        cls, root: Path, experiment: ExperimentSpec, plan: ResolvedRunPlanV2
+    ) -> Research:
+        system = plan.system
+        if root.is_symlink():
+            raise ValueError("invalid managed pin directory")
+        if (
+            not experiment.formal
+            and system.worker_profile_kind == "registered_system"
+            and system.adapter_id == "fake"
+            and system.system_id == "fake-rag"
+            and system.adapter_factory
+            == "tests.rag_eval_platform.managed_fixture:worker"
+        ):
+            path = root / f"{plan.benchmark_release.release_digest}.synthetic"
+            return cls(
+                synthetic=(
+                    not path.is_symlink()
+                    and path.is_file()
+                    and path.read_text() == plan.original_document.source_sha256
+                )
+            )
+        if not _eligible(experiment, plan):
+            return cls()
+        digest = digest_json(system.model_dump(mode="json"))
+        path = root / f"{digest.removeprefix('sha256:')}.json"
+        if path.is_symlink() or not path.is_file():
+            return cls()
+        pin = WorkerPin.model_validate_json(path.read_bytes())
+        if (
+            pin.system_digest != digest
+            or pin.worker.adapter_id != experiment.adapter_id
+            or pin.worker.system_id != experiment.system_id
+            or not _versioned(pin.worker.adapter_version)
+            or not _versioned(pin.worker.system_version)
+            or pin.required_models != _models(experiment)
+        ):
+            return cls()
+        return cls(pin=pin)
+
+    def metadata(self, experiment: ExperimentSpec) -> dict[str, object]:
+        spec = experiment.comparison_spec
+        return {
+            "synthetic": self.synthetic,
+            "formal": experiment.formal,
+            "identity_pinned": self.pin is not None,
+            "adapter_id": experiment.adapter_id,
+            "comparison_spec_digest": experiment.comparison_spec_digest,
+            "analysis_contract_digest": experiment.analysis_contract_digest,
+            "latency_protocol_digest": experiment.latency_protocol_digest,
+            "model_lock_digest": experiment.model_lock_digest,
+            "experiment_ids": list(spec.experiment_ids) if spec else [],
+            "worker_identity_digest": self.pin.worker_digest if self.pin else None,
+            "required_models": list(self.pin.required_models) if self.pin else [],
+            "generation_model": self.pin.required_models[0] if self.pin else None,
+        }
+
+    def validate_policy(self, experiment: ExperimentSpec, policy: Policy) -> None:
+        if self.synthetic:
+            return
+        extras = policy.model_extra or {}
+        if not self.pin or extras.get("allowed_models") != list(
+            self.pin.required_models
+        ):
+            raise ValueError("unverified sealed study identity or routes")
+        _StudyAnalysis.model_validate(extras.get("analysis"))
+        if experiment.adapter_id == "lightrag" and (
+            policy.index_snapshot is None
+            or experiment.comparison_spec is None
+            or list(policy.index_snapshot.experiment_ids)
+            != experiment.comparison_spec.experiment_ids
+        ):
+            raise ValueError("index group differs from preregistered comparison")

@@ -30,11 +30,33 @@ class ManagedGraph(NondeterministicGraph):
                 },
             )
             assert result["choices"][0]["message"]["content"] == "private-answer"
-        return await super().query(prepared_system, request)
+        result = await super().query(prepared_system, request)
+        if "营业收入" in request.question and "百分之几" in request.question:
+            from rag_eval.contracts.observation import ContentObservation, UnifiedTrace
+
+            trace = result.trace
+            cells = trace.final_context.items[0].content.splitlines()
+            start = cells.index("营业收入") + 1
+            previous, current = map(int, cells[start : start + 2])
+            change = f"{(current - previous) / previous:.0%}"
+            fields = dict(trace)
+            for key in ("schema_version", "trace_digest", "provenance_map_digest"):
+                fields.pop(key)
+            fields["answer"] = ContentObservation.observed(change)
+            return result.model_copy(update={"trace": UnifiedTrace.build(**fields)})
+        return result
 
 
 def worker() -> WorkerDefinition:
     return WorkerDefinition(ManagedGraph(), create_worker_definition().identity)
+
+
+def pin_synthetic(service, plan):
+    """Only the offline fixture builder attests to the synthetic source."""
+    root = service.paths.product / "managed-pins"
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    release = plan.benchmark_release.release_digest
+    (root / f"{release}.synthetic").write_text(plan.original_document.source_sha256)
 
 
 def _release(root):
@@ -81,7 +103,7 @@ def _release(root):
     return formal, release.release_id, sorted(cases)
 
 
-def fixture(home: Path):
+def fixture(home: Path, *, managed_secret: str | None = None):
     from rag_eval.authoring.service import AuthoringService
     from rag_eval.contracts.benchmark import benchmark_case_selection_id
     from rag_eval.contracts.research import LatencyProtocol
@@ -91,7 +113,9 @@ def fixture(home: Path):
     from rag_eval.storage.layout import PlatformPaths
     from rag_eval.systems import SystemRegistration
 
-    service = PlatformService(PlatformPaths(home), product_enabled=True)
+    service = PlatformService(
+        PlatformPaths(home), product_enabled=True, managed_secret=managed_secret
+    )
     if service.experiments.list():
         formal = FormalDatasetReleaseService(
             authoring_store=AuthoringService(home / "authoring").store,
@@ -152,9 +176,38 @@ def fixture(home: Path):
             },
             metric_config={"k_values": [1, 3, 5]},
         )
-        service.admit_new_public_experiment(experiment)
+        reference = service.admit_new_public_experiment(experiment)
+        pin_synthetic(service, service.resolved_run_plans.get(reference))
         service.experiments.create(experiment)
     return service
+
+
+def prepare_sealed_pair(service, home: Path):
+    """Stage a single synthetic paper for the cross-language registration test."""
+    from rag_eval.datasets.curation import curation_store
+    from rag_eval.runtime_admission import admit_new_public_experiment
+    from tests.rag_eval_platform.test_suites import _import, _paper, _request
+
+    store = curation_store(service)
+    imported = _import(store, _paper("synthetic", "An experiment in water filtration."))
+    (suite,) = store.freeze(_request(imported, "sealed-paper"))
+    release = suite.members[0].release_id
+    benchmark = store.formal.resolve_native_benchmark(release, seed=17)
+    identity = service.system_resolver.plan_identity("fake-rag", expected_adapter_id="fake")
+    for arm in ("A", "B"):
+        experiment = service.experiments.get(arm).model_copy(
+            update={
+                "experiment_id": f"sealed-{arm}",
+                "dataset_release_id": release,
+                "case_ids": None,
+                "case_selection_id": benchmark.case_selection_id,
+            }
+        )
+        plan = admit_new_public_experiment(experiment, benchmark, system_identity=identity)
+        service.resolved_run_plans.create(plan)
+        pin_synthetic(service, plan)
+        service.experiments.create(experiment)
+    (home / "sealed-pin").write_text(suite.manifest_digest)
 
 
 def inject_faults(home: Path):
@@ -187,6 +240,17 @@ def inject_faults(home: Path):
         return response
 
     httpx.Client.send = intercepted
+    post = httpx.AsyncClient.post
+
+    async def replay(self, url, **kwargs):
+        response = await post(self, url, **kwargs)
+        marker = home / "replay-disclosure"
+        if url.endswith("/disclosures/authorize") and marker.exists():
+            retry = await post(self, url, **kwargs)
+            marker.write_text(str(retry.status_code))
+        return response
+
+    httpx.AsyncClient.post = replay
 
 
 if __name__ == "__main__":
@@ -195,8 +259,35 @@ if __name__ == "__main__":
     from rag_eval.api import create_app
 
     home = Path(sys.argv[1])
+    service = fixture(home, managed_secret=os.environ["RAG_EVAL_SERVICE_SECRET"])
+    if (home / "prepare-sealed").exists() and not (home / "sealed-pin").exists():
+        prepare_sealed_pair(service, home)
+    if (home / "prepare-st024").exists() and not (home / "st024.json").exists():
+        from tests.rag_eval_platform.st024_fixture import prepare_study
+
+        prepare_study(service, home)
+    review = home / "review.json"
+    if review.exists():
+        import json
+
+        from rag_eval.reviews import CaseReviewSource, CaseReviewVerdict
+
+        amendment = json.loads(review.read_text())
+        run = amendment["run_id"]
+        case = service.run_history.artifact_reader(run).cases()[0]
+        service.case_reviews.append(
+            run_id=run,
+            case_id=case.case_id,
+            repetition=case.repetition,
+            artifact_case_digest=case.case_digest,
+            verdict=CaseReviewVerdict(amendment["verdict"]),
+            source=CaseReviewSource.HUMAN,
+            reviewer="restricted-actor",
+            note="restricted-note",
+        )
+        review.unlink()
     app = create_app(
-        fixture(home),
+        service,
         managed=True,
         control_url=sys.argv[3],
         hmac_secret=os.environ["RAG_EVAL_SERVICE_SECRET"],

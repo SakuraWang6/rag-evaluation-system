@@ -13,12 +13,9 @@ import io.rageval.controlplane.api.RequestDigest;
 import io.rageval.controlplane.gateway.CanonicalJson;
 import jakarta.servlet.http.HttpServletRequest;
 import java.net.URI;
-import java.security.MessageDigest;
-import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Function;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -34,13 +31,13 @@ class JobsController {
     private final JobStore store;
     private final JdbcTemplate jdbc;
     private final JobAdmission admission;
-    private final String proxySecret;
+    private final TrustedIdentity identity;
 
-    JobsController(JobStore store, JobAdmission admission, @Value("${jobs.proxy-secret:}") String proxySecret) {
+    JobsController(JobStore store, JobAdmission admission, TrustedIdentity identity) {
         this.store = store;
         this.jdbc = store.jdbc;
         this.admission = admission;
-        this.proxySecret = proxySecret;
+        this.identity = identity;
     }
 
     @PostMapping
@@ -87,15 +84,12 @@ class JobsController {
     }
 
     private <T> T authenticated(HttpServletRequest request, UUID id, String operation, Function<Actor, T> work) {
-        String secret = Objects.toString(request.getHeader("X-Proxy-Secret"), "");
-        String principal = request.getHeader("X-Principal-Id");
-        String role = request.getHeader("X-Role");
-        boolean trusted = !proxySecret.isBlank() && MessageDigest.isEqual(proxySecret.getBytes(UTF_8),
-                secret.getBytes(UTF_8)) && principal != null && !principal.isBlank() && principal.length() <= 256;
-        return store.transaction(trusted ? principal : "anonymous", id, operation, () -> {
-            require(trusted, 401, "UNAUTHENTICATED");
+        var subject = identity.read(request);
+        String role = subject.role();
+        return store.transaction(subject.id(), id, operation, () -> {
+            require(subject.authenticated(), 401, "UNAUTHENTICATED");
             require("researcher".equals(role) || "approver".equals(role), 403, "JOB_FORBIDDEN");
-            return work.apply(new Actor(principal, "approver".equals(role)));
+            return work.apply(new Actor(subject.id(), "approver".equals(role)));
         });
     }
 

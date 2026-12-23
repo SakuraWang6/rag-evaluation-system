@@ -1,0 +1,147 @@
+package io.rageval.controlplane.jobs;
+
+import static io.rageval.controlplane.jobs.Job.require;
+import static java.nio.charset.StandardCharsets.UTF_8;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.rageval.controlplane.api.GatewayException;
+import io.rageval.controlplane.api.RequestDigest;
+import io.rageval.controlplane.gateway.CanonicalJson;
+import jakarta.servlet.http.HttpServletRequest;
+import java.time.OffsetDateTime;
+import java.time.format.DateTimeParseException;
+import java.util.Objects;
+import java.util.UUID;
+import org.slf4j.MDC;
+import org.springframework.dao.DataAccessException;
+import org.springframework.stereotype.Component;
+import org.springframework.transaction.TransactionException;
+import org.springframework.transaction.support.TransactionTemplate;
+
+/** Commit the resource, idempotency key and allow event together. Record denials after rollback. */
+@Component
+class GovernanceRequests {
+    private final TrustedIdentity identity;
+    private final JobStore store;
+    private final TransactionTemplate transactions;
+
+    GovernanceRequests(TrustedIdentity identity, JobStore store, TransactionTemplate transactions) {
+        this.identity = identity;
+        this.store = store;
+        this.transactions = transactions;
+    }
+
+    interface Operation {
+        ObjectNode apply(String actor, UUID resource, boolean replay);
+    }
+
+    ObjectNode run(HttpServletRequest request, String role, String operation, UUID target, JsonNode body,
+                   Operation work) {
+        var actor = identity.read(request);
+        String hash = RequestDigest.sha256(request.getMethod() + " " + request.getRequestURI(),
+                body == null ? new byte[0] : CanonicalJson.bytes(body));
+        UUID reference = target == null && body != null ? GovernanceController.registrationId(body) : target;
+        try {
+            return transactions.execute(tx -> {
+                require(actor.authenticated(), 401, "UNAUTHENTICATED");
+                require(actor.role().equals(role), 403, "ROLE_FORBIDDEN");
+                UUID id = target;
+                boolean replay = false;
+                if (body != null) {
+                    require(body.isObject(), 422, "INVALID_REQUEST");
+                    String key = request.getHeader("Idempotency-Key");
+                    require(key != null && !key.isBlank() && key.length() <= 256, 400, "IDEMPOTENCY_KEY_REQUIRED");
+                    String keyDigest = ServiceTokens.digest(key.getBytes(UTF_8));
+                    if (id == null) {
+                        id = UUID.randomUUID();
+                    }
+                    replay = store.jdbc.update("""
+                            INSERT INTO idempotency_records(principal_id,operation,key_digest,request_digest,result_ref)
+                            VALUES (?,?,?,?,?) ON CONFLICT DO NOTHING
+                            """, actor.id(), operation, keyDigest, hash, id.toString()) == 0;
+                    if (replay) {
+                        var prior = store.jdbc.queryForMap("""
+                                SELECT request_digest, result_ref FROM idempotency_records
+                                WHERE principal_id=? AND operation=? AND key_digest=?
+                                """, actor.id(), operation, keyDigest);
+                        require(hash.equals(prior.get("request_digest")), 409, "IDEMPOTENCY_CONFLICT");
+                        id = UUID.fromString(prior.get("result_ref").toString());
+                    }
+                }
+                var result = work.apply(actor.id(), id, replay);
+                if ("report.freeze".equals(operation) && !replay && !id.equals(Job.uuid(result, "report_id"))) {
+                    UUID original = Job.uuid(result, "report_id");
+                    store.jdbc.update("""
+                            UPDATE idempotency_records SET result_ref=? WHERE principal_id=? AND operation=?
+                            AND result_ref=? AND request_digest=?
+                            """, original.toString(), actor.id(), operation, id.toString(), hash);
+                    id = original;
+                }
+                String pin = result.path("report_digest").asText(result.path("exception_digest")
+                        .asText(result.path("registration_digest").asText(hash)));
+                if ("case.read".equals(operation)) {
+                    // A reviewer can match a disclosed coordinate to its digest
+                    // without putting case identifiers or restricted text in the log.
+                    var coordinate = store.mapper.createObjectNode();
+                    for (String key : java.util.List.of("report_digest", "run_id", "case_id", "repetition")) {
+                        coordinate.set(key, result.required(key));
+                    }
+                    pin = StudyManifest.fingerprint(coordinate);
+                }
+                audit(actor.id(), operation, id, "ALLOW", replay ? "REPLAY" : "OK", pin);
+                return result;
+            });
+        } catch (GatewayException denied) {
+            deny(actor.id(), operation, reference, denied.code(), hash);
+            throw denied;
+        } catch (DataAccessException | TransactionException failed) {
+            deny(actor.id(), operation, reference, "POLICY_STORE_ERROR", hash);
+            throw failed;
+        }
+    }
+
+    ObjectNode history(UUID registration, HttpServletRequest request) {
+        long after;
+        OffsetDateTime start;
+        OffsetDateTime end;
+        try {
+            after = Long.parseLong(Objects.requireNonNullElse(request.getParameter("after"), "0"));
+            start = OffsetDateTime.parse(Objects.requireNonNullElse(request.getParameter("from"), "0001-01-01T00:00:00Z"));
+            end = OffsetDateTime.parse(Objects.requireNonNullElse(request.getParameter("to"), "9999-12-31T23:59:59Z"));
+        } catch (NumberFormatException | DateTimeParseException invalid) {
+            throw new GatewayException(422, "INVALID_AUDIT_FILTER");
+        }
+        require(after >= 0 && end.isAfter(start), 422, "INVALID_AUDIT_FILTER");
+        var result = store.mapper.createObjectNode();
+        var items = result.putArray("items");
+        store.jdbc.query("""
+                SELECT audit_id,actor_id,action,resource_id,decision,reason_code,occurred_at,facts_digest
+                FROM audit_logs WHERE registration_id=? AND audit_id>? AND occurred_at>=? AND occurred_at<?
+                AND action=coalesce(?,action) ORDER BY audit_id LIMIT 200
+                """, rs -> {
+            items.addObject().put("audit_id", rs.getLong(1)).put("actor_id", rs.getString(2))
+                    .put("action", rs.getString(3)).put("resource_id", rs.getString(4))
+                    .put("decision", rs.getString(5)).put("reason_code", rs.getString(6))
+                    .put("occurred_at", rs.getTimestamp(7).toInstant().toString()).put("facts_digest", rs.getString(8));
+            result.put("cursor", rs.getLong(1));
+        }, registration, after, start, end, request.getParameter("action"));
+        return result;
+    }
+
+    void deny(String actor, String operation, UUID id, String reason, String hash) {
+        transactions.executeWithoutResult(tx -> audit(actor, operation, id, "DENY", reason, hash));
+    }
+
+    void audit(String actor, String action, UUID target, String verdict, String reason, String hash) {
+        store.jdbc.update("""
+                INSERT INTO audit_logs(registration_id,actor_id,action,resource_id,decision,reason_code,request_id,facts_digest)
+                VALUES (coalesce(
+                    (SELECT registration_id FROM experiment_registrations WHERE registration_id=? OR study_id=? LIMIT 1),
+                    (SELECT registration_id FROM sealed_test_grants WHERE grant_id=?),
+                    (SELECT registration_id FROM study_reports WHERE report_id=?),
+                    (SELECT registration_id FROM disclosures WHERE disclosure_id=?)),?,?,?,?,?,?,?)
+                """, target, target, target, target, target, actor, action, target, verdict, reason,
+                MDC.get("trace_id"), hash);
+    }
+}

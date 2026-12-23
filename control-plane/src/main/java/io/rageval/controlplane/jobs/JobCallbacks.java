@@ -5,6 +5,7 @@ import static io.rageval.controlplane.jobs.Job.require;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.rageval.controlplane.api.GatewayException;
 import io.rageval.controlplane.security.ExecutionTokens;
 import jakarta.servlet.http.HttpServletRequest;
 import java.time.Instant;
@@ -58,7 +59,13 @@ class JobCallbacks {
 
     private ResponseEntity<ObjectNode> callback(UUID id, HttpServletRequest request, String purpose, JsonNode body,
                                                UUID attemptId) {
-        var scope = tokens.verify(request.getHeader("Authorization"), purpose, id);
+        ServiceTokens.Scope scope;
+        try {
+            scope = tokens.verify(request.getHeader("Authorization"), purpose, id);
+        } catch (GatewayException denied) {
+            store.audit("anonymous", id, purpose, "DENY", denied.code(), null, null);
+            throw denied;
+        }
         return store.transaction("engine", id, purpose, scope.leaseEpoch(), () -> {
             Job job = store.lock(id);
             job.requireCurrent(scope.planDigest(), scope.leaseEpoch());
@@ -71,6 +78,15 @@ class JobCallbacks {
             switch (purpose) {
                 case "admit" -> {
                     require(Set.of("PREPARING", "RECOVERING").contains(job.status()), 409, "INVALID_PHASE");
+                    if ("sealed_test".equals(job.plan().path("split").asText())) {
+                        require(store.jdbc.queryForObject("""
+                                SELECT EXISTS (SELECT FROM eval_jobs j
+                                  JOIN sealed_test_grants g USING (grant_id,registration_id,suite_id)
+                                  JOIN grant_arms a USING (grant_id,arm_id)
+                                  WHERE j.job_id=? AND a.config_digest=?)
+                                """, Boolean.class, id, Job.digest(job.plan(),"config_digest")),
+                                403, "SEALED_GRANT_REQUIRED");
+                    }
                     require(job.registrationId().equals(Job.uuid(body, "registration_id"))
                             && (job.grantId() == null ? body.path("grant_id").isNull()
                                 : job.grantId().equals(Job.uuid(body, "grant_id"))), 403, "INVALID_SCOPE");

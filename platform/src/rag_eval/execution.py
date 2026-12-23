@@ -211,7 +211,8 @@ class RunExecutor:
                     )
                     watcher.start()
 
-                    worker_identity = client.health().identity
+                    health = client.health()
+                    worker_identity = health.identity
                     validate_worker_identity(
                         worker_identity,
                         experiment,
@@ -223,7 +224,7 @@ class RunExecutor:
                             self.run_records.mark_running(run_id)
 
                     if managed:
-                        managed.preparing(client)
+                        managed.preparing(client, health)
                     host_config = ResolvedAdapterConfigV2(
                         run_id=worker_run_id,
                         work_dir=str(work_dir),

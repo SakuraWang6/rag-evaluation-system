@@ -152,7 +152,7 @@ platform_pytest:
   pytest: "9.1.1"
   test_paths:
     - platform/tests
-  expected_collected: 597
+  expected_collected: 623
   required_passed_node_ids:
     - platform/tests/rag_eval_platform/test_contracts.py::test_all_public_contracts_emit_json_schema
     - platform/tests/rag_eval_platform/test_contracts.py::test_zero_ingestion_receipts_bind_the_declared_policy[closed_book_no_retrieval]
@@ -178,6 +178,14 @@ platform_pytest:
     - platform/tests/rag_eval_platform/test_suites.py::test_excluded_source_still_links_its_family_aliases
     - platform/tests/rag_eval_platform/test_suites.py::test_partition_respects_development_history_and_counts_losses
     - platform/tests/rag_eval_platform/test_suites.py::test_sealed_family_cannot_reset_pool_by_rename_split_or_revision
+    - platform/tests/rag_eval_platform/test_managed_home.py::test_controlled_home_requires_explicit_mode_and_key_on_restart
+    - platform/tests/rag_eval_platform/test_managed_home.py::test_managed_cli_does_not_grant_product_commands_even_with_key
+    - platform/tests/rag_eval_platform/test_managed_curation.py::test_sealed_catalog_requires_grant_and_live_admission_before_exposure
+    - platform/tests/rag_eval_platform/test_managed_execution.py::test_suite_resolution_is_pinned_scoped_and_metadata_only
+    - platform/tests/rag_eval_platform/test_managed_qualification.py::test_routes_index_and_analysis_are_preregistered
+    - platform/tests/rag_eval_platform/test_managed_qualification.py::test_strict_pair_uses_measured_comparison_and_checked_analysis
+    - platform/tests/rag_eval_platform/test_managed_reports.py::test_read_requires_distinct_scope_and_successful_one_time_authorization
+    - platform/tests/rag_eval_platform/test_managed_reports.py::test_frozen_versions_are_immutable_and_revalidate_the_whole_batch
     - platform/tests/rag_eval_platform/test_adapter_manifests.py::test_only_declared_profiles_supply_images_and_capabilities
     - platform/tests/rag_eval_platform/test_adapter_manifests.py::test_profile_and_mode_gate_credential_forwarding
     - platform/tests/rag_eval_platform/test_adapter_observation_tck.py::test_shared_tck_accepts_verified_derivation_and_truncated_prefix

@@ -4,18 +4,72 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import sqlite3
 from contextlib import asynccontextmanager
 from uuid import UUID
 
+import httpx
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
+from rag_eval.datasets.curation import curation_store
 from rag_eval.managed.admission import Dispatch, resolve
 from rag_eval.managed.engine import ManagedEngine
 from rag_eval.managed.receipts import publication
+from rag_eval.managed.reports import (
+    FreezeRequest,
+    ReadRequest,
+    freeze_report,
+    read_report,
+)
 from rag_eval.runs.records import RunRecordStateV2
 from rag_eval.service import PlatformService
+
+
+def _suite_metadata(service: PlatformService, body: bytes) -> dict:
+    data = json.loads(body)
+    if (
+        not isinstance(data, dict)
+        or set(data) != {"suite_key", "revision", "manifest_digest"}
+        or not isinstance(data["suite_key"], str)
+        or not data["suite_key"].strip()
+        or type(data["revision"]) is not int
+        or not 0 < data["revision"] <= 2**31 - 1
+        or not isinstance(data["manifest_digest"], str)
+        or not re.fullmatch(r"(?:sha256:)?[0-9a-f]{64}", data["manifest_digest"])
+    ):
+        raise HTTPException(422, "INVALID_SUITE")
+    manifest = curation_store(service).verify(
+        data["suite_key"],
+        data["revision"],
+        data["manifest_digest"].removeprefix("sha256:"),
+    )
+    # Neither import/exclusion ledgers nor original document identifiers leave
+    # the private curation store. Java only needs stable membership and pins.
+    return manifest.model_dump(
+        mode="json",
+        include={
+            "suite_key": True,
+            "revision": True,
+            "domain": True,
+            "split": True,
+            "manifest_digest": True,
+            "pool_key": True,
+            "policy_digest": True,
+            "members": {
+                "__all__": {
+                    "family_key",
+                    "grouping_digest",
+                    "release_id",
+                    "release_digest",
+                    "source_digest",
+                    "mapping_digest",
+                }
+            },
+        },
+    )
 
 
 def create_managed_app(
@@ -47,6 +101,7 @@ def create_managed_app(
         return response
 
     @app.exception_handler(ValueError)
+    @app.exception_handler(sqlite3.Error)
     @app.exception_handler(OSError)
     @app.exception_handler(KeyError)
     @app.exception_handler(RuntimeError)
@@ -66,6 +121,50 @@ def create_managed_app(
             raise HTTPException(422, "INVALID_EXPERIMENT")
         admission = await run_in_threadpool(resolve, service, data["experiment_id"])
         return admission.metadata()
+
+    @app.post("/internal/v1/suites/resolve")
+    async def resolve_suite(request: Request):
+        body = await request.body()
+        engine.tokens.verify(
+            request.headers.get("Authorization"), "resolve-suite", None, body
+        )
+        return await run_in_threadpool(_suite_metadata, service, body)
+
+    @app.post("/internal/v1/reports/freeze")
+    async def freeze(request: Request):
+        body = await request.body()
+        engine.tokens.verify(
+            request.headers.get("Authorization"), "freeze-report", None, body
+        )
+        return await run_in_threadpool(
+            freeze_report, service, FreezeRequest.model_validate_json(body)
+        )
+
+    @app.post("/internal/v1/reports/read")
+    async def read(request: Request):
+        body = await request.body()
+        authorization = request.headers.get("Authorization")
+        engine.tokens.verify(authorization, "read-report", None, body)
+        query = ReadRequest.model_validate_json(body)
+        # An unexpired signature alone says nothing about a later revocation.
+        # Consume the one-time request in Java before touching private storage.
+        try:
+            async with httpx.AsyncClient(
+                trust_env=False, follow_redirects=False, timeout=5
+            ) as client:
+                response = await client.post(
+                    engine.control_url + "/internal/v1/disclosures/authorize",
+                    content=body,
+                    headers={
+                        "Authorization": authorization,
+                        "Content-Type": "application/json",
+                    },
+                )
+                if response.status_code != 200 or response.json() != {}:
+                    raise HTTPException(403, "DISCLOSURE_DENIED")
+        except (httpx.HTTPError, ValueError):
+            raise HTTPException(503, "DISCLOSURE_UNAVAILABLE") from None
+        return await run_in_threadpool(read_report, service, query)
 
     @app.put(route, status_code=202)
     async def dispatch(job_id: UUID, request: Request):

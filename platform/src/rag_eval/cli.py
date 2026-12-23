@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sqlite3
 import sys
 from dataclasses import asdict
@@ -27,6 +28,7 @@ from rag_eval.contracts.run import ComparisonTier, ExperimentSpec
 from rag_eval.contracts.schema import export_json_schemas
 from rag_eval.datasets.blind import validate_blind_layout
 from rag_eval.service import PlatformService
+from rag_eval.storage.home_access import ManagedHomeError
 from rag_eval.storage.layout import PlatformPaths
 from rag_eval.systems import SystemRegistration
 
@@ -117,6 +119,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    try:
+        return _run(args)
+    except ManagedHomeError as exc:
+        print(f"{args.command}: {exc}", file=sys.stderr)
+        return 2
+
+
+def _run(args: argparse.Namespace) -> int:
     paths = PlatformPaths(args.home.expanduser() if args.home else PlatformPaths.from_environment().home)
     if args.command in {"import-public", "verify-suite", "quick-demo"}:
         from rag_eval.datasets.curation import run_dataset_command
@@ -130,7 +140,13 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         print(json.dumps(result, indent=2, ensure_ascii=False))
         return 0
-    service = PlatformService(paths)
+    internal = args.command == "verify-run" or (
+        args.command == "serve" and args.managed_worker
+    )
+    service = PlatformService(
+        paths,
+        managed_secret=os.environ.get("RAG_EVAL_SERVICE_SECRET") if internal else None,
+    )
     if args.command == "init":
         print(paths.home)
     elif args.command == "register-system":

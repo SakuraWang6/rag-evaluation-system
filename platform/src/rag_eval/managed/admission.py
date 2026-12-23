@@ -10,6 +10,8 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field
 
 from rag_eval.contracts.run import ExperimentSpec
+from rag_eval.datasets.curation import curation_store
+from rag_eval.managed.research import Research
 from rag_eval.runs.index_snapshots import IndexRegistration
 from rag_eval.runs.plans import (
     ResolvedRunPlanReferenceV2,
@@ -20,6 +22,8 @@ from rag_eval.runs.plans import (
 from rag_eval.storage.ids import safe_id
 
 if TYPE_CHECKING:
+    from rag_eval.datasets.formal import FormalDatasetReleaseService
+    from rag_eval.datasets.suites import Split
     from rag_eval.service import PlatformService
 
 
@@ -74,15 +78,62 @@ class Admission:
     experiment: ExperimentSpec
     plan: ResolvedRunPlanV2
     reference: ResolvedRunPlanReferenceV2
+    catalog: FormalDatasetReleaseService
+    split: Split
+    research: Research
 
     def metadata(self) -> dict[str, object]:
         protocol = self.experiment.latency_protocol
+        # Do not use the full Experiment digest for an arm shared by many
+        # documents. The plan separately binds the release, cases, seeds and
+        # experiment identifiers. Model resolution timestamps are not versions.
+        system_digest = digest_json(self.plan.system.model_dump(mode="json"))
+        research = self.research.metadata(self.experiment)
+        configuration = self.plan.model_dump(
+            mode="json",
+            include={
+                "execution_contract",
+                "query_config",
+                "metric_config",
+                "evaluation_profile",
+                "metric_descriptors",
+                "resource_limits",
+            },
+        )
+        configuration.update(
+            self.experiment.model_dump(
+                mode="json",
+                include={"runtime_model_selection", "latency_protocol", "formal"},
+            ),
+            system_digest=system_digest,
+            models={
+                role: model.model_dump(
+                    mode="json", exclude={"display_name", "resolved_at"}
+                )
+                for role, model in self.experiment.model_artifacts.items()
+            },
+        )
+        if self.research.pin:
+            configuration["worker_identity_digest"] = research["worker_identity_digest"]
+        adapter = self.experiment.adapter_config
+        controls = {
+            key: value for key, value in adapter.items() if key != "context_policy"
+        }
         return {
             "experiment_id": self.plan.experiment_id,
             "plan_ref": self.reference.path,
             "plan_digest": self.reference.digest,
             "case_ids": list(self.plan.case_ids),
+            "release_id": self.plan.benchmark_release.release_id,
+            "split": self.split,
             "release_digest": self.plan.benchmark_release.release_digest,
+            "source_sha256": self.plan.original_document.source_sha256,
+            "research": research,
+            "system_digest": system_digest,
+            "config_digest": digest_json({**configuration, "adapter": adapter}),
+            "comparison_digest": digest_json({**configuration, "adapter": controls}),
+            "context_policy": adapter.get("context_policy"),
+            "query_mode": adapter.get("query_mode"),
             "seed": self.plan.seed,
             "repetitions": self.plan.repetitions,
             "formal_latency": protocol is not None,
@@ -94,6 +145,7 @@ class Admission:
         policy = dispatch.execution_policy
         if (
             digest_json(frozen) != digest_json(dispatch.expected)
+            or dispatch.experiment_id != self.plan.experiment_id
             or self.reference.digest != dispatch.plan_digest
             or self.reference.path != dispatch.plan_ref
             or policy.formal_latency != frozen["formal_latency"]
@@ -101,6 +153,8 @@ class Admission:
             or (policy.formal_latency and policy.concurrency != 1)
         ):
             raise ValueError("dispatch differs from the frozen plan")
+        if self.split == "sealed_test":
+            self.research.validate_policy(self.experiment, policy)
         keys = set()
         for item in dispatch.recovery:
             key = item.repetition, item.case_id
@@ -148,6 +202,40 @@ class Admission:
         )
 
 
+def _catalog(
+    service: PlatformService, plan: ResolvedRunPlanV2
+) -> tuple[FormalDatasetReleaseService, Split]:
+    public = service.formal_datasets
+    if public is None:
+        raise ValueError("release service unavailable")
+    if not (service.paths.product / "curation").exists():
+        return public, "dev"
+
+    # The curator retains both partitions. Only a published development
+    # Release may also exist in the standalone catalog.
+    service.home_access.require_managed()
+    store = curation_store(service)
+    pin = plan.benchmark_release
+    split = store.release_split(
+        pin.release_id, pin.release_digest, plan.original_document.source_sha256
+    )
+    try:
+        private = store.formal.releases.get(pin.release_id)
+    except FileNotFoundError:
+        if split == "sealed_test":
+            raise ValueError("missing sealed release") from None
+        return public, "dev"
+    if split is None or private.release_digest != pin.release_digest:
+        raise ValueError("unregistered or conflicting release")
+    if split == "dev":
+        return public, "dev"
+    try:
+        public.releases.get(pin.release_id)
+    except FileNotFoundError:
+        return store.formal, "sealed_test"
+    raise ValueError("sealed release also present in the public catalog")
+
+
 def resolve(service: PlatformService, experiment_id: str) -> Admission:
     """Recheck catalog pins. RunExecutor checks all bytes after the first heartbeat."""
     experiment = service.experiments.get(experiment_id)
@@ -158,13 +246,13 @@ def resolve(service: PlatformService, experiment_id: str) -> Admission:
         digest="sha256:" + hashlib.sha256(path.read_bytes()).hexdigest(),
     )
     plan = store.get(reference)
-    if service.formal_datasets is None:
-        raise ValueError("release service unavailable")
-    releases = service.formal_datasets.releases
+    catalog, split = _catalog(service, plan)
+    releases = catalog.releases
     release = releases.get(plan.benchmark_release.release_id)
     report = releases.reports.get(release.validation_report_digest)
     if (
         not plan.matches_experiment(experiment)
+        or release.release_id != plan.benchmark_release.release_id
         or releases.is_removed(release.release_id)
         or release.release_digest != plan.benchmark_release.release_digest
         or release.payload_snapshot_digest
@@ -182,4 +270,7 @@ def resolve(service: PlatformService, experiment_id: str) -> Admission:
         )
     ):
         raise ValueError("managed plan identity drift")
-    return Admission(experiment, plan, reference)
+    research = Research.resolve(
+        service.paths.product / "managed-pins", experiment, plan
+    )
+    return Admission(experiment, plan, reference, catalog, split, research)

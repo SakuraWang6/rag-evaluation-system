@@ -25,7 +25,8 @@ import org.springframework.stereotype.Service;
 @Service
 public class ServiceTokens {
     private static final Set<String> TO_ENGINE = Set.of(
-            "resolve", "dispatch", "status", "stop", "publication-receipt");
+            "resolve", "resolve-suite", "dispatch", "status", "stop", "publication-receipt",
+            "freeze-report", "read-report");
     private static final Set<String> TO_CONTROL = Set.of(
             "admit", "heartbeat", "attempts", "receipt", "publish", "artifact");
     private static final Pattern DIGEST = Pattern.compile("sha256:[0-9a-f]{64}");
@@ -72,6 +73,26 @@ public class ServiceTokens {
 
     /** Each callback must additionally lock and check the live job and original grant. */
     public Scope verify(String authorization, String purpose, UUID jobId) {
+        var claims = verifySignature(authorization, "engine", "control-plane");
+        if (!TO_CONTROL.contains(purpose) || !purpose.equals(claims.purpose())
+                || !jobId.equals(claims.jobId()) || claims.leaseEpoch() < 1
+                || claims.planDigest() == null || !DIGEST.matcher(claims.planDigest()).matches()) {
+            throw new GatewayException(403, "INVALID_SCOPE");
+        }
+        return new Scope(jobId, claims.planDigest(), claims.leaseEpoch());
+    }
+
+    void verifyDisclosure(String authorization, byte[] body) {
+        var claims = verifySignature(authorization, "control-plane", "engine");
+        String pin = digest(body);
+        if (!"read-report".equals(claims.purpose()) || claims.jobId() != null || claims.leaseEpoch() != 0
+                || !pin.equals(claims.planDigest()) || !pin.equals(claims.bodyDigest())) {
+            throw new GatewayException(403, "INVALID_SCOPE");
+        }
+    }
+
+    private Claims verifySignature(String authorization, String issuer, String audience) {
+        requireConfigured();
         if (authorization == null || !authorization.startsWith("Bearer ") || authorization.length() > 4096) {
             throw invalid();
         }
@@ -89,16 +110,11 @@ public class ServiceTokens {
         } catch (IOException | IllegalArgumentException malformed) {
             throw invalid();
         }
-        if (claims == null || !"engine".equals(claims.iss()) || !"control-plane".equals(claims.aud())
+        if (claims == null || !issuer.equals(claims.iss()) || !audience.equals(claims.aud())
                 || claims.exp() <= Instant.now().getEpochSecond()) {
             throw invalid();
         }
-        if (!TO_CONTROL.contains(purpose) || !purpose.equals(claims.purpose())
-                || !jobId.equals(claims.jobId()) || claims.leaseEpoch() < 1
-                || claims.planDigest() == null || !DIGEST.matcher(claims.planDigest()).matches()) {
-            throw new GatewayException(403, "INVALID_SCOPE");
-        }
-        return new Scope(jobId, claims.planDigest(), claims.leaseEpoch());
+        return claims;
     }
 
     static String digest(byte[] body) {

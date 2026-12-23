@@ -76,7 +76,9 @@ final class ManagedEngine {
     }
 
     void verify(Path home, String runId) throws Exception {
-        var process = python("rag_eval.cli", "--home", home.toString(), "verify-run", runId).start();
+        var builder = python("rag_eval.cli", "--home", home.toString(), "verify-run", runId);
+        builder.environment().put("RAG_EVAL_SERVICE_SECRET", SECRET);
+        var process = builder.start();
         try {
             assertThat(process.waitFor(15, TimeUnit.SECONDS)).isTrue();
             var output = new String(process.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);

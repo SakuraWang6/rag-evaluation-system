@@ -12,7 +12,8 @@ from dataclasses import dataclass
 
 from fastapi import HTTPException
 
-_ENGINE = {"resolve", "dispatch", "status", "publication-receipt", "stop"}
+_METADATA = {"resolve", "resolve-suite", "freeze-report", "read-report"}
+_ENGINE = _METADATA | {"dispatch", "status", "publication-receipt", "stop"}
 _CALLBACKS = {"admit", "heartbeat", "attempts", "receipt", "publish", "artifact"}
 
 
@@ -76,10 +77,10 @@ class ServiceTokens:
             or not re.fullmatch(r"sha256:[0-9a-f]{64}", plan)
             or type(epoch) is not int
             or (
-                purpose == "resolve"
+                purpose in _METADATA
                 and (job_id is not None or epoch != 0 or plan != digest)
             )
-            or (purpose != "resolve" and (not job_id or epoch < 1))
+            or (purpose not in _METADATA and (not job_id or epoch < 1))
         ):
             raise HTTPException(403, "INVALID_SCOPE")
         return Scope(job_id, plan, epoch)

@@ -12,6 +12,7 @@ import httpx
 
 from rag_eval.contracts.benchmark import BenchmarkCaseV2
 from rag_eval.contracts.native import PreparedSystemV2
+from rag_eval.contracts.wire import WorkerHealthV2
 from rag_eval.execution_provider import runtime_service_endpoint
 from rag_eval.managed.admission import Admission, Attempt, Dispatch
 from rag_eval.managed.gateway import configure_gateway
@@ -47,6 +48,8 @@ class Execution:
         self.dispatch = dispatch
         self._authorization = dispatch.authorization
         self.plan = admission.plan
+        self._experiment = admission.experiment
+        self._pin = admission.research.pin if admission.split == "sealed_test" else None
         self.receipts = receipts
         self.run_id = receipts.run_id
         self._stopped = stopped
@@ -150,7 +153,9 @@ class Execution:
         )
         raise Stopped
 
-    def preparing(self, client: WorkerClient) -> None:
+    def preparing(self, client: WorkerClient, health: WorkerHealthV2) -> None:
+        if self._pin:
+            self._pin.check_health(health)
         token = self.heartbeat("PREPARING", model_phase="ingestion")
         configure_gateway(client, self.gateway_url, token)
 
@@ -172,6 +177,8 @@ class Execution:
             != self.plan.original_document.source_sha256
         ):
             raise ValueError("prepared source identity changed")
+        if self._pin:
+            self._pin.check_prepared(self._experiment, prepared, effective)
         self._runtime = runtime_digest(prepared, effective)
         self.heartbeat("RUNNING")
 

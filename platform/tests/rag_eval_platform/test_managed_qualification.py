@@ -1,0 +1,405 @@
+"""Only synthetic releases, locally built locks, and measured Worker doubles."""
+
+from datetime import UTC, datetime
+from types import SimpleNamespace
+from uuid import UUID
+
+import pytest
+
+from rag_eval.artifact_contract import artifact_digest
+from rag_eval.contracts.native import IngestionReceiptV2
+from rag_eval.contracts.research import (
+    AnalysisContract,
+    ComparisonSpec,
+    LatencyProtocol,
+    ModelArtifactIdentity,
+    ModelLock,
+)
+from rag_eval.contracts.run import (
+    ExperimentSpec,
+    RuntimeModelBinding,
+    RuntimeModelSelection,
+)
+from rag_eval.contracts.wire import WorkerHealthV2, WorkerIdentityV2
+from rag_eval.execution import adapter_field_digests
+from rag_eval.managed import qualification
+from rag_eval.managed.admission import Admission, Dispatch
+from rag_eval.managed.research import Research, WorkerPin, measured_fields
+from rag_eval.runs.plans import digest_json
+from rag_eval.runs.records import RunRecordStateV2
+from rag_eval.runtime_admission import admit_new_public_experiment
+from tests.rag_eval_platform.managed_fixture import fixture, pin_synthetic
+from tests.rag_eval_platform.test_resolved_run_plan_v2 import _native_experiment
+
+A = "a" * 32
+B = "b" * 32
+DIGEST = "sha256:" + "f" * 64
+ANALYSIS = {
+    "primary_metric": "answer_pass_rate",
+    "paired_comparison": "A:B",
+    "thresholds": {"minimum_gain": 0.1, "evidence_coverage": 1},
+    "uncertainty": "document_bootstrap",
+    "correction": "holm",
+    "scoring_rubric": "v1",
+    "exclusions": [],
+}
+
+
+def _route(name):
+    return RuntimeModelBinding(
+        provider_id="fixture",
+        provider_kind="openai_compatible",
+        logical_endpoint_ref="llm-provider.fixture",
+        model=name,
+        provider_config_digest=DIGEST,
+    )
+
+
+@pytest.fixture
+def make_arm(tmp_path):
+    service, base, benchmark = _native_experiment(tmp_path)
+    profile = service.resolve_new_public_experiment(base).system
+
+    def build(
+        code, *, worker_overrides=None, spec_overrides=None, system_overrides=None
+    ):
+        adapter = {"C": "hybrid-rag", "D": "closed-book"}.get(code, "lightrag")
+        protocol = LatencyProtocol()
+        analysis = AnalysisContract(analysis_seed=13)
+        names = ["llm"] if code == "D" else ["llm", "embedding"]
+        models = {
+            name: ModelArtifactIdentity(
+                display_name=name,
+                requested_ref=name,
+                revision="v5",
+                resolver="fixture",
+                resolved_at=datetime(2026, 1, 1, tzinfo=UTC),
+                verified=True,
+            )
+            for name in names
+        }
+        locks = {
+            "model_lock_digest": artifact_digest(ModelLock(models=models)),
+            "analysis_contract_digest": artifact_digest(analysis),
+            "latency_protocol_digest": artifact_digest(protocol),
+        }
+        spec = ComparisonSpec(
+            comparison_id="policy",
+            tier="strict_controlled",
+            experiment_ids=["A", "B"],
+            primary_metrics=["answer_pass_rate"],
+            controlled_factors=["query.final_context_k"],
+            treatment_factors=["adapter.context_policy"],
+            **(locks | (spec_overrides or {})),
+        )
+        experiment = ExperimentSpec.model_validate(
+            {
+                **base.model_dump(),
+                **locks,
+                "experiment_id": code,
+                "adapter_id": adapter,
+                "system_id": adapter,
+                "repetitions": 1,
+                "formal": True,
+                "model_artifacts": models,
+                "runtime_model_selection": RuntimeModelSelection(
+                    generation=_route("llm"), embedding=_route("embedding")
+                ),
+                "analysis_contract": analysis,
+                "latency_protocol": protocol,
+                "comparison_spec": spec,
+                "comparison_spec_digest": artifact_digest(spec),
+                "adapter_config": {
+                    "query_mode": "mix",
+                    "context_policy": "native" if code == "A" else "protected_text_kg",
+                    "expected_target_source_digest": DIGEST,
+                }
+                if adapter == "lightrag"
+                else {},
+                "query_config": {**base.query_config, "generate_answer": True},
+            }
+        )
+        system = profile.model_copy(
+            update={
+                "adapter_id": adapter,
+                "system_id": adapter,
+                "adapter_factory": "fixture:gateway",
+                **(system_overrides or {}),
+            }
+        )
+        plan = admit_new_public_experiment(
+            experiment, benchmark, system_identity=system
+        )
+        ref = service.resolved_run_plans.create(plan)
+        digest = digest_json(system.model_dump(mode="json"))
+        pin = WorkerPin(
+            worker=WorkerIdentityV2(
+                **{
+                    "adapter_id": adapter,
+                    "system_id": adapter,
+                    "adapter_version": "2.0",
+                    "system_version": "4.1",
+                    **(worker_overrides or {}),
+                }
+            ),
+            system_digest=digest,
+            model_transport="gateway",
+            required_models=tuple(f"fixture/{name}@v5" for name in names),
+        )
+        (tmp_path / f"{digest[7:]}.json").write_text(pin.model_dump_json())
+        research = Research.resolve(tmp_path, experiment, plan)
+        return Admission(
+            experiment, plan, ref, service.formal_datasets, "sealed_test", research
+        )
+
+    return build
+
+
+def _dispatch(arm):
+    snapshot = None
+    if arm.experiment.adapter_id == "lightrag":
+        snapshot = {
+            "group_id": "member",
+            "experiment_ids": ["A", "B"],
+            "source_job_id": A,
+        }
+    return Dispatch(
+        registration_id=UUID(int=1),
+        grant_id=UUID(int=2),
+        lease_epoch=1,
+        experiment_id=arm.plan.experiment_id,
+        expected=arm.metadata(),
+        plan_ref=arm.reference.path,
+        plan_digest=arm.reference.digest,
+        recovery=(),
+        execution_policy={
+            "concurrency": 1,
+            "formal_latency": True,
+            "warmup_queries": 1,
+            "index_snapshot": snapshot,
+            "analysis": ANALYSIS,
+            "allowed_models": arm.metadata()["research"]["required_models"],
+        },
+    )
+
+
+def test_rehearsal_needs_both_controlled_source_and_test_factory(tmp_path, monkeypatch):
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    service = fixture(tmp_path)
+    ref = service.resolved_run_plans.list()[0]
+    exp = service.experiments.get(ref.experiment_id)
+    root = service.paths.product / "managed-pins"
+    assert Research.resolve(root, exp, ref).synthetic
+    source = root / f"{ref.benchmark_release.release_digest}.synthetic"
+    source.write_text("0" * 64)
+    exp.adapter_config["synthetic"] = True
+    assert not Research.resolve(root, exp, ref).synthetic
+    pin_synthetic(service, ref)
+    other = ref.system.model_copy(update={"adapter_factory": "untrusted:worker"})
+    assert not Research.resolve(
+        root, exp, ref.model_copy(update={"system": other})
+    ).synthetic
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"system_overrides": {"worker_profile_version": "unversioned"}},
+        {"worker_overrides": {"system_version": "unknown"}},
+        {
+            "system_overrides": {
+                "adapter_factory": "rag_eval_lightrag_adapter.adapter:create_worker_definition"
+            }
+        },
+        {"spec_overrides": {"analysis_contract_digest": DIGEST}},
+        {"spec_overrides": {"model_lock_digest": DIGEST}},
+        {"spec_overrides": {"latency_protocol_digest": DIGEST}},
+    ],
+)
+def test_stale_or_unmetered_identity_rejected_before_dispatch(make_arm, overrides):
+    arm = make_arm("A", **overrides)
+    assert not arm.metadata()["research"]["identity_pinned"]
+    with pytest.raises(ValueError, match="unverified"):
+        arm.validate(_dispatch(arm))
+
+
+def test_routes_index_and_analysis_are_preregistered(make_arm, tmp_path):
+    arm = make_arm("A")
+    job = _dispatch(arm)
+    arm.validate(job)
+    assert job.expected["research"]["generation_model"] == "fixture/llm@v5"
+    for key, value in (
+        ("analysis", {}),
+        ("analysis", {**ANALYSIS, "gold_revealed_at": "2026-01-01"}),
+        ("analysis", {**ANALYSIS, "uncertainty": "case_bootstrap"}),
+        ("analysis", {**ANALYSIS, "scoring_rubric": "custom"}),
+        ("analysis", {**ANALYSIS, "correction": "none"}),
+        ("analysis", {**ANALYSIS, "exclusions": ["hard"]}),
+        (
+            "analysis",
+            {**ANALYSIS, "thresholds": {"minimum_gain": 0, "evidence_coverage": True}},
+        ),
+        ("allowed_models", ["fixture/llm@v5"]),
+        ("index_snapshot", None),
+    ):
+        policy = job.execution_policy.model_copy(update={key: value})
+        with pytest.raises(ValueError):
+            arm.validate(job.model_copy(update={"execution_policy": policy}))
+    exp = arm.experiment
+    exp.runtime_model_selection.generation.model = "unlocked"
+    assert Research.resolve(tmp_path, exp, arm.plan).pin is None
+    exp.runtime_model_selection = None
+    assert Research.resolve(tmp_path, exp, arm.plan).pin is None
+
+
+def test_worker_must_observe_version_model_and_treatment_before_queries(make_arm):
+    arm = make_arm("A")
+    pin = arm.research.pin
+    health = WorkerHealthV2(
+        identity=pin.worker,
+        status="ok",
+        ready=True,
+        details={"model_transport": "gateway"},
+    )
+    pin.check_health(health)
+    with pytest.raises(ValueError):
+        pin.check_health(health.model_copy(update={"details": {}}))
+    with pytest.raises(ValueError):
+        changed = pin.worker.model_copy(update={"system_version": "5.1"})
+        pin.check_health(health.model_copy(update={"identity": changed}))
+    prepared = SimpleNamespace(
+        runtime_profile=pin.worker, observation_profile=pin.worker
+    )
+    fields = measured_fields(arm.experiment)
+    pin.check_prepared(arm.experiment, prepared, fields)
+    for key in fields:
+        with pytest.raises(ValueError):
+            pin.check_prepared(arm.experiment, prepared, {**fields, key: None})
+
+
+def _receipt(arm, dispatch, run_id, source):
+    doc = arm.plan.original_document
+    build = {
+        "registration_digest": arm.registration(dispatch, run_id).digest,
+        "worker_identity_digest": arm.metadata()["research"]["worker_identity_digest"],
+        "requested_build_digest": DIGEST,
+        "index_build_config_digest": DIGEST,
+        "snapshot_key": {
+            "source_sha256": doc.source_sha256,
+            "index_build_config_digest": DIGEST,
+        },
+        "index_artifact_digest": DIGEST,
+        "source_run_id": A,
+        "source_round": 1,
+        "build_seed": arm.plan.seed,
+        "preparation_mode": "fresh_build",
+    }
+    if source:
+        build.update(
+            ingestion_performed=False,
+            preparation_mode="snapshot_mount",
+            source_receipt_digest=source.receipt_digest,
+        )
+    return IngestionReceiptV2.build(
+        document_id=doc.document_id,
+        source_sha256=doc.source_sha256,
+        index_fingerprint="graph",
+        index_artifact_digest=DIGEST,
+        details=build,
+        ingested_documents=0 if source else 1,
+    )
+
+
+def _history(tmp_path, monkeypatch, arms):
+    by_name = {arm.plan.experiment_id: arm for arm in arms.values()}
+    monkeypatch.setattr(qualification, "resolve", lambda _, name: by_name[name])
+    records, manifests, summaries = {}, {}, {}
+    source = None
+    for run_id, arm in arms.items():
+        dispatch = _dispatch(arm)
+        root = tmp_path / "managed" / run_id
+        root.mkdir(parents=True)
+        (root / "dispatch.json").write_text(dispatch.model_dump_json())
+        records[run_id] = SimpleNamespace(
+            run_id=run_id,
+            experiment_id=arm.plan.experiment_id,
+            state=RunRecordStateV2.COMPLETED,
+            resolved_plan_path=arm.reference.path,
+            resolved_plan_digest=arm.reference.digest,
+        )
+        worker = arm.research.pin.worker
+        fields = adapter_field_digests(
+            arm.experiment.adapter_config, measured_fields(arm.experiment)
+        )
+        receipts = []
+        if arm.experiment.adapter_id == "lightrag":
+            source = _receipt(arm, dispatch, run_id, source)
+            receipts.append(source)
+        else:
+            doc = arm.plan.original_document
+            closed = arm.experiment.adapter_id == "closed-book"
+            receipts.append(
+                IngestionReceiptV2.build(
+                    document_id=doc.document_id,
+                    source_sha256=doc.source_sha256,
+                    index_fingerprint="closed" if closed else "hybrid",
+                    ingested_documents=0 if closed else 1,
+                    index_artifact_digest=None if closed else DIGEST,
+                    details={
+                        "ingestion_performed": not closed,
+                        "closed_book_no_retrieval": closed,
+                    },
+                )
+            )
+        manifests[run_id] = SimpleNamespace(
+            runtime_profiles=[worker],
+            observation_profiles=[worker],
+            ingestion_receipts=receipts,
+            adapter_field_digests=fields,
+        )
+        summaries[run_id] = {
+            "artifact_contract_version": "2.0",
+            "availability": "available",
+            "adapter_field_digests": fields,
+            "ingestion_receipts": [r.model_dump(mode="json") for r in receipts],
+        }
+    history = SimpleNamespace(
+        get=records.__getitem__,
+        plan=lambda key: arms[key].plan,
+        artifact_reader=lambda key: SimpleNamespace(manifest=lambda: manifests[key]),
+        artifact_comparison_summary=summaries.__getitem__,
+    )
+    return SimpleNamespace(
+        paths=SimpleNamespace(home=tmp_path), run_history=history
+    ), manifests
+
+
+def test_strict_pair_uses_measured_comparison_and_checked_analysis(
+    tmp_path, monkeypatch, make_arm
+):
+    service, manifests = _history(
+        tmp_path, monkeypatch, {A: make_arm("A"), B: make_arm("B")}
+    )
+    assert qualification.strict_pair(service, A, B, analysis=ANALYSIS)
+    assert not qualification.strict_pair(service, B, A, analysis=ANALYSIS)
+    assert not qualification.strict_pair(
+        service, A, B, analysis={**ANALYSIS, "exclusions": ["outlier"]}
+    )
+    fields = manifests[B].adapter_field_digests
+    fields["undeclared"] = DIGEST
+    assert not qualification.strict_pair(service, A, B, analysis=ANALYSIS)
+    del fields["undeclared"]
+    fields["context_policy"] = manifests[A].adapter_field_digests["context_policy"]
+    assert not qualification.strict_pair(service, A, B, analysis=ANALYSIS)
+
+
+@pytest.mark.parametrize("code", ["C", "D"])
+def test_reference_arms_require_measured_versions(
+    tmp_path, monkeypatch, make_arm, code
+):
+    service, manifests = _history(tmp_path, monkeypatch, {A: make_arm(code)})
+    assert qualification.strict_reference(service, A, arm_code=code, analysis=ANALYSIS)
+    manifests[A].observation_profiles = []
+    assert not qualification.strict_reference(
+        service, A, arm_code=code, analysis=ANALYSIS
+    )

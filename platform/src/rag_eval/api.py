@@ -452,6 +452,7 @@ def create_app(
 
         return create_managed_app(service, control_url=control_url, hmac_secret=hmac_secret)
 
+    service.home_access.standalone()
     authoring_analysis_tasks: set[Task[None]] = set()
     authoring_shutdown_requested = ThreadEvent()
     product_system_test_locks: dict[str, AsyncLock] = {}

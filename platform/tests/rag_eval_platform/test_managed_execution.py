@@ -19,10 +19,12 @@ import pytest
 from fastapi.testclient import TestClient
 
 from rag_eval.api import create_app
+from rag_eval.datasets.curation import curation_store
 from rag_eval.managed.admission import resolve
 from rag_eval.managed.coordination import Execution
 from rag_eval.worker.client import WorkerClient, WorkerRemoteError
 from tests.rag_eval_platform.managed_fixture import fixture
+from tests.rag_eval_platform.test_suites import _import, _paper, _request
 
 SECRET = "test-standalone-engine-" * 2
 
@@ -126,6 +128,64 @@ class Job:
             self.path + "/publication-receipt",
             headers=_headers("publication-receipt", epoch=1, **self.identity),
         )
+
+
+def test_suite_resolution_is_pinned_scoped_and_metadata_only(engine):
+    service, client = engine
+    store = curation_store(service)
+    private = "Sealed synthetic material on sediment depth."
+    imported = _import(store, _paper("private-id", private), split="test")
+    (suite,) = store.freeze(_request(imported, "papers"))
+    route = "/internal/v1/suites/resolve"
+    reference = {
+        "suite_key": suite.suite_key,
+        "revision": suite.revision,
+        "manifest_digest": suite.manifest_digest,
+    }
+    body = json.dumps(reference).encode()
+    assert client.post(route, content=body).status_code == 401
+    for headers in (
+        _headers("resolve", body),
+        _headers("resolve-suite", body, job=str(uuid4()), epoch=1),
+        _headers("resolve-suite", body + b" "),
+    ):
+        assert client.post(route, content=body, headers=headers).status_code == 403
+
+    def lookup(**changes):
+        payload = json.dumps({**reference, **changes}).encode()
+        return client.post(
+            route, content=payload, headers=_headers("resolve-suite", payload)
+        )
+
+    assert lookup(revision=True).status_code == 422
+    assert lookup(manifest_digest="0" * 64).status_code == 409
+    response = lookup()
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    assert (
+        lookup(manifest_digest="sha256:" + suite.manifest_digest).json()
+        == response.json()
+    )
+    assert private not in response.text and "private-id" not in response.text
+    member = suite.members[0]
+    assert response.json() == {
+        **reference,
+        "domain": suite.domain,
+        "split": "sealed_test",
+        "pool_key": suite.pool_key,
+        "policy_digest": suite.policy_digest,
+        "members": [
+            {
+                "family_key": member.family_key,
+                "grouping_digest": member.grouping_digest,
+                "release_id": member.release_id,
+                "release_digest": member.release_digest,
+                "source_digest": member.source_digest,
+                "mapping_digest": member.mapping_digest,
+            }
+        ],
+    }
+    assert not service.run_records.list() and not service.jobs.list()
 
 
 def test_only_internal_authenticated_metadata_before_grant(engine, monkeypatch):

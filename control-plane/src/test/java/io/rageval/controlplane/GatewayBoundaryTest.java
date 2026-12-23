@@ -3,11 +3,8 @@ package io.rageval.controlplane;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
-import java.io.ByteArrayInputStream;
+import java.net.HttpURLConnection;
 import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Map;
@@ -27,23 +24,34 @@ class GatewayBoundaryTest extends GatewayTestSupport {
     void revocationDuringUploadBlocksEvenTheFirstSend(@LocalServerPort int port) throws Exception {
         var permit = queryPermit();
         String token = activate(permit);
-        try (var client = HttpClient.newHttpClient()) {
-            var body = HttpRequest.BodyPublishers.concat(
-                    HttpRequest.BodyPublishers.ofString("{"),
-                    HttpRequest.BodyPublishers.ofInputStream(() -> {
-                        await().atMost(Duration.ofSeconds(4)).until(() ->
-                                jdbc.queryForObject("SELECT count(*) FROM gateway_permit_audit WHERE job_id = ?",
-                                        Integer.class, permit.jobId()) == 1);
-                        permits.revoke(permit.jobId());
-                        return new ByteArrayInputStream(REQUEST.substring(1).getBytes(StandardCharsets.UTF_8));
-                    }));
-            var request = HttpRequest.newBuilder(URI.create("http://localhost:" + port + CHAT))
-                    .header("Authorization", "Bearer " + token)
-                    .header("Content-Type", "application/json")
-                    .timeout(Duration.ofSeconds(8)).POST(body).build();
-            var response = client.send(request, HttpResponse.BodyHandlers.ofString());
-            assertThat(response.statusCode()).isEqualTo(403);
-            assertThat(mapper.readTree(response.body()).get("code").textValue()).isEqualTo("GRANT_REVOKED");
+        byte[] body = REQUEST.getBytes(StandardCharsets.UTF_8);
+        var url = URI.create("http://127.0.0.1:" + port + CHAT).toURL();
+        var connection = (HttpURLConnection) url.openConnection(java.net.Proxy.NO_PROXY);
+        try {
+            connection.setConnectTimeout(8000);
+            connection.setReadTimeout(8000);
+            connection.setRequestMethod("POST");
+            connection.setRequestProperty("Authorization", "Bearer " + token);
+            connection.setRequestProperty("Content-Type", "application/json");
+            connection.setDoOutput(true);
+            connection.setFixedLengthStreamingMode(body.length);
+            // A publisher can request the second chunk before it flushes the first.
+            // Send the prefix explicitly before waiting for server-side admission.
+            try (var stream = connection.getOutputStream()) {
+                stream.write(body, 0, 1);
+                stream.flush();
+                await().atMost(Duration.ofSeconds(4)).until(() ->
+                        jdbc.queryForObject("SELECT count(*) FROM gateway_permit_audit WHERE job_id = ?",
+                                Integer.class, permit.jobId()) == 1);
+                permits.revoke(permit.jobId());
+                stream.write(body, 1, body.length - 1);
+            }
+            assertThat(connection.getResponseCode()).isEqualTo(403);
+            try (var error = connection.getErrorStream()) {
+                assertThat(mapper.readTree(error).get("code").textValue()).isEqualTo("GRANT_REVOKED");
+            }
+        } finally {
+            connection.disconnect();
         }
         assertThat(requests).isEmpty();
         assertThat(rows()).isEmpty();

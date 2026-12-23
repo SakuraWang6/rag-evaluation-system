@@ -22,11 +22,12 @@ class JobMigrationTest {
                         VALUES (gen_random_uuid(), gen_random_uuid(), 'original', 'ingestion',
                                 'before-upgrade', gen_random_uuid(), 1, 'UNMETERED_EXTERNAL')
                         """);
-                assertThat(config.target("latest").load().migrate().migrationsExecuted).isOne();
+                assertThat(config.target("2").load().migrate().migrationsExecuted).isOne();
                 statement.executeUpdate("""
                         INSERT INTO job_grants (grant_id, registration_id, suite_id, expires_at, revoked_at)
                         VALUES (gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), now(), now())
                         """);
+                assertThat(config.target("latest").load().migrate().migrationsExecuted).isEqualTo(2);
                 statement.execute("CREATE DATABASE restored");
             }
 
@@ -42,7 +43,7 @@ class JobMigrationTest {
                     FROM llm_usage_ledger WHERE trace_id = 'before-upgrade'
                     """);
             assertThat(restored.getExitCode()).as(restored.getStderr()).isZero();
-            assertThat(restored.getStdout().trim()).isEqualTo("original|1|0|2");
+            assertThat(restored.getStdout().trim()).isEqualTo("original|1|0|4");
         }
     }
 }

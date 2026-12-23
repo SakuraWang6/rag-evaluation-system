@@ -69,6 +69,7 @@ class ManagedEngine:
             raise ValueError("use HTTPS or loopback HTTP for the control plane")
         self.service = service
         self.tokens = ServiceTokens(secret)
+        service.home_access.protect(secret)
         self._secret = secret
         self.control_url = control_url.rstrip("/")
         self._shutdown = Event()
@@ -106,6 +107,8 @@ class ManagedEngine:
                 if previous.lease_epoch == scope.lease_epoch:
                     return self.current(job_id, scope).run_id
             admitted = resolve(self.service, dispatch.experiment_id)
+            if admitted.split == "sealed_test" and dispatch.grant_id is None:
+                raise HTTPException(403, "GRANT_REQUIRED")
             admitted.validate(dispatch)
             admitted.registration(dispatch, run_id)
             records = self.service.run_records
@@ -300,7 +303,7 @@ class ManagedEngine:
             runtime_model_selection=experiment.runtime_model_selection,
         )
         executor = RunExecutor(
-            service.formal_datasets,
+            admitted.catalog,
             service.run_records,
             service.providers.get(resolved.provider),
             index_snapshots=service.executor.index_snapshots,

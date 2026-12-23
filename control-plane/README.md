@@ -1,6 +1,6 @@
 # 托管控制面与模型网关
 
-[Issue #9](https://github.com/SakuraWang6/rag-evaluation-system/issues/9) 在 [#8 模型网关](https://github.com/SakuraWang6/rag-evaluation-system/issues/8) 上接入 PostgreSQL 任务、租约与检查点。Java 21 负责托管队列、模型准入、限流与逐次计量。Python 负责原生契约、评分、回执验证与 Artifact 发布。[单机评测](../README.md) 可独立运行，无需启动 Java、PostgreSQL 或 Redis。
+[#9 托管任务](https://github.com/SakuraWang6/rag-evaluation-system/issues/9) 在 [#8 模型网关](https://github.com/SakuraWang6/rag-evaluation-system/issues/8) 上接入 PostgreSQL 任务、租约与检查点。[#15 封存研究](#封存研究演练) 增加预登记、跨域额度、独立披露和只追加审计。Java 21 负责授权、托管队列、模型准入与逐次计量。Python 负责原生契约、评分、回执验证、Artifact 和报告快照。[单机评测](../README.md) 可独立运行，无需启动 Java、PostgreSQL 或 Redis。
 
 ## 本地验证
 
@@ -21,7 +21,16 @@ export JAVA_HOME=/Users/sakura/.local/share/mise/installs/java/zulu-21.54.201.0
 
 ## 启动与配置
 
-先创建空的托管数据库并授予应用账号 Flyway 迁移所需权限。使用独立 Redis 实例或隔离的命名空间，限制执行域和运维账号的访问。通过部署系统注入密钥。跨主机访问须使用受保护的服务网络和加密传输。
+先创建空的托管数据库。部署时使用独立 Flyway 迁移账号，运行账号只授予必要的表和序列权限，禁止拥有表、执行 DDL 或清空表。`audit_logs` 仅允许查询与追加。使用独立 Redis 实例或隔离的命名空间，限制执行域和运维账号的访问。通过部署系统注入密钥。跨主机访问须使用受保护的服务网络和加密传输。
+
+登记、审批、报告版本和披露记录按只读、追加授权。其中四张不可变表还需要 [PostgreSQL 行锁权限](https://www.postgresql.org/docs/18/sql-select.html#SQL-FOR-UPDATE-SHARE)。下例仅补充加锁所需的列权限，表上的 `immutable` 或 `immutable_admission` 触发器仍拒绝实际改写。请将 `rag_eval_runtime` 替换为运行账号。
+
+```sql
+GRANT UPDATE (registration_id) ON experiment_registrations TO rag_eval_runtime;
+GRANT UPDATE (pool_id) ON holdout_pools TO rag_eval_runtime;
+GRANT UPDATE (admission_id) ON job_admissions TO rag_eval_runtime;
+GRANT UPDATE (disclosure_id) ON disclosures TO rag_eval_runtime;
+```
 
 | 变量或配置 | 作用 |
 | --- | --- |
@@ -56,12 +65,55 @@ JOBS_DISPATCH_ENABLED=true ./mvnw -f control-plane/pom.xml spring-boot:run
 | --- | --- |
 | `JOBS_PYTHON_URL` | 默认 `http://127.0.0.1:8765`。跨主机使用 HTTPS 和受限服务网络 |
 | `JOBS_PROXY_SECRET` | 可信入口持有的独立密钥。入口先移除客户端自报身份，再注入 `X-Proxy-Secret`、`X-Principal-Id`、`X-Role`。未配置时人员接口拒绝访问 |
+| `JOBS_GOVERNANCE_ENABLED` | 默认关闭。设为 `true` 开放套件、登记、审批、研究级启动、披露和审计接口。调度另由 `JOBS_DISPATCH_ENABLED` 控制 |
 | `JOBS_MAX_ACTIVE`、`JOBS_MAX_CASES` | 默认最多 2 个活动任务，每个计划的题目并发上限为 16。正式时延任务独占执行时段，每轮遵守冻结的预热及串行协议 |
 | `JOBS_POLL_MS`、`JOBS_LEASE_SECONDS` | 默认每 1000 毫秒扫描队列，租约为 90 秒。接管提升代次，原执行者的写入失效 |
 
+### 封存研究演练
+
+**只使用合成套件。** 在仓库根目录运行以下命令。测试使用临时目录，自动注入测试身份与密钥。无需个人数据、外部模型或已经运行的平台。
+
+```sh
+./mvnw -f control-plane/pom.xml -Dtest=StudyLifecycleTest,StudyQualificationTest,GrantServiceTest,GovernanceIntegrityTest,ExceptionServiceTest,St024Test test
+.venv/bin/python -m pytest -q platform/tests/rag_eval_platform/test_managed_*.py
+```
+
+[StudyLifecycleTest](src/test/java/io/rageval/controlplane/StudyLifecycleTest.java) 有两个不同规模的场景。
+
+- 小规模测试用 #5 的导入器生成一份合成论文，保管员预置 A/B 计划。Java 通过签名 HTTP 读取 Python 套件和计划摘要，完成审批及启动。两个独立 Worker 共享同一份索引快照，两份结果分别通过 CLI 核验。
+- ST-024 用模拟目录提供两个领域、每域五份文档、三组配置、每份五题和两次重复。预览为 30 个任务、300 个正式题次，独立准备上限为 60。批准产生两个批次占位和六个配置占位。并发启动只创建一批任务。这个场景在分派前撤销，检查整批停止及不退额。查询执行中的中断演练见下文。
+
+[St024Test](src/test/java/io/rageval/controlplane/St024Test.java) 还会通过 QASPER 和 TAT-QA 导入器生成两个合成套件，在真实 Java、PostgreSQL、Redis 和 Python 进程中跑完全批。预期 30 份结果、300 个核验题次、60 次预热、40 次建库和 20 次同轮挂载。第 29 个任务完成时仍禁止冻结。披露后从 F03-Q02 的表格片段复算 (150 − 120) / 120 = 25%。测试 Worker 根据收到的上下文计算增幅。该证据只支持复算，不证明 A 出现上下文丢失。
+
+所有路径以 `/api/v1` 开头。写请求须带 `Idempotency-Key`。受信代理负责把同一自然人在不同角色下映射到同一个稳定主体 ID。
+
+| 角色 | 操作 | 检查 |
+| --- | --- | --- |
+| 保管员 `custodian` | `POST /suites` 提交 `suite_key`、`revision`、`manifest_digest` 和 `plans`，每项含 `arm_code`、`experiment_id` | 仅引用已冻结清单和预置计划。Python 核验来源、成员分区及版本，Java 固定家族与额度池。开发套件不能进入封存批次 |
+| 研究者 `researcher` | `GET /suites` 选套件，`POST /studies` 生成预览，`GET /studies/{id}/preview` 复查 | [示例请求](src/test/java/io/rageval/controlplane/GovernanceSupport.java) 的 `studyBody` 包含 A/B 对照、回答判分、阈值、排除规则、不确定性、多重校正与执行策略。当前每次变更新建研究 |
+| 研究者 | `POST /registrations` 提交 `study_id` 和 `preview_digest` | 再次解析所有计划。登记冻结后不可增删套件、改配置或覆盖分析方案 |
+| 审批者 `approver` | `GET /registrations` 查看待审项，`GET /registrations/{id}` 查看摘要，`POST /grants` 批准或 `POST /registrations/{id}/reject` 驳回 | 均需登记摘要和理由。批准另传 `registration_id` 与未来的 UTC `expires_at`。禁止自批。按额度池 ID 顺序加锁，任一池不足则整批回滚，仅保留拒绝审计 |
+| 研究者 | `POST /studies/{id}/start` 提交 `registration_id`、`registration_digest`。用 `GET /studies/{id}` 读汇总进度 | 重验全部计划及授权，原子创建整批任务。研究者不能通过单任务接口获取封存明细。已完成待披露时仍为 `SEALED_PROGRESS_ONLY` |
+| 审批者 | `GET /grants/{id}` 取得 ETag，再以 `If-Match` 和 `reason` 调用 `POST /grants/{id}/revoke` | 撤销或到期阻止后续执行与重放。已分配额度保留。审批、拒绝、接管和发布摘要写入只追加的 `audit_logs` |
+| 研究者与审批者 | 新登记的所有者以 `POST /registrations/{id}/exceptions` 提交 `registration_digest`、`reference_registration_id`、`exception_reason`。独立审批者在 `POST /grants` 中另传 `exception_digest` | 只可引用本人同一组套件、已停止或已结束的原批次。一个原批次最多追加一次。新批次永久标为 `EXPLORATORY` |
+| 保管员与审批者 | 全批核验后，保管员用 `POST /reports` 提交登记 ID 和摘要。审批者通过 `GET /registrations/{id}/reports` 选版 | 只返回版本引用。裁决变更后使用新幂等键冻结新版，旧版保留原裁决 |
+| 审批者 | `POST /disclosures` 提交 `registration_id`、`subject_id`、`report_digest`、`expires_at` 和 `reason`。撤销时用 `GET /disclosures/{id}` 的 ETag 作 `If-Match`，携理由调用 `POST /disclosures/{id}/revoke` | 登记人、接收人均不能自批。审批身份本身不能读正文 |
+| 接收人以研究者身份 | `GET /disclosures?study_id=…` 只列本人的有效授权。读取 `GET /studies/{id}/report`、`GET /runs/{run_id}/cases/{case_id}` 均需 `disclosure_id` 和 `report_digest`，案例另需 `repetition` | `DISCLOSED` 返回分域汇总和可核查题次索引，案例返回问题、回答、裁决及有限证据。Gold、全文和下载保持关闭 |
+| 审批者 | `GET /audit-logs?registration_id=…`，可传 `action`、`from`、`to` 和 `after` | 按事件编号分页，时间区间左闭右开。每页至多 200 条，取返回的 `cursor` 作为下一页的 `after` |
+
+首次托管启动会给专用目录写入持久标记。**不要把日常单机数据目录用作 `MANAGED_HOME`。** 普通服务、CLI、审核及导出路径拒绝挂载受控目录。托管重启与 `verify-run` 需原服务密钥。部署时仍须使用隔离账号、文件权限和独立 Worker 文件系统，限制出站访问。旧版未标记的托管目录或缺少新增身份摘要的在途任务需先离线核查，不能直接按新登记续跑。
+
+#### 披露边界和正式资格
+
+[V4 迁移](src/main/resources/db/migration/V4__study_disclosures.sql) 将报告摘要与接收人、登记和有效期绑定。Python 在受控目录 `managed/reports/<study_id>/` 冻结版本，包含当次执行、裁决与案例视图的摘要。每次读取均先由 Java 签发一次性请求，Python 回调兑换后复验整批 Artifact 和版本，Java 在返回前复查授权。缺少版本返回 422，越权或失效返回 403，受控内容失配返回 409。撤销任一执行授权也会停止整批披露。响应禁止缓存，事件订阅和导出暂不开放。
+
+合成演练、额外批次和获批例外只可用于探索。正式预览要求 A/B 的 `ComparisonSpec`、分析契约、模型锁、实测版本和时延协议匹配，处理因素仅为上下文策略。登记采用 `answer_pass_rate`、A/B 配对、`v1` 评分、文档重采样、Holm 校正、无事后排除。报告按题、文档、领域分层汇总，缺判时不填通过率。确认性资格还要求真实执行记录满足注册方案、计量完整且证据覆盖达到阈值。资格本身不代表效果显著。盲评事件发生前不生成已完成的 `BlindProtocol`。
+
+受控部署须由保管员在 `PlatformPaths.product/managed-pins/<system_digest 的十六进制部分>.json` 预置 [WorkerPin](../platform/src/rag_eval/managed/research.py)，绑定系统摘要、完整 Worker 身份、`model_transport=gateway` 及按生成、嵌入顺序排列的版本化路由。闭卷组只需生成路由。运行时再查 Worker 健康信息、实际配置、索引来源与逐题用量。当前自带原生 LightRAG 仍自行调用模型，无法证明全程经过网关，正式封存准入会被拒绝。[验收](../docs/design/07-acceptance.md) 使用合成材料和测试 Worker，未验证真实模型效果。
+
 ### 准入和操作
 
-[V2 迁移](src/main/resources/db/migration/V2__job_orchestration_and_checkpoints.sql) 提供 #15 的准入边界。由受信登记服务调用 `PythonClient.resolve(experimentId)` 取得元数据，将原返回对象写入 `job_admissions.expected`，同步固定 `experiment_id`、`plan_ref`、`plan_digest`、人员、研究、登记、套件、成员、配置及执行策略。Python 在创建 Run 前逐项复核。封存登记必须已有对应的 `job_grants`，任一套件授权失效即停止整个登记。当前没有对外的额度分配或披露接口。仅用合成材料演练，正式封存部署仍需 #15 的审批与访问治理。
+[V3 迁移](src/main/resources/db/migration/V3__sealed_studies.sql) 复用 [V2 迁移](src/main/resources/db/migration/V2__job_orchestration_and_checkpoints.sql) 的授权和任务记录。研究启动时将经过核验的计划元数据写入 `job_admissions.expected`，同步固定人员、研究、登记、套件、成员、配置及执行策略。Python 在创建 Run 前逐项复核。封存任务只允许整批启动。
 
 - `execution_policy` 包含正整数 `concurrency`，以及与计划一致的 `formal_latency`、`warmup_queries`。可选 `allowed_models` 为 `provider/model@revision` 列表。确证未执行且网关重试耗尽时，`failure_policy` 默认 `fail`，也可登记为 `unavailable` 以保留核验过的失败案例。
 - 同索引对照预先登记相同的 `index_snapshot`，含 `group_id` 和有序 `experiment_ids` 数组。先提交 A · Native Mix，再提交 B · Protected Text + KG。Java 绑定同登记、同授权、同成员的来源任务，B 等待 A 完成。Python 重新计算快照内容摘要，按轮次核对构建输入、来源回执和版本，再复制到隔离目录。

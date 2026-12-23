@@ -578,6 +578,37 @@ class BenchmarkSuiteStore:
             ).fetchone():
                 raise ValueError("suite member family registration mismatch")
 
+    def release_split(
+        self, release_id: str, release_digest: str, source_digest: str
+    ) -> Split | None:
+        """Check frozen membership without opening a document, question or Gold."""
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN")
+            rows = db.execute(
+                """SELECT s.manifest, f.split, f.pool_key
+                FROM suite_members m
+                LEFT JOIN benchmark_suites s USING(manifest_digest)
+                LEFT JOIN document_families f USING(family_key)
+                WHERE m.release_id=?""",
+                (release_id,),
+            ).fetchall()
+            scope = None
+            for payload, split, pool in rows:
+                if payload is None:
+                    raise ValueError("missing suite registration")
+                manifest = BenchmarkSuiteManifest.model_validate_json(payload)
+                self._check_registration(db, manifest)
+                member = next(m for m in manifest.members if m.release_id == release_id)
+                if (
+                    (manifest.split, manifest.pool_key) != (split, pool)
+                    or (scope is not None and scope != (split, pool))
+                    or member.release_digest != release_digest
+                    or member.source_digest != source_digest
+                ):
+                    raise ValueError("release membership drift")
+                scope = manifest.split, manifest.pool_key
+            return scope[0] if scope is not None else None
+
     def verify(
         self, suite_key: str, revision: int, expected_digest: str | None = None
     ) -> BenchmarkSuiteManifest:

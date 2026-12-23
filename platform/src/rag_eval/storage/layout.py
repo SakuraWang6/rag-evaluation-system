@@ -6,6 +6,8 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from rag_eval.storage.home_access import check_store_link
+
 
 @dataclass(frozen=True, slots=True)
 class PlatformPaths:
@@ -138,5 +140,7 @@ class PlatformPaths:
                     self.run_presentations,
                 )
             )
+        for path in (*paths, self.product, self.product / "authoring", self.index_snapshots):
+            check_store_link(path)
         for path in paths:
             path.mkdir(parents=True, exist_ok=True)

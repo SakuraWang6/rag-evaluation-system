@@ -38,6 +38,7 @@ from rag_eval.runtime_admission import (
 )
 from rag_eval.secrets import DeferredSecretStore, create_secret_store
 from rag_eval.storage.experiments import ExperimentStore
+from rag_eval.storage.home_access import HomeAccess
 from rag_eval.storage.layout import PlatformPaths
 from rag_eval.supervisor import JobSupervisor
 from rag_eval.systems import SystemRegistry, SystemResolver
@@ -51,6 +52,7 @@ class PlatformService:
         product_enabled: bool | None = None,
         automatic_semantic_reviews: bool | None = None,
         semantic_review_timeout_seconds: float | None = None,
+        managed_secret: str | None = None,
     ) -> None:
         self.product_enabled = (
             os.environ.get("RAG_EVAL_PRODUCT_LAYER_ENABLED", "1") != "0"
@@ -77,6 +79,7 @@ class PlatformService:
                 "semantic-review timeout must be between 0 and 3600 seconds"
             )
         self.semantic_review_timeout_seconds = review_timeout
+        self.home_access = HomeAccess(paths.home, managed_secret)
         paths.initialize(product_enabled=self.product_enabled)
         self.paths = paths
         self.case_reviews = CaseReviewStore(paths.case_reviews) if self.product_enabled else None
@@ -283,6 +286,7 @@ class PlatformService:
     ) -> JobRecord:
         """Freeze and attach the exact plan before a Job becomes queued."""
 
+        self.home_access.standalone()
         with self.configuration_mutation_lock:
             reference = self.admit_new_public_experiment(experiment)
             plan = self.resolved_run_plans.get(reference)

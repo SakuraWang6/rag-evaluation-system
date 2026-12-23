@@ -26,6 +26,14 @@ class JobAdmission {
     }
 
     Job submit(UUID admissionId, UUID candidate, Actor actor) {
+        return submit(admissionId, candidate, actor, null);
+    }
+
+    Job startStudyMember(UUID admissionId, UUID study, String researcher) {
+        return submit(admissionId, UUID.randomUUID(), new Actor(researcher, false), study);
+    }
+
+    private Job submit(UUID admissionId, UUID candidate, Actor actor, UUID study) {
         // Serialize different idempotency keys targeting the same frozen admission.
         var rows = store.jdbc.queryForList("SELECT * FROM job_admissions WHERE admission_id = ? FOR UPDATE", admissionId);
         if (rows.isEmpty()) {
@@ -34,7 +42,15 @@ class JobAdmission {
         var row = rows.getFirst();
         UUID registration = (UUID) row.get("registration_id");
         UUID grant = (UUID) row.get("grant_id");
-        actor.authorize((String) row.get("owner_id"), grant);
+        if (study == null) {
+            actor.authorize((String) row.get("owner_id"), grant);
+            require(!store.jdbc.queryForObject(
+                    "SELECT EXISTS (SELECT FROM experiment_registrations WHERE registration_id=?)",
+                    Boolean.class, registration), 403, "STUDY_START_REQUIRED");
+        } else {
+            require(grant != null && study.equals(row.get("study_id")) && actor.id().equals(row.get("owner_id")),
+                    403, "STUDY_FORBIDDEN");
+        }
         require(store.authorized(registration, grant), 403, "GRANT_REVOKED");
         var previous = store.find("WHERE j.admission_id = ? FOR UPDATE OF j", admissionId);
         if (!previous.isEmpty()) {
@@ -42,6 +58,7 @@ class JobAdmission {
         }
 
         JsonNode plan = store.json(row.get("expected").toString());
+        require(study != null || !"sealed_test".equals(plan.path("split").asText()), 403, "STUDY_START_REQUIRED");
         for (String key : List.of("experiment_id", "plan_ref", "plan_digest")) {
             require(field(plan, key).equals(row.get(key).toString()), 409, "PLAN_DRIFT");
         }
@@ -62,7 +79,7 @@ class JobAdmission {
         return job;
     }
 
-    private int validate(JsonNode plan, JsonNode policy) {
+    int validate(JsonNode plan, JsonNode policy) {
         JsonNode cases = plan.path("case_ids");
         JsonNode repetitions = plan.path("repetitions");
         require(field(plan, "release_digest").matches("[0-9a-f]{64}")

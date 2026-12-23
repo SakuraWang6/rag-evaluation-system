@@ -17,7 +17,7 @@ import okhttp3.RequestBody;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
-/** No control transaction spans an HTTP exchange. Never forward a service bearer on redirect. */
+/** Never forward a service bearer on redirect or include remote bodies in errors. */
 @Component
 public class PythonClient {
     private static final int MAX_RESPONSE = 4 * 1024 * 1024;
@@ -51,6 +51,28 @@ public class PythonClient {
             throw new GatewayException(409, "PLAN_DRIFT");
         }
         return result;
+    }
+
+    public ObjectNode resolveSuite(String key, int revision, String digest) throws IOException {
+        String pin = digest.replaceFirst("^sha256:", "");
+        byte[] body = mapper.writeValueAsBytes(Map.of(
+                "suite_key", key, "revision", revision, "manifest_digest", pin));
+        var result = exchange("POST", "/suites/resolve", "resolve-suite", null, ServiceTokens.digest(body), 0, body);
+        if (!key.equals(result.path("suite_key").textValue()) || !result.path("revision").isInt()
+                || revision != result.path("revision").intValue()
+                || !pin.equals(result.path("manifest_digest").textValue())) {
+            throw new GatewayException(409, "SUITE_DRIFT");
+        }
+        return result;
+    }
+
+    ObjectNode report(boolean freeze, byte[] body) {
+        try {
+            return exchange("POST", freeze ? "/reports/freeze" : "/reports/read",
+                    freeze ? "freeze-report" : "read-report", null, ServiceTokens.digest(body), 0, body);
+        } catch (IOException unavailable) {
+            throw new GatewayException(503, "ENGINE_UNAVAILABLE");
+        }
     }
 
     String accept(Lease lease) throws IOException {
@@ -92,11 +114,14 @@ public class PythonClient {
                 .build();
         try (var response = client.newCall(request).execute()) {
             if (!response.isSuccessful()) {
+                if (purpose.equals("read-report") && (response.code()==403 || response.code()==401)) {
+                    throw new GatewayException(403, "DISCLOSURE_FORBIDDEN");
+                }
                 if (response.code() >= 500 || response.code() == 423 || response.code() == 429
                         || purpose.equals("status") && response.code() == 404) {
                     throw new IOException("Engine unavailable or handoff not yet confirmed");
                 }
-                throw new GatewayException(409, "ENGINE_REJECTED");
+                throw new GatewayException(409, purpose.endsWith("-report") ? "ARTIFACT_INVALID" : "ENGINE_REJECTED");
             }
             if (purpose.equals("stop")) {
                 return mapper.createObjectNode();
