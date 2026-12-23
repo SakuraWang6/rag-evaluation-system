@@ -1,5 +1,5 @@
 schema_version: 2
-captured_at: "2026-12-24T00:06:36+08:00"
+captured_at: "2026-12-24T03:49:07+08:00"
 
 adapter_pytest:
   python: "3.11.15"
@@ -166,8 +166,64 @@ platform_pytest:
   pytest: "9.1.1"
   test_paths:
     - platform/tests
-  expected_collected: 1125
+  expected_collected: 1568
   required_passed_node_ids:
+    - platform/tests/rag_eval_platform/test_answer_scope.py::test_release_to_initial_artifact_judgment[expense-increase-Operating expenses rose by 17 million USD.-pass]
+    - platform/tests/rag_eval_platform/test_answer_scope.py::test_release_to_initial_artifact_judgment[expense-increase-Operating expenses fell by 17 million USD.-fail]
+    - platform/tests/rag_eval_platform/test_answer_scope.py::test_release_to_initial_artifact_judgment[expense-increase-Revenue increased by 17 million USD.-fail]
+    - platform/tests/rag_eval_platform/test_answer_scope.py::test_release_to_initial_artifact_judgment[decline-Operating expenses decreased by $17 million.-pass]
+    - platform/tests/rag_eval_platform/test_answer_scope.py::test_release_to_initial_artifact_judgment[manufacturer-The paper does not identify the manufacturer.-pass]
+    - platform/tests/rag_eval_platform/test_answer_scope.py::test_release_to_initial_artifact_judgment[manufacturer-Acme Corporation manufactured the river gauges. The purchase date is not mentioned.-needs_review]
+    - platform/tests/rag_eval_platform/test_answer_scope.py::test_refusing_an_answerable_question_does_not_earn_credit
+    - platform/tests/rag_eval_platform/test_answer_scope.py::test_release_to_report_keeps_refusals_out_of_the_primary_endpoint[The paper does not identify the manufacturer.-options0-1]
+    - platform/tests/rag_eval_platform/test_answer_scope.py::test_release_to_report_keeps_refusals_out_of_the_primary_endpoint[Acme made the gauges. The purchase date is not mentioned.-options2-0]
+    - platform/tests/rag_eval_platform/test_answer_scope.py::test_release_to_report_keeps_refusals_out_of_the_primary_endpoint[None-options3-0]
+    - platform/tests/rag_eval_platform/test_answer_scope.py::test_binding_cannot_diverge_from_the_frozen_question
+    - platform/tests/rag_eval_platform/test_answer_scope.py::test_reopening_an_artifact_preserves_a_pre_v17_misclassification
+    - platform/tests/rag_eval_platform/test_batch_membership.py::test_batch_requires_distinct_known_manifests_and_a_bound_plan
+    - platform/tests/rag_eval_platform/test_batch_membership.py::test_every_chunk_rechecks_the_complete_study_across_domains
+    - platform/tests/rag_eval_platform/test_batch_membership.py::test_new_pending_link_invalidates_live_and_future_batch_memberships
+    - platform/tests/rag_eval_platform/test_batch_membership.py::test_one_history_one_matrix_two_worker_probes_and_every_pin
+    - platform/tests/rag_eval_platform/test_batch_membership.py::test_resolve_batch_requires_scoped_signature_and_complete_response
+    - platform/tests/rag_eval_platform/test_comparison_eligibility.py::test_late_family_review_changes_strict_eligibility_but_preserves_runs[confirmed]
+    - platform/tests/rag_eval_platform/test_comparison_eligibility.py::test_late_family_review_changes_strict_eligibility_but_preserves_runs[false_link]
+    - platform/tests/rag_eval_platform/test_excluded_family_links.py::test_damaged_source_does_not_recover_links_from_questions_or_gold[qasper]
+    - platform/tests/rag_eval_platform/test_excluded_family_links.py::test_damaged_source_does_not_recover_links_from_questions_or_gold[tatqa]
+    - platform/tests/rag_eval_platform/test_excluded_family_links.py::test_damaged_source_preserves_independent_overlap_evidence[abstract]
+    - platform/tests/rag_eval_platform/test_excluded_family_links.py::test_damaged_source_preserves_independent_overlap_evidence[columnar]
+    - platform/tests/rag_eval_platform/test_excluded_family_links.py::test_damaged_source_preserves_independent_overlap_evidence[paragraph]
+    - platform/tests/rag_eval_platform/test_excluded_family_links.py::test_damaged_source_preserves_independent_overlap_evidence[tatqa-text]
+    - platform/tests/rag_eval_platform/test_excluded_family_links.py::test_damaged_source_preserves_independent_overlap_evidence[tatqa-uid]
+    - platform/tests/rag_eval_platform/test_excluded_family_links.py::test_empty_import_retains_recoverable_links_across_sessions[damaged-title]
+    - platform/tests/rag_eval_platform/test_excluded_family_links.py::test_independent_rejection_does_not_erase_an_excluded_alias[other-conflict]
+    - platform/tests/rag_eval_platform/test_family_conflicts.py::test_managed_revalidation_and_new_plans_fail_closed_until_review
+    - platform/tests/rag_eval_platform/test_family_conflicts.py::test_concurrent_duplicate_incidents_and_conflicting_reviews_are_serialized
+    - platform/tests/rag_eval_platform/test_financial_projection.py::test_total_revenue_cannot_support_a_per_share_growth_question
+    - platform/tests/rag_eval_platform/test_financial_projection.py::test_verified_point_difference_round_trips_and_scores[basis points-(97 - 80) * 100-1700]
+    - platform/tests/rag_eval_platform/test_financial_semantics.py::test_scorer_digest_includes_currency_question_and_abstention_rules
+    - platform/tests/rag_eval_platform/test_financial_semantics.py::test_named_dollar_units_keep_their_currency_from_evidence_to_score
+    - platform/tests/rag_eval_platform/test_financial_projection.py::test_a_grouped_operand_is_not_a_scale_declaration
+    - platform/tests/rag_eval_platform/test_financial_projection.py::test_named_dollars_match_only_their_own_currency[CAD-Canadian dollars-USD-US dollars]
+    - platform/tests/rag_eval_platform/test_financial_projection.py::test_qualified_local_declaration_applies_to_the_operand[97 (in Canadian dollars)]
+    - platform/tests/rag_eval_platform/test_managed_reports.py::test_freeze_capacity_applies_to_new_batches_only
+    - platform/tests/rag_eval_platform/test_managed_reports.py::test_refusal_only_documents_are_outside_the_planned_endpoint[8]
+    - platform/tests/rag_eval_platform/test_managed_reports.py::test_inapplicable_domain_has_no_primary_denominator
+    - platform/tests/rag_eval_platform/test_managed_reports.py::test_mixed_questions_and_real_missing_verdict_remain_in_their_denominators
+    - platform/tests/rag_eval_platform/test_managed_reports.py::test_evidence_observability_does_not_predict_a_hit[0-missing-0]
+    - platform/tests/rag_eval_platform/test_managed_reports.py::test_unavailable_output_cannot_become_a_correct_refusal[failed-complete]
+    - platform/tests/rag_eval_platform/test_observed_policy.py::test_observed_default_cannot_replace_a_missing_preregistered_policy
+    - platform/tests/rag_eval_platform/test_observed_policy.py::test_confirmed_budgets_cannot_mask_a_different_executed_policy
+    - platform/tests/rag_eval_platform/test_observed_policy.py::test_managed_pair_rejects_conflicting_receipt_with_valid_digests[context_policy]
+    - platform/tests/rag_eval_platform/test_policy_value_types.py::test_plan_rechecks_typed_query_options_after_rebinding_experiment_digest
+    - platform/tests/rag_eval_platform/test_policy_value_types.py::test_prepare_cannot_erase_earlier_type_drift[nested-flag]
+    - platform/tests/rag_eval_platform/test_policy_value_types.py::test_hybrid_binding_must_change_the_reranking_algorithm[same-remote-protocol]
+    - platform/tests/rag_eval_platform/test_policy_value_types.py::test_query_options_are_compared_after_worker_defaults[explicit-default-prompt]
+    - platform/tests/rag_eval_platform/test_policy_value_types.py::test_whole_query_cannot_replace_a_specific_treatment[deterministic]
+    - platform/tests/rag_eval_platform/test_policy_value_types.py::test_lightrag_query_uses_only_sent_prompt_and_prepare_sampling[null-prompt]
+    - platform/tests/rag_eval_platform/test_question_batch_integrity.py::test_reviewed_bad_questions_quarantine_both_existing_suites_atomically[qasper-None-invalid_question_list]
+    - platform/tests/rag_eval_platform/test_question_batch_integrity.py::test_reviewed_bad_questions_quarantine_both_existing_suites_atomically[tatqa-None-invalid_question_list]
+    - platform/tests/rag_eval_platform/test_question_batch_integrity.py::test_replay_rejects_rehashed_downgrade_to_empty_questions
+    - platform/tests/rag_eval_platform/test_question_batch_integrity.py::test_nested_annotation_cannot_be_stringified_as_report_metadata
     - platform/tests/rag_eval_platform/test_cli_system_registration.py::test_register_system_requires_product_profile_for_bundled_adapter[product-off-factory]
     - platform/tests/rag_eval_platform/test_cli_system_registration.py::test_saved_registration_cannot_bypass_product_profile[product-on-system-id]
     - platform/tests/rag_eval_platform/test_cli_system_registration.py::test_saved_registration_cannot_bypass_product_profile[product-off-package-root]
@@ -201,7 +257,6 @@ platform_pytest:
     - platform/tests/rag_eval_platform/test_financial_semantics.py::test_count_uses_the_question_as_context_for_natural_and_bare_answers
     - platform/tests/rag_eval_platform/test_managed_planning.py::test_admission_rejects_truncated_or_changed_batch
     - platform/tests/rag_eval_platform/test_managed_planning.py::test_development_admission_rechecks_pinned_import_bytes
-    - platform/tests/rag_eval_platform/test_managed_planning.py::test_pinned_vector_size_survives_deployment_planning_and_admission
     - platform/tests/rag_eval_platform/test_managed_planning.py::test_sealed_seed_and_scorer_publish_independent_batches_under_one_manifest
     - platform/tests/rag_eval_platform/test_managed_inference.py::test_baseline_roundoff_cannot_manufacture_document_variance
     - platform/tests/rag_eval_platform/test_managed_reports.py::test_frozen_document_gains_are_exact_across_baselines_and_denominators
