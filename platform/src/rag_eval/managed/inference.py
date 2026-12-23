@@ -7,7 +7,13 @@ import random
 from statistics import fmean
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from rag_eval.managed.protocols import protocol_for
+
+# Direct callers can supply differences of rounded rates in [0, 1]. Allow a
+# few rounding steps at the scale of the operands, including near zero.
+_ROUNDING_SPAN = 4 * math.ulp(1.0)
 
 
 class DomainRule(BaseModel):
@@ -19,30 +25,57 @@ class DomainRule(BaseModel):
 
 class InferencePlan(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
-    version: Literal["document-bootstrap/1"]
+    version: Literal["document-bootstrap/1", "document-bootstrap/2"]
     data_kind: Literal["SYNTHETIC", "PUBLIC_HOLDOUT"]
     confidence_level: float = Field(ge=0.90, le=0.99)
     resamples: int = Field(ge=1000, le=100_000)
     seed: int = Field(ge=0, le=2_147_483_647)
-    primary_test: Literal["centered_bootstrap_greater"]
+    primary_test: Literal[
+        "centered_bootstrap_greater", "hoeffding_guarded_bootstrap_greater"
+    ]
     correction_scope: Literal["registered_domains"]
     missing_policy: Literal["complete_pairs"]
     domains: dict[
         Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{1,80}$")], DomainRule
     ] = Field(min_length=1)
 
+    @property
+    def guarded(self) -> bool:
+        return self.version == "document-bootstrap/2"
 
-def plan_for(analysis: dict, domains: set[str]) -> InferencePlan | None:
-    if "inference" not in analysis:
-        return None
-    plan = InferencePlan.model_validate(analysis["inference"])
-    if (
-        set(plan.domains) != domains
-        or analysis.get("primary_metric") != "answer_pass_rate"
-        or analysis.get("uncertainty") != "document_bootstrap"
-        or analysis.get("correction") != "holm"
-        or analysis.get("scoring_rubric") != "v1"
-        or analysis.get("exclusions") != []
+    @property
+    def interval(self) -> str:
+        return "bonferroni_basic_hoeffding" if self.guarded else "bonferroni_basic"
+
+    @model_validator(mode="after")
+    def check_method(self):
+        if self.guarded != (self.primary_test == "hoeffding_guarded_bootstrap_greater"):
+            raise ValueError("primary test differs from the registered version")
+        return self
+
+
+class _StudyAnalysis(BaseModel):
+    """The same sealed execution contract applies to real and synthetic studies."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    primary_metric: Literal["answer_pass_rate"]
+    paired_comparison: str
+    protocol: dict[str, object]
+    scoring_rubric: Literal["v1"]
+    inference: InferencePlan
+    uncertainty: Literal["document_bootstrap"]
+    correction: Literal["holm"]
+    exclusions: list[str] = Field(max_length=0)
+
+
+def plan_for(analysis: dict, domains: set[str] | None = None) -> InferencePlan:
+    """Validate an active study before dispatch or freeze. V1 is for replay only."""
+    plan = _StudyAnalysis.model_validate(analysis).inference
+    protocol_for(analysis)
+    if not plan.guarded:
+        raise ValueError("sealed studies require document-bootstrap/2")
+    if (domains is not None and set(plan.domains) != domains) or (
+        plan.data_kind == "PUBLIC_HOLDOUT" and len(plan.domains) != 2
     ):
         raise ValueError("inference plan differs from the registered family")
     return plan
@@ -66,8 +99,11 @@ def _bootstrap(deltas: list[float], domain: str, plan: InferencePlan) -> dict | 
     Equal-weight document means are sufficient for this linear statistic. Drawing
     one mean preserves every paired question and repetition in that document.
     """
-    if len(set(deltas)) < 2:
+    if any(not -1 <= delta <= 1 for delta in deltas):
+        raise ValueError("document pass-rate difference outside [-1, 1]")
+    if not deltas or max(deltas) - min(deltas) <= _ROUNDING_SPAN:
         return None
+    # Version 2 envelops the very same bootstrap draws as version 1.
     rng = random.Random(f"document-bootstrap/1:{plan.seed}:{domain}")
     n = len(deltas)
     estimate = fmean(deltas)
@@ -82,40 +118,49 @@ def _bootstrap(deltas: list[float], domain: str, plan: InferencePlan) -> dict | 
     index = math.floor(tail * (plan.resamples - 1))
     lo = max(-1.0, estimate - centered[-1 - index])
     hi = min(1.0, estimate - centered[index])
-    if lo >= hi:
+    if hi - lo <= _ROUNDING_SPAN:
         return None
     extreme = sum(error >= estimate - margin - 1e-12 for error in centered)
-    return {
-        "lower": lo,
-        "upper": hi,
-        "p_value": (extreme + 1) / (plan.resamples + 1),
-    }
+    p = (extreme + 1) / (plan.resamples + 1)
+    if plan.guarded:
+        # For independent documents at a fixed n and differences in [-1, 1],
+        # Hoeffding bounds each tail at distance t by exp(-n*t*t/2). Enlarge
+        # both the simultaneous interval and the raw p before Holm correction.
+        radius = math.sqrt(-2 * math.log(tail) / n)
+        lo = max(-1.0, min(lo, estimate - radius))
+        hi = min(1.0, max(hi, estimate + radius))
+        p = max(p, math.exp(-n * max(0.0, estimate - margin) ** 2 / 2))
+    return {"lower": lo, "upper": hi, "p_value": p}
 
 
 def infer(
     domains: list[dict],
-    plan: InferencePlan | None,
+    plan: InferencePlan,
     *,
     classification: str,
     data_kind: str,
 ) -> dict:
     """Add disclosure-safe results to domain rows. Never infer from a subset of missing pairs."""
-    values = {}
+    names = {domain["domain"] for domain in domains}
+    family = set(plan.domains)
+    if not names <= family:
+        raise ValueError("comparison outside the registered family")
+    if plan.data_kind == "SYNTHETIC":
+        data_kind = "SYNTHETIC"
+    values = dict.fromkeys(family, 1.0)
     for domain in domains:
         key = domain["domain"]
-        rule = plan.domains[key] if plan else None
+        rule = plan.domains[key]
         documents = domain["document_results"]
         sample = [doc["delta"] for doc in documents if doc["delta"] is not None]
         reasons = []
-        if not plan:
-            reasons.append("NO_INFERENCE_PLAN")
         if data_kind != "PUBLIC_HOLDOUT":
             reasons.append(
                 "SYNTHETIC" if data_kind == "SYNTHETIC" else "UNKNOWN_SOURCE"
             )
         if classification != "CONFIRMATORY":
             reasons.append("EXPLORATORY_EXECUTION")
-        if len(domains) != 2:
+        if len(domains) != 2 or len(names) != 2 or names != family:
             reasons.append("INCOMPLETE_FAMILY")
         if (
             domain["missing"]
@@ -123,13 +168,13 @@ def infer(
             or len(sample) != len(documents)
         ):
             reasons.append("INCOMPLETE_PAIRS")
-        if len(sample) < (rule.minimum_documents if rule else 2):
+        if len(sample) < rule.minimum_documents:
             reasons.append("INSUFFICIENT_DOCUMENTS")
-        if rule and any(
-            arm["evidence_coverage"] is None
-            or arm["evidence_coverage"] < rule.evidence_coverage
-            for arm in domain["arms"]
-            if arm["primary"]
+        coverage = [
+            arm["evidence_coverage"] for arm in domain["arms"] if arm["primary"]
+        ]
+        if len(coverage) != 2 or any(
+            rate is None or not rule.evidence_coverage <= rate <= 1 for rate in coverage
         ):
             reasons.append("INSUFFICIENT_COVERAGE")
         result = {
@@ -137,17 +182,16 @@ def infer(
             "effect": "UNDETERMINED",
             "reasons": reasons,
             "complete_documents": len(sample),
-            "minimum_documents": rule.minimum_documents if rule else None,
-            "minimum_gain": rule.minimum_gain if rule else None,
-            "evidence_coverage": rule.evidence_coverage if rule else None,
+            "minimum_documents": rule.minimum_documents,
+            "minimum_gain": rule.minimum_gain,
+            "evidence_coverage": rule.evidence_coverage,
             "lower": None,
             "upper": None,
             "p_value": None,
             "adjusted_p_value": None,
         }
         domain["inference"] = result
-        values[key] = 1.0
-        if reasons or plan is None:
+        if reasons:
             continue
         test = _bootstrap(sample, key, plan)
         if not test:
@@ -159,10 +203,15 @@ def infer(
     adjusted = _holm(values)
     for domain in domains:
         result = domain["inference"]
-        if result["status"] == "ESTIMATED" and plan:
+        if result["status"] == "ESTIMATED":
             p = adjusted[domain["domain"]]
             result["adjusted_p_value"] = p
-            if (
+            if not plan.guarded:
+                # Keep the registered v1 estimates visible for reproducibility.
+                # Stored reports retain the conclusions frozen at publication.
+                result["reasons"].append("UNCALIBRATED_BOOTSTRAP")
+                result["effect"] = "INCONCLUSIVE"
+            elif (
                 p <= 1.0 - plan.confidence_level
                 and result["lower"] > result["minimum_gain"]
             ):
@@ -176,13 +225,13 @@ def infer(
     )
     return {
         "data_kind": data_kind,
-        "method": plan.version if plan else None,
-        "primary_test": plan.primary_test if plan else None,
-        "correction": "holm" if plan else None,
-        "interval": "bonferroni_basic" if plan else None,
-        "family_size": len(domains),
-        "confidence_level": plan.confidence_level if plan else None,
-        "seed": plan.seed if plan else None,
-        "resamples": plan.resamples if plan else None,
+        "method": plan.version,
+        "primary_test": plan.primary_test,
+        "correction": "holm",
+        "interval": plan.interval,
+        "family_size": len(family),
+        "confidence_level": plan.confidence_level,
+        "seed": plan.seed,
+        "resamples": plan.resamples,
         "effect": "BOTH_DOMAINS_IMPROVED" if both else "NOT_ESTABLISHED",
     }

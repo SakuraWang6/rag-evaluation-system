@@ -7,6 +7,7 @@ import hmac
 import os
 import re
 from collections import defaultdict
+from fractions import Fraction
 from pathlib import Path
 from statistics import fmean
 from tempfile import NamedTemporaryFile
@@ -21,7 +22,12 @@ from rag_eval.contracts.observation import ObservationStatus
 from rag_eval.managed import attribution
 from rag_eval.managed.admission import Dispatch
 from rag_eval.managed.inference import infer, plan_for
-from rag_eval.managed.protocols import protocol_for
+from rag_eval.managed.protocols import (
+    ORIGINAL,
+    StudyProtocol,
+    protocol_by_version,
+    protocol_for,
+)
 from rag_eval.managed.qualification import strict_pair, strict_reference
 from rag_eval.managed.receipts import publication
 from rag_eval.runs.models import RunArtifactCaseV2
@@ -55,7 +61,7 @@ class RunPin(_Model):
     query_tokens: int | None = Field(default=None, ge=0)
 
 
-class FreezeRequest(_Model):
+class _Batch(_Model):
     study_id: UUID
     registration_id: UUID
     registration_digest: Digest
@@ -63,6 +69,10 @@ class FreezeRequest(_Model):
     analysis: dict[str, object]
     runs: tuple[RunPin, ...] = Field(min_length=2)
     metering_complete: bool = False
+
+    @property
+    def protocol(self) -> StudyProtocol:
+        return protocol_for(self.analysis)
 
     @model_validator(mode="after")
     def check_batch(self):
@@ -74,8 +84,7 @@ class FreezeRequest(_Model):
             raise ValueError("incomplete or duplicate batch")
         arms = {run.arm_code for run in self.runs}
         members = {run.member_id for run in self.runs}
-        protocol_for(self.analysis).validate_codes(arms)
-        plan_for(self.analysis, {run.domain for run in self.runs})
+        self.protocol.validate_codes(arms)
         if any(
             len(
                 {
@@ -97,6 +106,26 @@ class FreezeRequest(_Model):
         ) or len(members) * len(arms) != len(self.runs):
             raise ValueError("incomplete arm matrix")
         return self
+
+
+class FreezeRequest(_Batch):
+    @model_validator(mode="after")
+    def check_registration(self):
+        plan_for(self.analysis, {run.domain for run in self.runs})
+        return self
+
+
+class _ArchivedBatch(_Batch):
+    @property
+    def protocol(self) -> StudyProtocol:
+        # Only immutable report reads can encounter pre-registry A:B metadata.
+        # Keep its original analysis untouched for dispatch digest verification.
+        if (
+            "protocol" not in self.analysis
+            and self.analysis.get("paired_comparison") == "A:B"
+        ):
+            return protocol_by_version(ORIGINAL)
+        return super().protocol
 
 
 class ReadRequest(_Model):
@@ -142,21 +171,32 @@ class Decision(_Model):
     worker_identity_digest: Digest | None = None
 
 
-class Snapshot(_Model):
-    version: Literal["managed-report/1", "managed-report/2"] = "managed-report/1"
-    projection: dict | None = None
-    batch: FreezeRequest
+class _SnapshotFields(_Model):
     classification: Classification
     decisions: tuple[Decision, ...]
     domains_digest: Digest
 
 
-def _verified_cases(service: PlatformService, batch: FreezeRequest):
+class _Publication(_SnapshotFields):
+    version: Literal["managed-report/2"]
+    projection: dict
+    batch: FreezeRequest
+
+
+class Snapshot(_SnapshotFields):
+    """Decoder for previously frozen bytes, never used to issue a report."""
+
+    version: Literal["managed-report/1", "managed-report/2"]
+    projection: dict | None = None
+    batch: _ArchivedBatch
+
+
+def _verified_cases(service: PlatformService, batch: _Batch):
     """Java checks the registration matrix. Independently check all execution pins."""
     members = {}
     sources = {}
     analysis_digest = digest_json(batch.analysis)
-    protocol = protocol_for(batch.analysis)
+    protocol = batch.protocol
     for run in batch.runs:
         record = service.run_records.get(run.run_id)
         binding = service.paths.home / "managed" / run.run_id / "dispatch.json"
@@ -183,6 +223,12 @@ def _verified_cases(service: PlatformService, batch: FreezeRequest):
         ):
             raise ValueError("unverified study run")
         protocol.check_role(run.arm_code, dispatch.expected)
+        if (
+            isinstance(batch, FreezeRequest)
+            and not dispatch.expected["research"]["synthetic"]
+            and policy.get("model_profile") != protocol.roles[run.arm_code]["metering"]
+        ):
+            raise ValueError("unverified study model profile")
         publication(service.run_history, record)
         plan = service.run_history.plan(run.run_id)
         pair = (
@@ -314,14 +360,15 @@ def _arm_stats(code: str, rows: dict) -> dict:
     }
 
 
-def _domains(batch: FreezeRequest, decisions: tuple[Decision, ...]) -> list[dict]:
+def _domains(batch: _Batch, decisions: tuple[Decision, ...]) -> list[dict]:
+    """Original managed-report/1 projection, including its rate subtraction."""
     runs = {run.run_id: run for run in batch.runs}
     groups = defaultdict(lambda: defaultdict(dict))
     for row in decisions:
         run = runs[row.run_id]
         key = run.member_id, row.case_id, row.repetition
         groups[run.domain][run.arm_code][key] = row
-    first, second = protocol_for(batch.analysis).pair
+    first, second = batch.protocol.pair
     domains = []
     for domain, arms in sorted(groups.items()):
         stats = [_arm_stats(code, arms[code]) for code in sorted(arms)]
@@ -361,36 +408,16 @@ def _domains(batch: FreezeRequest, decisions: tuple[Decision, ...]) -> list[dict
 def _classification(
     service, batch, decisions, domains, *, controls=None
 ) -> Classification:
-    first, second = protocol_for(batch.analysis).pair
+    first, second = batch.protocol.pair
     if (
         batch.classification != "CONFIRMATORY"
         or batch.analysis.get("primary_metric") != "answer_pass_rate"
         or not domains
         or {row.run_id for row in decisions} != {pin.run_id for pin in batch.runs}
-        or any(item.verdict not in {"correct", "incorrect"} for item in decisions)
-        or any(domain["delta"] is None for domain in domains)
     ):
         return "EXPLORATORY"
-    # Only the paired A/B arms participate in the evidence coverage gate.
-    # A minimum effect is a hypothesis, never an eligibility requirement.
-    thresholds = batch.analysis.get("thresholds")
-    floor = (
-        thresholds.get("evidence_coverage") if isinstance(thresholds, dict) else None
-    )
-    plan = plan_for(batch.analysis, {pin.domain for pin in batch.runs})
-    if plan is None and (type(floor) not in (int, float) or not 0 <= floor <= 1):
-        return "EXPLORATORY"
-    pins = {pin.run_id: pin for pin in batch.runs}
-    coverage = defaultdict(list)
-    for decision in decisions:
-        pin = pins[decision.run_id]
-        if pin.arm_code in (first, second) and decision.answerable:
-            coverage[pin.domain, pin.arm_code].append(decision.evidence_observed)
-    if any(
-        fmean(scores) < (plan.domains[domain].evidence_coverage if plan else floor)
-        for (domain, _), scores in coverage.items()
-    ):
-        return "EXPLORATORY"
+    # infer() applies completeness and coverage to each primary comparison.
+    # Reference verdicts are disclosed in their own arm.
     pairs = {(pin.member_id, pin.arm_code): pin.run_id for pin in batch.runs}
     for pin in batch.runs:
         if pin.arm_code == first and not (
@@ -413,7 +440,7 @@ def _classification(
 
 def _results(batch: FreezeRequest, decisions, controls):
     """Project complete document clusters and pair observations without another retrieval."""
-    protocol = protocol_for(batch.analysis)
+    protocol = batch.protocol
     first, second = protocol.pair
     by_id = {pin.run_id: pin for pin in batch.runs}
     pins = {(pin.member_id, pin.arm_code): pin for pin in batch.runs}
@@ -432,6 +459,7 @@ def _results(batch: FreezeRequest, decisions, controls):
         name = summary["domain"]
         members = sorted({run.member_id for run in batch.runs if run.domain == name})
         documents = []
+        gains = []
         alignments = []
         for member in members:
             arms = groups[member]
@@ -444,10 +472,8 @@ def _results(batch: FreezeRequest, decisions, controls):
             for code in sorted(arms):
                 stats = _arm_stats(code, arms[code])
                 scores.append({"run_id": pins[member, code].run_id, **stats})
-            rates = {score["arm_code"]: score["pass_rate"] for score in scores}
-            a, b = rates[first], rates[second]
             planned = paired = 0
-            questions = set()
+            questions = defaultdict(list)
             for key, left in baseline.items():
                 right = arms[second][key]
                 diagnosis = attribution.diagnose(
@@ -460,9 +486,23 @@ def _results(batch: FreezeRequest, decisions, controls):
                 for row in (left, right):
                     diagnostics[row.run_id, row.case_id, row.repetition] = diagnosis
                 if left.answerable:
-                    questions.add(left.case_id)
                     planned += 1
-                    paired += {left.verdict, right.verdict} <= {"correct", "incorrect"}
+                    differences = questions[left.case_id]
+                    if {left.verdict, right.verdict} <= {"correct", "incorrect"}:
+                        paired += 1
+                        differences.append(
+                            int(right.verdict == "correct")
+                            - int(left.verdict == "correct")
+                        )
+            # Average paired integer differences within a question, then within
+            # a document. Round only the published values, never the two arms
+            # before subtraction. Incomplete documents cannot contribute a gain.
+            gain = None
+            if planned and planned == paired:
+                gain = sum(
+                    Fraction(sum(values), len(values)) for values in questions.values()
+                ) / len(questions)
+                gains.append(gain)
             documents.append(
                 {
                     "member_id": str(member),
@@ -471,11 +511,14 @@ def _results(batch: FreezeRequest, decisions, controls):
                     "planned": planned,
                     "paired": paired,
                     "missing": planned - paired,
-                    "delta": None if a is None or b is None else b - a,
+                    "delta": float(gain) if gain is not None else None,
                 }
             )
         summary.update(
             document_results=documents,
+            delta=float(sum(gains) / len(gains))
+            if gains and not summary["missing"]
+            else None,
             planned=sum(doc["planned"] for doc in documents),
             questions=sum(doc["questions"] for doc in documents),
             attribution=attribution.summarize(alignments),
@@ -508,7 +551,10 @@ def _results(batch: FreezeRequest, decisions, controls):
 
 
 def _freeze_projection(service, batch, decisions):
-    first, second = protocol_for(batch.analysis).pair
+    plan = plan_for(batch.analysis, {run.domain for run in batch.runs})
+    if plan.data_kind == "PUBLIC_HOLDOUT" and any(row.synthetic for row in decisions):
+        raise ValueError("synthetic execution cannot produce a public holdout report")
+    first, second = batch.protocol.pair
     pins = {(run.member_id, run.arm_code): run.run_id for run in batch.runs}
     controls = {
         run.member_id: strict_pair(
@@ -518,24 +564,25 @@ def _freeze_projection(service, batch, decisions):
         if run.arm_code == first
     }
     domains, diagnostics = _results(batch, decisions, controls)
-    plan = plan_for(batch.analysis, {domain["domain"] for domain in domains})
-    kind = plan.data_kind if plan else "UNSPECIFIED"
-    if any(row.synthetic for row in decisions):
-        kind = "SYNTHETIC"
     classification = _classification(
         service, batch, decisions, domains, controls=controls
     )
-    if not batch.metering_complete:
+    # A missing reference verdict is local. Missing accounting on any executed
+    # arm invalidates the whole batch, even if the input flag claims otherwise.
+    measured = batch.metering_complete and all(
+        run.query_tokens is not None for run in batch.runs
+    )
+    if not measured:
         classification = "EXPLORATORY"
-    assessment = infer(domains, plan, classification=classification, data_kind=kind)
+    assessment = infer(
+        domains, plan, classification=classification, data_kind=plan.data_kind
+    )
     projection = {
         "domains": domains,
         "inference": assessment,
-        "metering_complete": batch.metering_complete,
+        "metering_complete": measured,
         "comparison_eligible": all(controls.values()),
-        "protocol_version": batch.analysis.get("protocol", {}).get(
-            "version", "native-context/1"
-        ),
+        "protocol_version": batch.analysis["protocol"]["version"],
     }
     pinned = tuple(
         row.model_copy(
@@ -545,7 +592,7 @@ def _freeze_projection(service, batch, decisions):
         )
         for row in decisions
     )
-    return Snapshot(
+    return _Publication(
         version="managed-report/2",
         batch=batch,
         classification=classification,
@@ -566,7 +613,7 @@ def _path(service: PlatformService, study: UUID, digest: str) -> Path:
 
 def freeze_report(service: PlatformService, request: FreezeRequest) -> dict:
     service.home_access.require_managed()
-    batch = request.model_copy(
+    batch = FreezeRequest.model_validate(request).model_copy(
         update={"runs": tuple(sorted(request.runs, key=lambda run: run.run_id))}
     )
     decisions = tuple(

@@ -9,9 +9,10 @@ from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock, call
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 
 from rag_eval.api import create_app
@@ -28,6 +29,11 @@ from rag_eval.managed.reports import (
 from rag_eval.reviews import CaseReviewSource, CaseReviewVerdict
 from tests.rag_eval_platform.managed_fixture import fixture, prepare_sealed_pair
 from tests.rag_eval_platform.test_managed_execution import SECRET, Job, _headers, _reply
+from tests.rag_eval_platform.test_managed_inference import (
+    guarded_parameters,
+    parameters,
+    study_analysis,
+)
 
 DIGEST = "sha256:" + "1" * 64
 ROOT = "/internal/v1/reports/"
@@ -55,21 +61,13 @@ def _access(version, **coordinates):
     }
 
 
-def _batch():
+def _batch(domain="qasper"):
     return {
         "study_id": str(uuid4()),
         "registration_id": str(uuid4()),
         "registration_digest": DIGEST,
         "classification": "EXPLORATORY",
-        "analysis": {
-            "paired_comparison": "A:B",
-            "primary_metric": "answer_pass_rate",
-            "scoring_rubric": "restricted-grading-policy",
-            "uncertainty": "synthetic",
-            "correction": "Holm",
-            "thresholds": {"minimum_gain": 0.1, "evidence_coverage": 0.9},
-            "exclusions": [],
-        },
+        "analysis": study_analysis((domain,)),
         "runs": [],
     }
 
@@ -132,6 +130,8 @@ def test_frozen_versions_are_immutable_and_revalidate_the_whole_batch(
     )
     service = fixture(tmp_path)
     prepare_sealed_pair(service, tmp_path)
+    references = json.loads((tmp_path / "sealed-plans.json").read_bytes())["plans"]
+    experiments = {item["arm_code"]: item["experiment_id"] for item in references}
     batch = _batch()
     member = str(uuid4())
     grant = str(uuid4())
@@ -156,7 +156,9 @@ def test_frozen_versions_are_immutable_and_revalidate_the_whole_batch(
     with _client(service) as client:
         for arm in "AB":
             published.clear()
-            job = Job(service, client, name="sealed-" + arm, analysis=batch["analysis"])
+            job = Job(
+                service, client, name=experiments[arm], analysis=batch["analysis"]
+            )
             assert (
                 job.dispatch(
                     registration_id=batch["registration_id"], grant_id=grant
@@ -179,6 +181,22 @@ def test_frozen_versions_are_immutable_and_revalidate_the_whole_batch(
         for changed in (
             {"runs": batch["runs"][:1]},
             {"registration_id": str(uuid4())},
+            {
+                "analysis": {
+                    k: v for k, v in batch["analysis"].items() if k != "protocol"
+                }
+            },
+            {
+                "analysis": {
+                    k: v for k, v in batch["analysis"].items() if k != "inference"
+                }
+            },
+            {
+                "analysis": dict(
+                    batch["analysis"],
+                    inference=parameters(("qasper",), data_kind="SYNTHETIC"),
+                )
+            },
             {"analysis": dict(batch["analysis"], scoring_rubric="revised")},
             {
                 "runs": [
@@ -214,7 +232,8 @@ def test_frozen_versions_are_immutable_and_revalidate_the_whole_batch(
         summary = _post(client, "read", query)
         assert summary.status_code == 200
         assert summary.headers["cache-control"] == "no-store"
-        assert "restricted-grading-policy" not in summary.text
+        assert "scoring_rubric" not in summary.text
+        assert summary.json()["inference"]["method"] == "document-bootstrap/2"
         assert summary.json()["domains"][0]["documents"] == 1
         stages = summary.json()["domains"][0]["attribution"]
         assert stages["scope"] == "CONFIGURATION_ONLY"
@@ -276,6 +295,7 @@ def test_frozen_versions_are_immutable_and_revalidate_the_whole_batch(
             / (old["report_digest"][7:] + ".json")
         )
         frozen = reports.Snapshot.model_validate_json(path.read_bytes())
+        _verify_archived_inference(service, frozen, tmp_path / "archive", monkeypatch)
         # Recreate the original immutable v1 encoding. A current reader must
         # still verify it, without exposing the newly approved v2 fields.
         historical = frozen.model_dump(mode="json", exclude={"projection"})
@@ -341,8 +361,66 @@ def test_frozen_versions_are_immutable_and_revalidate_the_whole_batch(
         assert _post(client, "read", _access(latest, **coordinates)).status_code == 409
 
 
+def _verify_archived_inference(service, frozen, home, monkeypatch):
+    """An old dispatch, analysis and projection must remain mutually verifiable."""
+    archive = SimpleNamespace(
+        paths=SimpleNamespace(home=home),
+        home_access=service.home_access,
+        run_records=service.run_records,
+        run_history=service.run_history,
+    )
+    record = frozen.model_dump(mode="json")
+    analysis = record["batch"]["analysis"]
+    analysis.pop("protocol")
+    old = parameters(("qasper",), data_kind="SYNTHETIC")
+    analysis["inference"] = old
+    for run, item in zip(frozen.batch.runs, record["decisions"], strict=True):
+        path = Path("managed") / run.run_id / "dispatch.json"
+        dispatch = reports.Dispatch.model_validate_json(
+            (service.paths.home / path).read_bytes()
+        )
+        dispatch.execution_policy.model_extra["analysis"] = analysis
+        item["authorization_digest"] = dispatch.authorization
+        (home / path).parent.mkdir(parents=True)
+        (home / path).write_text(dispatch.model_dump_json())
+    projection = record["projection"]
+    projection["inference"].update(
+        method=old["version"],
+        primary_test=old["primary_test"],
+        interval="bonferroni_basic",
+    )
+    record["domains_digest"] = reports.digest_json(projection)
+    raw = json.dumps(record, sort_keys=True, separators=(",", ":")).encode()
+    digest = "sha256:" + hashlib.sha256(raw).hexdigest()
+    path = reports._path(archive, frozen.batch.study_id, digest)
+    path.parent.mkdir(parents=True)
+    path.write_bytes(raw)
+    query = reports.ReadRequest.model_validate_json(
+        json.dumps(_access(record["batch"] | {"report_digest": digest}))
+    )
+    with monkeypatch.context() as check:
+        for name in ("infer", "_decision", "_results", "_freeze_projection"):
+            check.setattr(
+                reports, name, Mock(side_effect=AssertionError("reevaluated"))
+            )
+        result = reports.read_report(archive, query)
+        assert result["inference"] == projection["inference"]
+        assert result["domains"] == projection["domains"]
+        assert path.read_bytes() == raw
+        with pytest.raises(ValueError):
+            reports.freeze_report(
+                archive, reports.Snapshot.model_validate_json(raw).batch
+            )
+        current = FreezeRequest.model_validate_json(frozen.batch.model_dump_json())
+        copied = current.model_copy(
+            update={"analysis": current.analysis | {"inference": old}}
+        )
+        with pytest.raises(ValueError, match="document-bootstrap/2"):
+            reports.freeze_report(archive, copied)
+
+
 def test_document_weighting_and_missing_pairs_cannot_inflate_a_rate(monkeypatch):
-    batch = _batch()
+    batch = _batch("tatqa")
     rows = []
     for doc, size in enumerate((1, 3)):
         member = str(uuid4())
@@ -408,12 +486,13 @@ def test_document_weighting_and_missing_pairs_cannot_inflate_a_rate(monkeypatch)
     insufficient = [
         item.model_copy(update={"evidence_observed": False}) for item in rows
     ]
-    assert _classification(None, formal, insufficient, [summary]) == "EXPLORATORY"
+    # Missing evidence or an answer affects that domain, not execution identity.
+    assert _classification(None, formal, insufficient, [summary]) == "CONFIRMATORY"
     rows[0] = rows[0].model_copy(update={"verdict": "needs_review"})
     (missing,) = _domains(request, tuple(rows))
     assert missing["paired"] == 7 and missing["missing"] == 1
     assert missing["delta"] is None and missing["arms"][0]["pass_rate"] is None
-    assert _classification(None, formal, rows, [missing]) == "EXPLORATORY"
+    assert _classification(None, formal, rows, [missing]) == "CONFIRMATORY"
 
 
 def test_snippets_never_export_untrusted_locator_metadata_and_mask_secrets():
@@ -510,3 +589,225 @@ def test_registered_two_document_example_weights_documents_and_not_repetitions()
         "attribution",
     ):
         assert pair[field] == summary[field]
+
+
+def _paired_study(arms="ABCD", *, counts=None, plan=None, size=8):
+    """Model the registered matrix with synthetic verdicts and no actual documents."""
+    pins, rows = [], []
+    for i in range(2 * size):
+        questions, repeats, a, b = counts(i) if counts else (5, 1, 0, 2 + i % 2)
+        for code in arms:
+            run_id = f"{i * 4 + 'ABCD'.index(code) + 1:032x}"
+            pins.append(
+                reports.RunPin(
+                    run_id=run_id,
+                    experiment_id=run_id,
+                    domain="qasper" if i < size else "tatqa",
+                    member_id=UUID(int=i + 1),
+                    arm_code=code,
+                    plan_digest=DIGEST,
+                    artifact_digest=DIGEST,
+                    query_tokens=10,
+                )
+            )
+            passed = {"A": a, "B": b}.get(code, 0)
+            for j in range(questions * repeats):
+                rows.append(
+                    Decision(
+                        run_id=run_id,
+                        case_id=str(j // repeats),
+                        repetition=1 + j % repeats,
+                        case_digest=DIGEST,
+                        view_digest=DIGEST,
+                        authorization_digest=DIGEST,
+                        answerable=True,
+                        evidence_observed=code != "D",
+                        verdict="correct" if j < passed else "incorrect",
+                        correctness_digest=DIGEST,
+                        support_digest=DIGEST,
+                    )
+                )
+    batch = FreezeRequest(
+        study_id=UUID(int=1),
+        registration_id=UUID(int=2),
+        registration_digest=DIGEST,
+        classification="CONFIRMATORY",
+        metering_complete=True,
+        runs=tuple(pins),
+        analysis=study_analysis(data_kind="PUBLIC_HOLDOUT")
+        | {"inference": plan or guarded_parameters()},
+    )
+    return batch, rows
+
+
+@pytest.fixture
+def freeze_pair(tmp_path, monkeypatch):
+    """Isolate artifacts and worker identities, exercise freeze, storage and read."""
+    service = SimpleNamespace(paths=SimpleNamespace(home=tmp_path), home_access=Mock())
+    dispatch = SimpleNamespace(authorization=DIGEST)
+    monkeypatch.setattr(reports, "strict_pair", Mock(return_value=True))
+    monkeypatch.setattr(reports, "strict_reference", Mock(return_value=True))
+    monkeypatch.setattr(reports, "_decision", lambda _, pin, row, *_args: row)
+    monkeypatch.setattr(reports.attribution, "observe", lambda row, _: row.observations)
+
+    def freeze(batch, rows):
+        pins = {pin.run_id: pin for pin in batch.runs}
+        monkeypatch.setattr(
+            reports,
+            "_verified_cases",
+            lambda *_: ((pins[row.run_id], row, dispatch, None) for row in rows),
+        )
+        version = reports.freeze_report(service, batch)
+        query = reports.ReadRequest.model_validate_json(json.dumps(_access(version)))
+        with monkeypatch.context() as check:
+            check.setattr(reports, "infer", Mock(side_effect=AssertionError("rerun")))
+            return reports.read_report(service, query)
+
+    return freeze
+
+
+def test_frozen_document_gains_are_exact_across_baselines_and_denominators(freeze_pair):
+    uniform = freeze_pair(*_paired_study("AB", counts=lambda _: (10, 1, 0, 1)))
+    mixed = freeze_pair(
+        *_paired_study("AB", counts=lambda i: (10, 1, 2, 3) if i % 2 else (10, 1, 0, 1))
+    )
+    assert uniform["inference"] == mixed["inference"]
+    for left, right in zip(uniform["domains"], mixed["domains"], strict=True):
+        assert left["delta"] == right["delta"] == 0.1
+        assert left["inference"] == right["inference"]
+        assert left["inference"]["reasons"] == ["DEGENERATE_RESAMPLING"]
+    for sign in (1, 0, -1):
+
+        def counts(i, sign=sign):
+            # All documents have the same signed effect, with different baseline
+            # rates, question counts and repetitions per question.
+            q, r = (10, 1) if i % 2 == 0 else (15, 2)
+            a = (2 + i % 5) * q * r // 10
+            return q, r, a, a + sign * q * r // 10
+
+        frozen = freeze_pair(*_paired_study(counts=counts))
+        assert frozen["classification"] == "CONFIRMATORY"
+        assert frozen["inference"]["effect"] == "NOT_ESTABLISHED"
+        for domain in frozen["domains"]:
+            assert {doc["delta"] for doc in domain["document_results"]} == {sign / 10}
+            assert domain["delta"] == sign / 10
+            test = domain["inference"]
+            assert test["reasons"] == ["DEGENERATE_RESAMPLING"]
+            assert test["status"] == "DESCRIPTIVE"
+            assert test["lower"] is test["upper"] is None
+            assert test["p_value"] is test["adjusted_p_value"] is None
+
+
+def test_per_question_repetition_weights_survive_exact_aggregation(freeze_pair):
+    batch, rows = _paired_study("AB", counts=lambda _: (2, 3, 0, 3))
+    # First question +1 on one repetition, second question 0 on three.
+    rows = [row for row in rows if row.case_id == "1" or row.repetition == 1]
+    for domain in freeze_pair(batch, rows)["domains"]:
+        assert domain["delta"] == 0.5
+        assert domain["wins"] == 8 and domain["ties"] == 24
+
+
+@pytest.mark.parametrize("plan", [guarded_parameters(), guarded_parameters(seed=29)])
+def test_references_never_change_the_frozen_primary_family(freeze_pair, plan):
+    baseline = freeze_pair(*_paired_study("AB", plan=plan))
+    for arms, verdict in (
+        ("ABC", "incorrect"),
+        ("ABCD", "incorrect"),
+        ("ABC", "unavailable"),
+        ("ABCD", "needs_review"),
+    ):
+        batch, rows = _paired_study(arms, plan=plan)
+        index = 5 * (len(arms) - 1)
+        rows[index] = rows[index].model_copy(update={"verdict": verdict})
+        frozen = freeze_pair(batch, rows)
+        assert frozen["classification"] == "CONFIRMATORY"
+        assert frozen["inference"] == baseline["inference"]
+        assert frozen["inference"]["family_size"] == 2
+        for expected, actual in zip(
+            baseline["domains"], frozen["domains"], strict=True
+        ):
+            assert actual["paired"] == expected["paired"] == 40
+            assert actual["delta"] == expected["delta"] == 0.5
+            assert actual["inference"] == expected["inference"]
+            assert actual["inference"]["status"] == "ESTIMATED"
+        if verdict != "incorrect":
+            reference = frozen["domains"][0]["arms"][-1]
+            assert reference[verdict] == 1
+            assert reference["pass_rate"] is None
+
+
+def test_local_missingness_keeps_the_other_domain_and_its_holm_position(freeze_pair):
+    batch, rows = _paired_study(plan=guarded_parameters(), size=64)
+    full = freeze_pair(batch, rows)
+    assert full["inference"]["effect"] == "BOTH_DOMAINS_IMPROVED"
+    complete = full["domains"][1]["inference"]
+    # A missing reference verdict also leaves a positive guarded result intact.
+    rows[15] = rows[15].model_copy(update={"verdict": "needs_review"})
+    assert freeze_pair(batch, rows)["inference"] == full["inference"]
+    for coverage in (True, False):
+        changed = rows.copy()
+        if coverage:
+            # Remove A evidence from one quarter of the first domain.
+            subset = {
+                pin.run_id
+                for pin in batch.runs
+                if pin.arm_code == "A" and pin.member_id.int <= 16
+            }
+            for i, row in enumerate(rows):
+                if row.run_id in subset:
+                    changed[i] = row.model_copy(update={"evidence_observed": False})
+            reason = "INSUFFICIENT_COVERAGE"
+        else:
+            changed[5] = rows[5].model_copy(update={"verdict": "needs_review"})
+            reason = "INCOMPLETE_PAIRS"
+        frozen = freeze_pair(batch, changed)
+        assert frozen["inference"]["effect"] == "NOT_ESTABLISHED"
+        assert frozen["inference"]["family_size"] == 2
+        first, second = frozen["domains"]
+        assert reason in first["inference"]["reasons"]
+        assert first["inference"]["adjusted_p_value"] is None
+        assert second["inference"] == complete
+        assert complete["effect"] == "PRACTICAL_GAIN"
+        assert complete["adjusted_p_value"] == 2 * complete["p_value"]
+
+
+def test_global_execution_failures_block_both_domains(freeze_pair):
+    batch, rows = _paired_study(plan=guarded_parameters())
+    with pytest.raises(ValueError, match="synthetic execution"):
+        freeze_pair(batch, [rows[0].model_copy(update={"synthetic": True}), *rows[1:]])
+    for key in ("strict_pair", "strict_reference", "metering", "approval"):
+        reports.strict_pair.return_value = key != "strict_pair"
+        reports.strict_reference.return_value = key != "strict_reference"
+        blocked = batch.model_copy(
+            update={
+                "metering_complete": key != "metering",
+                "classification": "EXPLORATORY"
+                if key == "approval"
+                else "CONFIRMATORY",
+            }
+        )
+        frozen = freeze_pair(blocked, rows)
+        assert frozen["classification"] == "EXPLORATORY"
+        for domain in frozen["domains"]:
+            assert domain["inference"]["reasons"] == ["EXPLORATORY_EXECUTION"]
+            assert domain["inference"]["status"] == "DESCRIPTIVE"
+    reports.strict_pair.return_value = True
+    reports.strict_reference.return_value = True
+    incomplete = tuple(
+        pin.model_copy(update={"query_tokens": None}) if pin.arm_code == "D" else pin
+        for pin in batch.runs
+    )
+    assert any(pin.query_tokens is None for pin in incomplete)
+    frozen = freeze_pair(batch.model_copy(update={"runs": incomplete}), rows)
+    assert frozen["classification"] == "EXPLORATORY"
+    assert frozen["metering_complete"] is False
+    assert all(
+        domain["inference"]["reasons"] == ["EXPLORATORY_EXECUTION"]
+        for domain in frozen["domains"]
+    )
+    # Authorization is pinned on every case, including the optional reference.
+    rows[15] = rows[15].model_copy(
+        update={"authorization_digest": "sha256:" + "2" * 64}
+    )
+    with pytest.raises(ValueError, match="case identity mismatch"):
+        freeze_pair(batch, rows)
