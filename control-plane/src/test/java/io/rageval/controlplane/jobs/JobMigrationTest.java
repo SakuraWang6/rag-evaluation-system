@@ -1,0 +1,48 @@
+package io.rageval.controlplane.jobs;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import java.sql.DriverManager;
+import org.flywaydb.core.Flyway;
+import org.junit.jupiter.api.Test;
+import org.testcontainers.containers.PostgreSQLContainer;
+
+class JobMigrationTest {
+    @Test
+    void existingUsageSurvivesV2AndPostgresBackupRestore() throws Exception {
+        try (var db = new PostgreSQLContainer<>("postgres:18-alpine")) {
+            db.start();
+            var config = Flyway.configure().dataSource(db.getJdbcUrl(), db.getUsername(), db.getPassword());
+            config.target("1").load().migrate();
+            try (var connection = DriverManager.getConnection(db.getJdbcUrl(), db.getUsername(), db.getPassword());
+                 var statement = connection.createStatement()) {
+                statement.executeUpdate("""
+                        INSERT INTO llm_usage_ledger
+                            (registration_id, job_id, run_id, phase, trace_id, call_id, attempt_no, outcome)
+                        VALUES (gen_random_uuid(), gen_random_uuid(), 'original', 'ingestion',
+                                'before-upgrade', gen_random_uuid(), 1, 'UNMETERED_EXTERNAL')
+                        """);
+                assertThat(config.target("latest").load().migrate().migrationsExecuted).isOne();
+                statement.executeUpdate("""
+                        INSERT INTO job_grants (grant_id, registration_id, suite_id, expires_at, revoked_at)
+                        VALUES (gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), now(), now())
+                        """);
+                statement.execute("CREATE DATABASE restored");
+            }
+
+            var dump = db.execInContainer("pg_dump", "-U", db.getUsername(), "-Fc", "-f",
+                    "/tmp/jobs.dump", db.getDatabaseName());
+            assertThat(dump.getExitCode()).as(dump.getStderr()).isZero();
+            var restore = db.execInContainer("pg_restore", "-U", db.getUsername(), "--exit-on-error",
+                    "-d", "restored", "/tmp/jobs.dump");
+            assertThat(restore.getExitCode()).as(restore.getStderr()).isZero();
+            var restored = db.execInContainer("psql", "-U", db.getUsername(), "-d", "restored", "-Atc", """
+                    SELECT run_id, (SELECT count(*) FROM job_grants WHERE revoked_at IS NOT NULL),
+                        (SELECT count(*) FROM eval_jobs), (SELECT count(*) FROM flyway_schema_history WHERE success)
+                    FROM llm_usage_ledger WHERE trace_id = 'before-upgrade'
+                    """);
+            assertThat(restored.getExitCode()).as(restored.getStderr()).isZero();
+            assertThat(restored.getStdout().trim()).isEqualTo("original|1|0|2");
+        }
+    }
+}

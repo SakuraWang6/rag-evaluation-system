@@ -1,0 +1,111 @@
+package io.rageval.controlplane.jobs;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.rageval.controlplane.api.GatewayException;
+import java.io.IOException;
+import java.net.Proxy;
+import java.net.URI;
+import java.time.Duration;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import okhttp3.MediaType;
+import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.RequestBody;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Component;
+
+/** No control transaction spans an HTTP exchange. Never forward a service bearer on redirect. */
+@Component
+public class PythonClient {
+    private static final int MAX_RESPONSE = 4 * 1024 * 1024;
+    private static final byte[] EMPTY = new byte[0];
+    private final ObjectMapper mapper;
+    private final ServiceTokens tokens;
+    private final String base;
+    private final OkHttpClient client = new OkHttpClient.Builder()
+            .proxy(Proxy.NO_PROXY).followRedirects(false).followSslRedirects(false)
+            .retryOnConnectionFailure(false).connectTimeout(Duration.ofSeconds(3))
+            .callTimeout(Duration.ofSeconds(20)).build();
+
+    PythonClient(@Value("${jobs.python-url:http://127.0.0.1:8765}") URI endpoint,
+                 ObjectMapper mapper, ServiceTokens tokens) {
+        if (endpoint.getHost() == null || endpoint.getUserInfo() != null || endpoint.getQuery() != null
+                || endpoint.getFragment() != null || !("https".equals(endpoint.getScheme())
+                || "http".equals(endpoint.getScheme())
+                && Set.of("localhost", "127.0.0.1", "[::1]").contains(endpoint.getHost()))) {
+            throw new IllegalArgumentException("Use HTTPS or loopback HTTP for the managed engine");
+        }
+        this.base = endpoint.toString().replaceFirst("/+$", "") + "/internal/v1";
+        this.tokens = tokens;
+        this.mapper = mapper;
+    }
+
+    /** Pre-registration hook. Persist the original Python plan digest with this metadata. */
+    public ObjectNode resolve(String experimentId) throws IOException {
+        byte[] body = mapper.writeValueAsBytes(Map.of("experiment_id", experimentId));
+        var result = exchange("POST", "/plans/resolve", "resolve", null, ServiceTokens.digest(body), 0, body);
+        if (!experimentId.equals(result.path("experiment_id").textValue())) {
+            throw new GatewayException(409, "PLAN_DRIFT");
+        }
+        return result;
+    }
+
+    String accept(Lease lease) throws IOException {
+        String path = "/executions/" + lease.jobId();
+        ObjectNode result;
+        try {
+            result = exchange("PUT", path, "dispatch", lease, mapper.writeValueAsBytes(lease.payload()));
+        } catch (IOException lost) {
+            // PUT may have committed. Look up its durable mapping under the same epoch.
+            result = exchange("GET", path, "status", lease, EMPTY);
+            if (result.path("lease_epoch").asLong() != lease.leaseEpoch()) {
+                throw lost;
+            }
+        }
+        String runId = result.path("run_id").textValue();
+        if (runId == null || runId.isBlank()) {
+            throw new GatewayException(409, "INVALID_RUN_BINDING");
+        }
+        return runId;
+    }
+
+    void stop(Lease lease, String decision) throws IOException {
+        byte[] body = decision == null ? EMPTY : mapper.writeValueAsBytes(Map.of(decision, true));
+        exchange("POST", "/executions/" + lease.jobId() + "/stop", "stop", lease, body);
+    }
+
+    private ObjectNode exchange(String method, String path, String purpose, Lease lease, byte[] body) throws IOException {
+        return exchange(method, path, purpose, lease.jobId(), lease.planDigest(), lease.leaseEpoch(), body);
+    }
+
+    private ObjectNode exchange(String method, String path, String purpose, UUID id,
+                                String plan, long epoch, byte[] body) throws IOException {
+        String bearer = tokens.issue(purpose, id, plan, epoch, body);
+        Request request = new Request.Builder().url(base + path)
+                // Handoffs are infrequent and often immediately follow a process restart.
+                .header("Connection", "close")
+                .header("Authorization", "Bearer " + bearer)
+                .method(method, method.equals("GET") ? null : RequestBody.create(body, MediaType.get("application/json")))
+                .build();
+        try (var response = client.newCall(request).execute()) {
+            if (!response.isSuccessful()) {
+                if (response.code() >= 500 || response.code() == 423 || response.code() == 429
+                        || purpose.equals("status") && response.code() == 404) {
+                    throw new IOException("Engine unavailable or handoff not yet confirmed");
+                }
+                throw new GatewayException(409, "ENGINE_REJECTED");
+            }
+            if (purpose.equals("stop")) {
+                return mapper.createObjectNode();
+            }
+            byte[] bytes = response.body().byteStream().readNBytes(MAX_RESPONSE + 1);
+            if (bytes.length > MAX_RESPONSE || !(mapper.readTree(bytes) instanceof ObjectNode result)) {
+                throw new IOException("Malformed engine reply");
+            }
+            return result;
+        }
+    }
+}

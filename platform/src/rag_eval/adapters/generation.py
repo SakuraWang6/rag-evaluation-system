@@ -9,6 +9,8 @@ from urllib.parse import urlsplit
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
+from rag_eval.managed.gateway import gateway_call, managed_call
+
 GenerationBinding = Literal["ollama", "openai", "deterministic"]
 
 
@@ -67,6 +69,8 @@ async def post_model(
     host: str, route: str, payload: dict[str, Any], api_key: str | None
 ) -> dict[str, Any]:
     """Make one request. Keep URLs, secrets and upstream bodies out of Wire errors."""
+    if managed_call():
+        return await gateway_call("/v1" + route, payload)
     endpoint = model_endpoint(host, route)
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     try:

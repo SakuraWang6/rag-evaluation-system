@@ -1,0 +1,146 @@
+package io.rageval.controlplane.jobs;
+
+import static io.rageval.controlplane.jobs.Job.field;
+import static io.rageval.controlplane.jobs.Job.require;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.rageval.controlplane.security.ExecutionTokens;
+import jakarta.servlet.http.HttpServletRequest;
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.util.Set;
+import java.util.UUID;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PutMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RestController;
+
+@RestController
+@RequestMapping("/internal/v1/jobs/{id}")
+class JobCallbacks {
+    private static final String MODEL_HEADER = "X-Gateway-Token";
+    private final JobStore store;
+    private final Checkpoints checkpoints;
+    private final ServiceTokens tokens;
+    private final ExecutionTokens models;
+    private final int leaseSeconds;
+
+    JobCallbacks(JobStore store, Checkpoints checkpoints, ServiceTokens tokens, ExecutionTokens models,
+                 @Value("${jobs.lease-seconds:90}") int leaseSeconds) {
+        this.store = store;
+        this.checkpoints = checkpoints;
+        this.tokens = tokens;
+        this.models = models;
+        this.leaseSeconds = leaseSeconds;
+    }
+
+    @PostMapping("/{purpose:admit|heartbeat|attempts|publish}")
+    ResponseEntity<ObjectNode> post(@PathVariable UUID id, @PathVariable String purpose, @RequestBody JsonNode body,
+                                   HttpServletRequest request) {
+        return callback(id, request, purpose, body, null);
+    }
+
+    @PutMapping("/attempts/{attempt}/receipt")
+    ResponseEntity<ObjectNode> receipt(@PathVariable UUID id, @PathVariable UUID attempt, @RequestBody JsonNode body,
+                                      HttpServletRequest request) {
+        return callback(id, request, "receipt", body, attempt);
+    }
+
+    @PutMapping("/artifact")
+    ResponseEntity<ObjectNode> artifact(@PathVariable UUID id, @RequestBody JsonNode body, HttpServletRequest request) {
+        return callback(id, request, "artifact", body, null);
+    }
+
+    private ResponseEntity<ObjectNode> callback(UUID id, HttpServletRequest request, String purpose, JsonNode body,
+                                               UUID attemptId) {
+        var scope = tokens.verify(request.getHeader("Authorization"), purpose, id);
+        return store.transaction("engine", id, purpose, scope.leaseEpoch(), () -> {
+            Job job = store.lock(id);
+            job.requireCurrent(scope.planDigest(), scope.leaseEpoch());
+            store.checkGrant(job);
+            require(body.path("lease_epoch").isIntegralNumber() && body.path("lease_epoch").canConvertToLong()
+                    && body.path("lease_epoch").longValue() == job.epoch(), 409, "STALE_LEASE");
+            require(job.runId().equals(field(body, "run_id")), 409, "RUN_CONFLICT");
+            ObjectNode reply = store.mapper.createObjectNode();
+            var response = ResponseEntity.ok();
+            switch (purpose) {
+                case "admit" -> {
+                    require(Set.of("PREPARING", "RECOVERING").contains(job.status()), 409, "INVALID_PHASE");
+                    require(job.registrationId().equals(Job.uuid(body, "registration_id"))
+                            && (job.grantId() == null ? body.path("grant_id").isNull()
+                                : job.grantId().equals(Job.uuid(body, "grant_id"))), 403, "INVALID_SCOPE");
+                    // Cancel/terminate can now find this run even if the acceptance reply is lost.
+                    store.bind(job, job.runId());
+                    store.audit("engine", id, "ADMIT", "ALLOW", null, null, job.planDigest());
+                }
+                case "heartbeat" -> heartbeat(job, body, response, reply);
+                case "attempts" -> {
+                    var attempt = checkpoints.start(job, body);
+                    reply.put("permitted", attempt.permitted()).put("checkpoint_id", attempt.checkpoint().toString())
+                            .put("attempt_id", attempt.attempt().toString());
+                    if (attempt.permitted() && !job.models().isEmpty()) {
+                        response.header(MODEL_HEADER, models.issue(job.permit("query", attempt.checkpoint(),
+                                field(body, "case_id"), attempt.attempt(), Instant.now().plusSeconds(leaseSeconds))));
+                    }
+                }
+                case "receipt" -> checkpoints.receipt(job, attemptId, body);
+                case "publish" -> checkpoints.publish(job);
+                case "artifact" -> checkpoints.artifact(job, body);
+                default -> throw new IllegalArgumentException("Unknown callback");
+            }
+            return response.body(reply);
+        });
+    }
+
+    private void heartbeat(Job job, JsonNode body, ResponseEntity.BodyBuilder response, ObjectNode reply) {
+        String phase = field(body, "phase");
+        store.bind(job, job.runId());
+        if (Set.of("NEEDS_REVIEW", "INTERRUPTED", "FAILED", "CANCELLED").contains(phase)) {
+            String reason = body.path("reason_code").asText(phase);
+            require(reason.matches("[A-Z0-9_]{1,64}"), 422, "INVALID_REASON");
+            require(!job.status().equals("PUBLISHING") || !phase.equals("CANCELLED"), 409, "CANNOT_CANCEL");
+            if (phase.equals("FAILED") || phase.equals("CANCELLED")) {
+                store.jdbc.update("""
+                        UPDATE eval_runs SET record_state = lower(?), updated_at = now(), version = version + 1
+                        WHERE job_id = ? AND record_state IN ('pending','running')
+                        """, phase, job.id());
+            }
+            store.stop(job, phase, reason);
+            return;
+        }
+
+        require(job.status().equals("PUBLISHING") ? phase.equals("PUBLISHING")
+                : phase.equals("PREPARING") || phase.equals("RUNNING"), 409, "INVALID_PHASE");
+        if (body.hasNonNull("runtime_digest")) {
+            Job.digest(body, "runtime_digest");
+        }
+        boolean changed = !job.status().equals(phase);
+        var expiry = store.jdbc.queryForList("""
+                UPDATE eval_jobs SET lease_until = clock_timestamp() + make_interval(secs => ?), status = ?,
+                    version = version + ?, updated_at = now()
+                WHERE job_id = ? AND lease_until > clock_timestamp() RETURNING lease_until
+                """, OffsetDateTime.class, leaseSeconds, phase, changed ? 1 : 0, job.id());
+        require(!expiry.isEmpty(), 409, "STALE_LEASE");
+        Instant until = expiry.getFirst().toInstant();
+        if (changed) {
+            store.event(job, phase);
+        }
+        store.audit("engine", job.id(), phase, "ALLOW", null, null, body.path("runtime_digest").textValue());
+        reply.put("lease_until", until.toString());
+
+        if (body.hasNonNull("model_phase")) {
+            String modelPhase = field(body, "model_phase");
+            require(modelPhase.equals("ingestion") && phase.equals("PREPARING")
+                    || modelPhase.equals("warmup") && phase.equals("RUNNING")
+                    && job.policy().path("warmup_queries").intValue() > 0, 409, "INVALID_PHASE");
+            if (!job.models().isEmpty()) {
+                response.header(MODEL_HEADER, models.issue(job.permit(modelPhase, null, null, null, until)));
+            }
+        }
+    }
+}

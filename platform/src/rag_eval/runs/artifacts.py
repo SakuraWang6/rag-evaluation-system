@@ -6,6 +6,7 @@ import hashlib
 import json
 import shutil
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -116,6 +117,7 @@ class ArtifactWriter:
         completed_at: datetime,
         ingestion_receipts: tuple[IngestionReceiptV2, ...] | None = None,
         adapter_field_digests: dict[str, str] | None = None,
+        before_commit: Callable[[ArtifactV2Reader], None] | None = None,
     ) -> RunArtifactManifestV2:
         if not cases:
             raise ValueError("Artifact 2.0 requires at least one case execution")
@@ -150,6 +152,8 @@ class ArtifactWriter:
                 raise FileExistsError(
                     f"immutable Artifact 2.0 already exists: {self.destination}"
                 )
+            if before_commit is not None:
+                before_commit(ArtifactV2Reader(staging))
             staging.replace(self.destination)
             return manifest
         finally:

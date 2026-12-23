@@ -1,0 +1,182 @@
+package io.rageval.controlplane.jobs;
+
+import static io.rageval.controlplane.jobs.Job.require;
+
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import io.rageval.controlplane.api.GatewayException;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Semaphore;
+import java.util.function.Supplier;
+import org.slf4j.MDC;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Component;
+import org.springframework.transaction.support.TransactionTemplate;
+
+@Component
+class JobStore {
+    static final Set<String> TERMINAL = Set.of("CANCELLED", "FAILED", "COMPLETED");
+    private static final String SELECT = """
+            SELECT j.*, a.owner_id, a.expected, j.lease_until > clock_timestamp() AS current_lease
+            FROM eval_jobs j JOIN job_admissions a USING (admission_id)
+            """;
+    private final ConcurrentHashMap<UUID, Semaphore> cases = new ConcurrentHashMap<>();
+    final JdbcTemplate jdbc;
+    final ObjectMapper mapper;
+    private final TransactionTemplate transactions;
+
+    JobStore(JdbcTemplate jdbc, ObjectMapper mapper, TransactionTemplate transactions) {
+        this.jdbc = jdbc;
+        this.mapper = mapper;
+        this.transactions = transactions;
+    }
+
+    JsonNode json(String value) {
+        try {
+            return mapper.readTree(value);
+        } catch (JsonProcessingException invalid) {
+            throw new IllegalStateException("Invalid job metadata");
+        }
+    }
+
+    private Job row(ResultSet rs, int row) throws SQLException {
+        return new Job(rs.getObject("job_id", UUID.class), rs.getObject("study_id", UUID.class),
+                rs.getObject("registration_id", UUID.class), rs.getObject("grant_id", UUID.class),
+                rs.getString("owner_id"), rs.getString("status"), rs.getLong("version"),
+                rs.getLong("lease_epoch"), rs.getString("lease_owner") != null, rs.getBoolean("current_lease"),
+                rs.getString("plan_digest"), json(rs.getString("expected")), json(rs.getString("execution_policy")),
+                rs.getInt("completed"), rs.getInt("total"), rs.getString("reason_code"));
+    }
+
+    List<Job> find(String clause, Object... args) {
+        return jdbc.query(SELECT + clause, this::row, args);
+    }
+
+    Optional<Job> lookup(UUID id) {
+        return find("WHERE j.job_id = ? FOR UPDATE OF j", id).stream().findFirst();
+    }
+
+    Job lock(UUID id) {
+        return lookup(id).orElseThrow(() -> new GatewayException(404, "JOB_NOT_FOUND"));
+    }
+
+    /** Serialize checks with revocation of any grant in the original registration. */
+    boolean authorized(UUID registrationId, UUID grantId) {
+        var grants = jdbc.query("""
+                SELECT grant_id, revoked_at IS NULL AND expires_at > clock_timestamp() AS valid
+                FROM job_grants WHERE registration_id = ? ORDER BY grant_id FOR SHARE
+                """, (rs, i) -> new Grant(rs.getObject(1, UUID.class), rs.getBoolean(2)), registrationId);
+        if (grantId == null) {
+            return grants.isEmpty();
+        }
+        return grants.stream().allMatch(Grant::valid) && grants.stream().anyMatch(g -> g.id.equals(grantId));
+    }
+
+    private record Grant(UUID id, boolean valid) {}
+
+    void checkGrant(Job job) {
+        require(authorized(job.registrationId(), job.grantId()), 403, "GRANT_REVOKED");
+    }
+
+    void bind(Job job, String runId) {
+        require(job.runId().equals(runId), 409, "RUN_CONFLICT");
+        jdbc.update("""
+                INSERT INTO eval_runs (job_id, run_id, record_ref, record_state)
+                VALUES (?, ?, ?, 'running') ON CONFLICT (job_id) DO NOTHING
+                """, job.id(), runId, "runs/" + runId + "/run-record.json");
+        require(Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT run_id = ? AND record_state IN ('pending','running')
+                FROM eval_runs WHERE job_id = ?
+                """, Boolean.class, runId, job.id())), 409, "RUN_CONFLICT");
+    }
+
+    // The high-water update is a study-local serialization point. Always lock
+    // affected jobs first; count only committed VERIFIED transitions.
+    void event(Job job, String type) {
+        long seq = jdbc.queryForObject("""
+                INSERT INTO study_event_cursors AS c (study_id, event_seq) VALUES (?, 1)
+                ON CONFLICT (study_id) DO UPDATE SET event_seq = c.event_seq + 1 RETURNING event_seq
+                """, Long.class, job.studyId());
+        jdbc.update("""
+                INSERT INTO run_events (study_id, job_id, seq, event_type, completed, total, visibility)
+                SELECT study_id, ?, ?, ?, SUM(completed), SUM(total), ?
+                FROM eval_jobs WHERE study_id = ? GROUP BY study_id
+                """, job.id(), seq, type, job.grantId() == null ? "DEV" : "SEALED_PROGRESS_ONLY", job.studyId());
+    }
+
+    void audit(String actor, UUID id, String action, String decision, String reason, UUID attempt, String evidence) {
+        jdbc.update("""
+                INSERT INTO job_audit (actor_id, job_id, action, decision, reason_code, attempt_id,
+                                       evidence_digest, request_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """, actor, id, action, decision, reason, attempt, evidence,
+                Objects.requireNonNullElse(MDC.get("trace_id"), "internal"));
+    }
+
+    // Reconcile the local slots with PostgreSQL under the job lock on every
+    // admission. A different replica may have received a receipt or taken over.
+    void acquireCase(Job job, long active) {
+        require(active < job.concurrency(), 429, "CASE_CONCURRENCY_LIMIT");
+        int available = job.concurrency() - (int) active;
+        var slots = cases.compute(job.id(), (id, prior) ->
+                prior != null && prior.availablePermits() == available ? prior : new Semaphore(available));
+        require(slots.tryAcquire(), 429, "CASE_CONCURRENCY_LIMIT");
+    }
+
+    void releaseCase(Job job) {
+        cases.computeIfPresent(job.id(), (id, slots) -> {
+            slots.release();
+            return slots.availablePermits() >= job.concurrency() ? null : slots;
+        });
+    }
+
+    /** End a lease, preserving receipt and usage history. INTERRUPTED awaits store reconciliation. */
+    void stop(Job job, String status, String reason) {
+        cases.remove(job.id());
+        if (!status.equals("INTERRUPTED") && !status.equals("QUEUED")) {
+            jdbc.update("""
+                    UPDATE eval_case_checkpoints SET status = 'UNKNOWN', reason_code = ?,
+                        version = version + 1, updated_at = now()
+                    WHERE run_pk = (SELECT run_pk FROM eval_runs WHERE job_id = ?) AND status = 'IN_FLIGHT'
+                    """, reason, job.id());
+        }
+        jdbc.update("""
+                UPDATE eval_jobs SET status = ?, reason_code = ?, lease_owner = NULL, lease_until = NULL,
+                    version = version + 1, updated_at = now() WHERE job_id = ?
+                """, status, reason, job.id());
+        event(job, status);
+        audit("control-plane", job.id(), status, "ALLOW", reason, null, null);
+    }
+
+    <T> T transaction(String actor, UUID id, String action, Supplier<T> body) {
+        return transaction(actor, id, action, 0L, body);
+    }
+
+    /** Denied operations roll back before the denial or quarantine is recorded.
+     * Conflicting evidence may only quarantine its own still-current lease. */
+    <T> T transaction(String actor, UUID id, String action, long callbackEpoch, Supplier<T> body) {
+        try {
+            return transactions.execute(tx -> body.get());
+        } catch (GatewayException denied) {
+            transactions.executeWithoutResult(tx -> {
+                if (id != null && denied.code().equals("GRANT_REVOKED")) {
+                    lookup(id).filter(job -> !TERMINAL.contains(job.status()) && !job.status().equals("NEEDS_REVIEW"))
+                            .ifPresent(job -> stop(job, "NEEDS_REVIEW", "GRANT_REVOKED"));
+                } else if (callbackEpoch > 0 && Set.of("CHECKPOINT_CONFLICT", "ARTIFACT_INVALID")
+                        .contains(denied.code())) {
+                    lookup(id).filter(job -> job.current() && job.epoch() == callbackEpoch)
+                            .ifPresent(job -> stop(job, "NEEDS_REVIEW", denied.code()));
+                }
+                audit(actor, id, action, "DENY", denied.code(), null, null);
+            });
+            throw denied;
+        }
+    }
+}

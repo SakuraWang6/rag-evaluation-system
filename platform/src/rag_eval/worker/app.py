@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any
 
-from fastapi import Body, FastAPI, Header, HTTPException
+from fastapi import Body, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
@@ -29,6 +29,7 @@ from rag_eval.contracts.wire import (
     WorkerHealthV2,
     WorkerIdentityV2,
 )
+from rag_eval.managed.gateway import GatewayFailure, gateway_scope
 
 
 @dataclass(slots=True)
@@ -115,6 +116,10 @@ def create_worker_app(
                 code=exc.code,
                 message=str(exc),
             )
+        except GatewayFailure as exc:
+            return error_response(
+                request_id=request_id, code=exc.code, message=exc.code, status_code=502
+            )
         except ValidationError as exc:
             return error_response(
                 request_id=request_id,
@@ -147,6 +152,7 @@ def create_worker_app(
 
     @app.post("/prepare")
     async def prepare(
+        transport: Request,
         body: Annotated[dict[str, Any], Body()],
         authorization: str | None = Header(default=None),
     ) -> JSONResponse:
@@ -168,7 +174,8 @@ def create_worker_app(
                     "resolved config run_id is not this worker",
                 )
             _verify_original_document(original, resolved)
-            prepared = await definition.adapter.prepare(original, resolved)
+            with gateway_scope(transport.headers):
+                prepared = await definition.adapter.prepare(original, resolved)
             _verify_prepared_system(
                 prepared,
                 original=original,
@@ -181,6 +188,7 @@ def create_worker_app(
 
     @app.post("/query")
     async def query(
+        transport: Request,
         body: Annotated[dict[str, Any], Body()],
         authorization: str | None = Header(default=None),
     ) -> JSONResponse:
@@ -200,7 +208,8 @@ def create_worker_app(
                     "query does not reference this Worker's prepared system",
                 )
             native_query = NativeQueryV2.model_validate(request.payload.get("query"))
-            result = await definition.adapter.query(prepared, native_query)
+            with gateway_scope(transport.headers):
+                result = await definition.adapter.query(prepared, native_query)
             _verify_adapter_result(
                 result,
                 prepared=prepared,

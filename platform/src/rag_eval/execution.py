@@ -8,8 +8,10 @@ import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from threading import Event, Thread
+from typing import TYPE_CHECKING
 
 import httpx
 
@@ -64,6 +66,9 @@ from rag_eval.runs.records import RunRecordStateV2, RunRecordStoreV2, RunRecordV
 from rag_eval.worker.client import WorkerProtocolError, WorkerRemoteError
 from rag_eval.worker.process import WorkerCommand
 
+if TYPE_CHECKING:
+    from rag_eval.managed.coordination import Execution
+
 
 class RunExecutor:
     """Execute one admitted Native v2 plan and publish one Artifact 2.0."""
@@ -93,6 +98,7 @@ class RunExecutor:
         resolved_plan_reference: ResolvedRunPlanReferenceV2 | None = None,
         index_registration: IndexRegistration | None = None,
         resume: bool = False,
+        managed: Execution | None = None,
     ) -> RunRecordV2:
         run_id = run_id or uuid.uuid4().hex
         cancelled = cancelled or (lambda: False)
@@ -131,13 +137,13 @@ class RunExecutor:
         if resume:
             existing = self.run_records.get(run_id)
             if (
-                not index_registration
+                (not index_registration and managed is None)
                 or existing.state != RunRecordStateV2.RUNNING
                 or existing.resolved_plan_digest != resolved_plan_reference.digest
                 or existing.experiment_id != experiment.experiment_id
             ):
                 raise ValueError("recovery requires the same running plan and registered index")
-        else:
+        elif managed is None:
             self.run_records.create(
                 run_id=run_id,
                 experiment_id=experiment.experiment_id,
@@ -153,6 +159,7 @@ class RunExecutor:
                 experiment_id=experiment.experiment_id,
                 plan_digest=resolved_plan_reference.digest,
                 resume=resume,
+                pending=managed is not None and not resume,
             )
 
         artifact_cases: list[RunArtifactCaseV2] = []
@@ -212,9 +219,11 @@ class RunExecutor:
                     )
                     if first_worker_identity is None:
                         first_worker_identity = worker_identity
-                        if not resume:
+                        if not resume and managed is None:
                             self.run_records.mark_running(run_id)
 
+                    if managed:
+                        managed.preparing(client)
                     host_config = ResolvedAdapterConfigV2(
                         run_id=worker_run_id,
                         work_dir=str(work_dir),
@@ -238,6 +247,8 @@ class RunExecutor:
                         )
                         host_config = host_config.model_copy(update={"index_snapshot": request})
                     direct_config = handle.resolve_adapter_config(host_config)
+                    if managed and not resume and repetition == 1:
+                        self.run_records.mark_running(run_id)
                     prepared = client.prepare(
                         original_docx,
                         direct_config,
@@ -263,14 +274,15 @@ class RunExecutor:
                             identity=worker_identity,
                             prepared=prepared,
                         )
-                        checkpoints = RoundCheckpoints(
-                            checkpoint_dir,
-                            plan_digest=resolved_plan_reference.digest,
-                            prepared=prepared,
-                            effective_config=effective,
-                            repetition=repetition,
-                            seed=repetition_seed,
-                        )
+                        if managed is None:
+                            checkpoints = RoundCheckpoints(
+                                checkpoint_dir,
+                                plan_digest=resolved_plan_reference.digest,
+                                prepared=prepared,
+                                effective_config=effective,
+                                repetition=repetition,
+                                seed=repetition_seed,
+                            )
                     current_effective = {
                         "adapter": effective,
                         "query": experiment.query_config,
@@ -292,9 +304,34 @@ class RunExecutor:
                             prepared.effective_config,
                             experiment.latency_protocol,
                         )
+                    evaluate = partial(
+                        execute_native_case,
+                        client,
+                        prepared,
+                        experiment=experiment,
+                        cancelled=cancelled,
+                        repetition=repetition,
+                        seed=repetition_seed,
+                        profile=resolved_plan.evaluation_profile,
+                        expected_identity=worker_identity,
+                    )
+                    ordered = question_orders[repetition_seed]
+                    if managed:
+                        artifact_cases.extend(managed.run_round(
+                            client,
+                            prepared,
+                            effective,
+                            ordered,
+                            repetition,
+                            repetition_seed,
+                            evaluate,
+                            partial(run_latency_warmup, client, prepared, experiment),
+                        ))
+                        continue
+                    if experiment.latency_protocol is not None:
                         run_latency_warmup(client, prepared, experiment)
 
-                    for benchmark_case in question_orders[repetition_seed]:
+                    for benchmark_case in ordered:
                         if cancelled():
                             cancelled_run = True
                             break
@@ -303,17 +340,7 @@ class RunExecutor:
                             if previous is not None:
                                 artifact_cases.append(previous)
                                 continue
-                        artifact_case = execute_native_case(
-                            client,
-                            prepared,
-                            benchmark_case,
-                            experiment,
-                            cancelled,
-                            repetition,
-                            repetition_seed,
-                            profile=resolved_plan.evaluation_profile,
-                            expected_identity=worker_identity,
-                        )
+                        artifact_case = evaluate(benchmark_case)
                         if checkpoints:
                             checkpoints.finish(artifact_case)
                         artifact_cases.append(artifact_case)
@@ -329,6 +356,8 @@ class RunExecutor:
                     break
 
             if cancelled_run:
+                if managed:
+                    return self.run_records.get(run_id)
                 return self.run_records.mark_cancelled(run_id)
             if first_worker_identity is None:
                 raise RuntimeError("run did not start")
@@ -344,6 +373,8 @@ class RunExecutor:
             running = self.run_records.get(run_id)
             if running.started_at is None:
                 raise ValueError("running RunRecordV2 has no start timestamp")
+            if managed:
+                managed.publish()
             ArtifactWriter(run_dir).publish(
                 run_id=run_id,
                 experiment_id=experiment.experiment_id,
@@ -353,11 +384,16 @@ class RunExecutor:
                 completed_at=datetime.now(UTC),
                 ingestion_receipts=tuple(ingestion_receipts),
                 adapter_field_digests=adapter_field_digests(resolved_adapter_config, effective),
+                before_commit=managed.authorize_commit if managed else None,
             )
             # The store verifies the atomically published Artifact and its
             # immutable plan binding before exposing COMPLETED.
             return self.run_records.mark_completed(run_id)
         except Exception as exc:
+            if managed:
+                # Lost authority or a lost callback must not irreversibly
+                # terminate a recoverable managed Run.
+                raise
             try:
                 if cancelled():
                     self.run_records.mark_cancelled(run_id)

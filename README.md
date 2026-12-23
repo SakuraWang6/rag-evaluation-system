@@ -100,6 +100,7 @@ flowchart TD
 | 目录 | 修改入口 |
 | --- | --- |
 | [platform/](platform/README.md) | Python 包、FastAPI、CLI、任务调度、存储与平台测试 |
+| [control-plane/](control-plane/README.md) · [managed/](platform/src/rag_eval/managed/) | Java 托管队列、模型网关、Python 内部执行、检查点恢复与发布对账 |
 | [authoring/](platform/src/rag_eval/authoring/) · [canonical/](platform/src/rag_eval/canonical/) · [datasets/](platform/src/rag_eval/datasets/) | 制题、证据坐标、基准准入与发布 |
 | [adapters/](adapters/README.md) | 各被测系统的适配器包、独立安装清单、镜像、观测说明和测试 |
 | [平台侧适配器契约](platform/src/rag_eval/adapters/) · [worker/](platform/src/rag_eval/worker/) | 声明注册、协议一致性检查、演示实现和进程通信 |

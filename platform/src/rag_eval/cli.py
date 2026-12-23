@@ -109,6 +109,7 @@ def build_parser() -> argparse.ArgumentParser:
     schemas.add_argument("output", type=Path)
 
     serve = subparsers.add_parser("serve")
+    serve.add_argument("--managed-worker", action="store_true", help="only serve Java-managed executions")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8765)
     return parser
@@ -239,7 +240,7 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "serve":
         if args.host != "127.0.0.1":
             raise SystemExit("the local-first server binds only to 127.0.0.1")
-        uvicorn.run(create_app(service), host=args.host, port=args.port)
+        uvicorn.run(create_app(service, managed=args.managed_worker), host=args.host, port=args.port)
     return 0
 
 

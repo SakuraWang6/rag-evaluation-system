@@ -1,0 +1,131 @@
+package io.rageval.controlplane.jobs;
+
+import static io.rageval.controlplane.jobs.Job.field;
+import static io.rageval.controlplane.jobs.Job.require;
+import static io.rageval.controlplane.jobs.Job.uuid;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.rageval.controlplane.api.GatewayException;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.UUID;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Component;
+
+/** #15 supplies the approved member, arm, original authorization and frozen Python plan. */
+@Component
+class JobAdmission {
+    private final JobStore store;
+    private final int maxCases;
+
+    JobAdmission(JobStore store, @Value("${jobs.max-cases:16}") int maxCases) {
+        this.store = store;
+        this.maxCases = maxCases;
+    }
+
+    Job submit(UUID admissionId, UUID candidate, Actor actor) {
+        // Serialize different idempotency keys targeting the same frozen admission.
+        var rows = store.jdbc.queryForList("SELECT * FROM job_admissions WHERE admission_id = ? FOR UPDATE", admissionId);
+        if (rows.isEmpty()) {
+            throw new GatewayException(404, "ADMISSION_NOT_FOUND");
+        }
+        var row = rows.getFirst();
+        UUID registration = (UUID) row.get("registration_id");
+        UUID grant = (UUID) row.get("grant_id");
+        actor.authorize((String) row.get("owner_id"), grant);
+        require(store.authorized(registration, grant), 403, "GRANT_REVOKED");
+        var previous = store.find("WHERE j.admission_id = ? FOR UPDATE OF j", admissionId);
+        if (!previous.isEmpty()) {
+            return previous.getFirst();
+        }
+
+        JsonNode plan = store.json(row.get("expected").toString());
+        for (String key : List.of("experiment_id", "plan_ref", "plan_digest")) {
+            require(field(plan, key).equals(row.get(key).toString()), 409, "PLAN_DRIFT");
+        }
+        JsonNode policy = store.json(row.get("execution_policy").toString());
+        int total = validate(plan, policy);
+        if (policy.hasNonNull("index_snapshot")) {
+            validateSharing(policy.get("index_snapshot"), candidate, field(plan, "experiment_id"),
+                    registration, (UUID) row.get("member_id"), grant);
+        }
+        store.jdbc.update("""
+                INSERT INTO eval_jobs (job_id, admission_id, study_id, registration_id, suite_id, member_id,
+                    arm_id, grant_id, experiment_id, plan_ref, plan_digest, execution_policy, status, total)
+                SELECT ?, admission_id, study_id, registration_id, suite_id, member_id, arm_id, grant_id,
+                    experiment_id, plan_ref, plan_digest, ?::jsonb, 'QUEUED', ? FROM job_admissions WHERE admission_id = ?
+                """, candidate, policy.toString(), total, admissionId);
+        Job job = store.lock(candidate);
+        store.event(job, "QUEUED");
+        return job;
+    }
+
+    private int validate(JsonNode plan, JsonNode policy) {
+        JsonNode cases = plan.path("case_ids");
+        JsonNode repetitions = plan.path("repetitions");
+        require(field(plan, "release_digest").matches("[0-9a-f]{64}")
+                && cases.isArray() && !cases.isEmpty() && repetitions.isInt() && repetitions.intValue() > 0
+                && plan.path("seed").isIntegralNumber() && plan.path("seed").canConvertToLong()
+                && plan.path("seed").longValue() <= Long.MAX_VALUE - (repetitions.longValue() - 1)
+                && repetitions.longValue() * cases.size() <= Integer.MAX_VALUE, 422, "INVALID_PLAN");
+        Set<String> ids = new HashSet<>();
+        cases.forEach(id -> require(id.isTextual() && !id.textValue().isBlank() && ids.add(id.textValue()),
+                422, "INVALID_PLAN"));
+        JsonNode concurrency = policy.path("concurrency");
+        require(concurrency.isInt() && concurrency.intValue() > 0 && concurrency.intValue() <= maxCases
+                && plan.path("formal_latency").isBoolean()
+                && plan.path("formal_latency").equals(policy.path("formal_latency"))
+                && plan.path("warmup_queries").isInt() && plan.path("warmup_queries").intValue() >= 0
+                && plan.path("warmup_queries").equals(policy.path("warmup_queries"))
+                && (!plan.path("formal_latency").asBoolean() || concurrency.intValue() == 1), 422, "INVALID_POLICY");
+        require(Set.of("fail", "unavailable").contains(policy.path("failure_policy").asText("fail")),
+                422, "INVALID_POLICY");
+        if (policy.has("allowed_models")) {
+            require(policy.get("allowed_models").isArray(), 422, "INVALID_POLICY");
+            policy.get("allowed_models").forEach(item -> require(item.isTextual()
+                    && item.textValue().matches("[^/ ]+/.+@[^@ ]+"), 422, "INVALID_POLICY"));
+        }
+        return repetitions.intValue() * cases.size();
+    }
+
+    private void validateSharing(JsonNode snapshot, UUID jobId, String experimentId, UUID registration,
+                                 UUID member, UUID grant) {
+        JsonNode ids = snapshot.path("experiment_ids");
+        field(snapshot, "group_id");
+        require(snapshot.isObject() && ids.isArray() && ids.path(0).isTextual()
+                && (ids.size() == 1 || ids.size() == 2 && ids.get(1).isTextual() && !ids.get(0).equals(ids.get(1))), 422, "INVALID_SHARING_GROUP");
+        if (!snapshot.hasNonNull("source_job_id")) {
+            // Both admissions can be frozen before the source Job gets its UUID.
+            UUID source = jobId;
+            if (!experimentId.equals(ids.get(0).textValue())) {
+                var matches = store.jdbc.queryForList("""
+                        SELECT job_id FROM eval_jobs WHERE registration_id = ? AND member_id = ?
+                          AND grant_id IS NOT DISTINCT FROM ? AND experiment_id = ?
+                          AND (execution_policy->'index_snapshot') - 'source_job_id' = ?::jsonb
+                        """, UUID.class, registration, member, grant, ids.get(0).textValue(), snapshot.toString());
+                require(matches.size() == 1, 403, "SHARING_NOT_AUTHORIZED");
+                source = matches.getFirst();
+            }
+            ((ObjectNode) snapshot).put("source_job_id", source.toString());
+        }
+        UUID sourceId = uuid(snapshot, "source_job_id");
+        if (sourceId.equals(jobId)) {
+            require(experimentId.equals(ids.get(0).textValue()), 403, "SHARING_NOT_AUTHORIZED");
+        } else {
+            require(ids.size() == 2 && experimentId.equals(ids.get(1).textValue()) && store.jdbc.queryForObject("""
+                    SELECT EXISTS (SELECT FROM eval_jobs WHERE job_id = ? AND registration_id = ? AND member_id = ?
+                        AND grant_id IS NOT DISTINCT FROM ? AND experiment_id = ?
+                        AND execution_policy->'index_snapshot' = ?::jsonb)
+                    """, Boolean.class, sourceId, registration, member, grant, ids.get(0).textValue(), snapshot.toString()),
+                    403, "SHARING_NOT_AUTHORIZED");
+        }
+    }
+}
+
+record Actor(String id, boolean approver) {
+    void authorize(String owner, UUID grant) {
+        require(approver ? grant == null || !id.equals(owner) : grant == null && id.equals(owner), 403, "JOB_FORBIDDEN");
+    }
+}

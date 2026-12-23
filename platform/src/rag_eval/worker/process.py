@@ -59,14 +59,23 @@ class WorkerProcess:
                 self._log_file = self.log_path.open("a", encoding="utf-8")
                 # Only the chosen runtime and explicit launch configuration
                 # may supply import paths, platform options, model hosts and credentials.
-                environment = {
-                    key: value
-                    for key, value in os.environ.items()
-                    if key not in {"PYTHONPATH", "PYTHONHOME"}
-                    and not key.startswith("RAG_EVAL_")
-                    and not key.endswith("_BINDING_HOST")
-                    and not key.endswith(("_API_KEY", "_AUTH_TOKEN", "_API_TOKEN", "_ACCESS_TOKEN"))
-                }
+                if self.command.environment.get("RAG_EVAL_MANAGED_WORKER") == "1":
+                    # The engine's credentials and controlled-store settings
+                    # must not be inherited by an adapter or its subprocesses.
+                    environment = {
+                        key: os.environ[key]
+                        for key in ("PATH", "LANG", "LC_ALL", "TMPDIR", "SSL_CERT_FILE")
+                        if key in os.environ
+                    }
+                else:
+                    environment = {
+                        key: value
+                        for key, value in os.environ.items()
+                        if key not in {"PYTHONPATH", "PYTHONHOME"}
+                        and not key.startswith("RAG_EVAL_")
+                        and not key.endswith("_BINDING_HOST")
+                        and not key.endswith(("_API_KEY", "_AUTH_TOKEN", "_API_TOKEN", "_ACCESS_TOKEN"))
+                    }
                 environment.update(self.command.environment)
                 executable_bin = str(Path(self.command.python_executable).parent)
                 inherited_path = environment.get("PATH", "")

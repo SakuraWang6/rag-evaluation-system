@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 import uuid
+from contextvars import ContextVar
 from typing import Any, TypeVar
 
 import httpx
@@ -41,6 +42,16 @@ class WorkerClient:
             trust_env=False,
         )
         self._health: WorkerHealthV2 | None = None
+        self._gateway: ContextVar[dict[str, str] | None] = ContextVar(
+            "worker_gateway", default=None
+        )
+
+    def set_gateway(self, url: str, token: str | None) -> None:
+        # Each concurrent query has its own credential, even on a shared client.
+        headers = {"X-Gateway-URL": url}
+        if token:
+            headers["X-Gateway-Token"] = token
+        self._gateway.set(headers)
 
     def health(self) -> WorkerHealthV2:
         response = self._client.get("/health")
@@ -138,6 +149,8 @@ class WorkerClient:
             payload=payload,
         )
         request_kwargs: dict[str, Any] = {"json": envelope.model_dump(mode="json")}
+        if path in {"/prepare", "/query"} and (headers := self._gateway.get()):
+            request_kwargs["headers"] = headers
         if timeout is not None:
             request_kwargs["timeout"] = timeout
         response = self._client.post(path, **request_kwargs)

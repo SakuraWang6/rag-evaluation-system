@@ -246,6 +246,7 @@ class PreparedIndexStore:
         experiment_id: str,
         plan_digest: str,
         resume: bool,
+        pending: bool = False,
     ) -> Path:
         """Check the original authorization before any recovery work starts."""
 
@@ -260,9 +261,11 @@ class PreparedIndexStore:
                 "experiment": experiment_id,
             }
         ).encode()
-        if not resume:
+        # A managed process can disappear after binding but before starting
+        # its first Worker. A pending Run may only continue the same scope.
+        if not resume and not (pending and binding.exists()):
             _publish_once(binding, digest)
-        elif not binding.is_file() or binding.read_bytes() != digest:
+        elif binding.is_symlink() or not binding.is_file() or binding.read_bytes() != digest:
             raise ValueError("index registration changed during recovery")
         return directory
 

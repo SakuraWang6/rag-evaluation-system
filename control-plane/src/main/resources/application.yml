@@ -21,6 +21,16 @@ spring:
       fail-on-trailing-tokens: true
       use-big-decimal-for-floats: true
 
+jobs:
+  dispatch-enabled: ${JOBS_DISPATCH_ENABLED:false}
+  python-url: ${JOBS_PYTHON_URL:http://127.0.0.1:8765}
+  proxy-secret: ${JOBS_PROXY_SECRET:}
+  hmac-secret: ${JOBS_HMAC_SECRET:}
+  max-active: ${JOBS_MAX_ACTIVE:2}
+  max-cases: ${JOBS_MAX_CASES:16}
+  poll-ms: ${JOBS_POLL_MS:1000}
+  lease-seconds: ${JOBS_LEASE_SECONDS:90}
+
 gateway:
   hmac-secret: ${GATEWAY_HMAC_SECRET:}
   connect-timeout: 2s

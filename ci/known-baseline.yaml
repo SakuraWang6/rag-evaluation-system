@@ -152,7 +152,7 @@ platform_pytest:
   pytest: "9.1.1"
   test_paths:
     - platform/tests
-  expected_collected: 585
+  expected_collected: 597
   required_passed_node_ids:
     - platform/tests/rag_eval_platform/test_contracts.py::test_all_public_contracts_emit_json_schema
     - platform/tests/rag_eval_platform/test_contracts.py::test_zero_ingestion_receipts_bind_the_declared_policy[closed_book_no_retrieval]

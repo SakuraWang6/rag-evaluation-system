@@ -440,8 +440,18 @@ def _managed_product_connection_candidate(
 
 
 def create_app(
-    service: PlatformService, *, start_supervisor: bool = True
+    service: PlatformService,
+    *,
+    start_supervisor: bool = True,
+    managed: bool = False,
+    control_url: str | None = None,
+    hmac_secret: str | None = None,
 ) -> FastAPI:
+    if managed:
+        from rag_eval.managed.api import create_managed_app
+
+        return create_managed_app(service, control_url=control_url, hmac_secret=hmac_secret)
+
     authoring_analysis_tasks: set[Task[None]] = set()
     authoring_shutdown_requested = ThreadEvent()
     product_system_test_locks: dict[str, AsyncLock] = {}

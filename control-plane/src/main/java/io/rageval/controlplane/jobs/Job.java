@@ -1,0 +1,69 @@
+package io.rageval.controlplane.jobs;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import io.rageval.controlplane.api.GatewayException;
+import io.rageval.controlplane.security.ExecutionPermit;
+import java.time.Instant;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.UUID;
+
+/** A locked job row with the immutable admission, never a caller-supplied plan. */
+record Job(UUID id, UUID studyId, UUID registrationId, UUID grantId, String owner,
+           String status, long version, long epoch, boolean leased, boolean current,
+           String planDigest, JsonNode plan, JsonNode policy, int completed, int total, String reason) {
+    boolean formal() {
+        return policy.path("formal_latency").asBoolean();
+    }
+
+    int concurrency() {
+        return policy.path("concurrency").intValue();
+    }
+
+    String runId() {
+        return id.toString().replace("-", "");
+    }
+
+    void requireCurrent(String digest, long leaseEpoch) {
+        require(current && epoch == leaseEpoch, 409, "STALE_LEASE");
+        require(planDigest.equals(digest), 409, "PLAN_DRIFT");
+    }
+
+    Set<String> models() {
+        Set<String> models = new HashSet<>();
+        policy.path("allowed_models").forEach(item -> models.add(item.textValue()));
+        return models;
+    }
+
+    ExecutionPermit permit(String phase, UUID checkpoint, String caseId, UUID attempt, Instant expires) {
+        return new ExecutionPermit("MODEL_CALL", registrationId, id, runId(), checkpoint, caseId, attempt,
+                null, planDigest, epoch, phase, grantId == null ? "DEV" : "SEALED",
+                formal() ? "FORMAL_LATENCY" : "STANDARD", models(), registrationId.toString(), "DISABLED", expires);
+    }
+
+    static void require(boolean valid, int status, String code) {
+        if (!valid) {
+            throw new GatewayException(status, code);
+        }
+    }
+
+    static String field(JsonNode node, String key) {
+        String value = node.path(key).textValue();
+        require(value != null && !value.isBlank() && value.length() <= 1024, 422, "INVALID_REQUEST");
+        return value;
+    }
+
+    static String digest(JsonNode node, String key) {
+        String value = field(node, key);
+        require(value.matches("sha256:[0-9a-f]{64}"), 422, "INVALID_DIGEST");
+        return value;
+    }
+
+    static UUID uuid(JsonNode node, String key) {
+        try {
+            return UUID.fromString(field(node, key));
+        } catch (IllegalArgumentException invalid) {
+            throw new GatewayException(422, "INVALID_ID");
+        }
+    }
+}
