@@ -3,13 +3,20 @@
 import pytest
 
 from rag_eval.comparison import validate_artifact_comparison_v2
+from rag_eval.contracts.native import IngestionReceiptV2
 from rag_eval.contracts.run import ComparisonTier
 from rag_eval.execution import adapter_field_digests
 from rag_eval.managed.qualification import strict_pair
 from rag_eval.managed.research import measured_fields
 from rag_eval.runs.plans import digest_json
 from tests.rag_eval_platform import test_managed_qualification as managed
-from tests.rag_eval_platform.test_comparison import _policy_pair, _run
+from tests.rag_eval_platform.test_comparison import (
+    _policy_pair,
+    _run,
+    _runs,
+    _strict_spec,
+    _summary,
+)
 
 CONTEXT = "context_policy"
 TOKENS = "protected_text_tokens"
@@ -141,3 +148,185 @@ def test_managed_pair_checks_recomputed_policy_evidence(
             adapter_field_digests(arm.experiment.adapter_config, effective)
         )
     assert not strict_pair(service, managed.A, managed.B, analysis=managed.ANALYSIS)
+
+
+def _rebuild_mount(summary, **effective):
+    raw = summary["ingestion_receipts"][0]
+    assert raw["details"]["preparation_mode"] == "snapshot_mount"
+    receipt = IngestionReceiptV2.build(
+        **{
+            key: raw[key]
+            for key in (
+                "document_id",
+                "source_sha256",
+                "index_fingerprint",
+                "index_artifact_digest",
+                "ingested_documents",
+            )
+        },
+        details={**raw["details"], **effective},
+    )
+    summary["ingestion_receipts"][0] = receipt.model_dump(mode="json")
+    return receipt
+
+
+@pytest.mark.parametrize(
+    ("key", "observed", "conflict"),
+    [(CONTEXT, POLICIES[1], "native"), (TOKENS, 1024, 512)],
+)
+def test_mounted_receipt_must_agree_with_its_own_arm(tmp_path, key, observed, conflict):
+    runs, summaries, spec = _policy_pair(tmp_path, factor=key)
+    for value in (observed, conflict):
+        _rebuild_mount(summaries["run-2"], **{key: value})
+        decision = validate_artifact_comparison_v2(
+            runs, ComparisonTier.STRICT_CONTROLLED, summaries=summaries, spec=spec
+        )
+        if value == observed:
+            assert decision.may_declare_winner, decision.reasons
+        else:
+            _assert_blocked(decision, key, "run-2")
+            assert any(
+                "receipt" in reason and "round 1" in reason
+                for reason in decision.reasons
+            )
+
+
+@pytest.mark.parametrize("key", [CONTEXT, "query_mode"])
+def test_managed_pair_rejects_conflicting_receipt_with_valid_digests(
+    tmp_path, monkeypatch, make_arm, key
+):
+    arms = {managed.A: make_arm("A"), managed.B: make_arm("B")}
+    service, manifests = managed._history(tmp_path, monkeypatch, arms)
+    summary = service.run_history.artifact_comparison_summary(managed.B)
+    for value, allowed in [
+        (arms[managed.B].experiment.adapter_config[key], True),
+        ("native" if key == CONTEXT else "hybrid", False),
+    ]:
+        manifests[managed.B].ingestion_receipts[0] = _rebuild_mount(
+            summary, **{key: value}
+        )
+        assert (
+            strict_pair(service, managed.A, managed.B, analysis=managed.ANALYSIS)
+            is allowed
+        )
+
+
+@pytest.mark.parametrize(
+    ("key", "levels"),
+    [
+        ("max_entity_tokens", (512, 1024)),
+        ("max_relation_tokens", (512, 1024)),
+        ("max_context_tokens", (1024, 2048)),
+        ("query_mode", ("mix", "hybrid")),
+        ("enable_rerank", (False, True)),
+    ],
+)
+@pytest.mark.parametrize("condition", ["executed", "ignored", "omitted", "constant"])
+def test_every_adapter_treatment_needs_a_verified_change(
+    tmp_path, key, levels, condition
+):
+    runs, summaries, spec = _policy_pair(tmp_path)
+    spec = spec.model_copy(
+        update={"treatment_factors": ["adapter.context_policy", f"adapter.{key}"]}
+    )
+    for i, run in enumerate(runs):
+        requested = {
+            CONTEXT: POLICIES[i],
+            key: levels[0] if condition == "constant" else levels[i],
+        }
+        runs[i] = _run(
+            run.plan, run.run_id, run.record.experiment_id, spec, adapter=requested
+        )
+        effective = dict(requested)
+        if condition == "ignored":
+            effective[key] = levels[0]
+        elif condition == "omitted" and i:
+            del effective[key]
+        summaries[run.run_id]["adapter_field_digests"] = adapter_field_digests(
+            requested, effective
+        )
+    decision = validate_artifact_comparison_v2(
+        runs, ComparisonTier.STRICT_CONTROLLED, summaries=summaries, spec=spec
+    )
+    if condition == "executed":
+        assert decision.may_declare_winner, decision.reasons
+    elif condition == "constant":
+        assert not decision.compatible and not decision.may_declare_winner
+        assert f"no verified contrast for adapter.{key}" in decision.reasons
+    else:
+        _assert_blocked(decision, key, "run-2")
+
+
+def test_implicit_and_normalized_receipt_controls_must_match_effective_values(tmp_path):
+    runs, summaries, spec = _policy_pair(tmp_path)
+    controls = {
+        "query_mode": "mix",
+        "max_entity_tokens": None,
+        "max_context_tokens": 2048,
+        "ingestion_policy": {"kg_extraction": True},
+    }
+    for i, run in enumerate(runs):
+        requested = {CONTEXT: POLICIES[i], "max_context_tokens": "2048"}
+        runs[i] = _run(
+            run.plan, run.run_id, run.record.experiment_id, spec, adapter=requested
+        )
+        effective = {CONTEXT: POLICIES[i], **controls}
+        summaries[run.run_id]["adapter_field_digests"] = adapter_field_digests(
+            requested, effective
+        )
+    _rebuild_mount(summaries["run-2"], **controls)
+    decision = validate_artifact_comparison_v2(
+        runs, ComparisonTier.STRICT_CONTROLLED, summaries=summaries, spec=spec
+    )
+    assert decision.may_declare_winner, decision.reasons
+    _rebuild_mount(summaries["run-2"], max_context_tokens=1024)
+    _assert_blocked(
+        validate_artifact_comparison_v2(
+            runs, ComparisonTier.STRICT_CONTROLLED, summaries=summaries, spec=spec
+        ),
+        "max_context_tokens",
+        "run-2",
+    )
+
+
+@pytest.mark.parametrize("defect", [None, "ignored", "second-round"])
+def test_query_mode_as_sole_treatment_checks_every_round(tmp_path, defect):
+    spec = _strict_spec().model_copy(
+        update={"treatment_factors": ["adapter.query_mode"]}
+    )
+    runs = _runs(tmp_path, spec)
+    summaries = {}
+    for i, run in enumerate(runs):
+        mode = ("mix", "hybrid")[i]
+        requested = {"query_mode": mode}
+        plan = run.plan.model_copy(update={"repetitions": 2})
+        runs[i] = _run(
+            plan, run.run_id, run.record.experiment_id, spec, adapter=requested
+        )
+        effective = "mix" if defect == "ignored" else mode
+        receipts = []
+        for number in (1, 2):
+            reported = "mix" if defect == "second-round" and number == 2 else effective
+            receipt = IngestionReceiptV2.build(
+                document_id=plan.original_document.document_id,
+                source_sha256=plan.original_document.source_sha256,
+                index_fingerprint=f"{run.run_id}-{number}",
+                details={"query_mode": reported, "source_round": number},
+            )
+            receipts.append(receipt.model_dump(mode="json"))
+        summaries[run.run_id] = {
+            **_summary(runs[i]),
+            "ingestion_receipts": receipts,
+            "adapter_field_digests": adapter_field_digests(
+                requested, {"query_mode": effective}
+            ),
+        }
+    decision = validate_artifact_comparison_v2(
+        runs, ComparisonTier.STRICT_CONTROLLED, summaries=summaries, spec=spec
+    )
+    if defect is None:
+        assert decision.may_declare_winner, decision.reasons
+    else:
+        _assert_blocked(decision, "query_mode", "run-2")
+        if defect == "second-round":
+            assert any("round 2" in reason for reason in decision.reasons)
