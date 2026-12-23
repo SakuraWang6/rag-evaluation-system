@@ -145,6 +145,18 @@ summary::-webkit-details-marker { display: none }
 summary::after { content: '+'; margin-left: auto; color: var(--teal); font-weight: 400; font-size: 1.3em }
 details[open] > summary::after { content: '−' }
 details[open] { padding-bottom: 15px }
+.owner-preview { padding-inline: var(--gutter) }
+.plan .stats { margin: 22px 0 10px }
+.plan .identities { margin: 12px 0 }
+.plan .identities strong { color: var(--teal) }
+.plan-matrix { max-height: none }
+.plan-matrix table { text-align: left }
+.plan-matrix :is(td, th) { min-width: 9.2rem; white-space: normal; vertical-align: top; overflow-wrap: anywhere }
+.plan-matrix th:first-child { min-width: min(10rem, 31vw); width: 23%; color: var(--muted) }
+.plan-matrix code { font-size: .83rem }
+.plan-matrix .variable { background: var(--mint); color: var(--ink) }
+.plan-matrix th.variable { box-shadow: inset 3px 0 var(--teal) }
+.plan-suites tr + tr > td:first-child { position: static; text-align: right }
 .cases, .padded section { border-top: 1px solid var(--line); margin-top: 22px; padding-top: 26px }
 .search { position: relative; margin: 16px 0 }
 .search svg { position: absolute; left: 13px; top: 15px }

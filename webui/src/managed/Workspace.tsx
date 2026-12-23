@@ -57,7 +57,7 @@ function Studies({ session, studies }: { session: Session; studies: Study[] }) {
     </nav>
     <div className="paper">
       <ReviewPanel key={current.study_id} target={{ kind: 'study', id: current.study_id }}
-        shared={!current.owned} session={session} />
+        study={current} session={session} />
     </div>
   </div>
 }

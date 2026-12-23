@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useState } from 'react'
-import { ArrowUpRight, CheckCircle2, Clock3, KeyRound, LockKeyhole, Radio, X } from 'lucide-react'
+import { ArrowUpRight, CheckCircle2, Clock3, KeyRound, LockKeyhole, Radio, RefreshCw, X } from 'lucide-react'
 import { sameGrant, watchAccess } from './access'
 import { api, validGrant } from './client'
+import { OwnerPreview } from './ExecutionComparison'
 import { watchProgress, type Progress } from './progress'
 import { ReportView } from './ReportView'
 import { Notice, Reference, shortId, useCopy } from './shared'
-import type { Disclosure, Report, Session, Target } from './types'
+import type { Disclosure, Report, Session, Study, Target } from './types'
 
-export function ProgressView({ progress }: { progress: Progress }) {
+export function ProgressView({ progress, refresh }: { progress: Progress; refresh?: () => void }) {
   const { m, code, formatNumber, formatPercent } = useCopy()
   const { value, phase } = progress
   if (!value) return <Notice failed={phase === 'denied'} text={code(phase)} />
@@ -30,6 +31,10 @@ export function ProgressView({ progress }: { progress: Progress }) {
         <b>{formatPercent(ratio, 1)}</b>
       </div>
       <progress max={total || 1} value={completed} aria-label={m('completed')} />
+      {phase === 'readonly' && <div className="row">
+        <p className="muted">{m('readOnlyHint')}</p>
+        {refresh && <button type="button" onClick={refresh}><RefreshCw size={16} />{m('refreshStatus')}</button>}
+      </div>}
       {status === 'NEEDS_REVIEW' && <p className="notice warning"><Clock3 size={18} />{m('needsReview')}</p>}
       {dev && <div className="receipts">
         {value.transition && <span>{m('last')} · <b>{code(value.transition)}</b></span>}
@@ -87,16 +92,20 @@ function Released({ study, session }: { study: string; session: Session }) {
   </section>
 }
 
-export function ReviewPanel({ target, shared, session }: { target: Target; shared?: boolean; session?: Session }) {
+export function ReviewPanel({ target, study, session }: { target: Target; study?: Study; session?: Session }) {
   const { m } = useCopy()
   const [progress, set] = useState<Progress>({ phase: 'loading' })
+  const [revision, refresh] = useState(0)
   const { kind, id } = target
+  const shared = kind === 'study' && (study?.owned !== true || study.study_id !== id)
   useEffect(() => {
     if (!shared) return watchProgress({ kind, id }, set)
-  }, [kind, id, shared])
+  }, [kind, id, shared, revision])
   return <>
     {shared ? <div className="progress"><h2>{m('sharedTitle')}</h2><Reference value={id} /></div>
-      : <ProgressView progress={progress} />}
+      : <ProgressView progress={progress} refresh={() => refresh(n => n + 1)} />}
+    {!shared && kind === 'study' && study && session?.role === 'researcher' && progress.phase !== 'denied'
+      && <OwnerPreview study={study} pending={progress.phase !== 'readonly' && progress.value?.status === 'PENDING'} />}
     {session && kind === 'study' && (shared || progress.value?.visibility === 'DISCLOSED')
       && <Released study={id} session={session} />}
   </>

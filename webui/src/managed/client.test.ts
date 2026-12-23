@@ -10,9 +10,13 @@ const grant: Disclosure = {
   expires_at: '2099-01-01T00:00:00Z', scope: 'DISCLOSED',
 }
 const row: Coordinate = { run_id: run, case_id: 'F03-Q02', domain: 'finance', arm_code: 'A', repetition: 1 }
-const payload = { ...row, study_id: id, visibility: 'DISCLOSED', registration_id: id, report_digest: grant.report_digest }
+const payload = {
+  ...row, study_id: id, visibility: 'DISCLOSED', registration_id: id, report_digest: grant.report_digest,
+  preview_digest: grant.report_digest, registration_digest: grant.report_digest,
+}
 const bodies: Record<string, unknown[]> = {
   session: [], jobs: [id], studies: [], run: [run], study: [id], disclosures: [id], report: [id, grant],
+  preview: [{ study_id: id, owned: true }],
   inspect: [id, grant, row], history: [], registration: [id], audit: [id, 0], versions: [id],
   approve: [{}], reject: [id, {}], freeze: [{}], disclose: [{}], revoke: [id, {}],
 }
@@ -65,4 +69,18 @@ it('rejects a stale case, wrong report digest, or different visibility even afte
   await expect(api.report(id, grant)).rejects.toMatchObject({ status: 403 })
   await expect(api.report(id, { ...grant, expires_at: '2000-01-01' })).rejects.toMatchObject({ status: 403 })
   expect(fetcher).toHaveBeenCalledTimes(3)
+})
+
+it('does not request previews for shared studies and rejects mismatched or unpinned responses', async () => {
+  const owned = { study_id: id, owned: true }
+  const fetcher = vi.fn().mockResolvedValueOnce(Response.json({ ...payload, study_id: 'other' }))
+    .mockResolvedValueOnce(Response.json({ ...payload, preview_digest: 'not-a-pin' }))
+    .mockResolvedValueOnce(Response.json({ ...payload, registration_id: 'other' }))
+    .mockResolvedValueOnce(Response.json({ ...payload, registration_digest: 'not-a-pin' }))
+  vi.stubGlobal('fetch', fetcher)
+  await expect(api.preview({ ...owned, owned: false })).rejects.toMatchObject({ status: 403 })
+  expect(fetcher).not.toHaveBeenCalled()
+  for (const request of [() => api.preview(owned), () => api.registration(id)]) {
+    for (let attempt = 0; attempt < 2; attempt++) await expect(request()).rejects.toMatchObject({ status: 403 })
+  }
 })

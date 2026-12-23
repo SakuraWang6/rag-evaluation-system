@@ -5,8 +5,6 @@ export type Study = { study_id: string; owned: boolean }
 export type Target = { kind: 'run' | 'study'; id: string }
 export type Snapshot = {
   schema_version: 1
-  visibility: 'DEV' | 'SEALED_PROGRESS_ONLY' | 'DISCLOSED'
-  study_id?: string
   run_id?: string
   completed: number
   total: number
@@ -15,7 +13,10 @@ export type Snapshot = {
   transition?: string
   case_id?: string
   repetition?: number
-}
+} & (
+  | { visibility: 'DEV'; study_id?: never; subscription_allowed?: never }
+  | { visibility: 'SEALED_PROGRESS_ONLY' | 'DISCLOSED'; study_id: string; subscription_allowed: boolean }
+)
 export type Disclosure = { disclosure_id: string; report_digest: string; expires_at: string; scope: 'DISCLOSED' }
 export type Coordinate = { run_id: string; domain: string; arm_code: string; case_id: string; repetition: number }
 export type Pin = { study_id: string; registration_id: string; report_digest: string; visibility: 'DISCLOSED' }
@@ -78,11 +79,16 @@ export type Report = Pin & {
 export type Review = {
   registration_id: string; registered_by: string; decision: string; reports_available: boolean
 }
-export type Registration = {
-  study_id: string; registration_id: string; registration_digest: string; decision: string; classification: string
-  arms: Record<string, string>; domains: string[]; queries: number; prepare_upper_bound: number
-  budgets: { suite_id: string; batches_remaining: number }[]
-  analysis: Record<string, unknown>; execution_policy: Record<string, unknown>
+export type StudyPlan = {
+  study_id: string; design_classification?: string; classification?: string
+  run_count?: number; queries: number; prepare_upper_bound: number
+  arms: Record<string, string>; analysis: Record<string, unknown>; execution_policy?: Record<string, unknown>
+  budgets?: { suite_id: string; batches_remaining: number }[]
+  protocol?: unknown; comparison?: unknown
+}
+export type Preview = StudyPlan & { preview_digest: string }
+export type Registration = StudyPlan & {
+  registration_id: string; registration_digest: string; decision: string; domains: string[]
   exception_reason?: string; exception_digest?: string; reference_registration_id?: string
 }
 export type Version = { report_digest: string; classification: string; frozen_at: string }

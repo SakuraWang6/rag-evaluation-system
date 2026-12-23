@@ -8,6 +8,7 @@ import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.verify;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.BooleanNode;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.io.IOException;
 import java.time.Duration;
@@ -22,6 +23,8 @@ import okhttp3.Response;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
@@ -99,6 +102,7 @@ class ProgressStreamTest extends GovernanceSupport {
             assertThat(first.header("X-Accel-Buffering")).isEqualTo("no");
             var frame = next(first);
             assertThat(frame.payload()).isEqualTo(snapshot(path(job) + "/progress"));
+            assertThat(frame.payload().has("subscription_allowed")).isFalse();
             cursor = frame.id();
             assertThat(first.body().source().readUtf8Line()).isEqualTo(":heartbeat");
         }
@@ -191,6 +195,43 @@ class ProgressStreamTest extends GovernanceSupport {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void pendingSnapshotDistinguishesAwaitingApprovalFromLostSubscription(boolean expire) throws Exception {
+        var registration = registerStudy(OWNER, List.of(createSuite("papers", 1)));
+        String path = API + "studies/" + registration.remove("study_id").asText();
+        var pending = snapshot(path);
+        assertThat(pending.required("status").asText()).isEqualTo("PENDING");
+        assertThat(pending.required("subscription_allowed")).isEqualTo(BooleanNode.TRUE);
+        try (var stream = open(path + "/events", headers(OWNER, ROLE))) {
+            assertThat(stream.code()).isEqualTo(200);
+            assertThat(next(stream).payload()).isEqualTo(pending);
+            var permission = registration.deepCopy().put("reason", "approve before start")
+                    .put("expires_at", Instant.now().plusSeconds(600).toString());
+            var grant = write("reviewer", "approver", API + "grants", permission, "approve");
+            assertThat(grant.status()).isEqualTo(200);
+            assertThat(snapshot(path).required("subscription_allowed")).isEqualTo(BooleanNode.TRUE);
+            UUID id = UUID.fromString(grant.body().at("/grant_ids/0").asText());
+            if (expire) {
+                assertThat(jdbc.update("UPDATE job_grants SET expires_at=now() WHERE grant_id=?", id)).isOne();
+            } else {
+                var revoke = write("reviewer", "approver", API + "grants/" + id + "/revoke",
+                        mapper.createObjectNode().put("reason", "stop before start"), "stop");
+                assertThat(revoke.status()).isEqualTo(200);
+            }
+            assertThat(next(stream)).isNull();
+        }
+        var stopped = snapshot(path);
+        assertThat(stopped.required("status").asText()).isEqualTo("PENDING");
+        assertThat(stopped.required("subscription_allowed")).isEqualTo(BooleanNode.FALSE);
+        assertThat(stopped.required("completed").intValue()).isZero();
+        try (var refused = open(path + "/events?after=" + pending.required("cursor").asText(), headers(OWNER, ROLE))) {
+            assertThat(refused.code()).isEqualTo(403);
+        }
+        assertThat(count("SELECT count(*) FROM eval_jobs")).isZero();
+        assertThat(count("SELECT count(*) FROM sealed_test_grants")).isOne();
+    }
+
     @Test
     void sealedProgressIsAggregateOnlyAndStopsOnGrantRevocation(CapturedOutput output) throws Exception {
         var registration = registerStudy(OWNER, List.of(createSuite("confidential-papers", 2)));
@@ -209,7 +250,8 @@ class ProgressStreamTest extends GovernanceSupport {
             assertThat(jobs.claim("worker", 1)).isPresent();
             var frame = next(stream);
             assertThat(frame.payload()).isEqualTo(snapshot(path));
-            assertThat(frame.payload().size()).isEqualTo(7);
+            assertThat(frame.payload().size()).isEqualTo(8);
+            assertThat(frame.payload().required("subscription_allowed")).isEqualTo(BooleanNode.TRUE);
             assertThat(frame.payload().required("visibility").asText()).isEqualTo("SEALED_PROGRESS_ONLY");
             assertThat(frame.payload().toString()).doesNotContain(job.toString(), "arm", "case", "reason",
                     "confidential-papers", "question", "answer", "score", "evidence", "attempt", "token");
@@ -220,6 +262,7 @@ class ProgressStreamTest extends GovernanceSupport {
             jobs.sweep();
             assertThat(next(stream)).isNull();
         }
+        assertThat(snapshot(path).required("subscription_allowed")).isEqualTo(BooleanNode.FALSE);
         try (var ended = open(path + "/events", headers(OWNER, ROLE))) {
             assertThat(ended.code()).isEqualTo(403);
         }

@@ -166,6 +166,7 @@
     {"id": "run", "method": "GET", "server_path": "/api/v1/runs/{runId}/progress", "success_status": "200", "response_type": "application/json"},
     {"id": "runEvents", "method": "GET", "server_path": "/api/v1/runs/{runId}/events", "query": ["after"],"success_status": "200", "response_type": "text/event-stream"},
     {"id": "study", "method": "GET", "server_path": "/api/v1/studies/{id}", "success_status": "200", "response_type": "application/json"},
+    {"id": "preview", "method": "GET", "server_path": "/api/v1/studies/{id}/preview", "success_status": "200", "response_type": "application/json"},
     {"id": "studyEvents", "method": "GET", "server_path": "/api/v1/studies/{id}/events", "query": ["after"],"success_status": "200", "response_type": "text/event-stream"},
     {"id": "disclosures", "method": "GET", "server_path": "/api/v1/disclosures", "query": ["study_id"],"success_status": "200", "response_type": "application/json"},
     {"id": "report", "method": "GET", "server_path": "/api/v1/studies/{id}/report", "query": ["disclosure_id", "report_digest"],"success_status": "200", "response_type": "application/json"},

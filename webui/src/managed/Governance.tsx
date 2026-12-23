@@ -1,6 +1,8 @@
 import { useCallback, useState, type FormEvent, type ReactNode } from 'react'
-import { ArrowRight, FileLock2, History, LockKeyhole } from 'lucide-react'
+import { ArrowRight, FileLock2, History } from 'lucide-react'
 import { api } from './client'
+import { projectExecution, visibleReason } from './comparison'
+import { ExecutionComparison } from './ExecutionComparison'
 import { Notice, Reference, shortId, useCopy, useRead } from './shared'
 import type { Audit, Registration, Review, Session, Version } from './types'
 
@@ -66,13 +68,14 @@ export function canApprove(session: Session, review: Review, recipient?: string)
     && (!recipient || session.subject_id !== recipient.trim())
 }
 
-function Decision({ record, done }: { record: Registration; done: () => void }) {
+function Decision({ record, conflict, done }: { record: Registration; conflict: boolean; done: () => void }) {
   const { m, code } = useCopy()
   const [approve, choose] = useState(false)
   const { registration_id, registration_digest, exception_digest } = record
   return <section>
     <h3>{m('reviewExec')}</h3>
     <Form key={String(approve)} label={m(approve ? 'approve' : 'reject')} done={done} save={async data => {
+      if (approve && conflict) throw new Error('PLAN_CONFLICT')
       const body = { registration_digest, reason: field(data, 'reason') }
       const result = approve ? await api.approve({
         ...body, registration_id, expires_at: expiry(data), exception_digest,
@@ -80,11 +83,21 @@ function Decision({ record, done }: { record: Registration; done: () => void }) 
       return code(result.decision)
     }}>
       <label>{m('decision')}<select value={approve ? 'approve' : 'reject'} onChange={e => choose(e.target.value === 'approve')}>
-        <option value="reject">{m('reject')}</option><option value="approve">{m('approve')}</option>
+        <option value="reject">{m('reject')}</option><option value="approve" disabled={conflict}>{m('approve')}</option>
       </select></label>
       <Reason expires={approve} />
     </Form>
   </section>
+}
+
+export function ReviewActions({ record, review, versions, session, conflict, done }: {
+  record: Registration; review: Review; versions: Version[]; session: Session; conflict: boolean; done: () => void
+}) {
+  const { m } = useCopy()
+  if (!canApprove(session, review)) return <Notice text={m('blocked')} />
+  if (record.decision === 'PENDING') return <Decision record={record} conflict={conflict} done={done} />
+  if (conflict || record.decision !== 'APPROVED' || !versions.length) return null
+  return <ReleaseForm review={review} session={session} versions={versions} done={done} />
 }
 
 function ReleaseForm({ session, review, versions, done }: {
@@ -165,31 +178,22 @@ function ReviewRecord({ session, review, reload }: { session: Session; review: R
   if (!data) return <Notice failed={failed} />
   const { record, versions } = data
   const independent = canApprove(session, review)
+  const plan = projectExecution(record)
   return <div className="paper padded">
-    <div className="heading"><FileLock2 size={19} /><h2>{m('immutable')}</h2><b>{code(record.classification)}</b></div>
+    <div className="heading"><FileLock2 size={19} /><h2>{m('immutable')}</h2></div>
     <dl className="identities">
       <dt>{m('by')}</dt><dd>{review.registered_by}</dd>
       <dt>{m('study')}</dt><dd><Reference value={record.study_id} /></dd>
       <dt>{m('regId')}</dt><dd><Reference value={record.registration_id} /></dd>
-      <dt>{m('regDigest')}</dt><dd><Reference value={record.registration_digest} /></dd>
       <dt>{m('decision')}</dt><dd>{code(record.decision)}</dd>
-      <dt>{m('domain')}</dt><dd>{record.domains.join(' · ')}</dd>
-      <dt>{m('queries')}</dt><dd>{record.queries}</dd>
-      <dt>{m('prepare')}</dt><dd>{record.prepare_upper_bound}</dd>
-      <dt>{m('quota')}</dt><dd>{record.budgets.map(item => <div key={item.suite_id}>{item.suite_id} · {item.batches_remaining}</div>)}</dd>
     </dl>
     {record.exception_digest && <div className="warning">
-      <h3>{m('exception')}</h3><p>{record.exception_reason}</p>
+      <h3>{m('exception')}</h3><p>{visibleReason(record.exception_reason) ?? m('plan.reasonHidden')}</p>
       <Reference value={record.reference_registration_id} /><Reference value={record.exception_digest} />
     </div>}
-    <details><summary><LockKeyhole size={17} />{m('identities')}</summary>
-      {Object.entries(record.arms).map(([arm, digest]) => <p key={arm}>{arm} · <Reference value={digest} /></p>)}
-      <h4>{m('execution')}</h4><pre>{JSON.stringify(record.execution_policy, null, 2)}</pre>
-      <h4>{m('method')}</h4><pre>{JSON.stringify(record.analysis, null, 2)}</pre>
-    </details>
-    {!independent ? <Notice text={m('blocked')} />
-      : record.decision === 'PENDING' ? <Decision record={record} done={reload} />
-        : versions.length > 0 && <ReleaseForm review={review} session={session} versions={versions} done={done} />}
+    <ExecutionComparison plan={plan} />
+    <ReviewActions record={record} review={review} versions={versions} session={session}
+      conflict={plan.conflict} done={reload} />
     <Log key={revision} registration={record.registration_id} allowed={independent} done={done} />
   </div>
 }

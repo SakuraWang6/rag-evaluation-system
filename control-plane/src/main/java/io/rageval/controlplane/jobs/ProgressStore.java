@@ -74,14 +74,17 @@ class ProgressStore {
                         ORDER BY d.approved_at DESC, d.disclosure_id LIMIT 1) AS disclosure,
                        NOT EXISTS(SELECT FROM experiment_registrations r JOIN job_grants g USING(registration_id)
                           WHERE r.study_id=p.study_id AND (g.revoked_at IS NOT NULL OR g.expires_at<=clock_timestamp()))
-                          AS active
+                          AS subscription_allowed
                     FROM study_progress p LEFT JOIN study_event_cursors c USING(study_id)
                     WHERE p.study_id=? AND p.owner_id=?
                     """, (rs, n) -> {
-                require(!subscription || rs.getBoolean("active"), 403, "GRANT_REVOKED");
+                // Owners retain aggregate reads even when a stream can no longer
+                // open. A pending study without any grants can still be watched.
+                boolean allowed = rs.getBoolean("subscription_allowed");
+                require(!subscription || allowed, 403, "GRANT_REVOKED");
                 String disclosure = rs.getString("disclosure");
                 var body = fields(rs, disclosure == null ? "SEALED_PROGRESS_ONLY" : "DISCLOSED")
-                        .put("study_id", id.toString());
+                        .put("study_id", id.toString()).put("subscription_allowed", allowed);
                 if (rs.getString("status").startsWith("STOPPED")) {
                     body.put("cancellation", rs.getString("status"));
                 }

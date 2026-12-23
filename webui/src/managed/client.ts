@@ -1,5 +1,5 @@
 import type {
-  Audit, CaseDetail, Coordinate, Disclosure, Job, Page, Pin, Registration, Report, Review,
+  Audit, CaseDetail, Coordinate, Disclosure, Job, Page, Pin, Preview, Registration, Report, Review,
   Session, Snapshot, Study, Target, Version,
 } from './types'
 
@@ -50,6 +50,12 @@ export const api = {
   jobs: (cursor?: string, signal?: AbortSignal) =>
     request<Page<Job>>('/jobs' + (cursor ? '?cursor=' + path(cursor) : ''), signal),
   studies: (signal?: AbortSignal) => request<Page<Study>>('/studies', signal),
+  async preview(study: Study, signal?: AbortSignal) {
+    if (study.owned !== true) throw new RequestError(403)
+    const data = await request<Preview>(`/studies/${path(study.study_id)}/preview`, signal)
+    if (data.study_id !== study.study_id || !/^sha256:[0-9a-f]{64}$/.test(data.preview_digest)) throw new RequestError(403)
+    return data
+  },
   run: (id: string, signal?: AbortSignal) => request<Snapshot>(`/runs/${path(id)}/progress`, signal),
   study: (id: string, signal?: AbortSignal) => request<Snapshot>(`/studies/${path(id)}`, signal),
   disclosures: (study: string, signal?: AbortSignal) =>
@@ -69,7 +75,11 @@ export const api = {
     return checkRead(data, study, grant)
   },
   history: (signal?: AbortSignal) => request<Page<Review>>('/registration-history', signal),
-  registration: (id: string, signal?: AbortSignal) => request<Registration>('/registrations/' + path(id), signal),
+  async registration(id: string, signal?: AbortSignal) {
+    const data = await request<Registration>('/registrations/' + path(id), signal)
+    if (data.registration_id !== id || !/^sha256:[0-9a-f]{64}$/.test(data.registration_digest)) throw new RequestError(403)
+    return data
+  },
   versions: (id: string, signal?: AbortSignal) => request<Page<Version>>(`/registrations/${path(id)}/reports`, signal),
   audit: (id: string, after: number, signal?: AbortSignal) =>
     request<Page<Audit> & { cursor?: number }>(`/audit-logs?registration_id=${path(id)}&after=${after}`, signal),

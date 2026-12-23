@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { BarChart3, Files, Fingerprint, Waypoints } from 'lucide-react'
 import { Cases } from './Cases'
+import { methodVersion } from './comparison'
 import { Reference, shortId, useCopy } from './shared'
 import type { Arm, Disclosure, Domain, Report } from './types'
 
@@ -40,12 +41,28 @@ function Plot({ report, domain }: { report: Report; domain: Domain }) {
   </figure>
 }
 
+function inconsistent(plan: Report['inference']) {
+  if (!plan) return false
+  if (!plan.method) return plan.primary_test != null || plan.interval != null || plan.correction != null
+  return plan.correction !== 'holm' || !plan.interval || !methodVersion(plan.method, plan.primary_test, plan.interval)
+}
+
+function Effect({ method, effect, status }: { method: string | null; effect: string; status?: string }) {
+  const { m, code } = useCopy()
+  const original = method === 'document-bootstrap/1'
+    && ['BOTH_DOMAINS_IMPROVED', 'PRACTICAL_GAIN', 'DECLINE'].includes(effect)
+  if (original) return <p className="warning">
+    <strong>{m('historicalDecision')} · {code(effect)}</strong><br />{m('historicalLimit')}
+  </p>
+  return <p className={status ? 'verdict' : undefined}>{status && code(status) + ' · '}{code(effect)}</p>
+}
+
 function Comparison({ report, domain }: { report: Report; domain: Domain }) {
   const { t, m, percent, points, code, formatNumber } = useCopy()
   const unavailable = t('common.unavailable')
   const unknown = t('common.unknown')
   const inference = domain.inference
-  const plan = report.inference
+  const plan = inconsistent(report.inference) ? undefined : report.inference
   return <>
     <div className="stats">
       <div><small>{m('delta')}</small><strong>{points(domain.delta)}</strong></div>
@@ -57,7 +74,7 @@ function Comparison({ report, domain }: { report: Report; domain: Domain }) {
       <div>
         <h3>{m('estimate')}</h3>
         {inference && plan ? <>
-          <p className="verdict">{code(inference.status)} · {code(inference.effect)}</p>
+          <Effect method={plan.method} effect={inference.effect} status={inference.status} />
           {inference.reasons.length > 0 && <p className="explain">{inference.reasons.map(code).join(' · ')}</p>}
           <dl>
             <dt>{m('completeDocs')}</dt><dd>{inference.complete_documents} / {inference.minimum_documents ?? unknown}</dd>
@@ -95,9 +112,12 @@ function Comparison({ report, domain }: { report: Report; domain: Domain }) {
         <dt>{m('version')}</dt><dd><Reference value={report.report_digest} /></dd>
         <dt>{m('registration')}</dt><dd><Reference value={report.registration_id} /></dd>
         {plan && <><dt>{m('method')}</dt><dd>
-          {[report.protocol_version, plan.method, plan.primary_test, plan.correction, plan.interval, plan.resamples, plan.seed]
+          {[report.protocol_version, plan.method, plan.primary_test, plan.correction, plan.interval]
             .filter(value => value != null).join(' · ') || unavailable}
-        </dd></>}
+        </dd>
+          <dt>{m('plan.resamples')}</dt><dd>{plan.resamples ?? unavailable}</dd>
+          <dt>{m('plan.bootstrap')}</dt><dd>{plan.seed ?? unavailable}</dd>
+        </>}
       </dl>
       {domain.arms.map(arm => <div key={arm.arm_code}>
         <strong>{arm.arm_code} · {arm.adapter_id ?? unknown}</strong>
@@ -162,7 +182,13 @@ export function ReportView({ report, grant, onDenied }: { report: Report; grant:
         <span>{m('metering')} · {m(report.metering_complete ? 'complete' : 'incomplete')}</span>
       </> : <span>{m('history')}</span>}
     </div>
-    {report.inference && <p>{code(report.inference.effect)}</p>}
+    {inconsistent(report.inference) ? <p className="notice warning" role="alert">{m('methodMismatch')}</p>
+      : report.inference && <>
+        <Effect method={report.inference.method} effect={report.inference.effect} />
+        {report.inference.method && <p className="muted">
+          {m(report.inference.method === 'document-bootstrap/2' ? 'guarded' : 'legacyInference')}
+        </p>}
+      </>}
     <nav className="domains" aria-label={m('domain')}>
       {report.domains.map((item, i) => <button type="button" key={item.domain} aria-pressed={index === i}
         onClick={() => choose(i)}>{item.domain}<small>{item.documents} {m('docs')}</small></button>)}

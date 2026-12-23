@@ -66,6 +66,7 @@
     "event": "progress",
     "data": {
       "schema_version": 1,
+      "subscription_allowed": true,
       "visibility": "SEALED_PROGRESS_ONLY",
       "study_id": "10000000-0000-4000-8000-000000000024",
       "completed": 204,
@@ -78,6 +79,7 @@
     "event": "reset",
     "data": {
       "schema_version": 1,
+      "subscription_allowed": true,
       "visibility": "SEALED_PROGRESS_ONLY",
       "study_id": "10000000-0000-4000-8000-000000000024",
       "completed": 204,
@@ -90,6 +92,7 @@
     "event": "terminal",
     "data": {
       "schema_version": 1,
+      "subscription_allowed": true,
       "visibility": "SEALED_PROGRESS_ONLY",
       "study_id": "10000000-0000-4000-8000-000000000024",
       "completed": 300,
@@ -100,6 +103,7 @@
   },
   "disclosedSnapshot": {
     "schema_version": 1,
+    "subscription_allowed": true,
     "visibility": "DISCLOSED",
     "study_id": "10000000-0000-4000-8000-000000000024",
     "completed": 300,

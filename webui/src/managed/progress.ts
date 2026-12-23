@@ -1,9 +1,9 @@
 import { api, RequestError, streamPath } from './client'
 import type { Snapshot, Target } from './types'
 
-type Phase = 'loading' | 'connecting' | 'live' | 'reconnecting' | 'terminal' | 'denied'
+type Phase = 'loading' | 'connecting' | 'live' | 'reconnecting' | 'polling' | 'terminal' | 'readonly' | 'denied'
 export type Progress = { phase: Phase; value?: Snapshot }
-const terminal = new Set(['COMPLETED', 'CANCELLED', 'FAILED', 'STOPPED', 'STOPPED_PENDING_REVIEW'])
+const streamEnds = new Set(['COMPLETED', 'CANCELLED', 'FAILED', 'STOPPED', 'STOPPED_PENDING_REVIEW'])
 
 export function snapshot(target: Target, raw: Snapshot): Snapshot {
   const { status, completed, total, cursor, visibility } = raw
@@ -13,8 +13,9 @@ export function snapshot(target: Target, raw: Snapshot): Snapshot {
   const common = { schema_version: 1 as const, completed, total, status, cursor }
   // Only aggregate fields survive on a study, including after approval.
   if (target.kind === 'study' && raw.study_id === target.id
-    && (visibility === 'SEALED_PROGRESS_ONLY' || visibility === 'DISCLOSED')) {
-    return { ...common, visibility, study_id: target.id }
+    && (visibility === 'SEALED_PROGRESS_ONLY' || visibility === 'DISCLOSED')
+    && typeof raw.subscription_allowed === 'boolean') {
+    return { ...common, visibility, study_id: target.id, subscription_allowed: raw.subscription_allowed }
   }
   if (target.kind === 'run' && raw.run_id === target.id && visibility === 'DEV') {
     return { ...common, visibility, run_id: target.id, transition: raw.transition, case_id: raw.case_id, repetition: raw.repetition }
@@ -34,21 +35,42 @@ export function watchProgress(target: Target, update: (progress: Progress) => vo
     stream = undefined
     clearTimeout(timer)
   }
-  function retry() {
+  function failed(error?: unknown) {
+    if (signal.aborted) return
     close()
+    if (error instanceof RequestError && [401, 403, 404].includes(error.status)) {
+      value = undefined
+      update({ phase: 'denied' })
+      return
+    }
     // Native reconnect cannot distinguish an expired scope from a broken link.
     // Re-read the authorized resource on each new connection.
     if (value?.visibility === 'DISCLOSED') value = undefined
-    update({ phase: 'reconnecting', value })
     timer = setTimeout(refresh, Math.min(15000, 1000 * 2 ** failures++))
+    update({ phase: 'reconnecting', value })
   }
   function show(next: Snapshot) {
     value = next
-    if (!terminal.has(next.status)) return true
+    // The owner can still read an aggregate after revocation or expiry.
+    // Its read permission alone never authorizes an event stream or polling.
+    if (next.subscription_allowed === false) {
+      close()
+      update({ phase: 'readonly', value })
+      return false
+    }
+    if (!streamEnds.has(next.status)) return true
     close()
-    update({ phase: 'terminal', value })
+    failures = 0
+    // Cancellation ends the stream. Reviewing a receipt or a publication can
+    // still change the aggregate. Schedule only after each authorized read.
+    if (target.kind === 'study' && next.status === 'STOPPED_PENDING_REVIEW') {
+      timer = setTimeout(refresh, 4000)
+      update({ phase: 'polling', value })
+      return false
+    }
     // A sealed completion may receive a separate, later approval.
     if (target.kind === 'study' && next.status === 'COMPLETED') timer = setTimeout(refresh, 8000)
+    update({ phase: 'terminal', value })
     return false
   }
   async function refresh() {
@@ -65,9 +87,18 @@ export function watchProgress(target: Target, update: (progress: Progress) => vo
         failures = 0
         update({ phase: 'live', value })
       }
-      current.onerror = () => { if (stream === current) retry() }
-      current.addEventListener('reset', () => {
+      current.onerror = () => { if (stream === current) failed() }
+      current.addEventListener('reset', event => {
         if (stream !== current) return
+        if (target.kind === 'study') {
+          try {
+            const reset = snapshot(target, JSON.parse((event as MessageEvent).data))
+            if (reset.subscription_allowed === false) {
+              show(reset)
+              return
+            }
+          } catch (error) { failed(error); return }
+        }
         update({ phase: 'reconnecting' })
         void refresh()
       })
@@ -77,17 +108,13 @@ export function watchProgress(target: Target, update: (progress: Progress) => vo
           try {
             const { data, lastEventId } = event as MessageEvent
             const item = snapshot(target, JSON.parse(data))
-            if (item.cursor !== lastEventId || (name === 'terminal') !== terminal.has(item.status)) throw new Error()
+            if (item.cursor !== lastEventId || (name === 'terminal') !== streamEnds.has(item.status)) throw new Error()
             if (show(item)) update({ phase: 'live', value })
-          } catch { retry() }
+          } catch (error) { failed(error) }
         })
       }
     } catch (error) {
-      if (signal.aborted) return
-      if (error instanceof RequestError && [401, 403, 404].includes(error.status)) {
-        value = undefined
-        update({ phase: 'denied' })
-      } else retry()
+      failed(error)
     }
   }
   update({ phase: 'loading' })

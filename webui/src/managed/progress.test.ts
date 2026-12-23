@@ -28,6 +28,11 @@ afterEach(() => {
 const study: Target = { kind: 'study', id: fixtures.sealedProgress.data.study_id }
 const run: Target = { kind: 'run', id: fixtures.developmentSnapshot.run_id }
 const owner: Session = { subject_id: 'one', role: 'researcher' }
+type StudySnapshot = Extract<Snapshot, { study_id: string }>
+const pending: StudySnapshot = {
+  ...fixtures.sealedProgress.data as StudySnapshot, completed: 0, total: 2, status: 'STOPPED_PENDING_REVIEW',
+}
+const stopped: StudySnapshot = { ...pending, status: 'STOPPED', completed: 1, cursor: fixtures.sealedTerminal.data.cursor }
 function setup() {
   vi.useFakeTimers()
   vi.stubGlobal('EventSource', Stream)
@@ -83,11 +88,206 @@ describe('managed progress', () => {
   })
 
   it('drops all undeclared study fields and rejects wrong scopes', () => {
-    const aggregate = fixtures.sealedProgress.data as Snapshot
+    const aggregate = fixtures.sealedProgress.data as StudySnapshot
     expect(snapshot(study, { ...aggregate, case_id: 'sensitive', transition: 'VERIFIED' })).toEqual(aggregate)
     expect(() => snapshot(run, aggregate)).toThrow()
     expect(() => snapshot(study, { ...aggregate, study_id: 'other' })).toThrow()
     expect(() => snapshot(study, { ...aggregate, completed: 301 })).toThrow()
+  })
+})
+
+describe('read-only study progress', () => {
+  const readOnly = { ...pending, subscription_allowed: false }
+  const running = { ...pending, status: 'RUNNING' }
+  it.each(['RUNNING', 'STOPPED_PENDING_REVIEW', 'COMPLETED'])(
+    'shows %s without a subscription or progress timer when only reads are allowed', async status => {
+      const updates = setup()
+      const open = vi.fn()
+      vi.stubGlobal('EventSource', open)
+      const value = { ...readOnly, status }
+      const read = vi.spyOn(api, 'study').mockResolvedValue({ ...value, case_id: 'private' })
+      const stop = watchProgress(study, updates)
+      await vi.advanceTimersByTimeAsync(60000)
+      expect(updates).toHaveBeenLastCalledWith({ phase: 'readonly', value })
+      expect(open).not.toHaveBeenCalled()
+      expect(read).toHaveBeenCalledTimes(1)
+      expect(vi.getTimerCount()).toBe(0)
+      stop()
+    })
+
+  it('does not reconnect after an SSE failure when GET is still permitted but streaming is revoked', async () => {
+    const updates = setup()
+    const value = { ...running, subscription_allowed: false }
+    const read = vi.spyOn(api, 'study').mockResolvedValueOnce(running).mockResolvedValue(value)
+    const stop = watchProgress(study, updates)
+    await vi.advanceTimersByTimeAsync(0)
+    const stream = Stream.current
+    stream.onerror?.()
+    await vi.advanceTimersByTimeAsync(60000)
+    expect(stream.close).toHaveBeenCalledTimes(1)
+    expect(Stream.current).toBe(stream)
+    expect(read).toHaveBeenCalledTimes(2)
+    expect(updates).toHaveBeenLastCalledWith({ phase: 'readonly', value })
+    expect(vi.getTimerCount()).toBe(0)
+    stop()
+  })
+
+  it.each(['progress', 'terminal', 'reset'])('stops immediately on a read-only %s event', async event => {
+    const updates = setup()
+    const read = vi.spyOn(api, 'study').mockResolvedValue(running)
+    const stop = watchProgress(study, updates)
+    await vi.advanceTimersByTimeAsync(0)
+    const stream = Stream.current
+    const value = { ...readOnly, status: event === 'terminal' ? pending.status : running.status }
+    stream.send(event, value)
+    stream.onerror?.()
+    await vi.advanceTimersByTimeAsync(60000)
+    expect(updates).toHaveBeenLastCalledWith({ phase: 'readonly', value })
+    expect(stream.close).toHaveBeenCalledTimes(1)
+    expect(read).toHaveBeenCalledTimes(1)
+    expect(vi.getTimerCount()).toBe(0)
+    stop()
+  })
+
+  it('stops the pending review timer without discarding a separate disclosure', async () => {
+    const updates = setup()
+    const value = { ...fixtures.disclosedSnapshot as StudySnapshot, subscription_allowed: false }
+    const read = vi.spyOn(api, 'study').mockResolvedValueOnce(pending).mockResolvedValue(value)
+    const stop = watchProgress(study, updates)
+    await vi.advanceTimersByTimeAsync(60000)
+    expect(updates).toHaveBeenLastCalledWith({ phase: 'readonly', value })
+    expect(read).toHaveBeenCalledTimes(2)
+    expect(vi.getTimerCount()).toBe(0)
+    stop()
+  })
+
+  it.each([undefined, null, 'false', 1])('does not infer subscription rights for malformed scope %s', async allowed => {
+    const updates = setup()
+    const raw = { ...running, subscription_allowed: allowed } as unknown as Snapshot
+    vi.spyOn(api, 'study').mockResolvedValue(raw)
+    const stop = watchProgress(study, updates)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(updates).toHaveBeenLastCalledWith({ phase: 'denied' })
+    expect(vi.getTimerCount()).toBe(0)
+    stop()
+  })
+})
+
+describe('cancelled studies awaiting review', () => {
+  it('polls only the aggregate after a receipt interruption and stops on the final count', async () => {
+    const updates = setup()
+    const open = vi.fn()
+    vi.stubGlobal('EventSource', open)
+    const read = vi.spyOn(api, 'study').mockResolvedValueOnce({ ...pending, case_id: 'private' })
+      .mockResolvedValueOnce({ ...pending, transition: 'RECEIPT' })
+      .mockResolvedValue({ ...stopped, run_id: 'private' })
+    const stop = watchProgress(study, updates)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(updates).toHaveBeenLastCalledWith({ phase: 'polling', value: pending })
+    expect(vi.getTimerCount()).toBe(1)
+    await vi.advanceTimersByTimeAsync(4000)
+    expect(read).toHaveBeenCalledTimes(2)
+    expect(updates).toHaveBeenLastCalledWith({ phase: 'polling', value: pending })
+    expect(vi.getTimerCount()).toBe(1)
+    await vi.advanceTimersByTimeAsync(4000)
+    expect(updates).toHaveBeenLastCalledWith({ phase: 'terminal', value: stopped })
+    expect(vi.getTimerCount()).toBe(0)
+    await vi.advanceTimersByTimeAsync(60000)
+    expect(read).toHaveBeenCalledTimes(3)
+    expect(open).not.toHaveBeenCalled()
+    stop()
+  })
+
+  it.each([['receipt', 0], ['publication', 1]] as const)(
+    'closes the SSE session once and rechecks %s review even if counts stay the same', async (_, completed) => {
+      const updates = setup()
+      const active = { ...pending, status: 'RUNNING', completed }
+      const read = vi.spyOn(api, 'study').mockResolvedValueOnce(active).mockResolvedValue(stopped)
+      const stop = watchProgress(study, updates)
+      await vi.advanceTimersByTimeAsync(0)
+      const old = Stream.current
+      old.onopen?.()
+      const review = { ...pending, completed }
+      const sensitive = { ...review, case_id: 'private', repetition: 1, transition: 'VERIFIED' }
+      old.send('terminal', sensitive)
+      old.send('terminal', sensitive)
+      old.send('progress', active)
+      old.onerror?.()
+      expect(old.close).toHaveBeenCalledTimes(1)
+      expect(vi.getTimerCount()).toBe(1)
+      expect(updates).toHaveBeenLastCalledWith({ phase: 'polling', value: review })
+      await vi.advanceTimersByTimeAsync(4000)
+      expect(read).toHaveBeenCalledTimes(2)
+      expect(updates).toHaveBeenLastCalledWith({ phase: 'terminal', value: stopped })
+      expect(vi.getTimerCount()).toBe(0)
+      expect(Stream.current).toBe(old)
+      stop()
+    })
+
+  it('uses a single retry after an offline check and cancels the next scheduled poll on exit', async () => {
+    const updates = setup()
+    const read = vi.spyOn(api, 'study').mockResolvedValueOnce(pending)
+      .mockRejectedValueOnce(new Error('offline')).mockResolvedValue(pending)
+    const stop = watchProgress(study, updates)
+    await vi.advanceTimersByTimeAsync(4000)
+    expect(updates).toHaveBeenLastCalledWith({ phase: 'reconnecting', value: pending })
+    expect(vi.getTimerCount()).toBe(1)
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(updates).toHaveBeenLastCalledWith({ phase: 'polling', value: pending })
+    expect(vi.getTimerCount()).toBe(1)
+    stop()
+    expect(vi.getTimerCount()).toBe(0)
+    await vi.advanceTimersByTimeAsync(60000)
+    expect(read).toHaveBeenCalledTimes(3)
+  })
+
+  it.each([401, 403, 404])('clears the panel and ends polling after HTTP %i', async status => {
+    const updates = setup()
+    const read = vi.spyOn(api, 'study').mockResolvedValueOnce(pending).mockRejectedValue(new RequestError(status))
+    const stop = watchProgress(study, updates)
+    await vi.advanceTimersByTimeAsync(60000)
+    expect(updates).toHaveBeenLastCalledWith({ phase: 'denied' })
+    expect(read).toHaveBeenCalledTimes(2)
+    expect(vi.getTimerCount()).toBe(0)
+    stop()
+  })
+
+  it('also clears the panel when the terminal event belongs to a different scope', async () => {
+    const updates = setup()
+    const read = vi.spyOn(api, 'study').mockResolvedValue({ ...pending, status: 'RUNNING' })
+    const stop = watchProgress(study, updates)
+    await vi.advanceTimersByTimeAsync(0)
+    const stream = Stream.current
+    const other = { ...pending, study_id: 'another' }
+    stream.send('terminal', other)
+    expect(stream.close).toHaveBeenCalledTimes(1)
+    expect(updates).toHaveBeenLastCalledWith({ phase: 'denied' })
+    expect(vi.getTimerCount()).toBe(0)
+    expect(read).toHaveBeenCalledTimes(1)
+    stop()
+  })
+
+  it('never overlaps reads and ignores a late response after the user switches studies', async () => {
+    const updates = setup()
+    let resolve!: (data: Snapshot) => void
+    const other = { ...stopped, study_id: 'another' }
+    const read = vi.spyOn(api, 'study').mockResolvedValueOnce(pending)
+      .mockImplementationOnce(() => new Promise<Snapshot>(done => { resolve = done }))
+      .mockResolvedValue(other)
+    const leave = watchProgress(study, updates)
+    await vi.advanceTimersByTimeAsync(60000)
+    expect(read).toHaveBeenCalledTimes(2)
+    expect(vi.getTimerCount()).toBe(0)
+    leave()
+    expect(read.mock.calls[1][1]?.aborted).toBe(true)
+    const stop = watchProgress({ kind: 'study', id: other.study_id }, updates)
+    await vi.advanceTimersByTimeAsync(0)
+    resolve(pending)
+    await vi.advanceTimersByTimeAsync(60000)
+    expect(updates).toHaveBeenLastCalledWith({ phase: 'terminal', value: other })
+    expect(read).toHaveBeenCalledTimes(3)
+    expect(vi.getTimerCount()).toBe(0)
+    stop()
   })
 })
 

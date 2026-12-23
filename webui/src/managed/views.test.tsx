@@ -40,6 +40,13 @@ const report: Report = {
 const present = (value: Report) => render(<ReportView report={value} grant={grant} onDenied={vi.fn()} />)
 
 describe('study disclosure boundaries', () => {
+  it('labels the manual snapshot without claiming that the running study itself stopped', () => {
+    const value = { ...fixtures.sealedProgress.data, status: 'RUNNING', subscription_allowed: false } as Snapshot
+    const html = render(<ProgressView progress={{ phase: 'readonly', value }} refresh={vi.fn()} />)
+    for (const text of ['Read-only snapshot', 'Refresh progress', 'Running', '204', '300']) expect(html).toContain(text)
+    expect(html).not.toMatch(/Reconnecting|Final snapshot|Stopped/)
+  })
+
   it('shows only counters before a separate approval, including at completion', () => {
     for (const input of [fixtures.sealedProgress.data, fixtures.sealedTerminal.data]) {
       const value = { ...input, ...item, report, transition: 'VERIFIED', query_tokens: 680 } as Snapshot
@@ -73,6 +80,36 @@ describe('study disclosure boundaries', () => {
     expect(present(historical)).toContain('Unknown')
     for (const value of [historical, { ...report, comparison_eligible: false }, { ...report, metering_complete: false },
       { ...report, domains: [missing] }]) expect(present(value)).not.toContain('role="img"')
+  })
+
+  it('distinguishes guarded inference, historical bootstrap and an inconsistent method', () => {
+    const modern = {
+      ...report.inference!, seed: 17, resamples: 2000, method: 'document-bootstrap/2',
+      primary_test: 'hoeffding_guarded_bootstrap_greater', interval: 'bonferroni_basic_hoeffding', correction: 'holm',
+    }
+    const current = present({ ...report, inference: modern })
+    for (const label of [modern.method, modern.primary_test, modern.interval, 'Hoeffding bounds', 'Bootstrap seed']) {
+      expect(current).toContain(label)
+    }
+    const original = { ...modern, method: 'document-bootstrap/1',
+      primary_test: 'centered_bootstrap_greater', interval: 'bonferroni_basic' }
+    const historic = present({ ...report, inference: original, domains: [{ ...domain, inference: {
+      ...domain.inference!, status: 'ESTIMATED', reasons: ['UNCALIBRATED_BOOTSTRAP'], effect: 'INCONCLUSIVE',
+    } }] })
+    expect(historic).toContain('Inconclusive')
+    expect(historic).toContain('uncalibrated')
+    const positive = present({ ...report, inference: { ...original, effect: 'BOTH_DOMAINS_IMPROVED' },
+      domains: [{ ...domain, inference: { ...domain.inference!, status: 'ESTIMATED', reasons: [],
+        effect: 'PRACTICAL_GAIN', lower: 0.1, upper: 0.2, adjusted_p_value: 0.0012 } }] })
+    expect(positive).toContain('Historical decision · Improvement in both domains')
+    expect(positive).toContain('Historical decision · Practical gain')
+    expect(positive.match(/uncalibrated and cannot support a current confirmatory conclusion/g)).toHaveLength(2)
+    expect(positive).toContain('0.0012')
+    expect(positive).toContain('+10 pp')
+    const mismatch = present({ ...report, inference: { ...modern, effect: 'BOTH_DOMAINS_IMPROVED',
+      interval: original.interval } })
+    expect(mismatch).toContain('Inference is unavailable')
+    expect(mismatch).not.toContain('Improvement in both domains')
   })
 
   it('shows authorized DOCX coordinates and marks unavailable stages', () => {
