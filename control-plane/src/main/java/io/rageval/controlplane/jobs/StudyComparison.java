@@ -65,6 +65,8 @@ final class StudyComparison {
                     .put("domain", domain);
             number(row, "revision", item.path("revision"));
             number(row, "family_count", item.path("family_count"));
+            number(row, "primary_family_count", item.path("primary_family_count"));
+            number(row, "refusal_only_family_count", item.path("refusal_only_family_count"));
             number(row, "minimum_documents", rule.path("minimum_documents"));
             row.put("source_dataset", label(item.path("source_dataset")));
             row.set("synthetic_source", item.get("synthetic_source"));

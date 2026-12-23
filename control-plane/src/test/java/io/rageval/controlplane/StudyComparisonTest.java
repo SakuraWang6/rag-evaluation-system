@@ -21,6 +21,19 @@ class StudyComparisonTest extends MeteredStudySupport {
         return RequestDigest.sha256(name, new byte[0]);
     }
 
+    @Test
+    void scopeMustBePresentAndIdenticalOnEverySelectedArm() throws Exception {
+        var catalog = suiteBody("papers", 1);
+        plans.get("papers-1-A").remove("primary_scope");
+        var missing = postAs("owner", "researcher", "studies", publish(catalog), 409);
+        assertThat(missing.path("code").asText()).isEqualTo("INVALID_PRIMARY_SCOPE");
+        var mismatch = suiteBody("finance", 1);
+        plans.get("finance-1-C").withObject("/primary_scope").put("scope_digest", pin("another-scope"));
+        var drift = postAs("owner", "researcher", "studies", publish(mismatch), 409);
+        assertThat(drift.path("code").asText()).isEqualTo("UNPAIRED_PLAN");
+        assertThat(count("SELECT count(*) FROM eval_studies")).isZero();
+    }
+
     private ObjectNode publish(ObjectNode catalog) throws Exception {
         var receipt = postAs("curator", "custodian", "suites", catalog, 201);
         String id = receipt.required("suite_id").textValue();
@@ -123,6 +136,8 @@ class StudyComparisonTest extends MeteredStudySupport {
         assertThat(scope.required("synthetic_source").booleanValue()).isTrue();
         assertThat(scope.required("revision").intValue()).isOne();
         assertThat(scope.required("family_count").intValue()).isEqualTo(2);
+        assertThat(scope.required("primary_family_count").intValue()).isEqualTo(2);
+        assertThat(scope.required("refusal_only_family_count").intValue()).isZero();
         assertThat(scope.required("minimum_documents").intValue()).isEqualTo(20);
         assertThat(comparison.required("arms")).hasSize(3);
         for (String code : List.of("A", "B", "C")) {

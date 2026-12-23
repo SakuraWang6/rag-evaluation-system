@@ -88,6 +88,8 @@ class Admission:
     suite_binding: dict | None = None
 
     def metadata(self) -> dict[str, object]:
+        if self.plan.primary_scope is None:
+            raise ValueError("managed admission requires a frozen primary scope")
         protocol = self.experiment.latency_protocol
         # Do not use the full Experiment digest for an arm shared by many
         # documents. The plan separately binds the release, cases, seeds and
@@ -148,6 +150,7 @@ class Admission:
             "plan_ref": self.reference.path,
             "plan_digest": self.reference.digest,
             "case_ids": list(self.plan.case_ids),
+            "primary_scope": self.plan.primary_scope.model_dump(mode="json"),
             "release_id": self.plan.benchmark_release.release_id,
             "split": self.split,
             "release_digest": self.plan.benchmark_release.release_digest,

@@ -1,5 +1,6 @@
 """Exercise the actual custodian entry points without a model or a provider."""
 
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -125,6 +126,36 @@ def plans(suite, deploy):
         "--seed",
         17,
     ]
+
+
+def test_custodian_freezes_primary_scope_without_dropping_refusal_only_documents(
+    custodian, tmp_path
+):
+    cli, service = custodian
+    args = _papers(tmp_path)
+    source, metadata = Path(args[1]), Path(args[3])
+    data = json.loads(source.read_text())
+    data["Ice floes"]["qas"][0]["answers"][0]["answer"] = {
+        "unanswerable": True,
+        "evidence": [],
+    }
+    source.write_text(json.dumps(data))
+    record = json.loads(metadata.read_text())
+    record["source_sha256"] = hashlib.sha256(source.read_bytes()).hexdigest()
+    metadata.write_text(json.dumps(record))
+    (sealed,) = cli(*args, "--managed", "--split", "sealed_test")["suites"]
+    deploy = cli("managed-deploy", config(tmp_path, "/variant/bin/python"))
+    result = cli(*plans(sealed, deploy))
+    counts = []
+    for row in result["plans"]:
+        admission = resolve(service, row["experiment_id"])
+        (case_id,) = admission.plan.case_ids
+        scope = admission.metadata()["primary_scope"]
+        counts.append(scope["answerable_cases"])
+        assert scope == admission.plan.primary_scope.model_dump(mode="json")
+        assert scope["scope_digest"] == digest_json({case_id: bool(counts[-1])})
+    assert sorted(counts) == [0, 0, 1, 1]
+    assert "primary_scope" not in json.dumps(result)
 
 
 def test_controlled_cli_binds_complete_sealed_matrix_and_keeps_public_catalog_clean(

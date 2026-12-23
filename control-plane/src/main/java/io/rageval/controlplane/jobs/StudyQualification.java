@@ -113,8 +113,13 @@ class StudyQualification {
                     && suite.path("synthetic_source").isBoolean() && !suite.get("synthetic_source").asBoolean()
                     && suite.path("family_count").isInt() && suite.get("family_count").asInt() > 0,
                     409, "UNVERIFIED_DOMAIN");
+            var primary = suite.path("primary_family_count");
+            var refusalOnly = suite.path("refusal_only_family_count");
+            require(primary.isInt() && primary.intValue() >= 0 && refusalOnly.isInt() && refusalOnly.intValue() >= 0
+                    && primary.longValue() + refusalOnly.longValue() == suite.get("family_count").longValue(),
+                    409, "INVALID_PRIMARY_SCOPE");
             sources.add(source);
-            counts.merge(domain, suite.get("family_count").longValue(), Long::sum);
+            counts.merge(domain, primary.longValue(), Long::sum);
         }
         require(counts.size() == 2 && sources.size() == 2, 409, "DEPENDENT_DOMAINS");
         counts.forEach((domain, count) -> require(count >= rules.required(domain).required("minimum_documents").asInt(),

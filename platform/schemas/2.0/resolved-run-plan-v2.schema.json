@@ -261,6 +261,28 @@
       "title": "OriginalDocumentIdentityV2",
       "type": "object"
     },
+    "PrimaryScope": {
+      "additionalProperties": false,
+      "description": "Applicability of the answerable-question endpoint, fixed before execution.",
+      "properties": {
+        "answerable_cases": {
+          "minimum": 0,
+          "title": "Answerable Cases",
+          "type": "integer"
+        },
+        "scope_digest": {
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "title": "Scope Digest",
+          "type": "string"
+        }
+      },
+      "required": [
+        "answerable_cases",
+        "scope_digest"
+      ],
+      "title": "PrimaryScope",
+      "type": "object"
+    },
     "ResolvedResourceLimitsV2": {
       "additionalProperties": false,
       "properties": {
@@ -440,6 +462,17 @@
       "minItems": 1,
       "title": "Case Ids",
       "type": "array"
+    },
+    "primary_scope": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/PrimaryScope"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
     },
     "case_selection_id": {
       "minLength": 1,

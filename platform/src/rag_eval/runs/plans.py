@@ -19,6 +19,7 @@ from pydantic import (
 )
 
 from rag_eval.artifact_contract import artifact_digest, canonical_artifact_bytes
+from rag_eval.contracts.benchmark import BenchmarkAnswerKindV2, NativeBenchmarkReleaseV2
 from rag_eval.contracts.observation import StageName
 from rag_eval.contracts.run import ExperimentSpec
 from rag_eval.evaluation.unified.models import (
@@ -107,6 +108,29 @@ class ResolvedResourceLimitsV2(RunPlanModel):
     max_context_tokens: StrictInt = Field(ge=1)
 
 
+class PrimaryScope(RunPlanModel):
+    """Applicability of the answerable-question endpoint, fixed before execution."""
+
+    answerable_cases: StrictInt = Field(ge=0)
+    scope_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+
+    @classmethod
+    def from_cases(cls, applicable: dict[str, bool]) -> PrimaryScope:
+        return cls(
+            answerable_cases=sum(applicable.values()),
+            scope_digest=digest_json(applicable),
+        )
+
+    @classmethod
+    def from_benchmark(cls, benchmark: NativeBenchmarkReleaseV2) -> PrimaryScope:
+        return cls.from_cases(
+            {
+                case.case_id: case.gold.answer.kind != BenchmarkAnswerKindV2.ABSTAIN
+                for case in benchmark.cases
+            }
+        )
+
+
 class ResolvedRunPlanV2(RunPlanModel):
     """Content-addressed snapshot required before a native Run is queued."""
 
@@ -123,6 +147,11 @@ class ResolvedRunPlanV2(RunPlanModel):
     evaluation_profile: EvaluationProfile
     metric_descriptors: tuple[MetricDescriptor, ...]
     case_ids: tuple[str, ...] = Field(min_length=1)
+    # Frozen pre-scope reports must still verify against their original plan bytes.
+    # New plan admission, dispatch and execution all require the scope.
+    primary_scope: PrimaryScope | None = Field(
+        default=None, exclude_if=lambda x: x is None
+    )
     case_selection_id: str = Field(min_length=1)
     seed: int
     repetitions: int = Field(ge=1)
@@ -132,6 +161,10 @@ class ResolvedRunPlanV2(RunPlanModel):
     def validate_internal_consistency(self) -> ResolvedRunPlanV2:
         if tuple(sorted(set(self.case_ids))) != self.case_ids:
             raise ValueError("resolved case_ids must be unique and sorted")
+        if self.primary_scope and self.primary_scope.answerable_cases > len(
+            self.case_ids
+        ):
+            raise ValueError("primary scope exceeds the selected cases")
         profile = self.evaluation_profile
         if profile.candidate_cutoff != self.query_config.retrieval_candidate_k:
             raise ValueError("evaluation candidate cutoff must match query config")
@@ -303,6 +336,7 @@ __all__ = [
     "NativeMetricConfigV2",
     "NativeQueryConfigV2",
     "OriginalDocumentIdentityV2",
+    "PrimaryScope",
     "ResolvedResourceLimitsV2",
     "ResolvedRunPlanReferenceV2",
     "ResolvedRunPlanStore",

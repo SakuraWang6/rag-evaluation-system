@@ -99,6 +99,7 @@ abstract class GovernanceSupport extends ManagedTestSupport {
                         .put("arm_code", arm).put("plan_count", documents * 3)
                         .put("manifest_digest", manifest).put("batch_digest", pin("batch-" + key));
                 plan.putObject("research").put("synthetic", true).put("formal", false).put("identity_pinned", false);
+                plan.putObject("primary_scope").put("answerable_cases", 5).put("scope_digest", pin(document));
                 var cases = plan.putArray("case_ids");
                 for (int question = 1; question <= 5; question++) {
                     cases.add(document + "-Q" + question);

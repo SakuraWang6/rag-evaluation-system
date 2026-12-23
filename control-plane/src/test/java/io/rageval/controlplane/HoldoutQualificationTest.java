@@ -16,12 +16,17 @@ class HoldoutQualificationTest extends MeteredStudySupport {
     private static final String EMBEDDER = "another/test-embed@r1";
 
     private UUID publish(String name, String dataset, int documents) throws Exception {
+        return publish(name, dataset, documents, 0);
+    }
+
+    private UUID publish(String name, String dataset, int documents, int refusalOnly) throws Exception {
         var template = suiteBody(name, documents);
         suites.get(name).put("synthetic_source", false);
         suites.get(name).put("source_dataset", dataset);
         for (int i = 1; i <= documents; i++) {
             String prefix = name + "-" + i + "-";
             for (String code : List.of("A", "B", "C")) {
+                plans.get(prefix + code).withObject("/primary_scope").put("answerable_cases", i <= refusalOnly ? 0 : 4);
                 var research = plans.get(prefix + code).withObject("/research");
                 research.put("synthetic", false).put("formal", true).put("identity_pinned", true)
                         .put("adapter_id", code.equals("C") ? "hybrid-rag" : "lightrag")
@@ -62,6 +67,27 @@ class HoldoutQualificationTest extends MeteredStudySupport {
         assertThat(count("SELECT count(*) FROM grant_arms")).isZero();
         assertThat(count("SELECT count(*) FROM eval_jobs")).isZero();
         assertThat(requests).isEmpty();
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {1, 8, 9})
+    void minimumCountsOnlyMembersWithAnApplicablePrimaryQuestion(int n) throws Exception {
+        var body = study(publish("papers", "qasper", n, 1), publish("finance", "tatqa", 8));
+        body.at("/analysis/inference/domains").forEach(rule -> ((ObjectNode) rule).put("minimum_documents", 8));
+        if (n < 9) {
+            var denial = postAs("owner", "researcher", "studies", body, 409);
+            assertThat(denial.path("code").textValue()).isEqualTo("INSUFFICIENT_DOCUMENTS_PAPERS");
+            assertThat(count("SELECT count(*) FROM eval_studies")).isZero();
+        } else {
+            var preview = postAs("owner", "researcher", "studies", body, 201);
+            var memberCounts = preview.at("/comparison/suites").findParents("primary_family_count").stream()
+                    .filter(row -> "papers".equals(row.path("domain").asText())).findFirst().orElseThrow();
+            assertThat(memberCounts.required("family_count").asInt()).isEqualTo(9);
+            assertThat(memberCounts.required("primary_family_count").asInt()).isEqualTo(8);
+            assertThat(memberCounts.required("refusal_only_family_count").asInt()).isOne();
+            assertThat(preview.toString()).doesNotContain("scope_digest", "answerable_cases");
+        }
+        unused();
     }
 
     @ParameterizedTest

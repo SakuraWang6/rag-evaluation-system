@@ -92,6 +92,7 @@ class StudyManifest {
                     """, suite);
             require(!members.isEmpty(), 409, "EMPTY_SUITE");
             frozen.put("family_count", members.size());
+            int primaryFamilies = 0;
             for (var memberRow : members) {
                 UUID member = (UUID) memberRow.get("member_id");
                 require(families.add(memberRow.get("family_key").toString()), 409, "DUPLICATE_FAMILY");
@@ -100,14 +101,24 @@ class StudyManifest {
                     choices.put(rs.getString(1), store.json(rs.getString(2)));
                 }, member, batch);
                 require(choices.keySet().containsAll(codes), 409, "INCOMPLETE_MATRIX");
-                protocol.validatePair(choices.get(pair.getFirst()), choices.get(pair.getLast()));
+                var baseline = choices.get(pair.getFirst());
+                protocol.validatePair(baseline, choices.get(pair.getLast()));
+                var scope = baseline.path("primary_scope");
+                var count = scope.path("answerable_cases");
+                require(scope.size() == 2 && count.isInt() && count.intValue() >= 0
+                        && count.intValue() <= baseline.path("case_ids").size()
+                        && scope.path("scope_digest").asText().matches("sha256:[0-9a-f]{64}"),
+                        409, "INVALID_PRIMARY_SCOPE");
+                if (count.intValue() > 0) {
+                    primaryFamilies++;
+                }
                 for (String code : codes) {
                     var plan = choices.get(code);
                     var config = digest(plan, "config_digest");
                     require(!configs.has(code) || configs.get(code).asText().equals(config), 409, "CONFIG_DRIFT");
                     configs.put(code, config);
-                    for (String key : List.of("seed", "repetitions", "case_ids", "formal_latency", "warmup_queries")) {
-                        require(choices.get(pair.getFirst()).path(key).equals(plan.path(key)), 409, "UNPAIRED_PLAN");
+                    for (String key : List.of("seed", "repetitions", "case_ids", "primary_scope", "formal_latency", "warmup_queries")) {
+                        require(baseline.path(key).equals(plan.path(key)), 409, "UNPAIRED_PLAN");
                     }
                     var item = plans.addObject().put("suite_id", suite.toString()).put("member_id", member.toString())
                             .put("batch_id", batch.toString()).put("arm_code", code);
@@ -130,6 +141,8 @@ class StudyManifest {
                     preparations += plan.get("repetitions").asInt();
                 }
             }
+            frozen.put("primary_family_count", primaryFamilies)
+                    .put("refusal_only_family_count", members.size() - primaryFamilies);
         }
         var identities = new HashSet<String>();
         configs.forEach(value -> require(identities.add(value.asText()), 409, "DUPLICATE_CONFIGURATION"));

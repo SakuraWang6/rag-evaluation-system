@@ -57,6 +57,7 @@ from rag_eval.runs import (
 from rag_eval.runs.checkpoints import RoundCheckpoints
 from rag_eval.runs.index_snapshots import IndexRegistration, PreparedIndexStore
 from rag_eval.runs.plans import (
+    PrimaryScope,
     ResolvedRunPlanReferenceV2,
     ResolvedRunPlanV2,
     digest_json,
@@ -445,6 +446,7 @@ class RunExecutor:
             != plan.benchmark_release.benchmark_snapshot_digest
             or benchmark.case_selection_id != plan.case_selection_id
             or benchmark.case_ids != plan.case_ids
+            or plan.primary_scope != PrimaryScope.from_benchmark(benchmark)
             or benchmark.source_identity.document_id
             != plan.original_document.document_id
             or benchmark.source_identity.source_sha256
