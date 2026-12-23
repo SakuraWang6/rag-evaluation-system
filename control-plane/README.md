@@ -187,6 +187,41 @@ managed_eval create-suite-plans papers-internal-holdout 1 --digest "$digest" \
 
 运行 `./mvnw -f control-plane/pom.xml -Dtest=HybridVersionTest,StudyMeteringTest test` 可用合成资料验收双版本登记、审批、发布中断恢复、对账和报告冻结。测试把一份临时 Hybrid 实现的 BM25 参数改为 1.5，另一份保留 1.2。每组两轮，核对四次正式回答、十六次实际调用和报告资格。此处的合成模型只检验流程。
 
+### 预登记与报告版本
+
+新建正式研究时，`analysis` 使用下列结构。以下是验证流程用的合成参数，不能作为 #13 真实研究的决策依据。保管员与评测负责人须在访问留出材料前选定参数和来源。实际登记为 `PUBLIC_HOLDOUT` 时必须覆盖两个领域。模拟提供方和合成 Worker 不能宣称使用正式留出数据。旧登记的全局 `thresholds` 仍可复验，仅作描述性分析。
+
+```json
+{
+  "primary_metric": "answer_pass_rate",
+  "paired_comparison": "A:B",
+  "scoring_rubric": "v1",
+  "uncertainty": "document_bootstrap",
+  "correction": "holm",
+  "exclusions": [],
+  "inference": {
+    "version": "document-bootstrap/1",
+    "data_kind": "SYNTHETIC",
+    "confidence_level": 0.95,
+    "resamples": 2000,
+    "seed": 17,
+    "primary_test": "centered_bootstrap_greater",
+    "correction_scope": "registered_domains",
+    "missing_policy": "complete_pairs",
+    "domains": {
+      "qasper": {"minimum_documents": 20, "minimum_gain": 0.03, "evidence_coverage": 0.8},
+      "tatqa": {"minimum_documents": 20, "minimum_gain": 0.03, "evidence_coverage": 0.8}
+    }
+  }
+}
+```
+
+`managed-report/2` 将文档分母、配对统计、计算结果、诊断及已计量的查询成本纳入冻结摘要。每次读取复验整批原始产物。旧版报告和案例继续按原字段校验，不追加新信息。
+
+- `classification` 说明执行资格，`inference.data_kind` 标记材料，`domains[].inference.status` 判别推断能力，`effect` 说明效果。即使使用了真实 Worker 且执行符合登记，单篇合成文档也只作描述。区间、检验族和拒绝条件见[文档等权分析](../docs/design/02-evaluation.md)。
+- 仅比较同成员、同 Release、问题、轮次和种子。对每个阶段按顺序核对原生块标识和内容摘要。相同前缀不足以证明全序列一致。候选或排序不同、观测不足、索引挂载或严格对照缺证时，限制为完整配置差异。上游一致时，仍须有已核验来源和组装阶段证据损失量才可定位改善。每次检查复用已有产物，不发起检索。
+- 获准的案例提供三个阶段的首个差异位置及前五项可验证的段落、单元格或字符范围。无定位时返回空数组。原始块 ID、内容摘要、完整原文、提示与 Gold 均不随之公开。图上的成本仅汇总已成功计量的查询输入与输出 Token，含查询嵌入，不含建库、预热和额外评审。计量有缺口时显示未知。
+
 ### 各阶段的模型调用
 
 原生 A/B 使用[自带适配器](../adapters/lightrag/README.md#控制面托管的原生查询)、支持 Mix 的产品配置、已核验的目标源码摘要及两个 OpenAI 兼容模型。将提供方、模型名和不可变版本同时固定在计划、WorkerPin、执行策略和网关路由中。版本由部署方核验并固定，网关拒绝上游明确报告的版本冲突。建议预先准备离线分词器缓存，并限制子进程出站网络仅可连接 Worker 的回环服务。

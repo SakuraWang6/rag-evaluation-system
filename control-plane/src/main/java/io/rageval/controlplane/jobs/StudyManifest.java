@@ -137,12 +137,54 @@ class StudyManifest {
         for (var exclusion : analysis.get("exclusions")) {
             require(exclusion.isTextual() && !exclusion.asText().isBlank(), 422, "INVALID_EXCLUSION");
         }
+        if (analysis.has("inference")) {
+            validateInference(analysis);
+            return;
+        }
         var limits = analysis.path("thresholds");
         require(limits.size() == 2, 422, "INVALID_THRESHOLDS");
         for (String name : List.of("minimum_gain", "evidence_coverage")) {
             var value = limits.path(name);
             require(value.isNumber() && value.asDouble() >= 0 && value.asDouble() <= 1, 422, "INVALID_THRESHOLDS");
         }
+    }
+
+    private void validateInference(JsonNode analysis) {
+        var plan = analysis.path("inference");
+        var rules = plan.path("domains");
+        require(plan.isObject() && plan.size() == 9 && rules.isObject() && !rules.isEmpty()
+                && "document-bootstrap/1".equals(field(plan, "version"))
+                && Set.of("SYNTHETIC", "PUBLIC_HOLDOUT").contains(field(plan, "data_kind"))
+                && "centered_bootstrap_greater".equals(field(plan, "primary_test"))
+                && "registered_domains".equals(field(plan, "correction_scope"))
+                && "complete_pairs".equals(field(plan, "missing_policy"))
+                && "v1".equals(field(analysis, "scoring_rubric"))
+                && "document_bootstrap".equals(field(analysis, "uncertainty"))
+                && "holm".equals(field(analysis, "correction"))
+                && analysis.path("exclusions").isEmpty(), 422, "INVALID_INFERENCE_PLAN");
+        decimal(plan, "confidence_level", 0.90, 0.99);
+        integer(plan, "resamples", 1000, 100_000);
+        integer(plan, "seed", 0, Integer.MAX_VALUE);
+        rules.fields().forEachRemaining(entry -> {
+            var rule = entry.getValue();
+            require(entry.getKey().matches("[A-Za-z0-9_-]{1,80}") && rule.isObject() && rule.size() == 3,
+                    422, "INVALID_DOMAIN_RULE");
+            integer(rule, "minimum_documents", 2, 1_000_000);
+            decimal(rule, "minimum_gain", 0, 1);
+            decimal(rule, "evidence_coverage", 0, 1);
+        });
+    }
+
+    private static void decimal(JsonNode plan, String key, double minimum, double maximum) {
+        var value = plan.path(key);
+        require(value.isNumber() && value.asDouble() >= minimum && value.asDouble() <= maximum,
+                422, "INVALID_INFERENCE_PLAN");
+    }
+
+    private static void integer(JsonNode plan, String key, int minimum, int maximum) {
+        var value = plan.path(key);
+        require(value.isIntegralNumber() && value.canConvertToInt() && value.intValue() >= minimum
+                && value.intValue() <= maximum, 422, "INVALID_INFERENCE_PLAN");
     }
 
     void revalidate(JsonNode manifest) {

@@ -91,10 +91,15 @@ class StudyLifecycleTest extends GovernanceSupport {
         var recipient = headers("recipient", ROLE);
         var report = exchange("GET", path, null, recipient);
         assertThat(report.status()).isEqualTo(200);
+        assertThat(report.body().at("/domains/0/attribution/upstream_differences").intValue()).isOne();
+        assertThat(report.body().at("/domains/0/attribution/scope").asText()).isEqualTo("CONFIGURATION_ONLY");
         var row = report.body().required("case_index").get(0);
         String detail = API + "runs/" + row.required("run_id").asText() + "/cases/" + row.required("case_id").asText()
                 + "?repetition=1&disclosure_id=" + access + "&report_digest=" + frozen.required("report_digest").asText();
-        assertThat(exchange("GET", detail, null, recipient).status()).isEqualTo(200);
+        var caseView = exchange("GET", detail, null, recipient);
+        assertThat(caseView.status()).isEqualTo(200);
+        assertThat(caseView.body().at("/comparison/stages/1/first_difference").intValue()).isEqualTo(2);
+        assertThat(caseView.body().toString()).doesNotContain("rank-fixture-", "content_sha256");
         UUID grant = jdbc.queryForObject("SELECT grant_id FROM sealed_test_grants", UUID.class);
         String resource = API + "grants/" + grant;
         var auditor = headers("auditor", "approver");

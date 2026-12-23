@@ -11,6 +11,40 @@ from rag_eval.worker.app import WorkerDefinition
 from tests.rag_eval_platform.index_worker_fixture import NondeterministicGraph
 
 
+def _rank_fixture(result, reverse):
+    """Change only two spare ranks inside the Worker, before validation or publication."""
+    from rag_eval.contracts.observation import UnifiedTrace
+
+    trace = result.trace
+    source = trace.ingestion_catalog.items[0]
+    original = trace.raw_retrieval.items[0]
+    extras = [
+        source.model_copy(update={"native_chunk_id": f"rank-fixture-{name}"})
+        for name in ("x", "y")
+    ]
+
+    def order(stage, tail):
+        spare = tuple(
+            original.model_copy(
+                update={"native_chunk_id": chunk.native_chunk_id, "native_rank": rank}
+            )
+            for rank, chunk in enumerate(tail, 2)
+        )
+        return stage.model_copy(update={"items": (original, *spare)})
+
+    fields = dict(trace)
+    for key in ("schema_version", "trace_digest", "provenance_map_digest"):
+        fields.pop(key)
+    fields.update(
+        ingestion_catalog=trace.ingestion_catalog.model_copy(
+            update={"items": (source, *extras)}
+        ),
+        raw_retrieval=order(trace.raw_retrieval, extras),
+        ranked_retrieval=order(trace.ranked_retrieval, extras[::-1] if reverse else extras),
+    )
+    return result.model_copy(update={"trace": UnifiedTrace.build(**fields)})
+
+
 class ManagedGraph(NondeterministicGraph):
     """Fail in an actual isolated Worker, or make one real Java gateway call."""
 
@@ -31,6 +65,8 @@ class ManagedGraph(NondeterministicGraph):
             )
             assert result["choices"][0]["message"]["content"] == "private-answer"
         result = await super().query(prepared_system, request)
+        if config.get("paired_rank_fixture"):
+            return _rank_fixture(result, config["context_policy"] == "protected_text_kg")
         if "营业收入" in request.question and "百分之几" in request.question:
             from rag_eval.contracts.observation import ContentObservation, UnifiedTrace
 
@@ -195,9 +231,11 @@ def prepare_sealed_pair(service, home: Path):
     benchmark = store.formal.resolve_native_benchmark(release, seed=17)
     identity = service.system_resolver.plan_identity("fake-rag", expected_adapter_id="fake")
     for arm in ("A", "B"):
-        experiment = service.experiments.get(arm).model_copy(
+        original = service.experiments.get(arm)
+        experiment = original.model_copy(
             update={
                 "experiment_id": f"sealed-{arm}",
+                "adapter_config": original.adapter_config | {"paired_rank_fixture": True},
                 "dataset_release_id": release,
                 "case_ids": None,
                 "case_selection_id": benchmark.case_selection_id,

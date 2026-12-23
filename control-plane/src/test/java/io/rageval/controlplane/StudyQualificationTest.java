@@ -167,7 +167,28 @@ class StudyQualificationTest extends GovernanceSupport {
         wrong = request.deepCopy();
         wrong.withObject("/analysis").put("gold_revealed_at", "2026-01-01");
         assertThat(preview(wrong).status()).isEqualTo(422);
+        for (var key : List.of("seed", "resamples", "confidence_level", "missing_policy", "correction_scope")) {
+            wrong = request.deepCopy();
+            wrong.withObject("/analysis/inference").put(key, false);
+            assertThat(preview(wrong).status()).isEqualTo(422);
+        }
+        wrong = request.deepCopy();
+        wrong.withObject("/analysis/inference/domains/valid").put("minimum_documents", 1);
+        assertThat(preview(wrong).status()).isEqualTo(422);
+        wrong = request.deepCopy();
+        var domains = wrong.withObject("/analysis/inference/domains");
+        domains.set("other", domains.remove("valid"));
+        assertThat(preview(wrong).status()).isEqualTo(422);
+        wrong = request.deepCopy();
+        wrong.withObject("/analysis/inference").put("data_kind", "PUBLIC_HOLDOUT");
+        assertThat(preview(wrong).status()).isEqualTo(409);
+        wrong = request.deepCopy();
+        wrong.withObject("/analysis").remove("inference");
+        wrong.withObject("/analysis/thresholds").put("minimum_gain", 0).put("evidence_coverage", 1);
+        assertThat(preview(wrong).status()).isEqualTo(422);
         var result = preview(request);
+        assertThat(result.body().at("/analysis/inference"))
+                .isEqualTo(mapper.readTree(mapper.writeValueAsBytes(request.at("/analysis/inference"))));
         assertThat(result.status()).as(result.body().toString()).isEqualTo(201);
         assertThat(result.body().required("classification").asText()).isEqualTo("CONFIRMATORY");
         assertThat(count("SELECT count(*) FROM eval_jobs")).isZero();

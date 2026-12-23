@@ -53,24 +53,31 @@ class StudyReports {
             return summary(id);
         }
         String classification = row.get("classification").toString();
-        if (classification.equals("CONFIRMATORY") && !fullyMetered(registration)) {
+        boolean metered = fullyMetered(registration);
+        if (classification.equals("CONFIRMATORY") && !metered) {
             classification = "EXPLORATORY";
         }
         var request = store.mapper.createObjectNode().put("registration_id", registration.toString())
                 .put("registration_digest", pin).put("study_id", row.get("study_id").toString())
-                .put("classification", classification);
+                .put("classification", classification).put("metering_complete", metered);
         request.set("analysis", manifest.required("analysis"));
         var runs = request.putArray("runs");
         jdbc.query("""
-                SELECT r.run_id,r.artifact_digest,j.plan_digest,s.domain,a.arm_code,j.member_id,j.experiment_id
+                SELECT r.run_id,r.artifact_digest,j.plan_digest,s.domain,a.arm_code,j.member_id,j.experiment_id,
+                       a.config_digest, (SELECT SUM(u.input_tokens + COALESCE(u.output_tokens,0))
+                           FROM llm_usage_ledger u WHERE u.job_id=j.job_id AND u.run_id=r.run_id
+                             AND u.registration_id=j.registration_id AND u.phase='query' AND u.outcome='SUCCESS')
                 FROM eval_jobs j JOIN eval_runs r USING (job_id) JOIN benchmark_suites s USING (suite_id)
                 JOIN study_arms a USING (study_id,arm_id) WHERE j.registration_id=?
                 ORDER BY s.domain,j.member_id,a.arm_code
                 """, rs -> {
-            runs.addObject().put("run_id", rs.getString(1)).put("artifact_digest", rs.getString(2))
+            var run = runs.addObject().put("run_id", rs.getString(1)).put("artifact_digest", rs.getString(2))
                     .put("plan_digest", rs.getString(3)).put("domain", rs.getString(4))
                     .put("arm_code", rs.getString(5)).put("member_id", rs.getString(6))
-                    .put("experiment_id", rs.getString(7));
+                    .put("experiment_id", rs.getString(7)).put("config_digest", rs.getString(8));
+            if (metered && rs.getObject(9) != null) {
+                run.put("query_tokens", rs.getLong(9));
+            }
         }, registration);
         require(runs.size() == manifest.required("plans").size(), 409, "BATCH_INCOMPLETE");
         var reply = python.report(true, CanonicalJson.bytes(request));

@@ -54,5 +54,6 @@ class HybridVersionTest extends MeteredStudySupport {
         var report = postAs("curator", "custodian", "reports", registration, 201);
         assertThat(report.required("classification").asText()).isEqualTo("CONFIRMATORY");
         assertThat(report.required("report_digest").asText()).startsWith("sha256:");
+        verifySyntheticResults(report);
     }
 }

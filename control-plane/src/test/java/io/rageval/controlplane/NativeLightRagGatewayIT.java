@@ -161,6 +161,7 @@ class NativeLightRagGatewayIT extends MeteredStudySupport {
         assertThat(usage.toString()).doesNotContain("Reedbank", "high_level_keywords", KEY, "Bearer ");
         var frozen = postAs("curator", "custodian", "reports", registered, 201);
         assertThat(frozen.required("classification").asText()).isEqualTo("CONFIRMATORY");
+        verifySyntheticResults(frozen);
         System.out.printf("Managed %s: %d upstream calls, %d ledger rows, %d extraction, %d keywords, %d answers%n",
                 arms, requests.size(), usage.size(), builds, keywords.get(), answers.get());
     }

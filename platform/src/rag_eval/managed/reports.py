@@ -18,7 +18,9 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from rag_eval.artifact_contract import artifact_digest, canonical_artifact_bytes
 from rag_eval.contracts.benchmark import BenchmarkAnswerKindV2
 from rag_eval.contracts.observation import ObservationStatus
+from rag_eval.managed import attribution
 from rag_eval.managed.admission import Dispatch
+from rag_eval.managed.inference import infer, plan_for
 from rag_eval.managed.protocols import protocol_for
 from rag_eval.managed.qualification import strict_pair, strict_reference
 from rag_eval.managed.receipts import publication
@@ -49,6 +51,8 @@ class RunPin(_Model):
     member_id: UUID
     domain: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,80}$")
     arm_code: Identifier
+    config_digest: Digest | None = None
+    query_tokens: int | None = Field(default=None, ge=0)
 
 
 class FreezeRequest(_Model):
@@ -58,6 +62,7 @@ class FreezeRequest(_Model):
     classification: Classification
     analysis: dict[str, object]
     runs: tuple[RunPin, ...] = Field(min_length=2)
+    metering_complete: bool = False
 
     @model_validator(mode="after")
     def check_batch(self):
@@ -70,6 +75,23 @@ class FreezeRequest(_Model):
         arms = {run.arm_code for run in self.runs}
         members = {run.member_id for run in self.runs}
         protocol_for(self.analysis).validate_codes(arms)
+        plan_for(self.analysis, {run.domain for run in self.runs})
+        if any(
+            len(
+                {
+                    getattr(run, attribute)
+                    for run in self.runs
+                    if getattr(run, key) == value
+                }
+            )
+            != 1
+            for attribute, key, values in (
+                ("domain", "member_id", members),
+                ("config_digest", "arm_code", arms),
+            )
+            for value in values
+        ):
+            raise ValueError("inconsistent domain or configuration")
         if len({(run.member_id, run.arm_code) for run in self.runs}) != len(
             self.runs
         ) or len(members) * len(arms) != len(self.runs):
@@ -113,10 +135,16 @@ class Decision(_Model):
     support_verdict: Literal["supported", "unsupported", "needs_review"] | None = None
     correctness_digest: Digest
     support_digest: Digest
+    observations: attribution.Observations | None = None
+    comparison: dict | None = None
+    synthetic: bool = False
+    failed: bool = False
+    worker_identity_digest: Digest | None = None
 
 
 class Snapshot(_Model):
-    version: Literal["managed-report/1"] = "managed-report/1"
+    version: Literal["managed-report/1", "managed-report/2"] = "managed-report/1"
+    projection: dict | None = None
     batch: FreezeRequest
     classification: Classification
     decisions: tuple[Decision, ...]
@@ -126,6 +154,7 @@ class Snapshot(_Model):
 def _verified_cases(service: PlatformService, batch: FreezeRequest):
     """Java checks the registration matrix. Independently check all execution pins."""
     members = {}
+    sources = {}
     analysis_digest = digest_json(batch.analysis)
     protocol = protocol_for(batch.analysis)
     for run in batch.runs:
@@ -147,6 +176,10 @@ def _verified_cases(service: PlatformService, batch: FreezeRequest):
                 dispatch.plan_digest == record.resolved_plan_digest == run.plan_digest
             )
             or record.artifact_digest != run.artifact_digest
+            or (
+                run.config_digest
+                and run.config_digest != dispatch.expected.get("config_digest")
+            )
         ):
             raise ValueError("unverified study run")
         protocol.check_role(run.arm_code, dispatch.expected)
@@ -162,14 +195,37 @@ def _verified_cases(service: PlatformService, batch: FreezeRequest):
         )
         if members.setdefault(run.member_id, pair) != pair:
             raise ValueError("unpaired study arms")
-        authorization_digest = dispatch.authorization
+        source = plan.original_document.source_sha256
+        if sources.setdefault(source, run.member_id) != run.member_id:
+            raise ValueError("duplicate document in the study")
         reader = service.run_history.artifact_reader(run.run_id)
+        receipts = reader.manifest().ingestion_receipts
+        expected = {
+            (case_id, repetition, plan.seed + repetition - 1)
+            for case_id in plan.case_ids
+            for repetition in range(1, plan.repetitions + 1)
+        }
         for case in reader.cases():
-            yield run, case, authorization_digest
+            key = case.case_id, case.repetition, case.seed
+            if key not in expected:
+                raise ValueError("unregistered case, repetition or seed")
+            expected.remove(key)
+            receipt = (
+                receipts[case.repetition - 1]
+                if len(receipts) == plan.repetitions
+                else None
+            )
+            yield run, case, dispatch, receipt
+        if expected:
+            raise ValueError("incomplete frozen document")
 
 
 def _decision(
-    service: PlatformService, run: RunPin, case: RunArtifactCaseV2, authorization: str
+    service: PlatformService,
+    run: RunPin,
+    case: RunArtifactCaseV2,
+    dispatch: Dispatch,
+    receipt,
 ) -> Decision:
     # Freeze the effective verdict and the digest of each complete ledger. A
     # revision that only changes the review note still creates a new version.
@@ -204,13 +260,21 @@ def _decision(
         verdict = "unavailable"
     elif decision:
         verdict = decision.verdict.value
+    research = dispatch.expected.get("research") or {}
     return Decision(
         run_id=run_id,
         case_id=case.case_id,
         repetition=case.repetition,
         case_digest=case.case_digest,
-        view_digest=digest_json(_case_view(run, case, verdict)),
-        authorization_digest=authorization,
+        view_digest=digest_json(_observed_view(run, case, verdict)),
+        authorization_digest=dispatch.authorization,
+        observations=attribution.observe(case, receipt),
+        failed=case.status != "completed",
+        synthetic=research.get("synthetic") is True
+        or any(
+            route.startswith("mock/") for route in research.get("required_models", [])
+        ),
+        worker_identity_digest=research.get("worker_identity_digest"),
         answerable=case.gold_answer.kind != BenchmarkAnswerKindV2.ABSTAIN,
         evidence_observed=case.evidence_judgment.status.value == "observed",
         verdict=verdict,
@@ -294,7 +358,9 @@ def _domains(batch: FreezeRequest, decisions: tuple[Decision, ...]) -> list[dict
     return domains
 
 
-def _classification(service, batch, decisions, domains) -> Classification:
+def _classification(
+    service, batch, decisions, domains, *, controls=None
+) -> Classification:
     first, second = protocol_for(batch.analysis).pair
     if (
         batch.classification != "CONFIRMATORY"
@@ -311,7 +377,8 @@ def _classification(service, batch, decisions, domains) -> Classification:
     floor = (
         thresholds.get("evidence_coverage") if isinstance(thresholds, dict) else None
     )
-    if type(floor) not in (int, float) or not 0 <= floor <= 1:
+    plan = plan_for(batch.analysis, {pin.domain for pin in batch.runs})
+    if plan is None and (type(floor) not in (int, float) or not 0 <= floor <= 1):
         return "EXPLORATORY"
     pins = {pin.run_id: pin for pin in batch.runs}
     coverage = defaultdict(list)
@@ -319,12 +386,22 @@ def _classification(service, batch, decisions, domains) -> Classification:
         pin = pins[decision.run_id]
         if pin.arm_code in (first, second) and decision.answerable:
             coverage[pin.domain, pin.arm_code].append(decision.evidence_observed)
-    if any(fmean(scores) < floor for scores in coverage.values()):
+    if any(
+        fmean(scores) < (plan.domains[domain].evidence_coverage if plan else floor)
+        for (domain, _), scores in coverage.items()
+    ):
         return "EXPLORATORY"
     pairs = {(pin.member_id, pin.arm_code): pin.run_id for pin in batch.runs}
     for pin in batch.runs:
-        if pin.arm_code == first and not strict_pair(
-            service, pin.run_id, pairs[pin.member_id, second], analysis=batch.analysis
+        if pin.arm_code == first and not (
+            controls[pin.member_id]
+            if controls is not None
+            else strict_pair(
+                service,
+                pin.run_id,
+                pairs[pin.member_id, second],
+                analysis=batch.analysis,
+            )
         ):
             return "EXPLORATORY"
         if pin.arm_code not in (first, second) and not strict_reference(
@@ -332,6 +409,150 @@ def _classification(service, batch, decisions, domains) -> Classification:
         ):
             return "EXPLORATORY"
     return "CONFIRMATORY"
+
+
+def _results(batch: FreezeRequest, decisions, controls):
+    """Project complete document clusters and pair observations without another retrieval."""
+    protocol = protocol_for(batch.analysis)
+    first, second = protocol.pair
+    by_id = {pin.run_id: pin for pin in batch.runs}
+    pins = {(pin.member_id, pin.arm_code): pin for pin in batch.runs}
+    groups = defaultdict(lambda: defaultdict(dict))
+    for row in decisions:
+        pin = by_id[row.run_id]
+        key = pin.member_id, row.case_id, row.repetition
+        rows = groups[pin.member_id][pin.arm_code]
+        if key in rows:
+            raise ValueError("duplicate report coordinate")
+        rows[key] = row
+
+    domains = _domains(batch, decisions)
+    diagnostics = {}
+    for summary in domains:
+        name = summary["domain"]
+        members = sorted({run.member_id for run in batch.runs if run.domain == name})
+        documents = []
+        alignments = []
+        for member in members:
+            arms = groups[member]
+            baseline = arms[first]
+            if not baseline or any(
+                set(rows) != set(baseline) for rows in arms.values()
+            ):
+                raise ValueError("unpaired case coordinates")
+            scores = []
+            for code in sorted(arms):
+                stats = _arm_stats(code, arms[code])
+                scores.append({"run_id": pins[member, code].run_id, **stats})
+            rates = {score["arm_code"]: score["pass_rate"] for score in scores}
+            a, b = rates[first], rates[second]
+            planned = paired = 0
+            questions = set()
+            for key, left in baseline.items():
+                right = arms[second][key]
+                diagnosis = attribution.diagnose(
+                    left,
+                    right,
+                    shared=protocol.share_index,
+                    controlled=controls[member],
+                )
+                alignments.append(diagnosis)
+                for row in (left, right):
+                    diagnostics[row.run_id, row.case_id, row.repetition] = diagnosis
+                if left.answerable:
+                    questions.add(left.case_id)
+                    planned += 1
+                    paired += {left.verdict, right.verdict} <= {"correct", "incorrect"}
+            documents.append(
+                {
+                    "member_id": str(member),
+                    "arms": scores,
+                    "questions": len(questions),
+                    "planned": planned,
+                    "paired": paired,
+                    "missing": planned - paired,
+                    "delta": None if a is None or b is None else b - a,
+                }
+            )
+        summary.update(
+            document_results=documents,
+            planned=sum(doc["planned"] for doc in documents),
+            questions=sum(doc["questions"] for doc in documents),
+            attribution=attribution.summarize(alignments),
+        )
+        for arm in summary["arms"]:
+            code = arm["arm_code"]
+            selected = [pins[member, code] for member in members]
+            rows = [row for member in members for row in groups[member][code].values()]
+            coverage = [row.evidence_observed for row in rows if row.answerable]
+            workers = {row.worker_identity_digest for row in rows}
+            tokens = [pin.query_tokens for pin in selected]
+            measured = batch.metering_complete and None not in tokens
+            arm.update(
+                primary=code in protocol.pair,
+                adapter_id=protocol.roles[code]["adapter"],
+                config_digest=selected[0].config_digest,
+                worker_identity_digest=next(iter(workers))
+                if len(workers) == 1
+                else None,
+                queries=len(rows),
+                failed=sum(row.failed for row in rows),
+                needs_review=sum(row.verdict == "needs_review" for row in rows),
+                unavailable=sum(row.verdict == "unavailable" for row in rows),
+                evidence_observed=sum(coverage),
+                evidence_coverage=fmean(coverage) if coverage else None,
+                query_tokens=sum(tokens) if measured else None,
+                tokens_per_query=sum(tokens) / len(rows) if measured else None,
+            )
+    return domains, diagnostics
+
+
+def _freeze_projection(service, batch, decisions):
+    first, second = protocol_for(batch.analysis).pair
+    pins = {(run.member_id, run.arm_code): run.run_id for run in batch.runs}
+    controls = {
+        run.member_id: strict_pair(
+            service, run.run_id, pins[run.member_id, second], analysis=batch.analysis
+        )
+        for run in batch.runs
+        if run.arm_code == first
+    }
+    domains, diagnostics = _results(batch, decisions, controls)
+    plan = plan_for(batch.analysis, {domain["domain"] for domain in domains})
+    kind = plan.data_kind if plan else "UNSPECIFIED"
+    if any(row.synthetic for row in decisions):
+        kind = "SYNTHETIC"
+    classification = _classification(
+        service, batch, decisions, domains, controls=controls
+    )
+    if not batch.metering_complete:
+        classification = "EXPLORATORY"
+    assessment = infer(domains, plan, classification=classification, data_kind=kind)
+    projection = {
+        "domains": domains,
+        "inference": assessment,
+        "metering_complete": batch.metering_complete,
+        "comparison_eligible": all(controls.values()),
+        "protocol_version": batch.analysis.get("protocol", {}).get(
+            "version", "native-context/1"
+        ),
+    }
+    pinned = tuple(
+        row.model_copy(
+            update={
+                "comparison": diagnostics.get((row.run_id, row.case_id, row.repetition))
+            }
+        )
+        for row in decisions
+    )
+    return Snapshot(
+        version="managed-report/2",
+        batch=batch,
+        classification=classification,
+        decisions=pinned,
+        projection=projection,
+        domains_digest=digest_json(projection),
+    )
 
 
 def _path(service: PlatformService, study: UUID, digest: str) -> Path:
@@ -349,16 +570,9 @@ def freeze_report(service: PlatformService, request: FreezeRequest) -> dict:
         update={"runs": tuple(sorted(request.runs, key=lambda run: run.run_id))}
     )
     decisions = tuple(
-        _decision(service, run, case, authorization)
-        for run, case, authorization in _verified_cases(service, batch)
+        _decision(service, *verified) for verified in _verified_cases(service, batch)
     )
-    domains = _domains(batch, decisions)
-    snapshot = Snapshot(
-        batch=batch,
-        classification=_classification(service, batch, decisions, domains),
-        decisions=decisions,
-        domains_digest=digest_json(domains),
-    )
+    snapshot = _freeze_projection(service, batch, decisions)
     raw = canonical_artifact_bytes(snapshot)
     digest = artifact_digest(snapshot)
     destination = _path(service, batch.study_id, digest)
@@ -479,6 +693,32 @@ def _case_view(run: RunPin, case: RunArtifactCaseV2, verdict: str) -> dict:
     }
 
 
+def _observed_view(run: RunPin, case: RunArtifactCaseV2, verdict: str) -> dict:
+    # No extra source text. A small ranked list of verified DOCX coordinates
+    # lets a recipient inspect the same case without expanding the snippet budget.
+    trace = case.adapter_result.trace if case.adapter_result else None
+    stages = []
+    for name, stage in attribution.stages(trace).items():
+        observed = stage and stage.observation_status == ObservationStatus.OBSERVED
+        stages.append(
+            {
+                "stage": name,
+                "observation_status": stage.observation_status.value
+                if stage
+                else "unobserved",
+                "completeness": stage.completeness.value if stage else "unknown",
+                "item_count": len(stage.items) if observed else None,
+                "positions": [
+                    {"rank": item.native_rank, "locations": _locations(trace, item)}
+                    for item in stage.items[:5]
+                ]
+                if observed
+                else [],
+            }
+        )
+    return _case_view(run, case, verdict) | {"stages": stages}
+
+
 def read_report(service: PlatformService, query: ReadRequest) -> dict:
     raw = _path(service, query.study_id, query.report_digest).read_bytes()
     if "sha256:" + hashlib.sha256(raw).hexdigest() != query.report_digest:
@@ -493,21 +733,31 @@ def read_report(service: PlatformService, query: ReadRequest) -> dict:
     requested = (query.run_id, query.case_id, query.repetition)
     selected = None
     # Recheck the entire batch even when only one case was requested.
-    for (run, case, authorization), decision in zip(
+    historical = snapshot.version == "managed-report/1"
+    for (run, case, dispatch, receipt), decision in zip(
         _verified_cases(service, batch), snapshot.decisions, strict=True
     ):
         identity = (run.run_id, case.case_id, case.repetition)
         if (
             identity != (decision.run_id, decision.case_id, decision.repetition)
             or case.case_digest != decision.case_digest
-            or authorization != decision.authorization_digest
+            or dispatch.authorization != decision.authorization_digest
+            or (
+                not historical
+                and attribution.observe(case, receipt) != decision.observations
+            )
         ):
             raise ValueError("case identity mismatch")
         if identity == requested:
             # A new projection policy must never expand an older disclosure.
-            selected = _case_view(run, case, decision.verdict)
+            project = _case_view if historical else _observed_view
+            selected = project(run, case, decision.verdict)
             if digest_json(selected) != decision.view_digest:
                 raise ValueError("case projection mismatch")
+            if not historical:
+                selected.update(
+                    version=snapshot.version, comparison=decision.comparison
+                )
     header = {
         "study_id": str(batch.study_id),
         "registration_id": str(batch.registration_id),
@@ -517,6 +767,15 @@ def read_report(service: PlatformService, query: ReadRequest) -> dict:
         if selected is None:
             raise ValueError("case outside the approved report")
         return header | selected
+    if not historical:
+        projection = snapshot.projection
+        if not projection or digest_json(projection) != snapshot.domains_digest:
+            raise ValueError("domain projection mismatch")
+        return (
+            header
+            | {"classification": snapshot.classification, "version": snapshot.version}
+            | projection
+        )
     domains = _domains(batch, snapshot.decisions)
     if digest_json(domains) != snapshot.domains_digest:
         raise ValueError("domain projection mismatch")

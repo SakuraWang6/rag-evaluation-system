@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -215,6 +216,10 @@ def test_frozen_versions_are_immutable_and_revalidate_the_whole_batch(
         assert summary.headers["cache-control"] == "no-store"
         assert "restricted-grading-policy" not in summary.text
         assert summary.json()["domains"][0]["documents"] == 1
+        stages = summary.json()["domains"][0]["attribution"]
+        assert stages["scope"] == "CONFIGURATION_ONLY"
+        assert stages["upstream_differences"] == 1
+        assert stages["stages"][0]["matched"] == stages["stages"][1]["different"] == 1
         assert _post(client, "read", query).status_code == 403
         run_id = batch["runs"][0]["run_id"]
         case = service.run_history.artifact_reader(run_id).cases()[0]
@@ -233,6 +238,8 @@ def test_frozen_versions_are_immutable_and_revalidate_the_whole_batch(
         assert row.status_code == 200
         assert row.json()["question"] == case.question
         assert row.json()["evidence"][0]["locations"] == []
+        assert row.json()["comparison"]["stages"][1]["first_difference"] == 2
+        assert "rank-fixture-" not in row.text
         assert case.adapter_result.trace.answer.content not in row.text
         assert (
             not {"gold", "prompt", "trace", "review", "error", "reference_answer"}
@@ -269,6 +276,42 @@ def test_frozen_versions_are_immutable_and_revalidate_the_whole_batch(
             / (old["report_digest"][7:] + ".json")
         )
         frozen = reports.Snapshot.model_validate_json(path.read_bytes())
+        # Recreate the original immutable v1 encoding. A current reader must
+        # still verify it, without exposing the newly approved v2 fields.
+        historical = frozen.model_dump(mode="json", exclude={"projection"})
+        historical["version"] = "managed-report/1"
+        historical["domains_digest"] = reports.digest_json(
+            reports._domains(frozen.batch, frozen.decisions)
+        )
+        historical["batch"].pop("metering_complete")
+        for pin in historical["batch"]["runs"]:
+            pin.pop("config_digest")
+            pin.pop("query_tokens")
+        for pin, item in zip(frozen.batch.runs, historical["decisions"], strict=True):
+            source = service.run_history.artifact_reader(pin.run_id).cases()[0]
+            item["view_digest"] = reports.digest_json(
+                reports._case_view(pin, source, item["verdict"])
+            )
+            for key in (
+                "observations",
+                "comparison",
+                "synthetic",
+                "failed",
+                "worker_identity_digest",
+            ):
+                item.pop(key)
+        legacy = (
+            json.dumps(historical, sort_keys=True, separators=(",", ":")) + "\n"
+        ).encode()
+        legacy_digest = hashlib.sha256(legacy).hexdigest()
+        path.with_name(legacy_digest + ".json").write_bytes(legacy)
+        prior = old | {"report_digest": "sha256:" + legacy_digest}
+        legacy_summary = _post(client, "read", _access(prior))
+        assert legacy_summary.status_code == 200
+        assert "inference" not in legacy_summary.text
+        legacy_case = _post(client, "read", _access(prior, **coordinates))
+        assert legacy_case.status_code == 200
+        assert "stages" not in legacy_case.text and "comparison" not in legacy_case.text
         # Even full scores and an optimistic controller cannot promote a fake worker.
         formal = frozen.batch.model_copy(update={"classification": "CONFIRMATORY"})
         judged = tuple(
@@ -397,3 +440,73 @@ def test_snippets_never_export_untrusted_locator_metadata_and_mask_secrets():
     assert _locations(trace, item) == [{"row_index": 2, "column_index": 3}]
     item.native_chunk_id = "different"
     assert not _locations(trace, item)
+
+
+def test_registered_two_document_example_weights_documents_and_not_repetitions():
+    request = _batch()
+    rows = []
+    controls = {}
+    for document, questions, scores in (("X", 2, (2, 3)), ("Y", 8, (12, 12))):
+        member = uuid4()
+        controls[member] = True
+        for code, passed in zip("ABCD", (*scores, 0, 1), strict=True):
+            run = uuid4().hex
+            request["runs"].append(
+                {
+                    "run_id": run,
+                    "member_id": str(member),
+                    "arm_code": code,
+                    "experiment_id": f"{document}-{code}",
+                    "domain": "qasper",
+                    "plan_digest": DIGEST,
+                    "artifact_digest": DIGEST,
+                    "query_tokens": 3 * questions * 2,
+                }
+            )
+            for i in range(questions * 2):
+                rows.append(
+                    Decision(
+                        run_id=run,
+                        case_id=f"q{i // 2}",
+                        repetition=1 + i % 2,
+                        case_digest=DIGEST,
+                        view_digest=DIGEST,
+                        authorization_digest=DIGEST,
+                        answerable=True,
+                        evidence_observed=True,
+                        verdict="correct" if i < passed else "incorrect",
+                        correctness_digest=DIGEST,
+                        support_digest=DIGEST,
+                    )
+                )
+    request["metering_complete"] = True
+    batch = FreezeRequest.model_validate_json(json.dumps(request))
+    (summary,), comparisons = reports._results(batch, rows, controls)
+    assert [arm["pass_rate"] for arm in summary["arms"][:2]] == [0.625, 0.75]
+    assert summary["delta"] == 0.125
+    assert summary["questions"] == 10 and summary["paired"] == summary["planned"] == 20
+    assert len(comparisons) == 40
+    assert sorted(d["delta"] for d in summary["document_results"]) == [0.0, 0.25]
+    assert summary["arms"][0]["tokens_per_query"] == 3
+    assert summary["arms"][0]["query_tokens"] == 60
+    with_reference = request["runs"]
+    request["runs"] = [
+        item for item in with_reference if item["arm_code"] in ("A", "B")
+    ]
+    selected = {item["run_id"] for item in request["runs"]}
+    (pair,), _ = reports._results(
+        FreezeRequest.model_validate_json(json.dumps(request)),
+        [row for row in rows if row.run_id in selected],
+        controls,
+    )
+    for field in (
+        "delta",
+        "questions",
+        "planned",
+        "paired",
+        "wins",
+        "losses",
+        "ties",
+        "attribution",
+    ):
+        assert pair[field] == summary[field]

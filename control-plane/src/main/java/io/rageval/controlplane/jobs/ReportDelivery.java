@@ -4,7 +4,6 @@ import static io.rageval.controlplane.jobs.Job.require;
 import static io.rageval.controlplane.jobs.Job.uuid;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.rageval.controlplane.api.GatewayException;
 import io.rageval.controlplane.gateway.CanonicalJson;
@@ -68,7 +67,7 @@ class ReportDelivery {
             require(actor.equals(Job.field(scope, "subject_id")) && store.jdbc.queryForObject("""
                     SELECT EXISTS (SELECT FROM disclosure_redemptions WHERE request_id=?)
                     """, Boolean.class, uuid(scope, "request_id")), 403, "DISCLOSURE_FORBIDDEN");
-            checkProjection(scope, result);
+            ReportProjection.check(scope, result);
             if (run == null) {
                 addCaseIndex(result, uuid(scope, "registration_id"));
             }
@@ -116,43 +115,5 @@ class ReportDelivery {
             items.addObject().put("run_id", rs.getString(1)).put("domain", rs.getString(2))
                     .put("arm_code", rs.getString(3)).put("case_id", rs.getString(4)).put("repetition", rs.getInt(5));
         }, registration);
-    }
-
-    // Fail closed if a newer engine adds an unreviewed field, even in a nested object.
-    private static void checkProjection(ObjectNode scope, ObjectNode result) {
-        for (String key : Set.of("study_id", "registration_id", "report_digest", "run_id", "case_id", "repetition")) {
-            require(scope.path(key).equals(result.path(key)), 409, "ARTIFACT_INVALID");
-        }
-        if (scope.has("run_id")) {
-            fields(result, "evidence", "study_id", "registration_id", "report_digest", "run_id", "case_id",
-                    "repetition", "domain", "arm_code", "question", "answer", "verdict");
-            for (var item : result.get("evidence")) {
-                fields(item, "locations", "rank", "snippet");
-                for (var location : item.get("locations")) {
-                    var allowed = Set.of("body_ordinal", "paragraph_index", "table_index", "row_index", "column_index",
-                            "text_start", "text_end");
-                    require(location.isObject(), 409, "ARTIFACT_INVALID");
-                    location.fields().forEachRemaining(entry -> require(allowed.contains(entry.getKey())
-                            && entry.getValue().isIntegralNumber(), 409, "ARTIFACT_INVALID"));
-                }
-            }
-        } else {
-            fields(result, "domains", "study_id", "registration_id", "report_digest", "classification");
-            for (var domain : result.get("domains")) {
-                fields(domain, "arms", "domain", "documents", "wins", "losses", "ties", "paired", "missing", "delta");
-                for (var arm : domain.get("arms")) {
-                    fields(arm, null, "arm_code", "answerable", "judged", "correct", "pass_rate", "unanswerable",
-                            "correct_refusals");
-                }
-            }
-        }
-    }
-
-    private static void fields(JsonNode node, String array, String... scalars) {
-        require(node.isObject() && node.size() == scalars.length + (array == null ? 0 : 1)
-                && (array == null || node.path(array).isArray()), 409, "ARTIFACT_INVALID");
-        for (var key : scalars) {
-            require(node.path(key).isValueNode(), 409, "ARTIFACT_INVALID");
-        }
     }
 }

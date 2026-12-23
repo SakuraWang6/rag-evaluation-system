@@ -111,7 +111,7 @@ abstract class GovernanceSupport extends ManagedTestSupport {
         return UUID.fromString(response.body().required("suite_id").asText());
     }
 
-    ObjectNode studyBody(List<UUID> suiteIds) {
+    ObjectNode studyBody(List<UUID> suiteIds) throws Exception {
         var body = mapper.createObjectNode();
         var selected = body.putArray("suite_ids");
         suiteIds.forEach(id -> selected.add(id.toString()));
@@ -119,7 +119,17 @@ abstract class GovernanceSupport extends ManagedTestSupport {
         var analysis = body.putObject("analysis").put("primary_metric", "answer_pass_rate")
                 .put("paired_comparison", "A:B").put("scoring_rubric", "v1")
                 .put("uncertainty", "document_bootstrap").put("correction", "holm");
-        analysis.putObject("thresholds").put("minimum_gain", 0.03).put("evidence_coverage", 0.8);
+        var inference = analysis.putObject("inference").put("version", "document-bootstrap/1")
+                .put("data_kind", "SYNTHETIC").put("primary_test", "centered_bootstrap_greater")
+                .put("correction_scope", "registered_domains").put("missing_policy", "complete_pairs")
+                .put("confidence_level", 0.95).put("resamples", 2000).put("seed", 17);
+        var domains = inference.putObject("domains");
+        for (var suite : suiteIds) {
+            var catalog = exchange("GET", "/api/v1/suites/" + suite, null, headers("owner", "researcher"));
+            var domain = catalog.body().required("domain").asText();
+            domains.putObject(domain).put("minimum_documents", 20).put("minimum_gain", 0.03)
+                    .put("evidence_coverage", 0.8);
+        }
         analysis.putArray("exclusions");
         body.putObject("execution_policy").put("concurrency", 1).put("failure_policy", "fail")
                 .put("share_index", true).putArray("allowed_models");

@@ -6,11 +6,12 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from rag_eval.adapters.target import check_lightrag_target
 from rag_eval.contracts.run import ExperimentSpec
 from rag_eval.contracts.wire import WorkerIdentityV2
+from rag_eval.managed.inference import InferencePlan
 from rag_eval.managed.protocols import VERSION_TREATMENT, protocol_for
 from rag_eval.runs.plans import ResolvedRunPlanV2, digest_json
 
@@ -107,10 +108,20 @@ class _StudyAnalysis(BaseModel):
     paired_comparison: str
     protocol: dict[str, object] | None = None
     scoring_rubric: Literal["v1"]
-    thresholds: _Thresholds
+    thresholds: _Thresholds | None = None
+    inference: InferencePlan | None = None
     uncertainty: Literal["document_bootstrap"]
     correction: Literal["holm"]
     exclusions: list[str] = Field(max_length=0)
+
+    @model_validator(mode="after")
+    def check_domain_rules(self):
+        # Registrations predating document-bootstrap/1 are descriptive only.
+        if self.model_fields_set & {"thresholds", "inference"} != (
+            {"inference"} if self.inference else {"thresholds"}
+        ) or (not self.inference and not self.thresholds):
+            raise ValueError("missing or conflicting study thresholds")
+        return self
 
 
 class WorkerPin(BaseModel):

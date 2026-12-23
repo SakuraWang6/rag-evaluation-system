@@ -88,6 +88,41 @@ abstract class MeteredStudySupport extends GovernanceSupport {
         return (ObjectNode) response.body();
     }
 
+    void verifySyntheticResults(ObjectNode frozen) throws Exception {
+        var request = mapper.createObjectNode().put("subject_id", "owner")
+                .put("registration_id", frozen.required("registration_id").asText())
+                .put("report_digest", frozen.required("report_digest").asText())
+                .put("expires_at", Instant.now().plusSeconds(900).toString())
+                .put("reason", "inspect synthetic metered results");
+        var issued = postAs("reviewer", "approver", "disclosures", request, 201);
+        var path = API + "studies/" + frozen.required("study_id").asText() + "/report?disclosure_id="
+                + issued.required("disclosure_id").asText() + "&report_digest=" + frozen.required("report_digest").asText();
+        var response = exchange("GET", path, null, headers("owner", "researcher"));
+        assertThat(response.status()).as(response.body().toString()).isEqualTo(200);
+        var report = response.body();
+        assertThat(report.required("classification").asText()).isEqualTo("CONFIRMATORY");
+        assertThat(report.required("metering_complete").asBoolean()).isTrue();
+        assertThat(report.required("comparison_eligible").asBoolean()).isTrue();
+        assertThat(report.at("/inference/data_kind").asText()).isEqualTo("SYNTHETIC");
+        assertThat(report.at("/inference/effect").asText()).isEqualTo("NOT_ESTABLISHED");
+        var domain = report.at("/domains/0");
+        assertThat(domain.at("/inference/status").asText()).isEqualTo("DESCRIPTIVE");
+        assertThat(domain.at("/inference/reasons").toString()).contains("INSUFFICIENT_DOCUMENTS", "SYNTHETIC");
+        assertThat(domain.at("/inference/lower").isNull()).isTrue();
+        assertThat(domain.at("/inference/adjusted_p_value").isNull()).isTrue();
+        for (var arm : domain.required("arms")) {
+            int measured = count("""
+                    SELECT sum(input_tokens+coalesce(output_tokens,0)) FROM llm_usage_ledger u
+                    JOIN eval_jobs j USING(job_id) JOIN study_arms a USING(arm_id)
+                    WHERE a.arm_code=? AND u.phase='query' AND u.outcome='SUCCESS'
+                    """, arm.required("arm_code").asText());
+            assertThat(arm.required("query_tokens").intValue()).isEqualTo(measured).isPositive();
+            assertThat(arm.required("tokens_per_query").asDouble())
+                    .isEqualTo((double) measured / arm.required("queries").intValue());
+        }
+        assertThat(report.toString()).doesNotContain("Reedbank", "content_sha256", "prompt_trace", "api_key");
+    }
+
     ObjectNode approveAndStart(ObjectNode study) throws Exception {
         var proposed = postAs("owner", "researcher", "studies", study, 201);
         assertThat(proposed.required("classification").asText()).isEqualTo("CONFIRMATORY");

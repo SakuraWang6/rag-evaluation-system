@@ -203,20 +203,34 @@ class St024Test extends GovernanceSupport {
     private void checkReport(JsonNode report) {
         assertThat(report.required("classification").asText()).isEqualTo("EXPLORATORY");
         assertThat(report.required("case_index")).hasSize(300);
+        assertThat(report.required("version").asText()).isEqualTo("managed-report/2");
+        assertThat(report.at("/inference/data_kind").asText()).isEqualTo("SYNTHETIC");
+        assertThat(report.at("/inference/effect").asText()).isEqualTo("NOT_ESTABLISHED");
+        assertThat(report.required("metering_complete").asBoolean()).isFalse();
         var domains = report.required("domains");
         assertThat(domains).extracting(domain -> domain.required("domain").asText()).containsExactly("qasper", "tatqa");
         for (var domain : domains) {
             assertThat(domain.required("documents").asInt()).isEqualTo(5);
+            assertThat(domain.required("document_results")).hasSize(5);
+            assertThat(domain.at("/inference/status").asText()).isEqualTo("DESCRIPTIVE");
+            assertThat(domain.at("/inference/reasons").toString()).contains("SYNTHETIC", "INSUFFICIENT_DOCUMENTS");
+            assertThat(domain.at("/inference/adjusted_p_value").isNull()).isTrue();
+            assertThat(domain.at("/attribution/paired").intValue()).isEqualTo(50);
+            assertThat(domain.at("/attribution/stages")).hasSize(3);
             var arms = domain.required("arms");
             assertThat(arms).extracting(arm -> arm.required("arm_code").asText()).containsExactly("A", "B", "C");
             for (var arm : arms) {
                 assertThat(arm.required("answerable").asInt()).isEqualTo(50);
+                assertThat(arm.required("tokens_per_query").isNull()).isTrue();
             }
         }
     }
 
     private void checkRevenue(JsonNode detail, String run) {
         assertThat(detail.required("run_id").asText()).isEqualTo(run);
+        assertThat(detail.required("stages")).hasSize(3);
+        assertThat(detail.at("/comparison/shared_index_verified").asBoolean()).isTrue();
+        assertThat(detail.at("/comparison/stages")).hasSize(3);
         assertThat(detail.required("case_id").asText()).isEqualTo("F03-Q02");
         assertThat(detail.required("repetition").asInt()).isOne();
         assertThat(detail.required("domain").asText()).isEqualTo("tatqa");

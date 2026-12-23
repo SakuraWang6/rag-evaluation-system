@@ -68,8 +68,22 @@ class StudyQualification {
             policy.set("model_profile", role.required("metering"));
             ModelStages.resolve(expected, policy);
         }
+        var analysis = manifest.required("analysis");
+        var inference = analysis.path("inference");
+        require(rehearsal || inference.isObject(), 422, "INFERENCE_PLAN_REQUIRED");
+        if (inference.isObject()) {
+            var domains = new HashSet<String>();
+            manifest.required("suites").forEach(suite -> domains.add(field(suite, "domain")));
+            var rules = inference.required("domains");
+            require(domains.size() == rules.size() && domains.stream().allMatch(rules::has),
+                    422, "INFERENCE_FAMILY_MISMATCH");
+            if ("PUBLIC_HOLDOUT".equals(field(inference, "data_kind"))) {
+                require(!rehearsal && required.stream().noneMatch(model -> model.startsWith("mock/")),
+                        409, "SYNTHETIC_STUDY");
+                require(domains.size() == 2, 422, "INFERENCE_FAMILY_MISMATCH");
+            }
+        }
         if (!rehearsal) {
-            var analysis = manifest.required("analysis");
             require("v1".equals(field(analysis, "scoring_rubric"))
                     && "document_bootstrap".equals(field(analysis, "uncertainty"))
                     && "holm".equals(field(analysis, "correction"))
