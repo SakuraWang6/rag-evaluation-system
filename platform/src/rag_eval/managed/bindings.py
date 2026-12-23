@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -100,6 +101,29 @@ class BoundPlan:
         }
 
 
+class PlanPublications:
+    """Authenticate each full matrix once while resolving a report's individual pins."""
+
+    def __init__(self) -> None:
+        self._matrices: dict[Path, tuple[Publication, bytes]] = {}
+
+    def read(self, path: Path) -> Publication:
+        entry = self._matrices.get(path)
+        if entry is None:
+            raw = path.read_bytes()
+            entry = Publication.model_validate_json(raw), hashlib.sha256(raw).digest()
+            self._matrices[path] = entry
+        return entry[0]
+
+    def verify(self) -> None:
+        for path, (_, digest) in self._matrices.items():
+            if (
+                path.is_symlink()
+                or hashlib.sha256(path.read_bytes()).digest() != digest
+            ):
+                raise ValueError("plan publication changed during report verification")
+
+
 def binding(
     home: Path,
     experiment_id: str,
@@ -108,6 +132,7 @@ def binding(
     *,
     seed: int,
     repetitions: int,
+    publications: PlanPublications | None = None,
 ) -> BoundPlan | None:
     match = re.fullmatch(r"mp-([0-9a-f]{64})-(\d+)-([A-Za-z0-9_]+)", experiment_id)
     if not match:
@@ -116,7 +141,11 @@ def binding(
     path = _marker(home, key)
     if path.is_symlink():
         raise ValueError("invalid plan batch")
-    publication = Publication.model_validate_json(path.read_bytes())
+    publication = (
+        publications.read(path)
+        if publications is not None
+        else Publication.model_validate_json(path.read_bytes())
+    )
     batch = publication.batch
     if (
         batch.digest[7:] != key

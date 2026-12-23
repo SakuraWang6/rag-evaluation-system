@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Literal
 
@@ -164,12 +165,13 @@ def _load_links(
     references: dict[str, str],
     *,
     verify_source: bool = False,
+    load: Callable[[str], PublicImportResult] | None = None,
 ) -> tuple[FamilyEvidence, ...]:
     cache = {}
     found = []
     for grouping, digest in references.items():
         if digest not in cache:
-            result = load_pinned_import(formal, digest)
+            result = load(digest) if load else load_pinned_import(formal, digest)
             if verify_source:
                 verify_source_checksum(formal, result.metadata.source_sha256)
             cache[digest] = _observations(result)
@@ -181,9 +183,13 @@ def _load_links(
 
 
 def observed_links(
-    db: sqlite3.Connection, formal: FormalDatasetReleaseService
+    db: sqlite3.Connection,
+    formal: FormalDatasetReleaseService,
+    load: Callable[[str], PublicImportResult],
 ) -> tuple[FamilyEvidence, ...]:
-    return _load_links(formal, dict(db.execute("SELECT * FROM observed_links")))
+    return _load_links(
+        formal, dict(db.execute("SELECT * FROM observed_links")), load=load
+    )
 
 
 def inspect_links(

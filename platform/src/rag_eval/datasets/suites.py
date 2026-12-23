@@ -7,12 +7,14 @@ manifest bytes include no paths, wall clock, database IDs or mutable balances.
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import sqlite3
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, computed_field
@@ -326,6 +328,126 @@ def _member_rows(manifest: BenchmarkSuiteManifest) -> list[tuple]:
     )
 
 
+class ReleaseIndex:
+    """Verified membership for a single operation, never reused by later requests."""
+
+    def __init__(
+        self,
+        store: BenchmarkSuiteStore,
+        db: sqlite3.Connection,
+        identity: os.stat_result,
+    ) -> None:
+        self.store = store
+        self._db = db
+        self._identity = identity
+        self._version = db.execute("PRAGMA data_version").fetchone()
+        self._releases: dict[str, tuple[Split, str | None, str, str]] = {}
+        self._positions: dict[tuple[str, str], SuitePosition] = {}
+        self._blocked: dict[str, str] = {}
+        for item in conflicts(db):
+            if item.status != "false_link":
+                reason = f"family overlap {item.status}: {item.finding.digest}"
+                self._blocked.update(dict.fromkeys(item.finding.families, reason))
+        self._blocked_releases: dict[str, str] = {}
+        self._blocked_suites: dict[str, str] = {}
+        self._dev_sources: dict[str, tuple[str, ...]] = {}
+        self._files: dict[Path, os.stat_result] = {}
+
+    def _track_import(self, digest: str) -> None:
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ValueError("invalid public import digest")
+        path = self.store.formal.releases.root / "public-imports" / f"{digest}.json"
+        if path.is_symlink():
+            raise ValueError("unsafe public import")
+        self._files[path] = path.stat()
+
+    def _register(self, digest: str, manifest: BenchmarkSuiteManifest) -> None:
+        # _registered has already verified the family split/pool joins. The
+        # whole manifest and its member index have been matched to their ledger.
+        if manifest.split == "dev":
+            self._dev_sources[digest] = manifest.source_checksums
+        for ordinal, member in enumerate(manifest.members):
+            key = member.release_id
+            pin = (
+                manifest.split,
+                manifest.pool_key,
+                member.release_digest,
+                member.source_digest,
+            )
+            if self._releases.setdefault(key, pin) != pin:
+                raise ValueError("release membership drift")
+            self._positions[key, digest] = SuitePosition(
+                manifest.suite_key,
+                manifest.revision,
+                digest,
+                ordinal,
+                len(manifest.members),
+            )
+            if reason := self._blocked.get(member.family_key):
+                self._blocked_releases[key] = reason
+                self._blocked_suites[digest] = reason
+
+    def _check_registry(self) -> None:
+        path = self.store.path
+        if (
+            path.parent.is_symlink()
+            or not os.path.samestat(self._identity, path.lstat())
+            or self._db.execute("PRAGMA data_version").fetchone() != self._version
+        ):
+            raise ValueError("suite registry changed during verification")
+
+    def release_split(
+        self,
+        release_id: str,
+        release_digest: str,
+        source_digest: str,
+        *,
+        expected: SuitePosition | None = None,
+    ) -> Split | None:
+        self._check_registry()
+        if reason := self._blocked_releases.get(release_id):
+            raise ValueError(reason)
+        pin = self._releases.get(release_id)
+        if pin and pin[2:] != (release_digest, source_digest):
+            raise ValueError("release membership drift")
+        if expected:
+            digest = expected.manifest_digest
+            if reason := self._blocked_suites.get(digest):
+                raise ValueError(reason)
+            if self._positions.get((release_id, digest)) != expected:
+                raise ValueError("member position differs from frozen batch")
+            if digest in self._dev_sources:
+                root = self.store.formal.releases.root / "public-imports" / "sources"
+                for checksum in self._dev_sources[digest]:
+                    path = root / f"{checksum}.json"
+                    if path not in self._files:
+                        before = path.lstat()
+                        verify_source_checksum(self.store.formal, checksum)
+                        self._files[path] = before
+                del self._dev_sources[digest]
+        return pin[0] if pin else None
+
+    @contextmanager
+    def publication_guard(self) -> Iterator[None]:
+        # No locks during qualification, inference or serialization. A short
+        # writer reservation prevents a conflict landing between this last
+        # check and atomic publication, including when SQLite uses WAL.
+        self._check_registry()
+        with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            self._check_registry()
+            for path, before in self._files.items():
+                current = path.lstat()
+                if (
+                    not os.path.samestat(before, current)
+                    or current.st_mtime_ns != before.st_mtime_ns
+                    or current.st_ctime_ns != before.st_ctime_ns
+                    or current.st_size != before.st_size
+                ):
+                    raise ValueError("pinned import changed during verification")
+            yield
+
+
 class BenchmarkSuiteStore:
     def __init__(
         self,
@@ -370,9 +492,22 @@ class BenchmarkSuiteStore:
         results: tuple[PublicImportResult, ...],
         *,
         admission: bool = False,
+        index: ReleaseIndex | None = None,
     ) -> FamilyAssignments:
         prior = _registered(db)
-        retained = (*self._history(db, results), *observed_links(db, self.formal))
+        cache = {result.digest: result for result in results}
+
+        def load(digest: str) -> PublicImportResult:
+            if digest not in cache:
+                if index is not None:
+                    index._track_import(digest)
+                cache[digest] = load_pinned_import(self.formal, digest)
+            return cache[digest]
+
+        retained = (
+            *self._history(db, results, load, index),
+            *observed_links(db, self.formal, load),
+        )
         if admission:
             # No admission writes have occurred. A new overlap must survive
             # rejection even though the entire publication rolls back.
@@ -400,9 +535,10 @@ class BenchmarkSuiteStore:
         self,
         db: sqlite3.Connection,
         results: tuple[PublicImportResult, ...],
+        load: Callable[[str], PublicImportResult],
+        index: ReleaseIndex | None,
     ) -> Iterator[FamilyEvidence]:
         """Check every historical member and derive omitted evidence from pinned ledgers."""
-        cache = {result.digest: result for result in results}
         frozen: set[str] = set()
         origins: dict[str, tuple[str, bool]] = {}
 
@@ -424,11 +560,10 @@ class BenchmarkSuiteStore:
                 raise ValueError("historical suite manifest digest mismatch")
             self._check_registration(db, manifest)
             for digest in manifest.import_digests:
-                frozen.add(digest)
-                if digest not in cache:
-                    cache[digest] = load_pinned_import(self.formal, digest)
-                    check_origin(cache[digest])
-            pinned = tuple(cache[digest] for digest in manifest.import_digests)
+                if digest not in frozen:
+                    check_origin(load(digest))
+                    frozen.add(digest)
+            pinned = tuple(load(digest) for digest in manifest.import_digests)
             _require_complete(pinned)
             provenance = _provenance(
                 SuiteRequest(
@@ -448,11 +583,13 @@ class BenchmarkSuiteStore:
             ):
                 raise ValueError("historical suite source provenance mismatch")
             self._check_sources(manifest, pinned)
+            if index is not None:
+                index._register(key, manifest)
         # Every source contributes to connectivity, including an unselected
         # candidate or a damaged record with no admitted questions. The pinned
         # ledgers are authoritative; never maintain a second copy of their text.
         for digest in sorted(frozen):
-            result = cache[digest]
+            result = load(digest)
             for doc in (*result.documents, *result.excluded_sources):
                 yield FamilyEvidence.from_document(result.metadata, doc)
 
@@ -827,6 +964,17 @@ class BenchmarkSuiteStore:
                 raise ValueError("release is not available for development")
             require_clear(db, {family for family, _ in rows})
 
+    @contextmanager
+    def release_index(self) -> Iterator[ReleaseIndex]:
+        """Build one checked view of membership without reading any question or Gold."""
+        identity = self.path.lstat()
+        with closing(self._connect()) as db:
+            with db:
+                db.execute("BEGIN")
+                index = ReleaseIndex(self, db, identity)
+                self._group(db, (), index=index)
+            yield index
+
     def release_split(
         self,
         release_id: str,
@@ -835,56 +983,10 @@ class BenchmarkSuiteStore:
         *,
         expected: SuitePosition | None = None,
     ) -> Split | None:
-        """Check membership and dev source digests without parsing any question or Gold."""
-        with closing(self._connect()) as db, db:
-            db.execute("BEGIN")
-            self._group(db, ())
-            rows = db.execute(
-                """SELECT s.manifest, f.split, f.pool_key
-                FROM suite_members m
-                LEFT JOIN benchmark_suites s USING(manifest_digest)
-                LEFT JOIN document_families f USING(family_key)
-                WHERE m.release_id=?""",
-                (release_id,),
-            ).fetchall()
-            scope = None
-            matched = expected is None
-            for payload, split, pool in rows:
-                if payload is None:
-                    raise ValueError("missing suite registration")
-                manifest = BenchmarkSuiteManifest.model_validate_json(payload)
-                self._check_registration(db, manifest)
-                member = next(m for m in manifest.members if m.release_id == release_id)
-                require_clear(db, {member.family_key})
-                if (
-                    (manifest.split, manifest.pool_key) != (split, pool)
-                    or (scope is not None and scope != (split, pool))
-                    or member.release_digest != release_digest
-                    or member.source_digest != source_digest
-                ):
-                    raise ValueError("release membership drift")
-                scope = manifest.split, manifest.pool_key
-                if expected and (
-                    manifest.suite_key == expected.suite_key
-                    and manifest.revision == expected.revision
-                    and manifest.manifest_digest == expected.manifest_digest
-                ):
-                    require_clear(db, {m.family_key for m in manifest.members})
-                    if (
-                        len(manifest.members) != expected.member_count
-                        or not 0 <= expected.ordinal < expected.member_count
-                        or manifest.members[expected.ordinal] != member
-                    ):
-                        raise ValueError("member position differs from frozen batch")
-                    if split == "dev":
-                        for checksum in manifest.source_checksums:
-                            verify_source_checksum(self.formal, checksum)
-                    matched = True
-            if not matched:
-                raise ValueError(
-                    "plan no longer belongs to the registered suite revision"
-                )
-            return scope[0] if scope is not None else None
+        with self.release_index() as index:
+            return index.release_split(
+                release_id, release_digest, source_digest, expected=expected
+            )
 
     def _stored(
         self,

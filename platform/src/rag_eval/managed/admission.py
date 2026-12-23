@@ -3,17 +3,19 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, Self
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from rag_eval.contracts.run import ExperimentSpec
 from rag_eval.datasets.curation import curation_store
-from rag_eval.datasets.suites import SuitePosition
+from rag_eval.datasets.suites import ReleaseIndex, SuitePosition
 from rag_eval.evaluation.answers import ANSWER_SCORER_VERSION
-from rag_eval.managed.bindings import Batch, binding
+from rag_eval.managed.bindings import Batch, PlanPublications, binding
 from rag_eval.managed.protocols import VERSION_TREATMENT
 from rag_eval.managed.research import GATEWAY_FACTORIES, Research
 from rag_eval.runs.index_snapshots import IndexRegistration
@@ -237,11 +239,55 @@ class Admission:
         )
 
 
+class BatchChecks:
+    """One request's checked catalog and matrices. Never cache a run or an authorization."""
+
+    def __init__(self, service: PlatformService) -> None:
+        self._service = service
+        self._resources = ExitStack()
+        self._closed = False
+        self._index: ReleaseIndex | None = None
+        self.publications = PlanPublications()
+
+    def __enter__(self) -> Self:
+        if self._closed:
+            raise ValueError("expired batch verification")
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self._closed = True
+        self._resources.close()
+
+    def resolve(self, service: PlatformService, experiment_id: str) -> Admission:
+        if self._closed or service is not self._service:
+            raise ValueError("batch verification belongs to another request")
+        return _resolve(service, experiment_id, self)
+
+    def membership(self) -> ReleaseIndex:
+        if self._closed:
+            raise ValueError("expired batch verification")
+        if self._index is None:
+            self._service.home_access.require_managed()
+            store = curation_store(self._service)
+            self._index = self._resources.enter_context(store.release_index())
+        return self._index
+
+    @contextmanager
+    def publication_guard(self) -> Iterator[None]:
+        if self._closed:
+            raise ValueError("expired batch verification")
+        guard = self._index.publication_guard() if self._index else nullcontext()
+        with guard:
+            self.publications.verify()
+            yield
+
+
 def _catalog(
     service: PlatformService,
     plan: ResolvedRunPlanV2,
     batch: Batch | None,
     ordinal: int,
+    index: ReleaseIndex | None,
 ) -> tuple[FormalDatasetReleaseService, Split]:
     public = service.formal_datasets
     if public is None:
@@ -252,9 +298,14 @@ def _catalog(
     # The curator retains both partitions. Only a published development
     # Release may also exist in the standalone catalog.
     service.home_access.require_managed()
-    store = curation_store(service)
+    if index is None:
+        store = curation_store(service)
+        membership = store.release_split
+    else:
+        store = index.store
+        membership = index.release_split
     pin = plan.benchmark_release
-    split = store.release_split(
+    split = membership(
         pin.release_id,
         pin.release_digest,
         plan.original_document.source_sha256,
@@ -289,6 +340,12 @@ def _catalog(
 
 def resolve(service: PlatformService, experiment_id: str) -> Admission:
     """Recheck catalog pins. RunExecutor checks all bytes after the first heartbeat."""
+    return _resolve(service, experiment_id, None)
+
+
+def _resolve(
+    service: PlatformService, experiment_id: str, checks: BatchChecks | None
+) -> Admission:
     experiment = service.experiments.get(experiment_id)
     store = service.resolved_run_plans
     path = store.root / f"{safe_id(experiment_id)}.json"
@@ -304,6 +361,7 @@ def resolve(service: PlatformService, experiment_id: str) -> Admission:
         plan.metric_descriptors[0].scorer_digest,
         seed=plan.seed,
         repetitions=plan.repetitions,
+        publications=checks.publications if checks else None,
     )
     research = Research.resolve(
         service.paths.product / "managed-pins", experiment, plan
@@ -311,7 +369,11 @@ def resolve(service: PlatformService, experiment_id: str) -> Admission:
     if bound is None and not research.synthetic:
         raise ValueError("managed execution requires a published plan batch")
     catalog, split = _catalog(
-        service, plan, bound.batch if bound else None, bound.ordinal if bound else 0
+        service,
+        plan,
+        bound.batch if bound else None,
+        bound.ordinal if bound else 0,
+        checks.membership() if checks and bound else None,
     )
     if split == "sealed_test" and bound is None:
         raise ValueError("sealed execution requires a published plan batch")

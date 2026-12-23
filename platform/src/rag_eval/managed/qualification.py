@@ -13,13 +13,17 @@ from rag_eval.managed.protocols import protocol_for
 from rag_eval.managed.research import measured_fields
 
 if TYPE_CHECKING:
-    from rag_eval.contracts.research import ComparisonSpec
+    from rag_eval.managed.admission import Admission, BatchChecks
     from rag_eval.service import PlatformService
 
 
 def _verified_arm(
-    service: PlatformService, run_id: str, adapter_id: str, analysis: dict
-) -> tuple[ArtifactComparisonRunV2, ComparisonSpec | None]:
+    service: PlatformService,
+    run_id: str,
+    adapter_id: str,
+    analysis: dict,
+    checks: BatchChecks | None,
+) -> tuple[ArtifactComparisonRunV2, Admission]:
     if not re.fullmatch(r"[0-9a-f]{32}", run_id):
         raise ValueError("invalid managed run")
     path = service.paths.home / "managed" / run_id / "dispatch.json"
@@ -28,7 +32,8 @@ def _verified_arm(
     dispatch = Dispatch.model_validate_json(path.read_bytes())
     history = service.run_history
     record = history.get(run_id)
-    admission = resolve(service, record.experiment_id)
+    admit = checks.resolve if checks else resolve
+    admission = admit(service, record.experiment_id)
     admission.validate(dispatch)
     experiment = admission.experiment
     pin = admission.research.pin
@@ -83,29 +88,29 @@ def _verified_arm(
     else:
         for receipt in manifest.ingestion_receipts:
             pin.check_reference_receipt(receipt)
-    return ArtifactComparisonRunV2(
-        record, admission.plan, experiment
-    ), experiment.comparison_spec
+    return ArtifactComparisonRunV2(record, admission.plan, experiment), admission
 
 
 def strict_pair(
-    service: PlatformService, left_run_id: str, right_run_id: str, *, analysis: dict
+    service: PlatformService,
+    left_run_id: str,
+    right_run_id: str,
+    *,
+    analysis: dict,
+    checks: BatchChecks | None = None,
 ) -> bool:
     """Validate A then B. Scoring, adjudication and metering are separate gates."""
     try:
         protocol = protocol_for(analysis)
         left, right = protocol.pair
-        a, spec = _verified_arm(
-            service, left_run_id, protocol.roles[left]["adapter"], analysis
+        a, baseline = _verified_arm(
+            service, left_run_id, protocol.roles[left]["adapter"], analysis, checks
         )
-        b, other = _verified_arm(
-            service, right_run_id, protocol.roles[right]["adapter"], analysis
+        b, candidate = _verified_arm(
+            service, right_run_id, protocol.roles[right]["adapter"], analysis, checks
         )
         if not protocol.share_index:
-            identities = [
-                resolve(service, arm.plan.experiment_id).metadata() for arm in (a, b)
-            ]
-            first, second = identities
+            first, second = baseline.metadata(), candidate.metadata()
             if (
                 first["comparison_digest"] != second["comparison_digest"]
                 or first["research"]["version_digest"]
@@ -113,9 +118,10 @@ def strict_pair(
                 or first["system_digest"] == second["system_digest"]
             ):
                 return False
+        spec = baseline.experiment.comparison_spec
         if (
             spec is None
-            or spec != other
+            or spec != candidate.experiment.comparison_spec
             or spec.experiment_ids != [a.plan.experiment_id, b.plan.experiment_id]
         ):
             return False
@@ -133,7 +139,12 @@ def strict_pair(
 
 
 def strict_reference(
-    service: PlatformService, run_id: str, *, analysis: dict, arm_code: str
+    service: PlatformService,
+    run_id: str,
+    *,
+    analysis: dict,
+    arm_code: str,
+    checks: BatchChecks | None = None,
 ) -> bool:
     """C and D need matching execution evidence but are outside the A/B treatment."""
     try:
@@ -141,7 +152,7 @@ def strict_reference(
         if role["role"] != "reference":
             return False
         adapter = role["adapter"]
-        _verified_arm(service, run_id, adapter, analysis)
+        _verified_arm(service, run_id, adapter, analysis, checks)
         return True
     except (ValueError, OSError, KeyError, RuntimeError):
         return False

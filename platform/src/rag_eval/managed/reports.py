@@ -7,6 +7,7 @@ import hmac
 import os
 import re
 from collections import Counter, defaultdict
+from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 from statistics import fmean
@@ -20,7 +21,7 @@ from rag_eval.artifact_contract import artifact_digest, canonical_artifact_bytes
 from rag_eval.contracts.benchmark import BenchmarkAnswerKindV2
 from rag_eval.contracts.observation import ObservationCompleteness, ObservationStatus
 from rag_eval.managed import attribution
-from rag_eval.managed.admission import Dispatch
+from rag_eval.managed.admission import BatchChecks, Dispatch
 from rag_eval.managed.inference import infer, plan_for
 from rag_eval.managed.protocols import (
     ORIGINAL,
@@ -216,6 +217,12 @@ class Snapshot(_SnapshotFields):
         return self
 
 
+@dataclass(frozen=True, slots=True)
+class _VerifiedDispatch:
+    expected: dict[str, object]
+    authorization: str
+
+
 def _verified_cases(service: PlatformService, batch: _Batch):
     """Java checks the registration matrix. Independently check all execution pins."""
     members = {}
@@ -291,6 +298,9 @@ def _verified_cases(service: PlatformService, batch: _Batch):
             for repetition in range(1, plan.repetitions + 1)
         }
         applicable = {}
+        # The authorization covers every case ID. Compute it once per checked
+        # run and derive it anew on the next freeze or authorized read.
+        verified = _VerifiedDispatch(dispatch.expected, dispatch.authorization)
         for case in reader.cases():
             answerable = case.gold_answer.kind != BenchmarkAnswerKindV2.ABSTAIN
             if applicable.setdefault(case.case_id, answerable) != answerable:
@@ -304,7 +314,7 @@ def _verified_cases(service: PlatformService, batch: _Batch):
                 if len(receipts) == plan.repetitions
                 else None
             )
-            yield run, case, dispatch, receipt
+            yield run, case, verified, receipt
         if expected:
             raise ValueError("incomplete frozen document")
         if (
@@ -332,7 +342,7 @@ def _decision(
     service: PlatformService,
     run: RunPin,
     case: RunArtifactCaseV2,
-    dispatch: Dispatch,
+    dispatch: _VerifiedDispatch,
     receipt,
 ) -> Decision:
     # Freeze the effective verdict and the digest of each complete ledger. A
@@ -472,7 +482,7 @@ def _domains(batch: _Batch, decisions: tuple[_DecisionFields, ...]) -> list[dict
 
 
 def _classification(
-    service, batch, decisions, domains, *, controls=None
+    service, batch, decisions, domains, *, controls=None, checks=None
 ) -> Classification:
     first, second = batch.protocol.pair
     if (
@@ -494,11 +504,16 @@ def _classification(
                 pin.run_id,
                 pairs[pin.member_id, second],
                 analysis=batch.analysis,
+                checks=checks,
             )
         ):
             return "EXPLORATORY"
         if pin.arm_code not in (first, second) and not strict_reference(
-            service, pin.run_id, analysis=batch.analysis, arm_code=pin.arm_code
+            service,
+            pin.run_id,
+            analysis=batch.analysis,
+            arm_code=pin.arm_code,
+            checks=checks,
         ):
             return "EXPLORATORY"
     return "CONFIRMATORY"
@@ -643,7 +658,7 @@ def _results(batch: FreezeRequest, decisions, controls):
     return domains, diagnostics
 
 
-def _freeze_projection(service, batch, decisions):
+def _freeze_projection(service, batch, decisions, *, checks: BatchChecks | None = None):
     plan = plan_for(batch.analysis, {run.domain for run in batch.runs})
     if plan.data_kind == "PUBLIC_HOLDOUT" and any(row.synthetic for row in decisions):
         raise ValueError("synthetic execution cannot produce a public holdout report")
@@ -651,14 +666,18 @@ def _freeze_projection(service, batch, decisions):
     pins = {(run.member_id, run.arm_code): run.run_id for run in batch.runs}
     controls = {
         run.member_id: strict_pair(
-            service, run.run_id, pins[run.member_id, second], analysis=batch.analysis
+            service,
+            run.run_id,
+            pins[run.member_id, second],
+            analysis=batch.analysis,
+            checks=checks,
         )
         for run in batch.runs
         if run.arm_code == first
     }
     domains, diagnostics = _results(batch, decisions, controls)
     classification = _classification(
-        service, batch, decisions, domains, controls=controls
+        service, batch, decisions, domains, controls=controls, checks=checks
     )
     # A missing reference verdict is local. Missing accounting on any executed
     # arm invalidates the whole batch, even if the input flag claims otherwise.
@@ -712,7 +731,15 @@ def freeze_report(service: PlatformService, request: FreezeRequest) -> dict:
     decisions = tuple(
         _decision(service, *verified) for verified in _verified_cases(service, batch)
     )
-    snapshot = _freeze_projection(service, batch, decisions)
+    with BatchChecks(service) as checks:
+        snapshot = _freeze_projection(service, batch, decisions, checks=checks)
+        return _publish_report(service, snapshot, checks)
+
+
+def _publish_report(
+    service: PlatformService, snapshot: _Publication, checks: BatchChecks
+) -> dict:
+    batch = snapshot.batch
     raw = canonical_artifact_bytes(snapshot)
     digest = "sha256:" + hashlib.sha256(raw).hexdigest()
     destination = _path(service, batch.study_id, digest)
@@ -722,13 +749,14 @@ def freeze_report(service: PlatformService, request: FreezeRequest) -> dict:
         staging.write(raw)
         staging.flush()
         os.fsync(staging.fileno())
-        try:
-            os.link(staging.name, destination)
-        except FileExistsError:
-            if destination.is_symlink() or not hmac.compare_digest(
-                destination.read_bytes(), raw
-            ):
-                raise ValueError("report version conflict") from None
+        with checks.publication_guard():
+            try:
+                os.link(staging.name, destination)
+            except FileExistsError:
+                if destination.is_symlink() or not hmac.compare_digest(
+                    destination.read_bytes(), raw
+                ):
+                    raise ValueError("report version conflict") from None
     return {
         "study_id": str(batch.study_id),
         "registration_id": str(batch.registration_id),

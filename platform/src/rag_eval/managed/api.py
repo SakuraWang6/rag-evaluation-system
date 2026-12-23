@@ -16,7 +16,7 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from rag_eval.datasets.curation import curation_store
-from rag_eval.managed.admission import Attempt, Dispatch, resolve
+from rag_eval.managed.admission import Attempt, BatchChecks, Dispatch, resolve
 from rag_eval.managed.engine import ManagedEngine, preflight
 from rag_eval.managed.receipts import publication
 from rag_eval.managed.reports import (
@@ -28,6 +28,58 @@ from rag_eval.managed.reports import (
 )
 from rag_eval.runs.records import RunRecordStateV2
 from rag_eval.service import PlatformService
+
+MAX_RESOLVE_PLANS = 2048
+MAX_RESOLVE_BYTES = 512 * 1024
+MAX_RESOLVED_BYTES = 32 * 1024 * 1024
+
+
+async def _bounded_body(request: Request, limit: int) -> bytes:
+    payload = bytearray()
+    async for chunk in request.stream():
+        if len(payload) + len(chunk) > limit:
+            raise HTTPException(413, "REPORT_CAPACITY_EXCEEDED")
+        payload.extend(chunk)
+    return bytes(payload)
+
+
+def _resolve_batch(service: PlatformService, body: bytes) -> Response:
+    try:
+        data = json.loads(body)
+    except (ValueError, RecursionError):
+        raise HTTPException(422, "INVALID_EXPERIMENT_BATCH") from None
+    ids = data.get("experiment_ids") if isinstance(data, dict) else None
+    if (
+        not isinstance(ids, list)
+        or set(data) != {"experiment_ids"}
+        or not 1 <= len(ids) <= MAX_RESOLVE_PLANS
+        or any(
+            not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", key)
+            for key in ids
+        )
+        or len(set(ids)) != len(ids)
+    ):
+        raise HTTPException(422, "INVALID_EXPERIMENT_BATCH")
+
+    # Build the complete reply privately. A late failure must not leak a
+    # partial matrix or leave the caller guessing which plans were checked.
+    output = bytearray(b'{"plans":[')
+    probes = {}
+    with BatchChecks(service) as checks:
+        for i, key in enumerate(ids):
+            admitted = checks.resolve(service, key)
+            if admitted.plan.experiment_id != key:
+                raise ValueError("unexpected resolved experiment")
+            preflight(service, admitted, probes=probes)
+            row = JSONResponse(admitted.metadata()).body
+            if i:
+                output.extend(b",")
+            if len(output) + len(row) + 2 > MAX_RESOLVED_BYTES:
+                raise HTTPException(413, "REPORT_CAPACITY_EXCEEDED")
+            output.extend(row)
+        with checks.publication_guard():
+            output.extend(b"]}")
+            return Response(bytes(output), media_type="application/json")
 
 
 def _trace(request: Request) -> str:
@@ -140,6 +192,14 @@ def create_managed_app(
         await run_in_threadpool(preflight, service, admission)
         return admission.metadata()
 
+    @app.post("/internal/v1/plans/resolve-batch")
+    async def resolve_batch(request: Request):
+        body = await _bounded_body(request, MAX_RESOLVE_BYTES)
+        engine.tokens.verify(
+            request.headers.get("Authorization"), "resolve-batch", None, body
+        )
+        return await run_in_threadpool(_resolve_batch, service, body)
+
     @app.post("/internal/v1/suites/resolve")
     async def resolve_suite(request: Request):
         body = await request.body()
@@ -150,13 +210,7 @@ def create_managed_app(
 
     @app.post("/internal/v1/reports/freeze")
     async def freeze(request: Request):
-        payload = bytearray()
-        async for chunk in request.stream():
-            if len(payload) + len(chunk) > MAX_FREEZE_BYTES:
-                raise HTTPException(413, "REPORT_CAPACITY_EXCEEDED")
-            payload.extend(chunk)
-        body = bytes(payload)
-        del payload
+        body = await _bounded_body(request, MAX_FREEZE_BYTES)
         engine.tokens.verify(
             request.headers.get("Authorization"), "freeze-report", None, body
         )

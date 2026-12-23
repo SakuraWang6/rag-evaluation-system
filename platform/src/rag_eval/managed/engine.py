@@ -8,7 +8,7 @@ import logging
 import os
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Lock, Thread, current_thread
@@ -28,6 +28,7 @@ from rag_eval.managed.research import GATEWAY_FACTORIES, managed_models, native_
 from rag_eval.managed.tokens import Scope, ServiceTokens
 from rag_eval.runs.artifacts import ArtifactV2Reader
 from rag_eval.runs.models import ARTIFACT_V2_DIRECTORY
+from rag_eval.runs.plans import digest_json
 from rag_eval.runs.records import RunRecordStateV2, RunRecordV2
 from rag_eval.service import PlatformService
 from rag_eval.storage.atomic import atomic_write_bytes
@@ -94,7 +95,12 @@ def _managed_command(command: WorkerCommand, admitted: Admission) -> WorkerComma
     return replace(command, environment=environment)
 
 
-def preflight(service: PlatformService, admitted: Admission) -> None:
+def preflight(
+    service: PlatformService,
+    admitted: Admission,
+    *,
+    probes: dict[str, WorkerHealthV2] | None = None,
+) -> None:
     """Probe the pinned executable before grant allocation, without staging any data."""
     pin = admitted.research.pin
     if not pin:
@@ -108,7 +114,23 @@ def preflight(service: PlatformService, admitted: Admission) -> None:
         runtime_model_selection=experiment.runtime_model_selection,
     )
     command = _managed_command(resolved.command, admitted)
-    pin.check_health(probe_worker(service, resolved.provider, command), experiment)
+    if probes is None:
+        health = probe_worker(service, resolved.provider, command)
+    else:
+        # Cache only this request's health observation. Every plan still checks
+        # its target source, installed worker, command and exact model routes.
+        key = digest_json(
+            {
+                "provider": resolved.provider,
+                "command": asdict(command),
+                "connection_digest": experiment.connection_digest,
+                "pin": pin.model_dump(mode="json"),
+            }
+        )
+        if key not in probes:
+            probes[key] = probe_worker(service, resolved.provider, command)
+        health = probes[key]
+    pin.check_health(health, experiment)
 
 
 def probe_worker(

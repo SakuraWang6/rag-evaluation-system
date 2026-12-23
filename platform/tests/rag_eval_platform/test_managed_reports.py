@@ -385,7 +385,11 @@ def test_frozen_versions_are_immutable_and_revalidate_the_whole_batch(
             == "EXPLORATORY"
         )
         verify.assert_called_once_with(
-            service, run_id, batch["runs"][1]["run_id"], analysis=batch["analysis"]
+            service,
+            run_id,
+            batch["runs"][1]["run_id"],
+            analysis=batch["analysis"],
+            checks=None,
         )
         path.write_bytes(path.read_bytes() + b" ")
         assert _post(client, "read", _access(old)).status_code == 409
@@ -535,11 +539,18 @@ def test_document_weighting_and_missing_pairs_cannot_inflate_a_rate(monkeypatch)
             formal.runs[i].run_id,
             formal.runs[i + 1].run_id,
             analysis=formal.analysis,
+            checks=None,
         )
         for i in (0, 4)
     ]
     assert reference.call_args_list == [
-        call(None, pin.run_id, analysis=formal.analysis, arm_code=pin.arm_code)
+        call(
+            None,
+            pin.run_id,
+            analysis=formal.analysis,
+            arm_code=pin.arm_code,
+            checks=None,
+        )
         for pin in formal.runs
         if pin.arm_code in {"C", "D"}
     ]

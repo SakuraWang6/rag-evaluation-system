@@ -19,6 +19,7 @@ from rag_eval.contracts.research import (
 )
 from rag_eval.contracts.run import ExperimentSpec
 from rag_eval.datasets.curation import curation_store
+from rag_eval.datasets.suites import ReleaseIndex
 from rag_eval.managed.admission import Admission, _catalog
 from rag_eval.managed.bindings import Batch, PlanRequest, Publication
 from rag_eval.managed.deployment import DEVELOPMENT, Deployment
@@ -68,6 +69,7 @@ def _build(
     ordinal: int,
     code: str,
     benchmark: NativeBenchmarkReleaseV2,
+    index: ReleaseIndex,
 ) -> Admission:
     arm = deployment.arms[code]
     connection = service.products.get_connection(arm.connection_id)
@@ -125,7 +127,7 @@ def _build(
     )
     if not research.pin or research.pin != arm.pin:
         raise ValueError("unverified deployment")
-    catalog, split = _catalog(service, plan, batch, ordinal)
+    catalog, split = _catalog(service, plan, batch, ordinal, index)
     reference = ResolvedRunPlanReferenceV2(
         path=f"{service.resolved_run_plans.root.name}/{experiment.experiment_id}.json",
         digest=artifact_digest(plan),
@@ -133,16 +135,20 @@ def _build(
     return Admission(experiment, plan, reference, catalog, split, research)
 
 
-def _publish(service: PlatformService, batch: Batch, entries: list[Admission]) -> None:
+def _publish(
+    service: PlatformService,
+    batch: Batch,
+    entries: list[Admission],
+    index: ReleaseIndex,
+) -> None:
     """Verify all conflicts before writing. Uncommitted files cannot be resolved."""
     publication = Publication.from_plans(
         batch=batch,
         plans={item.plan.experiment_id: item.reference.digest for item in entries},
     )
     marker = batch.path(service.paths.home)
-    if marker.is_symlink() or (
-        marker.exists() and marker.read_bytes() != canonical_artifact_bytes(publication)
-    ):
+    published = marker.exists()
+    if marker.is_symlink():
         raise ValueError("existing batch differs")
     missing: list[Path] = []
     for item in entries:
@@ -154,20 +160,25 @@ def _publish(service: PlatformService, batch: Batch, entries: list[Admission]) -
             path = root / name
             if path.is_symlink():
                 raise ValueError("invalid plan location")
-            if not path.exists() and not marker.exists():
+            if not path.exists() and not published:
                 missing.append(path)
             elif path == service.experiments.root / name:
                 if service.experiments.get(item.experiment.experiment_id) != artifact:
                     raise ValueError("experiment conflict")
             elif path.read_bytes() != canonical_artifact_bytes(artifact):
                 raise ValueError("plan conflict")
-    if marker.exists():
-        return
+    if published:
+        expected = canonical_artifact_bytes(publication)
+        with index.publication_guard():
+            if marker.is_symlink() or marker.read_bytes() != expected:
+                raise ValueError("existing batch differs")
+            return
     try:
         for item in entries:
             service.resolved_run_plans.create(item.plan)
             service.experiments.create(item.experiment)
-        freeze_artifact(publication, marker)
+        with index.publication_guard():
+            freeze_artifact(publication, marker)
     except Exception:
         for path in missing:
             path.unlink(missing_ok=True)
@@ -192,32 +203,37 @@ def create_plans(service: PlatformService, request: PlanRequest) -> dict:
     catalog = service.formal_datasets if development else store.formal
     references = []
     entries = []
-    for ordinal, member in enumerate(suite.members):
-        benchmark = catalog.resolve_native_benchmark(member.release_id, seed=batch.seed)
-        if benchmark.release_digest != member.release_digest:
-            raise ValueError("release drift")
-        for code in deployment.arms:
-            item = _build(service, batch, deployment, ordinal, code, benchmark)
-            if (
-                item.split != suite.split
-                or len(item.plan.case_ids) != member.case_count
-            ):
-                raise ValueError("member coverage drift")
-            if ordinal == 0:
-                preflight(service, item)
-            entries.append(item)
-            references.append(
-                {
-                    "experiment_id": item.experiment.experiment_id,
-                    **(
-                        {"plan_digest": item.reference.digest}
-                        if development
-                        else {"arm_code": code}
-                    ),
-                }
+    with store.release_index() as index:
+        for ordinal, member in enumerate(suite.members):
+            benchmark = catalog.resolve_native_benchmark(
+                member.release_id, seed=batch.seed
             )
-    store.verify(batch.suite_key, batch.revision, batch.manifest_digest)
-    _publish(service, batch, entries)
+            if benchmark.release_digest != member.release_digest:
+                raise ValueError("release drift")
+            for code in deployment.arms:
+                item = _build(
+                    service, batch, deployment, ordinal, code, benchmark, index
+                )
+                if (
+                    item.split != suite.split
+                    or len(item.plan.case_ids) != member.case_count
+                ):
+                    raise ValueError("member coverage drift")
+                if ordinal == 0:
+                    preflight(service, item)
+                entries.append(item)
+                references.append(
+                    {
+                        "experiment_id": item.experiment.experiment_id,
+                        **(
+                            {"plan_digest": item.reference.digest}
+                            if development
+                            else {"arm_code": code}
+                        ),
+                    }
+                )
+        store.verify(batch.suite_key, batch.revision, batch.manifest_digest)
+        _publish(service, batch, entries, index)
     return {
         "suite_key": suite.suite_key,
         "revision": suite.revision,
