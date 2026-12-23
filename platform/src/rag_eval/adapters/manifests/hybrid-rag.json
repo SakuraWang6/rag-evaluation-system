@@ -7,6 +7,7 @@
   "docker_image": "rag-eval-adapter-hybrid-rag:0.1.0",
   "query_modes": ["hybrid"],
   "model_binding": "independent",
+  "retrieval_supported": true,
   "offline_bindings": ["deterministic", "deterministic_hash"],
   "managed_credential_keys": [
     "LLM_BINDING_API_KEY",

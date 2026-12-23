@@ -210,10 +210,17 @@ specific input. When adding reviewed coordinates, aliases or report IDs, keep
 the upstream pin, identify the edited revision and checksum its exact bytes.
 Do not use an unlabeled official test split for scoring.
 
-For an offline example, save the following as `metadata.json` in a private
-working directory. These values describe the bundled synthetic paper only.
+Declare `synthetic` as a JSON boolean on every import, including previews
+and prior development contacts. Set it to `true` for constructed examples
+and `false` for reviewed public sources. This records the origin of the
+material independently of the Worker or model used later.
 
-```json
+For an offline example, create a temporary review directory for the bundled
+synthetic paper. Use the same shell for the following commands.
+
+```bash
+REVIEW_DIR=$(mktemp -d)
+cat > "$REVIEW_DIR/metadata.json" <<'JSON'
 {
   "dataset": "qasper",
   "revision": "synthetic-1",
@@ -222,8 +229,10 @@ working directory. These values describe the bundled synthetic paper only.
   "distribution_terms": "May be redistributed with this development demo.",
   "source_split": "dev",
   "annotations_available": true,
+  "synthetic": true,
   "reviewer": "quick-demo-fixture"
 }
+JSON
 ```
 
 From the repository root, preview the proposed cases, answers, evidence
@@ -232,7 +241,8 @@ The preview file contains Gold and must stay with the custodian.
 
 ```bash
 SOURCE=platform/src/rag_eval/resources/quick-demo/qasper.json
-.venv/bin/rag-eval import-public "$SOURCE" --metadata metadata.json --review-output review.json
+.venv/bin/rag-eval --home "$REVIEW_DIR/demo" import-public "$SOURCE" \
+  --metadata "$REVIEW_DIR/metadata.json" --review-output "$REVIEW_DIR/review.json"
 ```
 
 Check every admitted case and exclusion before running a system. For your
@@ -244,10 +254,12 @@ fixed replay epoch. The release and suite record their real publication
 times outside the reproducible digest.
 
 ```bash
-REVIEW=$(.venv/bin/python -c 'import json; print(json.load(open("review.json"))["import"]["digest"])')
-.venv/bin/rag-eval import-public "$SOURCE" --metadata metadata.json --review-digest "$REVIEW" \
+REVIEW=$(.venv/bin/python -c 'import json,sys; print(json.load(sys.stdin)["import"]["digest"])' \
+  < "$REVIEW_DIR/review.json")
+.venv/bin/rag-eval --home "$REVIEW_DIR/demo" import-public "$SOURCE" \
+  --metadata "$REVIEW_DIR/metadata.json" --review-digest "$REVIEW" \
   --suite-key papers --revision 1 --split dev
-.venv/bin/rag-eval verify-suite papers 1
+.venv/bin/rag-eval --home "$REVIEW_DIR/demo" verify-suite papers 1
 ```
 
 Pass `--digest SHA256` to verify a suite against a previously recorded
@@ -256,10 +268,14 @@ fails. Use a new revision for changes. Repeating an identical import is safe.
 
 ### Supported projections
 
-New imports use `public-docx-projection/2`. Reverification checks the pinned
-source, eligibility and Gold again, including for older imports. Publish a new
-suite revision after corrections. The bundled demo uses revision 2 to preserve
-existing revision 1 suites and runs.
+The current importer accepts `public-docx-projection/3`. Each dataset ID
+binds the conversion digest and every complete case, including the question,
+answer, aliases, evidence paths and dependencies. Verification reconstructs
+these from the pinned source. A correction requires a fresh review and suite
+revision even when the DOCX bytes stay the same. Earlier import ledgers and
+public Releases cannot enter new evaluations, including Releases already
+copied to a standalone development catalog. The bundled `quick-demo` freezes
+suite revision 3 for both datasets.
 
 - **QASPER** accepts a paper-ID map, individual record or list with `id`,
   including columnar sections and questions. Supply `question_id`, `question`
@@ -280,45 +296,64 @@ existing revision 1 suites and runs.
   `rel_paragraphs` and zero-based `table_cells` such as `[[1,1],[1,2]]`.
   A declared table reference without cell coordinates retains table-level
   evidence. Blank cells remain mapped and cannot serve as evidence.
-  Numeric answers require a unit or currency and a scale (`ones`, `thousand`,
-  `million`, `billion`, `trillion` or `percent`). Counts use `ones` by default.
-  Numeric multi-span sets are held for review. Declared scales, table headers,
-  the question and the exact quoted amount must agree. Supporting prose may
-  round a table value in another scale. All cited evidence still has to
-  agree on the currency. The importer checks signed operands and the exact
-  result of arithmetic using decimal literals,
-  parentheses and the four basic operations. Unsupported derivations and
-  division by zero go to review. Source code is never executed. The derivation
-  stays on the scoring side.
+  Amounts need a unit or currency and scale (`ones`, `thousand`, `million`,
+  `billion`, `trillion` or `percent`). Numeric multi-span sets require review.
+  The importer checks the question, annotation and signed operands. For each
+  cited cell, it uses the applicable column headers, row label, shared heading
+  and units in the cell. For example, a bare 97 in a column headed
+  `FY2024 (%)` cannot support a dollar total. A currency label on an unrelated
+  column does not change the unit of the cited amount.
+  Accounting parentheses and a trailing minus
+  indicate a negative value, so `(97)`, `97-` and `97−` cannot witness `+97`.
+  Dollar amounts can support a growth percentage through division of like
+  units and conversion to percent. Directly quoting a dollar amount as a
+  percentage fails. If an exclusion has a `dimension_conflict_` reason, check
+  its `question_id` and `evidence_paths` in the private ledger. Derivations support
+  exact decimal literals, parentheses and the four basic operations. Division
+  by zero and unsupported formulas require review. The importer never executes
+  source code.
+- **TAT-QA counts** must be nonnegative integers. Omit the scale or use `ones`.
+  A monetary unit, percent sign or conflicting noun excludes the question.
+  Gold uses `count` and stores accepted noun phrases from the question. For
+  “How many years?” a Gold value of `2` accepts `2` and `2 years`. Neither
+  `2 months` nor `2 USD` matches. Counts require exact agreement.
 - See the synthetic [paper](../src/rag_eval/resources/quick-demo/qasper.json)
   and [financial report](../src/rag_eval/resources/quick-demo/tatqa.json).
   Both formats support document-level `family_aliases`. These are platform
   projections. They measure one DOCX per run and have no official leaderboard
   interpretation.
 
+### Score numeric answers
+
+`typed-answer` 1.6 checks sign, magnitude, currency and denominator
+together. It converts compatible scales before applying the declared
+tolerance. A per-share value cannot match a total. Percentage points and
+percentages have different units. Bounds, negations, conditional claims
+and competing values cannot pass as an exact amount. Each judgment records
+the scorer version and source digest. Historical verdicts remain unchanged.
+
 ### Reserve families before development
 
-An excluded source can still link multiple families. A damaged projection
-keeps its readable identifiers and requires review. Repair and reimport the
-source before partitioning, freezing or recording development contact.
+The `benchmark-suite/2` manifest pins `source_dataset` and `synthetic_source`
+from the reviewed imports. The CLI uses the source dataset as the domain.
+A suite key such as `papers` only names the suite. For programmatic requests,
+`papers` and `science` map to `qasper`, and `finance` maps to `tatqa`.
+The registry rejects unmapped domains, mixed sources and attempts to change
+a family's material type by repackaging the input.
 
-Numeric scorer `typed-answer` 1.5 reads the sign, magnitude and currency of
-each amount together, converts compatible scales to the Gold unit and applies
-the declared tolerance. A denominator changes the unit. Percentage points
-differ from percentages. Negations and competing values require review.
-Each judgment records the scorer version and source digest.
-
-A scorer change creates new experiment IDs for `quick-demo` and new plan
-batches for `create-suite-plans`. The suite revision stays fixed when its
-source and projection are unchanged. Historical runs retain the original
-plans and verdicts. Recheck earlier imports against the current eligibility
-rules before use. A projection that fails verification must be reviewed
-and reimported before it can enter a new suite.
+Before grouping, the registry verifies previously frozen manifests, their
+membership records and all pinned import ledgers. Excluded and unselected
+sources can connect families across batches. A new link between two
+previously separate registered families blocks admission and verification
+until reviewed. Missing ledgers or incomplete source evidence also block
+grouping. Repair damaged records and review their identifiers before
+partitioning, freezing or recording development contact.
 
 Register previously exposed sources even if their questions lack Gold. Use
 `import-public FILE --metadata META --record-development-contact`. For a new
-labeled file with enough independent families, reserve an internal holdout
-before anyone uses the remaining development cases.
+labeled fixture with enough independent families, the following local
+rehearsal reserves two untouched families before development. Use the same
+study home for all commands and subsequent checks.
 
 ```bash
 .venv/bin/rag-eval import-public labeled.json --metadata labeled-metadata.json \
@@ -341,7 +376,10 @@ members. Coverage categories can overlap.
 Use `--split sealed_test` for an entire reviewed, untouched labeled set. The
 manifest distinguishes `official_test` from `internal_holdout`. Never carve a
 demo or a load test from a holdout. If either domain lacks independent
-families, verified Gold or rights, keep the study closed.
+families, verified Gold or rights, keep the study closed. The public TAT-QA
+development contexts still lack custodian-verified original report IDs.
+The [formal holdout](../../docs/research/HOLDOUT.md) remains sealed pending
+source verification and independent authorization.
 
 The private `product/curation/` directory contains workspaces, the immutable
 `releases/public-imports/<digest>.json` ledger and the transactional
@@ -349,6 +387,42 @@ The private `product/curation/` directory contains workspaces, the immutable
 freeze leaves no new family, pool, membership or suite rows. Private input
 ledgers remain available for review. Only selected development documents
 reach the standalone catalog. Renaming, splitting or revising a sealed suite
-retains its existing pool. The opaque pool key and policy digest identify
-the future grant ledger with default batch and per-configuration limits of
-one each. Suite publication itself grants no execution access.
+retains its existing pool. The registry accepts schema version 2 only.
+Keep an incompatible or damaged registry intact. The custodian must rebuild
+from reviewed sources and reconcile all previous contacts, family and pool
+assignments and consumed allowances before further study use. A fresh
+directory cannot establish that a family was untouched. Keep the study
+sealed if its exposure history cannot be verified.
+
+### Hand off a managed plan
+
+Follow the [managed workflow](../../control-plane/README.md#从空目录准入)
+in an isolated controlled home. Use `init --managed` for initial setup,
+then `import-public --managed` and `verify-suite --managed`. For synthetic
+development fixtures, `quick-demo --managed --build-only` prepares the
+two suites. Keep the preview and its Gold private.
+
+`managed-deploy` freezes the Worker and model bindings. Set `dimensions` to
+the model's vector length (1 to 65,536) on both the Python `models.embedding`
+entry and the Java gateway embedding route. Omit it on the generation route.
+
+For a managed development example, use the QASPER demo's `manifest_digest`
+as `MANIFEST`, the operator's `deployment_digest` as `DEPLOYMENT` and the
+researcher's subject as `OWNER`.
+
+```bash
+.venv/bin/rag-eval --home "$MANAGED_HOME" create-suite-plans quick-demo-qasper 3 \
+  --digest "$MANIFEST" --deployment "$DEPLOYMENT" --owner "$OWNER" \
+  --seed 17 --repetitions 1
+```
+
+Supply `--owner` for development only. The batch binds the scorer digest,
+execution seed and repetition count. A changed seed or scorer creates
+a separate batch while the suite and its exposure history stay fixed.
+
+Publishing a sealed batch through `POST /api/v1/suites` grants no access.
+Record the returned `suite_id` and `batch_id` for registration. Each new study
+needs independent approval and shares the existing pool limits. Before
+approving a formal study, verify each source and compare its independent
+family count with the registered minimum. Synthetic rehearsals support
+descriptive results only.

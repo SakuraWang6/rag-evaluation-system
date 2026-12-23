@@ -6,8 +6,11 @@ import sys
 from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
 
 from rag_eval.adapters.fake import create_worker_definition
+from rag_eval.api import create_app
+from rag_eval.cli import main
 from rag_eval.comparison import ArtifactComparisonRunV2, validate_artifact_comparison_v2
 from rag_eval.contracts.native import (
     IngestionReceiptV2,
@@ -15,7 +18,7 @@ from rag_eval.contracts.native import (
     ResolvedAdapterConfigV2,
 )
 from rag_eval.contracts.research import ComparisonSpec
-from rag_eval.contracts.run import ComparisonTier
+from rag_eval.contracts.run import ComparisonTier, ExperimentSpec
 from rag_eval.execution import stage_original_document
 from rag_eval.runs import RunArtifactCaseV2, RunRecordStateV2
 from rag_eval.runs.checkpoints import RoundCheckpoints
@@ -29,8 +32,18 @@ from rag_eval.runs.index_snapshots import (
 )
 from rag_eval.runs.plans import digest_json
 from rag_eval.systems import SystemRegistration
+from tests.rag_eval_platform.test_comparison import LOCKS, MODEL_LOCK, _formal_fields
 from tests.rag_eval_platform.test_resolved_run_plan_v2 import _native_experiment
 
+POLICY = ComparisonSpec(
+    comparison_id="policy",
+    experiment_ids=["A", "B"],
+    tier="strict_controlled",
+    controlled_factors=["query.final_context_k"],
+    treatment_factors=["adapter.context_policy"],
+    primary_metrics=["ranked_evidence_coverage@5"],
+    **LOCKS,
+)
 REGISTRATION = IndexRegistration(
     group_id="development", experiment_ids=("A", "B"), source_run_id="native"
 )
@@ -117,19 +130,23 @@ def fixture(tmp_path):
     )
 
     def execute(arm, run_id, *, resume=False, registration=REGISTRATION, repetitions=1):
-        experiment = initial.model_copy(
-            update={
+        experiment = ExperimentSpec.model_validate(
+            {
+                **initial.model_dump(),
+                **_formal_fields(POLICY),
                 "experiment_id": arm,
                 "system_id": "fake-rag",
                 "adapter_id": "fake",
                 "repetitions": repetitions,
                 "adapter_config": {
+                    "model_artifacts": MODEL_LOCK.model_dump(mode="json")["models"],
                     "query_mode": "mix",
                     "context_policy": "native" if arm == "A" else "protected_text_kg",
                 },
             }
         )
         reference = service.admit_new_public_experiment(experiment)
+        service.experiments.create(experiment)
         command = service.system_resolver.resolve(experiment.system_id).command
         record = service.executor.execute(
             experiment,
@@ -152,12 +169,16 @@ def fixture(tmp_path):
 
 
 def _strict(service, ids=("native", "protected"), *, alter=None):
-    runs = [
-        ArtifactComparisonRunV2(
-            service.run_history.get(name), service.run_history.plan(name)
+    runs = []
+    for name in ids:
+        record = service.run_history.get(name)
+        runs.append(
+            ArtifactComparisonRunV2(
+                record,
+                service.run_history.plan(name),
+                service.experiments.get(record.experiment_id),
+            )
         )
-        for name in ids
-    ]
     summaries = {
         name: service.run_history.artifact_comparison_summary(name) for name in ids
     }
@@ -167,18 +188,67 @@ def _strict(service, ids=("native", "protected"), *, alter=None):
         runs,
         ComparisonTier.STRICT_CONTROLLED,
         summaries=summaries,
-        spec=ComparisonSpec(
-            comparison_id="policy",
-            experiment_ids=["A", "B"],
-            tier="strict_controlled",
-            controlled_factors=["query.final_context_k"],
-            treatment_factors=["adapter.context_policy"],
-            primary_metrics=["ranked_evidence_coverage@5"],
-            model_lock_digest="sha256:" + "a" * 64,
-            latency_protocol_digest="sha256:" + "b" * 64,
-            analysis_contract_digest="sha256:" + "c" * 64,
-        ),
+        spec=POLICY,
     )
+
+
+def test_http_and_cli_strict_comparisons_resolve_original_experiments(
+    fixture, tmp_path, capsys
+):
+    service, _, run = fixture
+    run("A", "native")
+    run("B", "protected")
+    client = TestClient(create_app(service, start_supervisor=False))
+    ids = ["native", "protected"]
+    spec_path = tmp_path / "request.json"
+    command = ["--home", str(service.paths.home), "compare", POLICY.tier, *ids]
+
+    def check(spec: ComparisonSpec, *, compatible: bool):
+        response = client.post(
+            "/api/v1/comparisons/validate",
+            json={
+                "run_ids": ids,
+                "tier": spec.tier,
+                "comparison_spec": spec.model_dump(mode="json"),
+            },
+        )
+        assert response.status_code == 200
+        spec_path.write_text(spec.model_dump_json())
+        result = main([*command, "--spec", str(spec_path)])
+        assert result == (0 if compatible else 2)
+        decision = json.loads(capsys.readouterr().out)
+        body = response.json()
+        assert len(body.pop("runs")) == len(ids)
+        assert decision == body
+        assert decision["compatible"] is compatible
+        # FakeAdapter has no provenance, so a valid study cannot prove this metric.
+        assert not decision["may_declare_winner"]
+        assert not any(item["winner_eligible"] for item in decision["metric_decisions"])
+        if compatible:
+            primary = next(
+                item
+                for item in decision["metric_decisions"]
+                if item["metric_id"] in POLICY.primary_metrics
+            )
+            assert primary["reasons"] == [
+                f"{run_id}: metric status is unavailable" for run_id in ids
+            ]
+
+    check(POLICY, compatible=True)
+    check(POLICY.model_copy(update={"comparison_id": "edited"}), compatible=False)
+    experiment = service.experiments.get("B")
+    original = service.experiments.create(experiment)
+    original.write_text(experiment.model_copy(update={"seed": 99}).model_dump_json())
+    check(POLICY, compatible=False)
+    original.write_text("invalid experiment")
+    check(POLICY, compatible=False)
+    original.unlink()
+    check(POLICY, compatible=False)
+    assert (
+        main(["--home", str(service.paths.home), "compare", "exploratory", *ids]) == 0
+    )
+    exploratory = json.loads(capsys.readouterr().out)
+    assert exploratory["compatible"] and not exploratory["may_declare_winner"]
 
 
 def test_registered_workers_mount_one_nondeterministic_graph_and_query_independently(
@@ -322,7 +392,7 @@ def test_interrupted_same_round_uses_isolated_mount_and_verified_case_checkpoint
     monkeypatch,
     interruption,
 ):
-    service, _, run = fixture
+    service, benchmark, run = fixture
 
     class Interrupt(BaseException):
         pass
@@ -356,15 +426,26 @@ def test_interrupted_same_round_uses_isolated_mount_and_verified_case_checkpoint
         )
         assert case.case_digest != edited.case_digest
         saved.write_text(edited.model_dump_json())
+
+    def assert_queries():
+        # Every fresh Worker warms up, but recovery must never retry the measured case.
+        first = prior_work.with_name("retired") / "queries"
+        assert first.read_text().splitlines() == [
+            "__rag_eval_warmup_1",
+            benchmark.cases[0].case_id,
+        ]
+        (recovery,) = prior_work.parent.glob("rep-0001-*/queries")
+        assert recovery.read_text().splitlines() == ["__rag_eval_warmup_1"]
+
     if interruption != "verified":
         with pytest.raises(ValueError, match="checkpoint digest|query outcome unknown"):
             run("A", "native", resume=True)
-        assert len(list(service.paths.runs.rglob("queries"))) == 1
+        assert_queries()
         return
     recovered = run("A", "native", resume=True)
     assert recovered.details["preparation_mode"] == "snapshot_mount"
     assert len(list(service.paths.runs.rglob("built"))) == 1
-    assert len(list(service.paths.runs.rglob("queries"))) == 1
+    assert_queries()
     assert len(list(service.paths.runs.rglob("graph.bin"))) == 2
     with pytest.raises(ValueError, match="running plan"):
         run("A", "native", resume=True)
@@ -374,7 +455,11 @@ def test_worker_and_controller_reject_changed_bindings_before_query(fixture, tmp
     service, benchmark, run = fixture
     receipt = run("A", "native")
     original = stage_original_document(benchmark, tmp_path / "source")
-    config = {"query_mode": "global", "context_policy": "protected_text_kg"}
+    config = {
+        **service.experiments.get("A").adapter_config,
+        "query_mode": "global",
+        "context_policy": "protected_text_kg",
+    }
     resolved = ResolvedAdapterConfigV2(
         run_id="isolated",
         work_dir=str(tmp_path / "isolated"),

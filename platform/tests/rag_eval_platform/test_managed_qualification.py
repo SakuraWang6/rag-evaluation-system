@@ -31,6 +31,7 @@ from rag_eval.managed.admission import Admission, Dispatch
 from rag_eval.managed.engine import _managed_command
 from rag_eval.managed.gateway import GatewayFailure, gateway_scope
 from rag_eval.managed.model_routes import GatewayRoutes
+from rag_eval.managed.protocols import protocol_for
 from rag_eval.managed.research import (
     GATEWAY_FACTORIES,
     LIGHTRAG_FACTORY,
@@ -44,20 +45,13 @@ from rag_eval.runs.records import RunRecordStateV2
 from rag_eval.runtime_admission import admit_new_public_experiment
 from rag_eval.worker.process import WorkerCommand
 from tests.rag_eval_platform.managed_fixture import fixture, pin_synthetic
+from tests.rag_eval_platform.test_managed_inference import parameters, study_analysis
 from tests.rag_eval_platform.test_resolved_run_plan_v2 import _native_experiment
 
 A = "a" * 32
 B = "b" * 32
 DIGEST = "sha256:" + "f" * 64
-ANALYSIS = {
-    "primary_metric": "answer_pass_rate",
-    "paired_comparison": "A:B",
-    "thresholds": {"minimum_gain": 0.1, "evidence_coverage": 1},
-    "uncertainty": "document_bootstrap",
-    "correction": "holm",
-    "scoring_rubric": "v1",
-    "exclusions": [],
-}
+ANALYSIS = study_analysis(data_kind="PUBLIC_HOLDOUT")
 
 
 def _route(name):
@@ -126,6 +120,7 @@ def make_arm(tmp_path):
                 "comparison_spec_digest": artifact_digest(spec),
                 "adapter_config": {
                     "query_mode": "mix",
+                    "embedding_dimension": 1536,
                     "context_policy": "native" if code == "A" else "protected_text_kg",
                     "expected_target_source_digest": DIGEST,
                     "model": {
@@ -140,6 +135,7 @@ def make_arm(tmp_path):
                 if adapter == "lightrag"
                 else {
                     "query_mode": "hybrid" if code == "C" else "closed_book",
+                    **({"embedding_dimension": 1536} if code == "C" else {}),
                     "model": {
                         "llm_binding": "openai",
                         "llm_model": "llm",
@@ -217,6 +213,9 @@ def _dispatch(arm):
             "warmup_queries": 1,
             "index_snapshot": snapshot,
             "analysis": ANALYSIS,
+            "model_profile": ANALYSIS["protocol"]["roles"][
+                arm.experiment.experiment_id
+            ]["metering"],
             "allowed_models": arm.metadata()["research"]["required_models"],
         },
     )
@@ -272,11 +271,18 @@ def test_routes_index_and_analysis_are_preregistered(make_arm, tmp_path):
     dev.validate(
         request.model_copy(update={"execution_policy": policy, "grant_id": None})
     )
+    missing_profile = policy.model_copy(deep=True)
+    missing_profile.model_extra.pop("model_profile")
+    with pytest.raises(ValueError, match="model profile"):
+        dev.validate(request.model_copy(update={"execution_policy": missing_profile}))
     policy.model_extra["allowed_models"] = []
     with pytest.raises(ValueError, match="routes"):
         dev.validate(request.model_copy(update={"execution_policy": policy}))
     for key, value in (
         ("analysis", {}),
+        ("analysis", {k: v for k, v in ANALYSIS.items() if k != "protocol"}),
+        ("analysis", {k: v for k, v in ANALYSIS.items() if k != "inference"}),
+        ("analysis", {**ANALYSIS, "inference": parameters()}),
         ("analysis", {**ANALYSIS, "gold_revealed_at": "2026-01-01"}),
         ("analysis", {**ANALYSIS, "uncertainty": "case_bootstrap"}),
         ("analysis", {**ANALYSIS, "scoring_rubric": "custom"}),
@@ -287,16 +293,50 @@ def test_routes_index_and_analysis_are_preregistered(make_arm, tmp_path):
             {**ANALYSIS, "thresholds": {"minimum_gain": 0, "evidence_coverage": True}},
         ),
         ("allowed_models", ["fixture/llm@v5"]),
+        ("model_profile", "answer-only/1"),
         ("index_snapshot", None),
     ):
         policy = job.execution_policy.model_copy(update={key: value})
         with pytest.raises(ValueError):
             arm.validate(job.model_copy(update={"execution_policy": policy}))
+    missing = job.model_copy(deep=True)
+    missing.execution_policy.model_extra.pop("model_profile")
+    with pytest.raises(ValueError, match="model profile"):
+        arm.validate(missing)
     exp = arm.experiment
     exp.runtime_model_selection.generation.model = "unlocked"
     assert Research.resolve(tmp_path, exp, arm.plan).pin is None
     exp.runtime_model_selection = None
     assert Research.resolve(tmp_path, exp, arm.plan).pin is None
+
+
+def test_sealed_rehearsals_require_the_registered_method_and_real_worker_profile(
+    make_arm,
+):
+    arm = make_arm("A")
+    policy = _dispatch(arm).execution_policy
+    fake = Research(synthetic=True)
+    with pytest.raises(ValueError, match="fake Worker"):
+        fake.validate_policy(arm.experiment, policy, sealed=True)
+    mock_pin = arm.research.pin.model_copy(
+        update={"required_models": ("mock/llm@v5", "mock/embedding@v5")}
+    )
+    worker = Research(pin=mock_pin)
+    policy.model_extra["allowed_models"] = list(mock_pin.required_models)
+    with pytest.raises(ValueError, match="mock routes"):
+        worker.validate_policy(arm.experiment, policy, sealed=True)
+    policy.model_extra["analysis"] = study_analysis()
+    worker.validate_policy(arm.experiment, policy, sealed=True)
+    policy.model_extra.pop("model_profile")
+    with pytest.raises(ValueError, match="model profile"):
+        worker.validate_policy(arm.experiment, policy, sealed=True)
+    fake.validate_policy(arm.experiment, policy, sealed=True)
+    policy.model_extra["analysis"]["inference"] = parameters(data_kind="SYNTHETIC")
+    with pytest.raises(ValueError, match="document-bootstrap/2"):
+        fake.validate_policy(arm.experiment, policy, sealed=True)
+    policy.model_extra.pop("analysis")
+    with pytest.raises(ValueError):
+        fake.validate_policy(arm.experiment, policy, sealed=True)
 
 
 def test_worker_must_observe_version_model_and_treatment_before_queries(make_arm):
@@ -404,6 +444,7 @@ def test_native_launch_uses_only_operator_pins_and_command_bindings(
     models = json.loads(env["RAG_EVAL_MANAGED_MODELS"])
     for role in ("llm", "embedding"):
         assert models[role] == {
+            **({"dimensions": 1536} if role == "embedding" else {}),
             "provider": "fixture",
             "model": role,
             "revision": "v5",
@@ -617,9 +658,13 @@ async def test_reference_routes_are_pinned_and_fail_closed(
         invalid.adapter_config["model"].update(override)
         assert Research.resolve(tmp_path, invalid, arm.plan).pin is None
     wrong = arm.plan.model_copy(deep=True)
-    wrong = wrong.model_copy(update={"system": wrong.system.model_copy(
-        update={"adapter_factory": "fixture:mock"}
-    )})
+    wrong = wrong.model_copy(
+        update={
+            "system": wrong.system.model_copy(
+                update={"adapter_factory": "fixture:mock"}
+            )
+        }
+    )
     assert Research.resolve(tmp_path, experiment, wrong).pin is None
 
 
@@ -627,6 +672,11 @@ def test_frozen_protocol_cannot_be_relaxed_or_reassigned(make_arm):
     arm = make_arm("B")
     dispatch = _dispatch(arm)
     arm.validate(dispatch)
+    protocol = protocol_for(ANALYSIS)
+    protocol.check_role("B", dispatch.expected)
+    for research in (None, {}, "fake", {"synthetic": 1}):
+        with pytest.raises(ValueError, match="Worker kind"):
+            protocol.check_role("B", dispatch.expected | {"research": research})
     for override in (
         {"protocol": {"version": "native-context/1", "share_index": False}},
         {"protocol": {"version": "native-context/9"}},
@@ -645,6 +695,30 @@ def test_frozen_protocol_cannot_be_relaxed_or_reassigned(make_arm):
         )
         with pytest.raises(ValueError, match="unexpected index sharing"):
             reference.validate(job.model_copy(update={"execution_policy": policy}))
+
+
+@pytest.mark.parametrize("code", ["A", "B", "C", "D"])
+def test_managed_dimensions_cannot_be_implicit_or_attached_to_chat(
+    make_arm, monkeypatch, code
+):
+    experiment = make_arm(code).experiment.model_copy(deep=True)
+    bindings = managed_models(experiment)
+    if code == "D":
+        experiment.adapter_config["embedding_dimension"] = 1536
+    else:
+        del experiment.adapter_config["embedding_dimension"]
+    with pytest.raises(ValueError, match="embedding"):
+        managed_models(experiment)
+    for role in bindings:
+        invalid = dict(bindings)
+        invalid[role] = dict(invalid[role])
+        if role == "llm":
+            invalid[role]["dimensions"] = 1536
+        else:
+            del invalid[role]["dimensions"]
+        monkeypatch.setenv("RAG_EVAL_MANAGED_MODELS", json.dumps(invalid))
+        with pytest.raises(ValueError, match="bindings"):
+            GatewayRoutes.load(retrieval=code != "D")
 
 
 @pytest.mark.asyncio
@@ -680,6 +754,10 @@ async def test_hybrid_gateway_rejects_embedding_resize_and_observed_drift(
     ):
         with pytest.raises(GatewayFailure, match="gateway_rejected"):
             await post_model("", "/embeddings", dict(payload, dimensions=1536), None)
+        with pytest.raises(GatewayFailure, match="gateway_rejected"):
+            await post_model(
+                "", "/chat/completions", {"model": "llm", "dimensions": 1024}, None
+            )
         assert not calls
         with pytest.raises(GatewayFailure, match="gateway_indeterminate"):
             await post_model("", "/embeddings", payload, None)

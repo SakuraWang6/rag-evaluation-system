@@ -67,10 +67,7 @@ from rag_eval.authoring.workflow import (
     AuthoringWorkflowError,
     CandidateConflictError,
 )
-from rag_eval.comparison import (
-    ArtifactComparisonRunV2,
-    validate_artifact_comparison_v2,
-)
+from rag_eval.comparison import compare_persisted_runs_v2
 from rag_eval.contracts.run import ExperimentSpec, RuntimeModelSelection
 from rag_eval.datasets.docx_render import render_docx_html
 from rag_eval.datasets.formal import FormalDatasetError
@@ -2365,27 +2362,11 @@ def create_app(
     @app.post("/api/v1/comparisons/validate")
     async def compare(request: ComparisonRequest) -> dict[str, Any]:
         try:
-            runs = [
-                ArtifactComparisonRunV2(
-                    record=service.run_history.get(run_id),
-                    plan=service.run_history.plan(run_id),
-                )
-                for run_id in request.run_ids
-            ]
-            summaries = {
-                run.run_id: service.run_history.artifact_comparison_summary(
-                    run.run_id
-                )
-                for run in runs
-            }
+            decision = compare_persisted_runs_v2(
+                service, request.run_ids, request.tier, spec=request.comparison_spec
+            )
         except (OSError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        decision = validate_artifact_comparison_v2(
-            runs,
-            request.tier,
-            summaries=summaries,
-            spec=request.comparison_spec,
-        )
         return {
             "tier": decision.tier,
             "compatible": decision.compatible,
@@ -2403,15 +2384,13 @@ def create_app(
             ],
             "runs": [
                 {
-                    # Presentation metadata is an append-only product overlay;
-                    # comparison itself consumes only the frozen plan and
-                    # Artifact summary, while the UI receives a readable label.
-                    "run": service.run_history.run_view(run.run_id),
+                    # The UI receives a label only after eligibility is determined.
+                    "run": service.run_history.run_view(run_id),
                     "summary": service.run_history.artifact_overview(
-                        run.run_id
+                        run_id
                     ).model_dump(mode="json"),
                 }
-                for run in runs
+                for run_id in request.run_ids
             ],
         }
 

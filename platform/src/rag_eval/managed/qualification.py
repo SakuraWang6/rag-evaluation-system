@@ -83,7 +83,9 @@ def _verified_arm(
     else:
         for receipt in manifest.ingestion_receipts:
             pin.check_reference_receipt(receipt)
-    return ArtifactComparisonRunV2(record, admission.plan), experiment.comparison_spec
+    return ArtifactComparisonRunV2(
+        record, admission.plan, experiment
+    ), experiment.comparison_spec
 
 
 def strict_pair(

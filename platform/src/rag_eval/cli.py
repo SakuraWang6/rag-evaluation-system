@@ -14,10 +14,7 @@ import uvicorn
 
 from rag_eval.api import create_app
 from rag_eval.artifact_contract import freeze_artifact
-from rag_eval.comparison import (
-    ArtifactComparisonRunV2,
-    validate_artifact_comparison_v2,
-)
+from rag_eval.comparison import compare_persisted_runs_v2
 from rag_eval.contracts.research import (
     AnalysisContract,
     ComparisonSpec,
@@ -141,7 +138,8 @@ def main(argv: list[str] | None = None) -> int:
 
 def _controlled(paths: PlatformPaths, args: argparse.Namespace) -> object:
     from rag_eval.datasets.curation import run_dataset_command
-    from rag_eval.managed.bindings import Batch
+    from rag_eval.evaluation.unified.scorer import scorer_source_digest
+    from rag_eval.managed.bindings import PlanRequest
     from rag_eval.managed.deployment import Configuration, provision
     from rag_eval.managed.engine import _exclusive
     from rag_eval.managed.planning import create_plans
@@ -163,10 +161,11 @@ def _controlled(paths: PlatformPaths, args: argparse.Namespace) -> object:
         if args.command == "managed-deploy":
             return provision(service, Configuration.model_validate_json(args.config.read_bytes()))
         if args.command == "create-suite-plans":
-            return create_plans(service, Batch(
+            return create_plans(service, PlanRequest(
                 suite_key=args.suite_key, revision=args.revision,
                 manifest_digest=args.digest.removeprefix("sha256:"),
                 deployment_digest=args.deployment, owner_id=args.owner,
+                scorer_digest=scorer_source_digest(),
                 seed=args.seed, repetitions=args.repetitions,
             ))
         if args.command == "quick-demo" and not args.build_only:
@@ -248,24 +247,8 @@ def _run(args: argparse.Namespace) -> int:
             if args.spec
             else None
         )
-        runs = [
-            ArtifactComparisonRunV2(
-                record=service.run_history.get(run_id),
-                plan=service.run_history.plan(run_id),
-            )
-            for run_id in args.run_ids
-        ]
-        summaries = {
-            run.run_id: service.run_history.artifact_comparison_summary(
-                run.run_id
-            )
-            for run in runs
-        }
-        decision = validate_artifact_comparison_v2(
-            runs,
-            ComparisonTier(args.tier),
-            summaries=summaries,
-            spec=spec,
+        decision = compare_persisted_runs_v2(
+            service, args.run_ids, ComparisonTier(args.tier), spec=spec
         )
         print(json.dumps(asdict(decision), default=str, indent=2))
         return 0 if decision.compatible else 2

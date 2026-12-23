@@ -4,36 +4,44 @@
 
 ## 数据目录与升级
 
-启动脚本和 CLI 都读取 `RAG_EVAL_HOME`，未设置时使用 `~/.rag_eval_platform`。以前只通过启动脚本使用旧工作区默认目录的用户，请在启动前设置 `RAG_EVAL_HOME` 为原有的 `data/evaluation-system/platform-home` 绝对路径。已有显式设置可以沿用。平台不会搜索、移动或删除旧数据。
+启动脚本和 CLI 都读取 `RAG_EVAL_HOME`，默认目录为 `~/.rag_eval_platform`。CLI 也可在子命令前指定 `--home PATH`。同一项目的 WebUI、API 和 CLI 应指向同一数据目录。托管服务使用独立的受控目录，不能与单机实例同时挂载。
 
 | 目录 | 内容 |
 | --- | --- |
 | `product/` | 编制工作区、正式发布版本、系统连接、模型配置和复核记录 |
+| `product/curation/` | 保管员专用的原始来源、导入账本、套件清单和家族接触历史 |
 | `experiments/`、`jobs/` | 冻结的评测配置和调度状态 |
 | `resolved-run-plans/` | 运行计划与身份摘要 |
 | `runs/<run_id>/artifact-v2/` | 可校验的案例、指标与观测结果 |
 
-已有连接继续使用保存的解释器和配置版本。若原先通过源码目录运行，请先按适配器指南安装独立 Worker，设置解释器变量，重启后重新保存并测试连接。旧的源码路径变量、父目录推断和自动创建连接选项已停用。更新代码前让已有任务结束，升级后对新评测创建新草稿，保留已完成的运行记录。
+升级前让已有任务结束，保存原目录及控制面的授权、额度和审计记录。公开数据使用 `public-docx-projection/3`，导入时必须以布尔值 `synthetic` 明确标记材料是否为合成数据。套件清单使用 `benchmark-suite/2`。旧投影即使已复制到开发目录，也不能再启动新评测。旧版或不完整的套件库会拒绝打开。由保管员核对来源和历次接触记录，重新审核、导入并冻结新版本。不得删除旧库或另开空库来重置家族归属和已用额度。历史运行保留原始判分。
 
 ## 先跑十道开发演示题
 
-在仓库根目录运行下面的命令。该演示只需要 uv 和 Python 环境，无需私有文档、模型服务或 API 密钥。
+在仓库根目录执行以下命令。演示使用独立的合成数据目录，只需要 uv 和 Python 环境，无需私有文档、模型服务或 API 密钥。
 
 ```bash
-uv run --project platform --frozen --python 3.12.12 rag-eval quick-demo
+DEMO_HOME="$HOME/.rag_eval_quick_demo_3"
+uv run --project platform --frozen --python 3.12.12 rag-eval --home "$DEMO_HOME" quick-demo
 ```
 
-命令从随包分发的合成论文和财报各构建 5 题，冻结两个 `dev` 套件，使用内置 FakeAdapter 各执行一次，再读回并校验两个 Artifact 2.0。`verified_cases` 应为 10，表示完成核验的题数，不代表回答准确率。保留输出的清单摘要和 Run ID，便于独立复验。
+命令从随包分发的合成论文和财报各构建 5 题，冻结两个修订号为 3 的 `dev` 套件，使用内置 FakeAdapter 各执行一次，再读回并校验两个 Artifact 2.0。`verified_cases` 应为 10，表示完成核验的题数，不代表回答准确率。保留输出的清单摘要和 Run ID，便于独立复验。
 
 ```bash
-.venv/bin/rag-eval verify-suite quick-demo-qasper 2
-.venv/bin/rag-eval verify-suite quick-demo-tatqa 2
-.venv/bin/rag-eval verify-run RUN_ID
+.venv/bin/rag-eval --home "$DEMO_HOME" verify-suite quick-demo-qasper 3
+.venv/bin/rag-eval --home "$DEMO_HOME" verify-suite quick-demo-tatqa 3
+.venv/bin/rag-eval --home "$DEMO_HOME" verify-run RUN_ID
 ```
 
-`quick-demo` 在同一目录重跑会创建新运行。评分器源码摘要不变时复用当前计划。升级到 `typed-answer` 1.5 后，首次重跑会为原套件创建新计划，旧运行仍可用 `verify-run` 核验，历史判分保持原样。版本间比较需核对评分器摘要。
+将 `RUN_ID` 分别替换为输出中两条 `runs[].run_id` 的值。`quick-demo` 每次创建新运行，在同一套件和评分器源码摘要下复用计划。当前数值评分器为 `typed-answer` 1.6，评分器摘要变化会产生新实验 ID。跨版本比较时先核对摘要。仅构建套件可用 `quick-demo --build-only`。同名 `fake-rag` 连接配置冲突时，演示停止并保留原配置。
 
-只构建套件可用 `quick-demo --build-only`。如果已有同名 `fake-rag` 连接且配置不同，演示会停止并保留原配置。用独立的演示目录时，在所有子命令前加上同一个 `--home PATH`。演示与正式验证分开，不从封存材料抽题。外部数据导入和按文档分区见[编制规范](BENCHMARK_AUTHORING.md#7-import-public-annotations-and-freeze-suites)。
+### 托管开发演示
+
+托管流程见[控制面准入指南](../../control-plane/README.md#从空目录准入)。保管员使用 `init --managed` 初始化专用目录，运行 `quick-demo --managed --build-only` 构建合成套件，再用 `managed-deploy` 固定模型和 Worker，调用 `create-suite-plans` 时为开发套件指定 `--owner`。每条开发计划由对应研究者提交。
+
+托管检索必须在部署配置的 `models.embedding.dimensions` 和 Java 网关嵌入路由中声明相同的实际向量维度。生成路由不填该字段，闭卷组不使用嵌入。
+
+合成结果只用于演示和描述性分析。外部数据导入和按原文档分区见[编制规范](BENCHMARK_AUTHORING.md#7-import-public-annotations-and-freeze-suites)。TAT-QA 的上下文 ID 无法证明原财报相互独立。原报告映射和独立授权尚未核验，正式研究[继续封存](../../docs/research/HOLDOUT.md)。
 
 ## 单独启动平台
 
@@ -85,7 +93,9 @@ curl --noproxy '*' -fsS http://127.0.0.1:8765/api/v1/product/systems
 2. 在本机为 A、B 分别准备独立的 Worker 环境。可将适配器的 `requirements-worker.txt` 复制到已忽略的 `.workspace/`，分别替换目标的 Git 地址及提交号，再按适配器指南安装。两个环境使用同一版平台和适配器。无需修改平台跟踪的标准版本锁。
 3. 在[连接配置](../../webui/README.md)为同一系统保留两个独立的 `connection_id`，例如 `trial-A` 和 `trial-B`。分别绑定对应的 Worker 解释器，保存并测试两份连接。若改用环境变量指定解释器，重启平台后再保存相应的连接。新建评测时选择对应的连接。已有运行保留原计划及结果。
 4. 在运行详情的“被测系统版本”核对目标版本，数据来自结果清单中的 `runtime_profiles[].system_version`。内置适配器从安装包的 PEP 610 元数据读取已解析的 Git 提交。缺少元数据时只报告可确认的版本。不要根据平台 Git 分支推断被测版本。
-5. 在相同基准和配置下逐题检查退化与改善，区分证据缺失、上下文裁剪和生成错误。需要严格对照时预先冻结 [ComparisonSpec](../examples/comparison-spec.strict.example.json)。示例使用了可从[运行计划](../src/rag_eval/comparison.py)读取的字段。系统配置摘要可能同时受解释器、路由和凭据等因素影响，应另行核对变更范围。
+5. 在相同基准和配置下逐题检查退化与改善，区分证据缺失、上下文裁剪和生成错误。需要严格对照时预先冻结 [ComparisonSpec](../examples/comparison-spec.strict.example.json)。示例使用了可从[运行计划](../src/rag_eval/comparison.py)读取的字段。系统配置摘要可能同时受解释器、路由和凭据等因素影响，应另行核对变更范围。严格对照还要逐轮核验摄取回执、主指标及评分器描述。缺少凭证时不能据此宣布胜者。
+
+对照上下文策略时，平台分别检查预先冻结的请求字段和执行器记录的字段摘要。只有声明的处理因素可以变化。例如只登记 `adapter.context_policy` 时，两边温度须相同。执行摘要必须覆盖请求中的每个字段，且策略确有差异。摘要绑定请求值和执行时观测值，无法从中还原原始参数。如果两边都未记录某个请求之外的隐式默认值，摘要无法验证它。应由部署清单固定这类默认值。
 
 ```bash
 .venv/bin/rag-eval verify-run RUN_A
@@ -100,7 +110,7 @@ curl --noproxy '*' -fsS http://127.0.0.1:8765/api/v1/product/systems
 | 启动端口冲突 | 指定不同端口，例如 `RAG_EVAL_API_PORT=8876 RAG_EVAL_WEBUI_PORT=4278 ./platform/scripts/start-local.sh` |
 | 看不到新适配器 | 目录变量应指向只存放声明 JSON 的绝对路径。确认 ID 唯一、文件可读，重启平台 |
 | 连接测试失败 | 核对实际 Worker 解释器中是否安装了平台和该适配器，检查原生依赖与模型服务。更换解释器后重新保存连接 |
-| 切换系统后找不到旧数据 | 核对启动器与 CLI 使用的 `RAG_EVAL_HOME`，不要覆盖原目录 |
+| 切换系统后找不到旧数据 | 核对启动器与 CLI 使用的 `RAG_EVAL_HOME` 或 `--home`，不要覆盖原目录 |
 | 结果损坏或指标不可用 | 先运行 `verify-run`。完整性通过后，再检查排名前缀、来源映射和阶段状态。保留原结果，修复后另建运行 |
 
 [返回项目说明](../../README.md) · [系统架构](../../docs/architecture/CURRENT_ARCHITECTURE.md)

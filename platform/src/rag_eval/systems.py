@@ -492,7 +492,7 @@ class SystemResolver:
                         secret_store=self.secrets,
                         include_embedding=profile.retrieval_supported,
                     ).identity
-                profile_digest = digest_json(profile.identity_payload())
+                profile_digest = digest_json(profile.model_dump(mode="json"))
                 config_identity = {
                     "system_id": connection.system_id,
                     "profile_id": connection.profile_id,

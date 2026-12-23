@@ -27,9 +27,14 @@ class StudyProtocol:
 
     def check_role(self, code: str, expected: dict[str, Any]) -> None:
         role = self.roles[code]
-        research = expected.get("research") or {}
-        if research.get("synthetic") or not research:
-            # Legacy rehearsals used a synthetic observation source.
+        research = expected.get("research")
+        if (
+            not isinstance(research, dict)
+            or type(research.get("synthetic")) is not bool
+        ):
+            raise ValueError("unverified Worker kind")
+        if research["synthetic"]:
+            # A pinned fake Worker only models the primary treatment.
             if code not in self.pair:
                 return
         elif role["adapter"] != research.get("adapter_id"):
@@ -49,9 +54,18 @@ def protocol_by_version(version: str) -> StudyProtocol:
     )
 
 
+def check_development_profile(adapter: str, mode: object, profile: object) -> None:
+    """Development runs have no study arms, but still bind a metering profile."""
+    if not any(
+        (adapter, mode, profile) == (role["adapter"], role["mode"], role["metering"])
+        for protocol in _CATALOG.values()
+        for role in protocol["roles"].values()
+    ):
+        raise ValueError("wrong model profile")
+
+
 def protocol_for(analysis: dict[str, Any]) -> StudyProtocol:
-    # Original immutable registrations predate an explicit protocol.
-    raw = analysis.get("protocol", _CATALOG[ORIGINAL])
+    raw = analysis.get("protocol")
     if (
         not isinstance(raw, dict)
         or not raw.get("version")

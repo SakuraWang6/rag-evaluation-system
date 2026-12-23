@@ -8,30 +8,17 @@ import shutil
 import subprocess
 import sys
 import venv
-from datetime import UTC, datetime
 from pathlib import Path
 
-from rag_eval.adapters.model_binding import bind_adapter_models
-from rag_eval.artifact_contract import artifact_digest
-from rag_eval.contracts.research import (
-    AnalysisContract,
-    ComparisonSpec,
-    LatencyProtocol,
-    ModelArtifactIdentity,
-    ModelLock,
-)
-from rag_eval.contracts.run import ExperimentSpec
 from rag_eval.contracts.wire import WorkerIdentityV2
 from rag_eval.datasets.curation import curation_store
-from rag_eval.llm import LLMHealthStatus, LLMProviderConfig, LLMProviderKind
-from rag_eval.managed.research import WorkerPin
-from rag_eval.products import SystemConnection
-from rag_eval.runs.plans import digest_json
-from rag_eval.runtime_admission import admit_new_public_experiment
+from rag_eval.evaluation.unified.scorer import scorer_source_digest
+from rag_eval.managed.bindings import PlanRequest
+from rag_eval.managed.deployment import Configuration, provision
+from rag_eval.managed.planning import create_plans
 from rag_eval.storage.atomic import atomic_write_json
+from tests.rag_eval_platform.test_managed_planning import config
 from tests.rag_eval_platform.test_suites import _import, _paper, _request
-
-_MODELS = {"llm": "test-chat", "embedding": "test-embed"}
 
 
 def _probe_worker(executable: str):
@@ -56,39 +43,6 @@ print(json.dumps([create_worker_definition().identity.model_dump(), package_sour
     return WorkerIdentityV2.model_validate(identity), digest
 
 
-def _routes(llm):
-    # This unreachable endpoint must never be visible to the managed Worker.
-    current = llm.current()
-    provider = LLMProviderConfig(
-        provider_id="mock",
-        display_name="Synthetic gateway",
-        kind=LLMProviderKind.OPENAI_COMPATIBLE,
-        endpoint="https://mock.invalid/v1",
-        model=_MODELS["llm"],
-        embedding_model=_MODELS["embedding"],
-    )
-    llm.save(
-        [*current.providers, provider],
-        current.bindings,
-        actor="fixture",
-        reason="gateway test",
-    )
-    llm.update_health(
-        "mock",
-        status=LLMHealthStatus.HEALTHY,
-        message=None,
-        models=list(_MODELS.values()),
-        chat_models=[_MODELS["llm"]],
-        embedding_models=[_MODELS["embedding"]],
-    )
-    return llm.runtime_model_selection(
-        generation_provider_id="mock",
-        generation_model=_MODELS["llm"],
-        embedding_provider_id="mock",
-        embedding_model=_MODELS["embedding"],
-    )
-
-
 def paper_input():
     paper = _paper("native", "Water filtration in Reedbank Basin.", title="Field study")
     paper["full_text"] = [
@@ -103,37 +57,6 @@ def paper_input():
         }
     ]
     return paper
-
-
-def _benchmark(service):
-    store = curation_store(service)
-    (suite,) = store.freeze(_request(_import(store, paper_input()), "native-paper"))
-    benchmark = store.formal.resolve_native_benchmark(
-        suite.members[0].release_id, seed=17
-    )
-    return benchmark, suite
-
-
-def _locks():
-    artifacts = {
-        role: ModelArtifactIdentity(
-            display_name=name,
-            requested_ref=name,
-            revision="r1",
-            resolver="mock",
-            resolved_at=datetime.now(UTC),
-            verified=True,
-        )
-        for role, name in _MODELS.items()
-    }
-    latency = LatencyProtocol()
-    analysis = AnalysisContract(analysis_seed=17)
-    locks = {
-        "model_lock_digest": artifact_digest(ModelLock(models=artifacts)),
-        "analysis_contract_digest": artifact_digest(analysis),
-        "latency_protocol_digest": artifact_digest(latency),
-    }
-    return artifacts, latency, analysis, locks
 
 
 def _variant(home: Path) -> Path:
@@ -161,101 +84,18 @@ def _variant(home: Path) -> Path:
 
 
 def prepare_versions(service, home: Path) -> None:
-    """Two actual Hybrid builds, their measured identities and independent index builds."""
-    profile = service.products.profiles.latest("hybrid-rag")
-    routes = _routes(service.llm)
-    benchmark, suite = _benchmark(service)
-    artifacts, latency, analysis, locks = _locks()
-    spec = ComparisonSpec(
-        comparison_id="version",
-        tier="strict_controlled",
-        experiment_ids=["version-baseline", "version-candidate"],
-        primary_metrics=["answer_pass_rate"],
-        controlled_factors=["query", "adapter", "seed", "repetitions"],
-        treatment_factors=["system.system_config_digest"],
-        **locks,
+    """Measure and freeze both builds with the same planner used in the CLI."""
+    store = curation_store(service)
+    (suite,) = store.freeze(_request(_import(store, paper_input()), "native-paper"))
+    path = config(home, str(_variant(home)))
+    deployed = provision(service, Configuration.model_validate_json(path.read_bytes()))
+    batch = PlanRequest(
+        suite_key=suite.suite_key,
+        revision=suite.revision,
+        manifest_digest=suite.manifest_digest,
+        deployment_digest=deployed["deployment_digest"],
+        scorer_digest=scorer_source_digest(),
+        seed=17,
+        repetitions=2,
     )
-    config = {
-        **profile.defaults["adapter_config"],
-        "generation": {"seed": 17, "temperature": 0.25},
-    }
-    bind_adapter_models(config, profile, "managed_worker", routes)
-    pins = service.paths.product / "managed-pins"
-    pins.mkdir(mode=0o700, parents=True, exist_ok=True)
-    plans = []
-    for code, runtime in (
-        ("baseline", sys.executable),
-        ("candidate", str(_variant(home))),
-    ):
-        connection = service.products.save_connection(
-            SystemConnection(
-                connection_id=f"version-{code}",
-                system_id=profile.system_id,
-                display_name=code,
-                profile_id=profile.profile_id,
-                profile_version=profile.profile_version,
-                python_executable=runtime,
-            )
-        )
-        system = service.system_resolver.plan_identity(
-            connection.key,
-            expected_adapter_id=profile.adapter_id,
-            runtime_model_selection=routes,
-        )
-        observed = subprocess.check_output(
-            [
-                runtime,
-                "-I",
-                "-c",
-                (
-                    "from rag_eval_hybrid_rag_adapter.adapter import create_worker_definition; "
-                    "print(create_worker_definition().identity.model_dump_json())"
-                ),
-            ],
-            timeout=20,
-        )
-        pin = WorkerPin(
-            system_digest=digest_json(system.model_dump(mode="json")),
-            worker=WorkerIdentityV2.model_validate_json(observed),
-            model_transport="gateway",
-            required_models=tuple(f"mock/{name}@r1" for name in _MODELS.values()),
-        )
-        atomic_write_json(
-            pins / f"{pin.system_digest[7:]}.json", pin.model_dump(mode="json")
-        )
-        experiment = ExperimentSpec(
-            experiment_id=connection.key,
-            dataset_release_id=benchmark.release_id,
-            connection_id=connection.key,
-            connection_digest=connection.configuration_digest(),
-            system_id=profile.system_id,
-            adapter_id=profile.adapter_id,
-            adapter_config=config,
-            query_config=profile.defaults["query_config"],
-            metric_config=profile.defaults["metric_config"],
-            case_selection_id=benchmark.case_selection_id,
-            seed=17,
-            repetitions=2,
-            formal=True,
-            model_artifacts=artifacts,
-            runtime_model_selection=routes,
-            analysis_contract=analysis,
-            latency_protocol=latency,
-            comparison_spec=spec,
-            comparison_spec_digest=artifact_digest(spec),
-            **locks,
-        )
-        service.resolved_run_plans.create(
-            admit_new_public_experiment(experiment, benchmark, system_identity=system)
-        )
-        service.experiments.create(experiment)
-        plans.append({"experiment_id": experiment.experiment_id, "arm_code": code})
-    atomic_write_json(
-        home / "version-suite.json",
-        {
-            "suite_key": suite.suite_key,
-            "revision": suite.revision,
-            "manifest_digest": suite.manifest_digest,
-            "plans": plans,
-        },
-    )
+    atomic_write_json(home / "version-suite.json", create_plans(service, batch))

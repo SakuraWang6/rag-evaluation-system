@@ -175,32 +175,68 @@ def test_profile_and_mode_gate_credential_forwarding(tmp_path: Path) -> None:
         resolve(other)
 
 
-def test_lightrag_modes_preserve_previously_admitted_profile_digests() -> None:
-    registry = SystemProfileRegistry()
-    assert {
-        version: digest_json(registry.get("lightrag", version).identity_payload())
-        for version in ("1.0.0", "1.0.1", "1.0.2")
-    } == {
-        "1.0.0": "sha256:7b47379f8c44259a5c2a94c73a7be4b84a43cb23acd1c1d157a0957393e6ed32",
-        "1.0.1": "sha256:3535114b1fca78c472b95f1a5443711e380be8e7b74992d91fcbd6a576d682a0",
-        "1.0.2": "sha256:54375fb4a3d92c913ce93b9a97fd2e43c4fde8c9f7f4d8044e363c4c6b5ffdef",
-    }
+def test_profile_digest_includes_all_resolved_capabilities(tmp_path, monkeypatch):
+    monkeypatch.setenv("RAG_EVAL_ADAPTER_MANIFEST_DIR", str(DEMO.parent))
+    service = PlatformService(PlatformPaths(tmp_path))
+    registry = service.products.profiles
+    for profile in registry.list():
+        saved = service.products.save_connection(
+            connection(endpoint=profile.default_logical_endpoint).model_copy(
+                update={
+                    "system_id": profile.system_id,
+                    "profile_id": profile.profile_id,
+                    "profile_version": profile.profile_version,
+                }
+            )
+        )
+        plan = service.system_resolver.plan_identity(
+            saved.key, expected_adapter_id=profile.adapter_id
+        )
+        assert plan.worker_profile_digest == digest_json(
+            profile.model_dump(mode="json")
+        )
+
+    assert registry.latest("closed-book").retrieval_supported is False
+    assert "deterministic_hash" in registry.latest("hybrid-rag").offline_bindings
     latest = registry.latest("lightrag").defaults["adapter_config"]
     assert latest["query_mode"] == "naive"
     assert latest["context_policy"] == "native"
 
 
-def test_model_capability_defaults_preserve_existing_profile_identities() -> None:
-    registry = SystemProfileRegistry()
-    for profile in registry.list():
-        if profile.profile_id in {"lightrag", "rag-anything"}:
-            assert profile.identity_payload() == profile.model_dump(
-                mode="json", exclude={"offline_bindings", "retrieval_supported"}
+def test_profile_capability_change_invalidates_the_plan_identity(tmp_path, monkeypatch):
+    directory = tmp_path / "profiles"
+    directory.mkdir()
+    monkeypatch.setenv("RAG_EVAL_ADAPTER_MANIFEST_DIR", str(directory))
+    manifest = json.loads(DEMO.read_text())
+    manifest.update(
+        model_binding="independent", default_logical_endpoint="ollama.local"
+    )
+
+    def resolve(**capabilities):
+        (directory / "worker.json").write_text(json.dumps(manifest | capabilities))
+        service = PlatformService(PlatformPaths(tmp_path / "home"))
+        saved = service.products.save_connection(
+            connection().model_copy(
+                update={
+                    "system_id": manifest["system_id"],
+                    "profile_id": manifest["profile_id"],
+                    "profile_version": manifest["versions"][0]["profile_version"],
+                }
             )
-    closed = registry.latest("closed-book").identity_payload()
-    hybrid = registry.latest("hybrid-rag").identity_payload()
-    assert closed["retrieval_supported"] is False
-    assert "deterministic_hash" in hybrid["offline_bindings"]
+        )
+        return service.system_resolver.plan_identity(
+            saved.key, expected_adapter_id=manifest["adapter_id"]
+        )
+
+    original = resolve()
+    assert original == resolve(retrieval_supported=True, offline_bindings=[])
+    for changed in (
+        resolve(retrieval_supported=False),
+        resolve(offline_bindings=["deterministic"]),
+    ):
+        assert changed.worker_profile_version == original.worker_profile_version
+        assert changed.worker_profile_digest != original.worker_profile_digest
+        assert changed.system_config_digest != original.system_config_digest
 
 
 def test_generation_only_worker_cannot_receive_retrieval_credentials(

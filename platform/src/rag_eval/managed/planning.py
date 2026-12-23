@@ -19,9 +19,8 @@ from rag_eval.contracts.research import (
 )
 from rag_eval.contracts.run import ExperimentSpec
 from rag_eval.datasets.curation import curation_store
-from rag_eval.evaluation.unified.scorer import scorer_source_digest
 from rag_eval.managed.admission import Admission, _catalog
-from rag_eval.managed.bindings import Batch, Publication
+from rag_eval.managed.bindings import Batch, PlanRequest, Publication
 from rag_eval.managed.deployment import DEVELOPMENT, Deployment
 from rag_eval.managed.engine import preflight
 from rag_eval.managed.protocols import VERSION_TREATMENT, protocol_by_version
@@ -126,7 +125,7 @@ def _build(
     )
     if not research.pin or research.pin != arm.pin:
         raise ValueError("unverified deployment")
-    catalog, split = _catalog(service, plan, batch.model_dump())
+    catalog, split = _catalog(service, plan, batch, ordinal)
     reference = ResolvedRunPlanReferenceV2(
         path=f"{service.resolved_run_plans.root.name}/{experiment.experiment_id}.json",
         digest=artifact_digest(plan),
@@ -136,7 +135,7 @@ def _build(
 
 def _publish(service: PlatformService, batch: Batch, entries: list[Admission]) -> None:
     """Verify all conflicts before writing. Uncommitted files cannot be resolved."""
-    publication = Publication(
+    publication = Publication.from_plans(
         batch=batch,
         plans={item.plan.experiment_id: item.reference.digest for item in entries},
     )
@@ -175,13 +174,16 @@ def _publish(service: PlatformService, batch: Batch, entries: list[Admission]) -
         raise
 
 
-def create_plans(service: PlatformService, batch: Batch) -> dict:
+def create_plans(service: PlatformService, request: PlanRequest) -> dict:
     service.home_access.require_managed()
-    if batch.scorer_digest is None:
-        batch = batch.model_copy(update={"scorer_digest": scorer_source_digest()})
     store = curation_store(service)
-    suite = store.verify(batch.suite_key, batch.revision, batch.manifest_digest)
-    deployment = Deployment.load(service, batch.deployment_digest)
+    suite = store.verify(request.suite_key, request.revision, request.manifest_digest)
+    deployment = Deployment.load(service, request.deployment_digest)
+    batch = Batch(
+        **request.model_dump(),
+        member_count=len(suite.members),
+        arm_codes=tuple(sorted(deployment.arms)),
+    )
     development = suite.split == "dev"
     if development != bool(batch.owner_id) or (
         not development and deployment.protocol_version == DEVELOPMENT

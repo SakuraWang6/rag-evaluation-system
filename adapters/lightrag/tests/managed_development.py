@@ -19,7 +19,7 @@ import pytest
 from rag_eval.adapters.observation_tck import assert_unified_observation_tck
 from rag_eval.adapters.profiles import SystemProfileRegistry
 from rag_eval.artifact_contract import artifact_digest
-from rag_eval.comparison import ArtifactComparisonRunV2, validate_artifact_comparison_v2
+from rag_eval.comparison import compare_persisted_runs_v2
 from rag_eval.contracts.observation import ObservationStatus
 from rag_eval.contracts.research import (
     AnalysisContract,
@@ -303,6 +303,8 @@ def test_registered_policy_pair(tmp_path, ollama, mode, limit):
         for arm in pair
     ]
     references = [service.admit_new_public_experiment(arm) for arm in arms]
+    for arm in arms:
+        service.experiments.create(arm)
     native = _run(service, arms[0], references[0], index_registration=registration)
     builds = calls["extract"]
     assert builds > 0 and calls["answer"] == 5
@@ -321,20 +323,11 @@ def test_registered_policy_pair(tmp_path, ollama, mode, limit):
             a.adapter_result.trace.ranked_retrieval
             == b.adapter_result.trace.ranked_retrieval
         )
-    runs = [
-        ArtifactComparisonRunV2(
-            service.run_records.get(run_id), service.run_history.plan(run_id)
-        )
-        for run_id in spec.experiment_ids
-    ]
-    decision = validate_artifact_comparison_v2(
-        runs,
+    decision = compare_persisted_runs_v2(
+        service,
+        spec.experiment_ids,
         ComparisonTier.STRICT_CONTROLLED,
         spec=spec,
-        summaries={
-            run.run_id: service.run_history.artifact_comparison_summary(run.run_id)
-            for run in runs
-        },
     )
     assert decision.compatible, decision.reasons
 

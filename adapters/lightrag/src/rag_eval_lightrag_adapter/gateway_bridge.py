@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import hmac
-import math
 import secrets
 import socket
 from collections.abc import AsyncIterator
@@ -33,8 +32,6 @@ if TYPE_CHECKING:
 _CHAT = "/v1/chat/completions"
 _EMBED = "/v1/embeddings"
 _ROLES = ("extract", "keyword", "query", "vlm")
-# Legacy deployments without an explicit dimension used the native OpenAI default.
-_DEFAULT_EMBEDDING_DIM = 1536
 
 
 @dataclass
@@ -84,7 +81,7 @@ class NativeGateway:
                 del env[key]
         env.update(
             LIGHTRAG_API_KEY=self.server_key,
-            EMBEDDING_DIM=str(config.embedding_dimension or _DEFAULT_EMBEDDING_DIM),
+            EMBEDDING_DIM=str(config.embedding_dimension),
             EMBEDDING_SEND_DIM="false",
             EMBEDDING_USE_BASE64="false",
             RERANK_BINDING="null",
@@ -218,7 +215,6 @@ class NativeGateway:
             if (
                 not isinstance(body, dict)
                 or (answering and route != _CHAT)
-                or body.get("model") != binding.model
                 or body.get("stream", False) is not False
                 or request.query_string
                 or op is not self._active
@@ -226,6 +222,7 @@ class NativeGateway:
                 or self._stopped
             ):
                 raise GatewayFailure(indeterminate=False)
+            binding.check_request(body)
             if answering:
                 body.update(self._generation)
             # aiohttp handlers are separate tasks. Use the context of the
@@ -259,7 +256,7 @@ class NativeGateway:
 def _validate_response(
     route: str, payload: dict, result: dict[str, Any], binding: Binding
 ) -> None:
-    binding.check_response(result)
+    binding.check_response(payload, result)
     if route == _CHAT:
         choices = result.get("choices")
         if (
@@ -269,26 +266,5 @@ def _validate_response(
             or not isinstance(message := choices[0].get("message"), dict)
             or not isinstance(content := message.get("content"), str)
             or not content.strip()
-        ):
-            raise GatewayFailure(indeterminate=True)
-    else:
-        rows = result.get("data")
-        if (
-            not isinstance(rows, list)
-            or not rows
-            or len(rows) != len(payload.get("input", []))
-            or any(
-                not isinstance(row, dict)
-                or type(row.get("index")) is not int
-                or row["index"] != index
-                or not isinstance(row.get("embedding"), list)
-                or len(row["embedding"])
-                != (binding.dimensions or _DEFAULT_EMBEDDING_DIM)
-                or any(
-                    type(value) not in (int, float) or not math.isfinite(value)
-                    for value in row["embedding"]
-                )
-                for index, row in enumerate(rows)
-            )
         ):
             raise GatewayFailure(indeterminate=True)

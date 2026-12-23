@@ -1,4 +1,4 @@
-"""The private suite registry and pre-existing plans use the same release pins."""
+"""Managed plans must be bound to the private curator's current suite."""
 
 from __future__ import annotations
 
@@ -17,10 +17,10 @@ from rag_eval.cli import main
 from rag_eval.datasets.curation import _publish_development, curation_store
 from rag_eval.managed.admission import resolve
 from rag_eval.managed.coordination import Execution
-from rag_eval.runtime_admission import admit_new_public_experiment
 from rag_eval.storage.home_access import ManagedHomeError
-from tests.rag_eval_platform.managed_fixture import fixture, pin_synthetic
+from tests.rag_eval_platform.managed_fixture import fixture, publish_fixture_plans
 from tests.rag_eval_platform.test_managed_execution import SECRET, Job, _reply
+from tests.rag_eval_platform.test_managed_inference import study_analysis
 from tests.rag_eval_platform.test_suites import _import, _paper, _request
 
 
@@ -36,35 +36,23 @@ def _prepared(tmp_path, monkeypatch, *, split="sealed_test"):
     if split == "dev":
         _publish_development(suite, store.formal, service.formal_datasets)
     release_id = suite.members[0].release_id
-    # The custodian prepares the fixture offline. The engine only resolves it.
-    benchmark = store.formal.resolve_native_benchmark(release_id, seed=17)
-    experiment = service.experiments.get("one").model_copy(
-        update={
-            "experiment_id": "curated",
-            "dataset_release_id": release_id,
-            "case_ids": None,
-            "case_selection_id": benchmark.case_selection_id,
-        }
+    prepared = publish_fixture_plans(
+        service, suite, service.experiments.get("one"),
+        {"A": {"query_mode": "mix", "context_policy": "native"}},
     )
-    system = service.system_resolver.plan_identity(
-        "fake-rag", expected_adapter_id="fake"
-    )
-    plan = admit_new_public_experiment(experiment, benchmark, system_identity=system)
-    service.resolved_run_plans.create(plan)
-    pin_synthetic(service, plan)
-    service.experiments.create(experiment)
+    name = prepared["plans"][0]["experiment_id"]
     with pytest.raises(ManagedHomeError):
-        resolve(service, "curated")
+        resolve(service, name)
     app = create_app(
         service, managed=True, control_url="http://127.0.0.1:1", hmac_secret=SECRET
     )
-    return service, store, release_id, app
+    return service, store, release_id, app, name
 
 
 def test_sealed_catalog_requires_grant_and_live_admission_before_exposure(
     tmp_path, monkeypatch, capsys
 ):
-    service, _, release_id, app = _prepared(tmp_path, monkeypatch)
+    service, _, release_id, app, name = _prepared(tmp_path, monkeypatch)
     with pytest.raises(FileNotFoundError):
         service.formal_datasets.releases.get(release_id)
     published = Event()
@@ -84,7 +72,7 @@ def test_sealed_catalog_requires_grant_and_live_admission_before_exposure(
 
     monkeypatch.setattr(Execution, "call", callback)
     with TestClient(app) as client:
-        job = Job(service, client, name="curated")
+        job = Job(service, client, name=name, analysis=study_analysis(("qasper",)))
         assert job.payload["expected"]["split"] == "sealed_test"
         assert job.dispatch(grant_id=None).status_code == 403
         assert not calls
@@ -104,9 +92,9 @@ def test_sealed_catalog_requires_grant_and_live_admission_before_exposure(
 def test_conflicting_sealed_membership_fails_before_admission(
     tmp_path, monkeypatch, conflict
 ):
-    service, store, release_id, app = _prepared(tmp_path, monkeypatch)
+    service, store, release_id, app, name = _prepared(tmp_path, monkeypatch)
     with TestClient(app) as client:
-        job = Job(service, client, name="curated")
+        job = Job(service, client, name=name, analysis=study_analysis(("qasper",)))
         if conflict == "public-copy":
             service.formal_datasets.releases.put(store.formal.releases.get(release_id))
         else:
@@ -117,6 +105,6 @@ def test_conflicting_sealed_membership_fails_before_admission(
 
 
 def test_matching_published_development_release_remains_public(tmp_path, monkeypatch):
-    service, _, _, _ = _prepared(tmp_path, monkeypatch, split="dev")
-    admitted = resolve(service, "curated")
+    service, _, _, _, name = _prepared(tmp_path, monkeypatch, split="dev")
+    admitted = resolve(service, name)
     assert admitted.split == "dev" and admitted.catalog is service.formal_datasets

@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any
 
+from rag_eval.artifact_contract import artifact_digest
 from rag_eval.contracts.native import IngestionReceiptV2
 from rag_eval.contracts.research import ComparisonSpec
-from rag_eval.contracts.run import ComparisonTier
-from rag_eval.runs.plans import ResolvedRunPlanV2
+from rag_eval.contracts.run import ComparisonTier, ExperimentSpec
+from rag_eval.runs.plans import ResolvedRunPlanV2, digest_json
 from rag_eval.runs.records import RunRecordStateV2, RunRecordV2
+
+if TYPE_CHECKING:
+    from rag_eval.service import PlatformService
+
+_POLICY_FIELDS = frozenset({"context_policy", "protected_text_tokens"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,19 +42,91 @@ class ComparisonDecision:
 
 @dataclass(frozen=True, slots=True)
 class ArtifactComparisonRunV2:
-    """The non-evaluation inputs needed to compare two Artifact 2.0 Runs."""
+    """Strict comparisons also require the original, frozen ExperimentSpec."""
 
     record: RunRecordV2
     plan: ResolvedRunPlanV2
+    experiment: ExperimentSpec | None = None
 
     @property
     def run_id(self) -> str:
         return self.record.run_id
 
 
-class _RunIdentity(Protocol):
-    @property
-    def run_id(self) -> str: ...
+def compare_persisted_runs_v2(
+    service: PlatformService,
+    run_ids: Sequence[str],
+    requested: ComparisonTier,
+    *,
+    spec: ComparisonSpec | None = None,
+) -> ComparisonDecision:
+    """Resolve each strict arm from its RunRecord, never from request content."""
+
+    history = service.run_history
+    runs = []
+    summaries = {}
+    for run_id in run_ids:
+        record = history.get(run_id)
+        if record.run_id != run_id:
+            raise ValueError("RunRecordV2 identity does not match the selected Run")
+        plan = history.plan(run_id)
+        experiment = None
+        if requested == ComparisonTier.STRICT_CONTROLLED:
+            try:
+                experiment = service.experiments.get(record.experiment_id)
+            except (OSError, ValueError):
+                # Report a failed comparison without exposing paths or raw content.
+                pass
+        runs.append(ArtifactComparisonRunV2(record, plan, experiment))
+        summaries[run_id] = history.artifact_comparison_summary(run_id)
+    return validate_artifact_comparison_v2(
+        runs, requested, summaries=summaries, spec=spec
+    )
+
+
+def _preregistration_errors(
+    runs: Sequence[ArtifactComparisonRunV2], spec: ComparisonSpec
+) -> list[str]:
+    errors: list[str] = []
+    if (
+        len({run.run_id for run in runs}) != len(runs)
+        or len({run.record.experiment_id for run in runs}) != len(runs)
+        or len(spec.experiment_ids) != len(runs)
+    ):
+        errors.append(
+            "strict comparison requires exactly one distinct Run per experiment"
+        )
+    requested_digest = artifact_digest(spec)
+    for run in runs:
+        experiment = run.experiment
+        if experiment is None or experiment.formal is not True:
+            errors.append(f"{run.run_id} lacks a verified formal ExperimentSpec")
+            continue
+        try:
+            # Revalidate nested lock contents even for in-memory managed callers.
+            experiment = ExperimentSpec.model_validate(experiment.model_dump())
+        except ValueError:
+            errors.append(f"{run.run_id} has an invalid formal ExperimentSpec")
+            continue
+        if (
+            run.record.experiment_id != run.plan.experiment_id
+            or run.record.resolved_plan_digest != artifact_digest(run.plan)
+            or not run.plan.matches_experiment(experiment)
+        ):
+            errors.append(f"{run.run_id} differs from its frozen experiment or plan")
+        if (
+            experiment.comparison_spec_digest != requested_digest
+            or experiment.comparison_spec != spec
+        ):
+            errors.append(f"{run.run_id} ComparisonSpec differs from preregistration")
+        for field_name in (
+            "model_lock_digest",
+            "analysis_contract_digest",
+            "latency_protocol_digest",
+        ):
+            if getattr(spec, field_name) != getattr(experiment, field_name):
+                errors.append(f"{run.run_id} {field_name} differs from the experiment")
+    return errors
 
 
 def validate_artifact_comparison_v2(
@@ -57,7 +136,7 @@ def validate_artifact_comparison_v2(
     summaries: dict[str, dict[str, Any]],
     spec: ComparisonSpec | None = None,
 ) -> ComparisonDecision:
-    """Compare only immutable plans and persisted Artifact 2.0 summaries."""
+    """Verify task controls, preregistration and persisted Artifact 2.0 metrics."""
 
     if len(runs) < 2:
         return ComparisonDecision(
@@ -75,9 +154,7 @@ def validate_artifact_comparison_v2(
             summary.get("artifact_contract_version") != "2.0"
             or summary.get("availability") != "available"
         ):
-            reasons.append(
-                f"{run.run_id} Artifact 2.0 is not verified and available"
-            )
+            reasons.append(f"{run.run_id} Artifact 2.0 is not verified and available")
     for label, values in (
         (
             "Benchmark Release",
@@ -106,34 +183,31 @@ def validate_artifact_comparison_v2(
     else:
         if spec.tier != requested.value:
             reasons.append("ComparisonSpec tier does not match requested tier")
-        if set(spec.experiment_ids) != {
-            run.record.experiment_id for run in runs
-        }:
-            reasons.append(
-                "ComparisonSpec experiment IDs do not match selected runs"
-            )
+        if set(spec.experiment_ids) != {run.record.experiment_id for run in runs}:
+            reasons.append("ComparisonSpec experiment IDs do not match selected runs")
         plan_configs = [_comparison_config(run.plan) for run in runs]
         if requested == ComparisonTier.STRICT_CONTROLLED:
+            reasons.extend(_preregistration_errors(runs, spec))
             policy_comparison = any(
-                factor.rsplit(".", 1)[-1] in {"context_policy", "protected_text_tokens"}
+                factor.rsplit(".", 1)[-1] in _POLICY_FIELDS
                 for factor in spec.treatment_factors
             )
-            reasons.extend(_index_equivalence_errors(
-                runs, summaries, require_match=policy_comparison
-            ))
+            reasons.extend(
+                _index_equivalence_errors(
+                    runs, summaries, require_match=policy_comparison
+                )
+            )
             if policy_comparison:
                 if "adapter" in spec.treatment_factors:
-                    reasons.append("a policy comparison must declare individual adapter fields")
+                    reasons.append(
+                        "a policy comparison must declare individual adapter fields"
+                    )
                 for run, config in zip(runs, plan_configs, strict=True):
-                    fields = summaries.get(run.run_id, {}).get("adapter_field_digests")
-                    if (
-                        not isinstance(fields, dict)
-                        or not fields.get("context_policy")
-                        or not all(isinstance(k, str) and isinstance(v, str) for k, v in fields.items())
-                    ):
-                        reasons.append(f"{run.run_id} lacks verified adapter field differences")
-                    else:
-                        config["adapter"] = fields
+                    config["adapter"] = _policy_fields(
+                        run, summaries.get(run.run_id, {}), reasons
+                    )
+                if not _policy_changed(plan_configs, spec):
+                    reasons.append("no verified change in the declared adapter policy")
         for factor in spec.controlled_factors:
             values = [lookup_factor(config, factor) for config in plan_configs]
             if any(value is _MISSING for value in values):
@@ -146,13 +220,14 @@ def validate_artifact_comparison_v2(
             for candidate in plan_configs[1:]:
                 flattened = flatten_config(candidate)
                 for path in sorted(set(baseline).union(flattened)):
-                    if baseline.get(path, _MISSING) == flattened.get(
-                        path, _MISSING
-                    ):
+                    if baseline.get(path, _MISSING) == flattened.get(path, _MISSING):
                         continue
-                    if any(
-                        path == factor or path.startswith(f"{factor}.")
-                        for factor in allowed
+                    # A policy digest covers one top-level adapter key, even
+                    # when that key contains a literal dot.
+                    flat_field = policy_comparison and path.startswith("adapter.")
+                    if path in allowed or (
+                        not flat_field
+                        and any(path.startswith(f"{factor}.") for factor in allowed)
                     ):
                         continue
                     reasons.append(f"undeclared treatment/config drift: {path}")
@@ -174,9 +249,7 @@ def validate_artifact_comparison_v2(
         )
     compatible = not reasons
     primary = set(spec.primary_metrics) if spec is not None else set()
-    eligible = [
-        item for item in metric_decisions if item.metric_id in primary
-    ]
+    eligible = [item for item in metric_decisions if item.metric_id in primary]
     return ComparisonDecision(
         requested,
         compatible,
@@ -191,6 +264,54 @@ def validate_artifact_comparison_v2(
     )
 
 
+def _policy_fields(
+    run: ArtifactComparisonRunV2,
+    summary: dict[str, Any],
+    errors: list[str],
+) -> dict[str, tuple[str | None, str | None]]:
+    """Keep the frozen request and the execution evidence as independent controls."""
+
+    requested = run.experiment.adapter_config if run.experiment else {}
+    fields = summary.get("adapter_field_digests")
+    if not isinstance(fields, dict):
+        fields = {}
+    names = {key for key in fields if isinstance(key, str) and key}
+    valid = {
+        key: fields[key]
+        for key in names
+        if isinstance(fields[key], str)
+        and re.fullmatch(r"sha256:[0-9a-f]{64}", fields[key])
+    }
+    if (
+        len(valid) != len(fields)
+        or "context_policy" not in valid
+        or not requested.keys() <= valid.keys()
+    ):
+        errors.append(f"{run.run_id} lacks verified adapter field differences")
+
+    # The executor hashes the union of requested and stable effective fields.
+    # Workers can normalize values, add defaults or omit requested-only keys
+    # from their effective config. Never assume the two inputs are identical.
+    return {
+        key: (
+            digest_json(requested[key]) if key in requested else None,
+            valid.get(key),
+        )
+        for key in names | requested.keys()
+    }
+
+
+def _policy_changed(configs: Sequence[dict[str, Any]], spec: ComparisonSpec) -> bool:
+    for key in _POLICY_FIELDS:
+        if f"adapter.{key}" not in spec.treatment_factors:
+            continue
+        values = [config["adapter"].get(key, (None, None)) for config in configs]
+        requested, reported = zip(*values, strict=True)
+        if len(set(requested)) > 1 and len(set(reported)) > 1:
+            return True
+    return False
+
+
 def _index_equivalence_errors(
     runs: Sequence[ArtifactComparisonRunV2],
     summaries: dict[str, dict[str, Any]],
@@ -203,10 +324,10 @@ def _index_equivalence_errors(
     pins: dict[int, tuple[object, ...]] = {}
     for run in runs:
         raw = summaries.get(run.run_id, {}).get("ingestion_receipts")
-        if not require_match and raw is None:
-            continue
         if not isinstance(raw, (tuple, list)) or len(raw) != run.plan.repetitions:
-            errors.append(f"{run.run_id} lacks a verified index receipt for every round")
+            errors.append(
+                f"{run.run_id} lacks a verified index receipt for every round"
+            )
             continue
         for number, value in enumerate(raw, start=1):
             try:
@@ -217,20 +338,34 @@ def _index_equivalence_errors(
             details = receipt.details
             if details.get("external_preexisting_index"):
                 errors.append(f"{run.run_id} cannot verify its external index")
+            # Independent builds can use ordered receipts without a snapshot.
+            # Any explicit round identity must agree with that order.
+            source_round = details.get("source_round")
+            if (
+                receipt.source_sha256 != run.plan.original_document.source_sha256
+                or receipt.document_id != run.plan.original_document.document_id
+                or (
+                    "source_round" in details
+                    and (type(source_round) is not int or source_round != number)
+                )
+            ):
+                errors.append(
+                    f"{run.run_id} has a conflicting receipt for round {number}"
+                )
+                continue
             if not require_match:
                 continue
             if (
                 details.get("preparation_mode") not in ("fresh_build", "snapshot_mount")
-                or receipt.source_sha256 != run.plan.original_document.source_sha256
-                or receipt.document_id != run.plan.original_document.document_id
-                or details.get("source_round") != number
                 or details.get("build_seed") != run.plan.seed + number - 1
                 or (
                     details["preparation_mode"] == "fresh_build"
                     and details.get("source_run_id") != run.run_id
                 )
             ):
-                errors.append(f"{run.run_id} has no verified index match for round {number}")
+                errors.append(
+                    f"{run.run_id} has no verified index match for round {number}"
+                )
                 continue
             pin = (
                 details["registration_digest"],
@@ -295,60 +430,88 @@ def lookup_factor(config: dict[str, Any], path: str) -> Any:
 
 
 def _metric_decisions(
-    runs: Sequence[_RunIdentity],
+    runs: Sequence[ArtifactComparisonRunV2],
     requested: ComparisonTier,
     summaries: dict[str, dict[str, Any]],
     spec: ComparisonSpec | None,
     global_reasons: list[str],
 ) -> tuple[MetricComparisonDecision, ...]:
-    metric_ids = sorted(
-        {
-            metric_id
-            for run in runs
-            for metric_id in summaries.get(run.run_id, {}).get("metrics", {})
-        }
-    )
+    by_run = {}
+    for run in runs:
+        metrics = summaries.get(run.run_id, {}).get("metrics")
+        by_run[run.run_id] = metrics if isinstance(metrics, dict) else {}
+    metric_ids = {
+        key for metrics in by_run.values() for key in metrics if isinstance(key, str)
+    }
+    # A missing primary on every arm still belongs in the winner decision.
+    if spec is not None:
+        metric_ids.update(spec.primary_metrics)
+    planned = {
+        (run.run_id, item.metric_id): digest_json(item.model_dump(mode="json"))
+        for run in runs
+        for item in run.plan.metric_descriptors
+    }
+    known_digests = set(planned.values())
     required_coverage = spec.minimum_metric_coverage if spec else 1.0
     decisions: list[MetricComparisonDecision] = []
-    for metric_id in metric_ids:
+    for metric_id in sorted(metric_ids):
+        strict_primary = (
+            requested == ComparisonTier.STRICT_CONTROLLED
+            and spec is not None
+            and metric_id in spec.primary_metrics
+        )
         reasons: list[str] = []
         coverage: dict[str, float] = {}
-        descriptor_digests: dict[str, tuple[str, ...]] = {}
+        descriptor_digests: set[str] = set()
         for run in runs:
-            metric = summaries.get(run.run_id, {}).get("metrics", {}).get(
-                metric_id
-            )
+            metric = by_run[run.run_id].get(metric_id)
             if not isinstance(metric, dict):
                 coverage[run.run_id] = 0.0
                 reasons.append(f"{run.run_id}: metric is absent")
                 continue
             status = metric.get("status")
             value = metric.get("value")
-            raw_coverage = metric.get("coverage", 0.0)
+            raw_coverage = metric.get("coverage")
             coverage[run.run_id] = (
                 float(raw_coverage)
-                if isinstance(raw_coverage, (int, float))
+                if type(raw_coverage) in (int, float) and 0 < raw_coverage <= 1
                 else 0.0
             )
             raw_descriptors = metric.get("descriptor_digests")
-            if isinstance(raw_descriptors, (list, tuple)) and all(
-                isinstance(item, str) for item in raw_descriptors
+            if (
+                isinstance(raw_descriptors, (list, tuple))
+                and len(raw_descriptors) == 1
+                and isinstance(raw_descriptors[0], str)
+                and re.fullmatch(r"sha256:[0-9a-f]{64}", raw_descriptors[0])
             ):
-                descriptor_digests[run.run_id] = tuple(
-                    sorted(set(raw_descriptors))
-                )
+                digest = raw_descriptors[0]
+                descriptor_digests.add(digest)
+                expected = planned.get((run.run_id, metric_id))
+                # Diagnostic metrics may have their own descriptors. They cannot
+                # reuse a core descriptor or qualify as an unplanned primary.
+                if expected is None and (digest in known_digests or strict_primary):
+                    reasons.append(
+                        f"{run.run_id}: no planned descriptor for this metric"
+                    )
+                elif expected is not None and digest != expected:
+                    reasons.append(f"{run.run_id}: metric descriptor differs from plan")
             else:
-                descriptor_digests[run.run_id] = ()
-                reasons.append(f"{run.run_id}: metric descriptor is absent")
-            if status != "observed" or value is None:
+                reasons.append(
+                    f"{run.run_id}: expected a single valid metric descriptor"
+                )
+            if status != "observed":
                 reasons.append(f"{run.run_id}: metric status is {status}")
+            elif type(value) not in (int, float) or not 0 <= value <= 1:
+                reasons.append(f"{run.run_id}: invalid observed metric value")
+            elif not coverage[run.run_id]:
+                reasons.append(f"{run.run_id}: no verified metric coverage")
             elif coverage[run.run_id] < required_coverage:
                 reasons.append(
                     f"{run.run_id}: metric coverage "
                     f"{coverage[run.run_id]:.3f} is below "
                     f"{required_coverage:.3f}"
                 )
-        if len(set(descriptor_digests.values())) > 1:
+        if len(descriptor_digests) > 1:
             reasons.append("metric descriptor differs across Runs")
         comparable = not reasons and not global_reasons
         decisions.append(
@@ -357,12 +520,7 @@ def _metric_decisions(
                 comparable=comparable,
                 reasons=tuple(dict.fromkeys(reasons)),
                 coverage_by_run=coverage,
-                winner_eligible=(
-                    comparable
-                    and requested == ComparisonTier.STRICT_CONTROLLED
-                    and spec is not None
-                    and metric_id in spec.primary_metrics
-                ),
+                winner_eligible=comparable and strict_primary,
             )
         )
     return tuple(decisions)
@@ -376,6 +534,7 @@ __all__ = [
     "ArtifactComparisonRunV2",
     "ComparisonDecision",
     "MetricComparisonDecision",
+    "compare_persisted_runs_v2",
     "flatten_config",
     "lookup_factor",
     "validate_artifact_comparison_v2",

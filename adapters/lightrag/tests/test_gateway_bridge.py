@@ -34,12 +34,14 @@ MODELS = {
     "embedding_model": "embed",
 }
 ROLES = ("extract", "keyword", "query", "vlm")
+CONFIG = {"model": MODELS, "embedding_dimension": len(VECTOR)}
 
 
 @pytest.fixture
 def bindings(monkeypatch):
     models = {
         role: {
+            **({"dimensions": len(VECTOR)} if role == "embedding" else {}),
             "provider": f"{role}-provider",
             "model": model,
             "revision": "v1",
@@ -109,7 +111,7 @@ async def bridge(bindings):
             await gateway.start()
         try:
             env = {}
-            gateway.configure(env, resolve_config({"model": MODELS}))
+            gateway.configure(env, resolve_config(CONFIG))
             async with httpx.AsyncClient(
                 base_url=gateway.endpoint + "/",
                 headers={"Authorization": "Bearer " + env["LLM_BINDING_API_KEY"]},
@@ -204,7 +206,7 @@ async def test_query_credentials_apply_generation_settings_only_to_answers(bridg
     gateway, child, control = bridge
     settings = {"temperature": 0.25, "seed": 731}
     env = {}
-    gateway.configure(env, resolve_config({"model": MODELS, "generation": settings}))
+    gateway.configure(env, resolve_config({**CONFIG, "generation": settings}))
     query_key = env["QUERY_LLM_BINDING_API_KEY"]
     ordinary = {**CHAT, "response_format": {"type": "json_object"}}
     with control.scope("query"):
@@ -242,7 +244,7 @@ async def test_query_credentials_apply_generation_settings_only_to_answers(bridg
 async def test_query_credentials_cannot_authorize_embeddings(bridge):
     gateway, child, control = bridge
     env = {}
-    gateway.configure(env, resolve_config({"model": MODELS}))
+    gateway.configure(env, resolve_config(CONFIG))
     with (
         control.scope("query"),
         pytest.raises(GatewayFailure, match="gateway_rejected"),
@@ -265,6 +267,8 @@ async def test_query_credentials_cannot_authorize_embeddings(bridge):
     [
         ("embeddings", {**EMBED, "model": "chat"}, {}, "gateway_rejected"),
         ("chat/completions", {**CHAT, "model": "embed"}, {}, "gateway_rejected"),
+        ("embeddings", {**EMBED, "dimensions": 1024}, {}, "gateway_rejected"),
+        ("chat/completions", {**CHAT, "dimensions": 1536}, {}, "gateway_rejected"),
         ("chat/completions", {**CHAT, "stream": True}, {}, "gateway_rejected"),
         ("embeddings?provider=override", EMBED, {}, "gateway_rejected"),
         (
@@ -274,7 +278,15 @@ async def test_query_credentials_cannot_authorize_embeddings(bridge):
             "gateway_indeterminate",
         ),
     ],
-    ids=["cross-chat", "cross-embed", "stream", "query", "sdk-retry"],
+    ids=[
+        "cross-chat",
+        "cross-embed",
+        "resize",
+        "chat-dimension",
+        "stream",
+        "query",
+        "sdk-retry",
+    ],
 )
 async def test_invalid_native_call_never_reaches_control(
     bridge, path, body, headers, error
@@ -451,7 +463,7 @@ async def test_managed_environment_and_health_pin_all_native_roles(
         "https_proxy",
     ):
         monkeypatch.setenv(name, "private-input")
-    config = resolve_config({"model": MODELS})
+    config = resolve_config(CONFIG)
     env = build_server_environment(config, tmp_path)
     gateway.configure(env, config)
     assert "private-input" not in repr(env)
@@ -524,7 +536,7 @@ def test_managed_config_rejects_direct_services_reranking_and_provider_overrides
         {"model": {**MODELS, "query_llm_binding": "ollama"}},
         {"model": {**MODELS, "embedding_model": "other"}},
     ):
-        config = resolve_config({"model": MODELS, **overrides})
+        config = resolve_config({**CONFIG, **overrides})
         with pytest.raises(ValueError):
             gateway.validate_config(config)
 
@@ -535,7 +547,10 @@ def test_missing_or_mismatched_model_artifacts_block_initialization(
     monkeypatch.delenv("RAG_EVAL_MANAGED_MODELS")
     with pytest.raises(ValueError):
         NativeGateway()
+    unpinned = deepcopy(bindings)
+    del unpinned["embedding"]["dimensions"]
     for invalid in (
+        unpinned,
         {"llm": bindings["llm"]},
         {**bindings, "llm": {**bindings["llm"], "revision": "v2"}},
         {**bindings, "embedding": {**bindings["embedding"], "model": "other"}},

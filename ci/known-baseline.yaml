@@ -1,5 +1,5 @@
 schema_version: 2
-captured_at: "2026-12-23T21:28:32+08:00"
+captured_at: "2026-12-23T23:37:01+08:00"
 
 adapter_pytest:
   python: "3.11.15"
@@ -48,9 +48,11 @@ lightrag_native_pytest:
     - adapters/lightrag/tests/test_direct_service_worker.py
     - adapters/lightrag/tests/test_lightrag_modes.py
     - adapters/lightrag/tests/test_gateway_bridge.py
-  expected_passed: 113
+  expected_passed: 115
   exact_failed_node_ids: []
   required_passed_node_ids:
+    - adapters/lightrag/tests/test_gateway_bridge.py::test_invalid_native_call_never_reaches_control[resize]
+    - adapters/lightrag/tests/test_gateway_bridge.py::test_invalid_native_call_never_reaches_control[chat-dimension]
     - adapters/lightrag/tests/test_native_unified_trace.py::test_native_snapshot_projects_one_chunk_to_paragraph_and_text_span
     - adapters/lightrag/tests/test_native_unified_trace.py::test_split_merged_table_chunks_union_to_complete_logical_evidence
     - adapters/lightrag/tests/test_native_unified_trace.py::test_run_result_v2_observes_same_native_stage_items_without_second_execution
@@ -161,11 +163,46 @@ platform_pytest:
   pytest: "9.1.1"
   test_paths:
     - platform/tests
-  expected_collected: 791
+  expected_collected: 1063
   required_passed_node_ids:
+    - platform/tests/rag_eval_platform/test_suite_history.py::test_cli_reopens_and_reimports_a_bridge_without_losing_its_aliases
+    - platform/tests/rag_eval_platform/test_suite_history.py::test_independent_registrations_conflicting_via_a_bridge_block_both_ends
+    - platform/tests/rag_eval_platform/test_suite_history.py::test_material_kind_is_pinned_and_cannot_change_between_batches
+    - platform/tests/rag_eval_platform/test_public_release.py::test_standalone_development_copy_refuses_a_retired_projection
+    - platform/tests/rag_eval_platform/test_financial_semantics.py::test_a_bound_or_rate_cannot_be_scored_as_an_exact_total[Above 17 million USD]
+    - platform/tests/rag_eval_platform/test_financial_semantics.py::test_a_bound_or_rate_cannot_be_scored_as_an_exact_total[17 million USD a share]
+    - platform/tests/rag_eval_platform/test_financial_semantics.py::test_conflicting_dimension_has_a_source_location_and_no_gold[1-2-2-97%]
+    - platform/tests/rag_eval_platform/test_financial_semantics.py::test_conflicting_dimension_has_a_source_location_and_no_gold[2-3-1-$14]
+    - platform/tests/rag_eval_platform/test_financial_semantics.py::test_compatible_currency_operands_support_totals_and_growth_rates
+    - platform/tests/rag_eval_platform/test_amount_witnesses.py::test_local_unit_markers_cannot_be_dropped_by_punctuation[1-2-2-97 (USD/share)-denominator]
+    - platform/tests/rag_eval_platform/test_amount_witnesses.py::test_local_unit_markers_cannot_be_dropped_by_punctuation[2-3-1-C$14-currency]
+    - platform/tests/rag_eval_platform/test_amount_witnesses.py::test_growth_checks_explicit_cell_units_against_the_table_header[150 billion]
+    - platform/tests/rag_eval_platform/test_amount_witnesses.py::test_hyphen_and_wrappers_preserve_matching_currency_and_scale[97-million]
+    - platform/tests/rag_eval_platform/test_amount_witnesses.py::test_amount_uses_only_its_row_column_and_common_headers[1-location1-FY2024 (%)-cell1-percent_as_amount-True]
+    - platform/tests/rag_eval_platform/test_amount_witnesses.py::test_multi_row_header_constrains_the_referenced_column
+    - platform/tests/rag_eval_platform/test_amount_witnesses.py::test_cash_quote_ignores_unrelated_rows_and_columns[False]
+    - platform/tests/rag_eval_platform/test_comparison.py::test_policy_cannot_hide_undeclared_frozen_request_drift[omit]
+    - platform/tests/rag_eval_platform/test_comparison.py::test_strict_policy_requires_complete_fields_and_a_real_contrast[effective-drift]
+    - platform/tests/rag_eval_platform/test_comparison.py::test_strict_policy_allows_normalized_and_effective_only_fields[context_policy]
+    - platform/tests/rag_eval_platform/test_financial_semantics.py::test_invalid_counts_do_not_enter_a_release[changes0]
+    - platform/tests/rag_eval_platform/test_financial_semantics.py::test_count_uses_the_question_as_context_for_natural_and_bare_answers
+    - platform/tests/rag_eval_platform/test_managed_planning.py::test_admission_rejects_truncated_or_changed_batch
+    - platform/tests/rag_eval_platform/test_managed_planning.py::test_development_admission_rechecks_pinned_import_bytes
+    - platform/tests/rag_eval_platform/test_managed_planning.py::test_pinned_vector_size_survives_deployment_planning_and_admission
+    - platform/tests/rag_eval_platform/test_managed_planning.py::test_sealed_seed_and_scorer_publish_independent_batches_under_one_manifest
+    - platform/tests/rag_eval_platform/test_managed_inference.py::test_baseline_roundoff_cannot_manufacture_document_variance
+    - platform/tests/rag_eval_platform/test_managed_reports.py::test_frozen_document_gains_are_exact_across_baselines_and_denominators
+    - platform/tests/rag_eval_platform/test_managed_reports.py::test_local_missingness_keeps_the_other_domain_and_its_holm_position
+    - platform/tests/rag_eval_platform/test_managed_reports.py::test_global_execution_failures_block_both_domains
+    - platform/tests/rag_eval_platform/test_managed_reports.py::test_references_never_change_the_frozen_primary_family[plan0]
+    - platform/tests/rag_eval_platform/test_managed_inference.py::test_unseen_tail_retains_legacy_estimates_but_cannot_establish_gain
+    - platform/tests/rag_eval_platform/test_managed_inference.py::test_synthetic_calibration_separates_historical_and_guarded_decisions
+    - platform/tests/rag_eval_platform/test_comparison.py::test_frozen_spec_must_agree_with_individually_verified_locks[model_lock_digest]
+    - platform/tests/rag_eval_platform/test_comparison.py::test_strict_selection_requires_one_unique_run_per_experiment[same-run]
+    - platform/tests/rag_eval_platform/test_index_snapshots.py::test_http_and_cli_strict_comparisons_resolve_original_experiments
     - platform/tests/rag_eval_platform/test_quick_demo.py::test_quick_demo_scorer_upgrade_keeps_the_original_runs
     - platform/tests/rag_eval_platform/test_managed_planning.py::test_dev_plans_preserve_frozen_batches_across_scorer_upgrades
-    - platform/tests/rag_eval_platform/test_managed_planning.py::test_legacy_batch_uses_the_original_digest_and_nullable_owner
+    - platform/tests/rag_eval_platform/test_managed_planning.py::test_unversioned_scorer_batch_is_read_only
     - platform/tests/rag_eval_platform/test_public_import.py::test_tatqa_rounded_paragraph_does_not_override_exact_table_scale
     - platform/tests/rag_eval_platform/test_public_import.py::test_tatqa_rounded_corroboration_still_checks_currency
     - platform/tests/rag_eval_platform/test_public_import.py::test_tatqa_exact_amount_in_a_paragraph_checks_its_local_scale
@@ -194,8 +231,8 @@ platform_pytest:
     - platform/tests/rag_eval_platform/test_contracts.py::test_all_public_contracts_emit_json_schema
     - platform/tests/rag_eval_platform/test_contracts.py::test_zero_ingestion_receipts_bind_the_declared_policy[closed_book_no_retrieval]
     - platform/tests/rag_eval_platform/test_adapter_manifests.py::test_generation_only_worker_cannot_receive_retrieval_credentials
-    - platform/tests/rag_eval_platform/test_adapter_manifests.py::test_model_capability_defaults_preserve_existing_profile_identities
-    - platform/tests/rag_eval_platform/test_adapter_manifests.py::test_lightrag_modes_preserve_previously_admitted_profile_digests
+    - platform/tests/rag_eval_platform/test_adapter_manifests.py::test_profile_capability_change_invalidates_the_plan_identity
+    - platform/tests/rag_eval_platform/test_adapter_manifests.py::test_profile_digest_includes_all_resolved_capabilities
     - platform/tests/rag_eval_platform/test_resolved_run_plan_v2.py::test_admission_checks_text_reservation_against_query_override
     - platform/tests/rag_eval_platform/test_index_snapshots.py::test_query_only_changes_do_not_move_snapshot_lookup_key
     - platform/tests/rag_eval_platform/test_index_snapshots.py::test_registered_workers_mount_one_nondeterministic_graph_and_query_independently

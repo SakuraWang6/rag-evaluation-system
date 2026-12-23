@@ -85,15 +85,6 @@ class SystemProfile(_AdapterDeclaration, _ProfileVersion):
     def uses_platform_models(self, mode: str) -> bool:
         return mode == "managed_worker" and self.model_binding != "worker_managed"
 
-    def identity_payload(self) -> dict[str, Any]:
-        # Preserve the immutable digests of profiles published before these flags.
-        payload = self.model_dump(mode="json")
-        if self.retrieval_supported:
-            payload.pop("retrieval_supported")
-        if not self.offline_bindings:
-            payload.pop("offline_bindings")
-        return payload
-
     def validate_mode(self, mode: str, provider: str) -> None:
         if mode == "direct_service" and not self.direct_service_supported:
             raise ValueError(
@@ -104,8 +95,7 @@ class SystemProfile(_AdapterDeclaration, _ProfileVersion):
 
 
 class _ManifestVersion(_ProfileVersion):
-    # A newer target can expose more modes without changing the identities
-    # of already-published profiles.
+    # A version may implement a subset of the adapter's query modes.
     query_modes: tuple[str, ...] | None = Field(default=None, min_length=1)
 
 

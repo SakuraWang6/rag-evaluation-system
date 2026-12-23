@@ -12,6 +12,8 @@
   ],
   "query_timeout_min_seconds": null,
   "model_binding": "shared_ollama",
+  "retrieval_supported": true,
+  "offline_bindings": [],
   "managed_credential_keys": [],
   "versions": [
     {

@@ -6,14 +6,18 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field
 
 from rag_eval.adapters.target import check_lightrag_target
 from rag_eval.contracts.run import ExperimentSpec
 from rag_eval.contracts.wire import WorkerIdentityV2
-from rag_eval.managed.inference import InferencePlan
+from rag_eval.managed.inference import plan_for
 from rag_eval.managed.model_routes import validate_dimension
-from rag_eval.managed.protocols import VERSION_TREATMENT, protocol_for
+from rag_eval.managed.protocols import (
+    VERSION_TREATMENT,
+    check_development_profile,
+    protocol_for,
+)
 from rag_eval.runs.plans import ResolvedRunPlanV2, digest_json
 
 if TYPE_CHECKING:
@@ -33,10 +37,12 @@ GATEWAY_FACTORIES = {
 
 
 def _dimension(experiment: ExperimentSpec) -> dict[str, int]:
-    if "embedding_dimension" not in experiment.adapter_config:
-        return {}
     if experiment.adapter_id == "closed-book":
-        raise ValueError("closed-book has no embedding route")
+        if "embedding_dimension" in experiment.adapter_config:
+            raise ValueError("closed-book has no embedding route")
+        return {}
+    if "embedding_dimension" not in experiment.adapter_config:
+        raise ValueError("managed retrieval requires a pinned embedding dimension")
     return {
         "embedding_dimension": validate_dimension(
             experiment.adapter_config["embedding_dimension"]
@@ -56,9 +62,7 @@ def managed_models(experiment: ExperimentSpec) -> dict[str, dict[str, object]]:
     dimensions = _dimension(experiment).get("embedding_dimension")
     return {
         role: {
-            **(
-                {"dimensions": dimensions} if role == "embedding" and dimensions else {}
-            ),
+            **({"dimensions": dimensions} if role == "embedding" else {}),
             "provider": binding.provider_id,
             "model": binding.model,
             "revision": experiment.model_artifacts[role].identity,
@@ -91,6 +95,10 @@ def native_bindings(experiment: ExperimentSpec) -> dict[str, str]:
 
 def _native_routes_match(experiment: ExperimentSpec) -> bool:
     config = experiment.adapter_config
+    try:
+        _dimension(experiment)
+    except ValueError:
+        return False
     model = config.get("model")
     if (
         experiment.runtime_model_selection is None
@@ -105,40 +113,6 @@ def _native_routes_match(experiment: ExperimentSpec) -> bool:
         key in expected or key == "llm_num_ctx" or value is None
         for key, value in model.items()
     )
-
-
-class _Thresholds(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-    minimum_gain: float = Field(ge=0, le=1)
-    evidence_coverage: float = Field(ge=0, le=1)
-
-
-class _StudyAnalysis(BaseModel):
-    """Domain plan, separate from the per-document AnalysisContract.
-
-    The scoring policy freezes the human/automatic/rule precedence. No
-    post-registration exclusions or future BlindProtocol events are accepted.
-    """
-
-    model_config = ConfigDict(extra="forbid", strict=True)
-    primary_metric: Literal["answer_pass_rate"]
-    paired_comparison: str
-    protocol: dict[str, object] | None = None
-    scoring_rubric: Literal["v1"]
-    thresholds: _Thresholds | None = None
-    inference: InferencePlan | None = None
-    uncertainty: Literal["document_bootstrap"]
-    correction: Literal["holm"]
-    exclusions: list[str] = Field(max_length=0)
-
-    @model_validator(mode="after")
-    def check_domain_rules(self):
-        # Registrations predating document-bootstrap/1 are descriptive only.
-        if self.model_fields_set & {"thresholds", "inference"} != (
-            {"inference"} if self.inference else {"thresholds"}
-        ) or (not self.inference and not self.thresholds):
-            raise ValueError("missing or conflicting study thresholds")
-        return self
 
 
 class WorkerPin(BaseModel):
@@ -402,6 +376,15 @@ class Research:
             "formal": experiment.formal,
             "identity_pinned": self.pin is not None,
             "adapter_id": experiment.adapter_id,
+            **(
+                {
+                    "system_id": self.pin.worker.system_id,
+                    "system_version": self.pin.worker.system_version,
+                    "adapter_version": self.pin.worker.adapter_version,
+                }
+                if self.pin
+                else {}
+            ),
             "comparison_spec_digest": experiment.comparison_spec_digest,
             "analysis_contract_digest": experiment.analysis_contract_digest,
             "latency_protocol_digest": experiment.latency_protocol_digest,
@@ -415,17 +398,28 @@ class Research:
     def validate_policy(
         self, experiment: ExperimentSpec, policy: Policy, *, sealed: bool
     ) -> None:
-        if self.synthetic:
-            return
         extras = policy.model_extra or {}
+        if self.synthetic:
+            if sealed and plan_for(extras.get("analysis")).data_kind != "SYNTHETIC":
+                raise ValueError("a fake Worker cannot execute a public holdout")
+            return
         if not self.pin or extras.get("allowed_models") != list(
             self.pin.required_models
         ):
             raise ValueError("unverified managed identity or routes")
         if not sealed:
+            check_development_profile(
+                experiment.adapter_id,
+                experiment.adapter_config.get("query_mode"),
+                extras.get("model_profile"),
+            )
             return
         analysis = extras.get("analysis")
-        _StudyAnalysis.model_validate(analysis)
+        plan = plan_for(analysis)
+        if plan.data_kind == "PUBLIC_HOLDOUT" and any(
+            route.startswith("mock/") for route in self.pin.required_models
+        ):
+            raise ValueError("mock routes cannot execute a public holdout")
         protocol = protocol_for(analysis)
         spec = experiment.comparison_spec
         if (
@@ -451,7 +445,7 @@ class Research:
         if code is None or protocol.roles[code]["adapter"] != experiment.adapter_id:
             raise ValueError("adapter outside the registered comparison")
         role = protocol.roles[code]
-        if extras.get("model_profile", role["metering"]) != role["metering"]:
+        if extras.get("model_profile") != role["metering"]:
             raise ValueError("wrong model profile")
         if role["index"] in ("fresh", "none") and policy.index_snapshot is not None:
             raise ValueError("unexpected index sharing")

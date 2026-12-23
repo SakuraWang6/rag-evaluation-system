@@ -171,6 +171,8 @@ def test_suite_resolution_is_pinned_scoped_and_metadata_only(engine):
     assert response.json() == {
         **reference,
         "domain": suite.domain,
+        "source_dataset": "qasper",
+        "synthetic_source": True,
         "split": "sealed_test",
         "pool_key": suite.pool_key,
         "policy_digest": suite.policy_digest,

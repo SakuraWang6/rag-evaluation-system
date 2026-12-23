@@ -228,34 +228,74 @@ def fixture(home: Path, *, managed_secret: str | None = None):
     return service
 
 
+def publish_fixture_plans(service, suite, base, arms):
+    """Publish a complete, content-addressed batch for the offline fake Worker."""
+    from rag_eval.artifact_contract import freeze_artifact
+    from rag_eval.datasets.curation import curation_store
+    from rag_eval.evaluation.unified.scorer import scorer_source_digest
+    from rag_eval.managed.bindings import Batch, Publication
+    from rag_eval.runs.plans import digest_json
+    from rag_eval.runtime_admission import admit_new_public_experiment
+
+    assert suite.synthetic_source
+    identity = service.system_resolver.plan_identity("fake-rag", expected_adapter_id="fake")
+    batch = Batch(
+        member_count=len(suite.members),
+        arm_codes=tuple(sorted(arms)),
+        suite_key=suite.suite_key,
+        revision=suite.revision,
+        manifest_digest=suite.manifest_digest,
+        deployment_digest=digest_json(identity.model_dump(mode="json")),
+        scorer_digest=scorer_source_digest(),
+        owner_id="researcher-1" if suite.split == "dev" else None,
+        seed=base.seed,
+        repetitions=base.repetitions,
+    )
+    store = curation_store(service)
+    published, refs = {}, []
+    for ordinal, member in enumerate(suite.members):
+        benchmark = store.formal.resolve_native_benchmark(member.release_id, seed=base.seed)
+        for arm, config in arms.items():
+            name = batch.experiment_id(ordinal, arm)
+            experiment = base.model_copy(
+                update={
+                    "experiment_id": name,
+                    "dataset_release_id": member.release_id,
+                    "case_ids": None,
+                    "case_selection_id": benchmark.case_selection_id,
+                    "adapter_config": config,
+                }
+            )
+            plan = admit_new_public_experiment(experiment, benchmark, system_identity=identity)
+            reference = service.resolved_run_plans.create(plan)
+            pin_synthetic(service, plan)
+            service.experiments.create(experiment)
+            published[name] = reference.digest
+            refs.append({"experiment_id": name, "arm_code": arm})
+    freeze_artifact(Publication.from_plans(batch, published), batch.path(service.paths.home))
+    return {
+        "suite_key": suite.suite_key,
+        "revision": suite.revision,
+        "manifest_digest": suite.manifest_digest,
+        "plans": refs,
+    }
+
+
 def prepare_sealed_pair(service, home: Path):
     """Stage a single synthetic paper for the cross-language registration test."""
     from rag_eval.datasets.curation import curation_store
-    from rag_eval.runtime_admission import admit_new_public_experiment
+    from rag_eval.storage.atomic import atomic_write_json
     from tests.rag_eval_platform.test_suites import _import, _paper, _request
 
     store = curation_store(service)
     imported = _import(store, _paper("synthetic", "An experiment in water filtration."))
     (suite,) = store.freeze(_request(imported, "sealed-paper"))
-    release = suite.members[0].release_id
-    benchmark = store.formal.resolve_native_benchmark(release, seed=17)
-    identity = service.system_resolver.plan_identity("fake-rag", expected_adapter_id="fake")
-    for arm in ("A", "B"):
-        original = service.experiments.get(arm)
-        experiment = original.model_copy(
-            update={
-                "experiment_id": f"sealed-{arm}",
-                "adapter_config": original.adapter_config | {"paired_rank_fixture": True},
-                "dataset_release_id": release,
-                "case_ids": None,
-                "case_selection_id": benchmark.case_selection_id,
-            }
-        )
-        plan = admit_new_public_experiment(experiment, benchmark, system_identity=identity)
-        service.resolved_run_plans.create(plan)
-        pin_synthetic(service, plan)
-        service.experiments.create(experiment)
-    (home / "sealed-pin").write_text(suite.manifest_digest)
+    arms = {
+        code: service.experiments.get(code).adapter_config | {"paired_rank_fixture": True}
+        for code in ("A", "B")
+    }
+    request = publish_fixture_plans(service, suite, service.experiments.get("A"), arms)
+    atomic_write_json(home / "sealed-plans.json", request)
 
 
 def inject_faults(home: Path):
@@ -312,7 +352,7 @@ if __name__ == "__main__":
         from tests.rag_eval_platform.managed_lightrag_fixture import prepare_versions
 
         prepare_versions(service, home)
-    if (home / "prepare-sealed").exists() and not (home / "sealed-pin").exists():
+    if (home / "prepare-sealed").exists() and not (home / "sealed-plans.json").exists():
         prepare_sealed_pair(service, home)
     if (home / "prepare-st024").exists() and not (home / "st024.json").exists():
         from tests.rag_eval_platform.st024_fixture import prepare_study

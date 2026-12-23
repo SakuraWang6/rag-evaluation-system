@@ -6,9 +6,8 @@ import json
 from pathlib import Path
 
 from rag_eval.datasets.curation import curation_store
-from rag_eval.runtime_admission import admit_new_public_experiment
 from rag_eval.storage.atomic import atomic_write_bytes
-from tests.rag_eval_platform.managed_fixture import pin_synthetic
+from tests.rag_eval_platform.managed_fixture import publish_fixture_plans
 from tests.rag_eval_platform.test_suites import _import, _request
 
 
@@ -153,48 +152,15 @@ def prepare_study(service, home: Path) -> None:
         _request(papers, "st024-qasper"), _request(reports, "st024-tatqa")
     )
     base = service.experiments.get("scale")
-    identity = service.system_resolver.plan_identity(
-        "fake-rag", expected_adapter_id="fake"
-    )
     configs = {
         "A": {"query_mode": "mix", "context_policy": "native"},
         "B": {"query_mode": "mix", "context_policy": "protected_text_kg"},
-        "C": {"query_mode": "hybrid", "context_policy": "native"},
+        "C": {"query_mode": "hybrid"},
     }
     requests = []
     for suite in suites:
         assert len(suite.members) == 5 and suite.split == "sealed_test"
-        references = []
-        for member in sorted(suite.members, key=lambda item: item.source_id):
-            benchmark = store.formal.resolve_native_benchmark(
-                member.release_id, seed=base.seed
-            )
-            assert len(benchmark.case_ids) == 5
-            for arm, config in configs.items():
-                experiment = base.model_copy(
-                    update={
-                        "experiment_id": f"{member.source_id}-{arm}",
-                        "dataset_release_id": member.release_id,
-                        "case_ids": None,
-                        "case_selection_id": benchmark.case_selection_id,
-                        "adapter_config": config | {"observe_synthetic_cells": True},
-                    }
-                )
-                plan = admit_new_public_experiment(
-                    experiment, benchmark, system_identity=identity
-                )
-                service.resolved_run_plans.create(plan)
-                pin_synthetic(service, plan)
-                service.experiments.create(experiment)
-                references.append(
-                    {"experiment_id": experiment.experiment_id, "arm_code": arm}
-                )
-        requests.append(
-            {
-                "suite_key": suite.suite_key,
-                "revision": suite.revision,
-                "manifest_digest": suite.manifest_digest,
-                "plans": references,
-            }
-        )
+        assert all(member.case_count == 5 for member in suite.members)
+        arms = {code: config | {"observe_synthetic_cells": True} for code, config in configs.items()}
+        requests.append(publish_fixture_plans(service, suite, base, arms))
     atomic_write_bytes(home / "st024.json", json.dumps(requests).encode())

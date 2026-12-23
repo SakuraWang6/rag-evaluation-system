@@ -70,8 +70,11 @@ class Configuration(_Record):
             not _versioned(route.revision) for route in self.models.values()
         ):
             raise ValueError("both immutable model revisions are required")
-        if self.models["llm"].dimensions is not None:
-            raise ValueError("only the embedding route can pin vector dimensions")
+        if (
+            "dimensions" in self.models["llm"].model_fields_set
+            or self.models["embedding"].dimensions is None
+        ):
+            raise ValueError("only the embedding route must declare vector dimensions")
         if len({w.connection_id for w in self.workers.values()}) != len(self.workers):
             raise ValueError("each arm needs its own connection")
         for code, worker in self.workers.items():
@@ -157,9 +160,8 @@ def _install(
     profile = service.products.profiles.latest(adapter)
     worker = config.workers[code]
     overrides = {"query_mode": role["mode"]}
-    dimensions = config.models["embedding"].dimensions
-    if profile.retrieval_supported and dimensions is not None:
-        overrides["embedding_dimension"] = dimensions
+    if profile.retrieval_supported:
+        overrides["embedding_dimension"] = config.models["embedding"].dimensions
     if adapter == "lightrag":
         overrides.update(
             context_policy=role["context"],

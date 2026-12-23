@@ -11,7 +11,9 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from rag_eval.contracts.run import ExperimentSpec
 from rag_eval.datasets.curation import curation_store
-from rag_eval.managed.bindings import binding
+from rag_eval.datasets.suites import SuitePosition
+from rag_eval.evaluation.answers import ANSWER_SCORER_VERSION
+from rag_eval.managed.bindings import Batch, binding
 from rag_eval.managed.protocols import VERSION_TREATMENT
 from rag_eval.managed.research import GATEWAY_FACTORIES, Research
 from rag_eval.runs.index_snapshots import IndexRegistration
@@ -118,7 +120,16 @@ class Admission:
         )
         if self.research.pin:
             configuration["worker_identity_digest"] = research["worker_identity_digest"]
+        query = self.plan.query_config
         adapter = self.experiment.adapter_config
+        generation = adapter.get("generation")
+        temperature = (
+            generation.get("temperature") if isinstance(generation, dict) else None
+        )
+        # Jackson normalizes integral decimals before PostgreSQL persists jsonb.
+        # Pin identical JSON types on both sides of the dispatch comparison.
+        if isinstance(temperature, float) and temperature.is_integer():
+            temperature = int(temperature)
         controls = {
             key: value for key, value in adapter.items() if key != "context_policy"
         }
@@ -145,6 +156,13 @@ class Admission:
             "system_digest": system_digest,
             "config_digest": digest_json({**configuration, "adapter": adapter}),
             "comparison_digest": digest_json(compared),
+            "scorer_digest": self.plan.metric_descriptors[0].scorer_digest,
+            "answer_scorer_version": ANSWER_SCORER_VERSION,
+            "retrieval_candidate_k": query.retrieval_candidate_k,
+            "final_context_k": query.final_context_k,
+            "max_context_tokens": query.max_context_tokens,
+            "temperature": temperature,
+            "target_source_digest": adapter.get("expected_target_source_digest"),
             "context_policy": adapter.get("context_policy"),
             "query_mode": adapter.get("query_mode"),
             "seed": self.plan.seed,
@@ -217,12 +235,15 @@ class Admission:
 
 
 def _catalog(
-    service: PlatformService, plan: ResolvedRunPlanV2, suite_binding: dict | None = None
+    service: PlatformService,
+    plan: ResolvedRunPlanV2,
+    batch: Batch | None,
+    ordinal: int,
 ) -> tuple[FormalDatasetReleaseService, Split]:
     public = service.formal_datasets
     if public is None:
         raise ValueError("release service unavailable")
-    if not suite_binding and not (service.paths.product / "curation").exists():
+    if batch is None and not (service.paths.product / "curation").exists():
         return public, "dev"
 
     # The curator retains both partitions. Only a published development
@@ -234,20 +255,22 @@ def _catalog(
         pin.release_id,
         pin.release_digest,
         plan.original_document.source_sha256,
-        expected_suite=(
-            (
-                suite_binding["suite_key"],
-                suite_binding["revision"],
-                suite_binding["manifest_digest"],
+        expected=(
+            SuitePosition(
+                batch.suite_key,
+                batch.revision,
+                batch.manifest_digest,
+                ordinal,
+                batch.member_count,
             )
-            if suite_binding
+            if batch
             else None
         ),
     )
     try:
         private = store.formal.releases.get(pin.release_id)
     except FileNotFoundError:
-        if split == "sealed_test" or suite_binding:
+        if split == "sealed_test" or batch:
             raise ValueError("missing controlled release") from None
         return public, "dev"
     if split is None or private.release_digest != pin.release_digest:
@@ -276,8 +299,19 @@ def resolve(service: PlatformService, experiment_id: str) -> Admission:
         experiment_id,
         reference.digest,
         plan.metric_descriptors[0].scorer_digest,
+        seed=plan.seed,
+        repetitions=plan.repetitions,
     )
-    catalog, split = _catalog(service, plan, bound)
+    research = Research.resolve(
+        service.paths.product / "managed-pins", experiment, plan
+    )
+    if bound is None and not research.synthetic:
+        raise ValueError("managed execution requires a published plan batch")
+    catalog, split = _catalog(
+        service, plan, bound.batch if bound else None, bound.ordinal if bound else 0
+    )
+    if split == "sealed_test" and bound is None:
+        raise ValueError("sealed execution requires a published plan batch")
     releases = catalog.releases
     release = releases.get(plan.benchmark_release.release_id)
     report = releases.reports.get(release.validation_report_digest)
@@ -301,9 +335,6 @@ def resolve(service: PlatformService, experiment_id: str) -> Admission:
         )
     ):
         raise ValueError("managed plan identity drift")
-    research = Research.resolve(
-        service.paths.product / "managed-pins", experiment, plan
-    )
     if research.pin:
         # Earlier versions of the native profile support only naive retrieval.
         profile = (
@@ -318,17 +349,33 @@ def resolve(service: PlatformService, experiment_id: str) -> Admission:
             or experiment.adapter_config["query_mode"] not in profile.query_modes
         ):
             raise ValueError("worker profile does not support the registered mode")
-    if bound:
+    if bound and (split == "dev") != bool(bound.batch.owner_id):
+        raise ValueError("managed partition drift")
+    if bound and research.synthetic:
+        if bound.batch.deployment_digest != digest_json(
+            plan.system.model_dump(mode="json")
+        ):
+            raise ValueError("simulation worker differs from its publication")
+    elif bound:
         from rag_eval.managed.deployment import Deployment
 
-        deployment = Deployment.load(service, bound["deployment_digest"])
-        arm = deployment.arms[bound["arm_code"]]
+        deployment = Deployment.load(service, bound.batch.deployment_digest)
+        if tuple(sorted(deployment.arms)) != bound.batch.arm_codes:
+            raise ValueError("deployment arms differ from frozen batch")
+        arm = deployment.arms[bound.code]
         if (
             arm.pin != research.pin
             or arm.system != plan.system
             or arm.connection_id != experiment.connection_id
             or arm.connection_digest != experiment.connection_digest
-            or (split == "dev") != bool(bound["owner_id"])
         ):
             raise ValueError("managed deployment or partition drift")
-    return Admission(experiment, plan, reference, catalog, split, research, bound)
+    return Admission(
+        experiment,
+        plan,
+        reference,
+        catalog,
+        split,
+        research,
+        bound.metadata() if bound else None,
+    )

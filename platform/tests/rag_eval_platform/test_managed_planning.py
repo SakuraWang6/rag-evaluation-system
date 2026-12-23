@@ -40,8 +40,13 @@ def config(tmp: Path, candidate: str | None = None) -> Path:
                 )
             },
             "models": {
-                role: {"model": model, "provider": "mock", "revision": "r1"}
-                for role, model in (("llm", "test-chat"), ("embedding", "test-embed"))
+                "llm": {"model": "test-chat", "provider": "mock", "revision": "r1"},
+                "embedding": {
+                    "model": "test-embed",
+                    "provider": "mock",
+                    "revision": "r1",
+                    "dimensions": 1536,
+                },
             },
         },
     )
@@ -146,7 +151,23 @@ def test_controlled_cli_binds_complete_sealed_matrix_and_keeps_public_catalog_cl
         assert admission.split == "sealed_test"
         assert admission.suite_binding["manifest_digest"] == sealed["manifest_digest"]
         assert admission.suite_binding["arm_code"] == row["arm_code"]
+        assert admission.suite_binding["plan_count"] == len(result["plans"])
         assert admission.research.pin and admission.experiment.formal
+        metadata = admission.metadata()
+        assert type(metadata["temperature"]) is int and metadata["temperature"] == 0
+        query = admission.plan.query_config
+        assert metadata["retrieval_candidate_k"] == query.retrieval_candidate_k == 20
+        assert metadata["final_context_k"] == query.final_context_k == 5
+        assert metadata["max_context_tokens"] == query.max_context_tokens == 12000
+        assert "ranked_cutoff" not in metadata
+        assert (
+            metadata["scorer_digest"]
+            == admission.plan.metric_descriptors[0].scorer_digest
+        )
+        assert (
+            metadata["research"]["system_version"]
+            == admission.research.pin.worker.system_version
+        )
         with pytest.raises(FileNotFoundError):
             service.formal_datasets.releases.get(
                 admission.experiment.dataset_release_id
@@ -266,7 +287,52 @@ def test_dev_plans_preserve_frozen_batches_across_scorer_upgrades(
     assert resolve(service, old["experiment_id"]).reference == previous.reference
 
 
-def test_legacy_batch_uses_the_original_digest_and_nullable_owner(tmp_path):
+def test_admission_rejects_truncated_or_changed_batch(custodian, tmp_path):
+    cli, service = custodian
+    (suite,) = cli(*_papers(tmp_path), "--managed", "--split", "sealed_test")["suites"]
+    deploy = cli("managed-deploy", config(tmp_path, "/variant/bin/python"))
+    result = cli(*plans(suite, deploy))
+    first, *_, last = (row["experiment_id"] for row in result["plans"])
+    marker = next((service.paths.home / "managed/plan-batches").glob("*.json"))
+    original = marker.read_bytes()
+    admitted = resolve(service, first)
+    for change in ("missing", "digest", "other_arm"):
+        payload = json.loads(original)
+        entries = payload["plans"]
+        if change == "missing":
+            del entries[last]
+        elif change == "digest":
+            entries[last] = "sha256:" + "f" * 64
+        else:
+            entries[last + "_replacement"] = entries.pop(last)
+        if change != "digest":
+            payload["matrix_digest"] = digest_json(
+                {"batch": payload["batch"], "plans": entries}
+            )
+        marker.write_text(json.dumps(payload))
+        with pytest.raises(ValueError, match="frozen batch"):
+            resolve(service, first)
+    marker.write_bytes(original)
+    assert resolve(service, first).suite_binding == admitted.suite_binding
+
+
+def test_development_admission_rechecks_pinned_import_bytes(custodian, tmp_path):
+    cli, service = custodian
+    (dev,) = cli(*_papers(tmp_path), "--managed", "--split", "dev")["suites"]
+    deploy = cli("managed-deploy", config(tmp_path))
+    plan = cli(*plans(dev, deploy), "--owner", "owner")["plans"][0]
+    admitted = resolve(service, plan["experiment_id"])
+    root = curation_store(service).formal.releases.root
+    source = next((root / "public-imports" / "sources").glob("*.json"))
+    original = source.read_bytes()
+    source.write_bytes(b"[]")
+    with pytest.raises(ValueError, match="source checksum"):
+        resolve(service, plan["experiment_id"])
+    source.write_bytes(original)
+    assert resolve(service, plan["experiment_id"]).reference == admitted.reference
+
+
+def test_unversioned_scorer_batch_is_read_only(tmp_path):
     fields = {
         "suite_key": "fixture",
         "revision": 1,
@@ -285,9 +351,15 @@ def test_legacy_batch_uses_the_original_digest_and_nullable_owner(tmp_path):
         json.dumps({"batch": fields, "plans": {experiment_id: plan_digest}})
     )
     original = marker.read_bytes()
-    result = binding(tmp_path, experiment_id, plan_digest, "sha256:" + "5" * 64)
-    assert result["batch_digest"] == digest
-    assert result["owner_id"] is None and "scorer_digest" not in result
+    with pytest.raises(ValueError, match="scorer_digest"):
+        binding(
+            tmp_path,
+            experiment_id,
+            plan_digest,
+            "sha256:" + "5" * 64,
+            seed=17,
+            repetitions=2,
+        )
     assert marker.read_bytes() == original
 
 
@@ -299,6 +371,8 @@ def test_pinned_vector_size_survives_deployment_planning_and_admission(
     data = json.loads(file.read_text())
     for role, value in (
         ("llm", 1024),
+        ("llm", None),
+        ("embedding", None),
         ("embedding", "1024"),
         ("embedding", True),
         ("embedding", 0),
@@ -307,6 +381,7 @@ def test_pinned_vector_size_survives_deployment_planning_and_admission(
         data["models"][role]["dimensions"] = value
         cli("managed-deploy", write_config(tmp_path, data), status=2)
         del data["models"][role]["dimensions"]
+    cli("managed-deploy", write_config(tmp_path, data), status=2)
     data["models"]["embedding"]["dimensions"] = 1024
     deployed = cli("managed-deploy", write_config(tmp_path, data))
     suite = cli("quick-demo", "--managed", "--build-only")[0]
@@ -324,3 +399,37 @@ def test_pinned_vector_size_survives_deployment_planning_and_admission(
     changed = experiment.model_copy(deep=True)
     changed.adapter_config["embedding_dimension"] = 1536
     assert digest_json(managed_models(changed)) != digest_json(routes)
+
+
+def test_sealed_seed_and_scorer_publish_independent_batches_under_one_manifest(
+    custodian, tmp_path, monkeypatch
+):
+    cli, service = custodian
+    _, sealed = cli(*_papers(tmp_path), "--managed", "--holdout-families", 1)["suites"]
+    deploy = cli("managed-deploy", config(tmp_path, "/variant/bin/python"))
+    args = plans(sealed, deploy)
+    original = cli(*args)
+    changed = cli(*args[:-1], 18)
+    directory = service.paths.home / "managed/plan-batches"
+    originals = {path: path.read_bytes() for path in directory.glob("*.json")}
+    assert len(originals) == 2
+    for seed, batch in [(17, original), (18, changed)]:
+        for item in batch["plans"]:
+            admission = resolve(service, item["experiment_id"])
+            assert admission.plan.seed == seed
+            assert (
+                admission.suite_binding["manifest_digest"] == sealed["manifest_digest"]
+            )
+    with monkeypatch.context() as patch:
+        patch.setattr(answers, "ANSWER_SCORER_DIGEST", "sha256:" + "0" * 64)
+        upgraded = cli(*args)
+        assert upgraded["manifest_digest"] == original["manifest_digest"]
+        assert len(list(directory.glob("*.json"))) == 3
+        assert all(path.read_bytes() == data for path, data in originals.items())
+        for row in upgraded["plans"]:
+            assert resolve(service, row["experiment_id"]).plan.seed == 17
+        for row in original["plans"] + changed["plans"]:
+            with pytest.raises(ValueError, match="managed plan identity drift"):
+                resolve(service, row["experiment_id"])
+    assert cli(*args) == original
+    assert cli(*args[:-1], 18) == changed

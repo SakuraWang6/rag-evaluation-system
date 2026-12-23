@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from dataclasses import dataclass
 from functools import lru_cache
@@ -37,10 +38,51 @@ class Binding(BaseModel):
             raise ValueError("model binding differs from frozen artifact")
         return self
 
-    def check_response(self, result: dict[str, Any]) -> None:
+    def check_request(self, payload: dict[str, Any]) -> None:
+        if payload.get("model") != self.model:
+            raise GatewayFailure(indeterminate=False)
+        if self.dimensions is None:
+            if "dimensions" in payload:
+                raise GatewayFailure(indeterminate=False)
+            return
+        # A caller may omit the request parameter and use the model's native width.
+        # The frozen route still determines the only acceptable result size.
+        size = payload.get("dimensions", self.dimensions)
+        texts = payload.get("input")
+        if (
+            type(size) is not int
+            or size != self.dimensions
+            or not isinstance(texts, list)
+            or not texts
+            or not all(isinstance(item, str) for item in texts)
+        ):
+            raise GatewayFailure(indeterminate=False)
+
+    def check_response(self, payload: dict[str, Any], result: dict[str, Any]) -> None:
         if (
             result.get("model") not in (self.model, self.revision)
             or result.get("model_revision", self.revision) != self.revision
+        ):
+            raise GatewayFailure(indeterminate=True)
+        if self.dimensions is None:
+            return
+        rows = result.get("data")
+        if (
+            not isinstance(rows, list)
+            or not rows
+            or len(rows) != len(payload["input"])
+            or any(
+                not isinstance(row, dict)
+                or type(row.get("index")) is not int
+                or row["index"] != index
+                or not isinstance(row.get("embedding"), list)
+                or len(row["embedding"]) != self.dimensions
+                or any(
+                    type(value) not in (int, float) or not math.isfinite(value)
+                    for value in row["embedding"]
+                )
+                for index, row in enumerate(rows)
+            )
         ):
             raise GatewayFailure(indeterminate=True)
 
@@ -99,7 +141,9 @@ def _parse(serialized: str) -> GatewayRoutes:
         ):
             raise ValueError
         bindings = {role: Binding.model_validate(row) for role, row in raw.items()}
-        if bindings["llm"].dimensions is not None:
+        if "dimensions" in bindings["llm"].model_fields_set or (
+            "embedding" in bindings and bindings["embedding"].dimensions is None
+        ):
             raise ValueError
         return GatewayRoutes(bindings, digest_json(raw))
     except (ValueError, TypeError):
@@ -116,34 +160,7 @@ async def dispatch(route: str, payload: dict[str, Any]) -> dict[str, Any]:
         binding = routes.bindings[role]
     except (ValueError, KeyError):
         raise GatewayFailure(indeterminate=False) from None
-    if payload.get("model") != binding.model:
-        raise GatewayFailure(indeterminate=False)
-    if binding.dimensions is not None:
-        # The Hybrid Worker sends batches of text. Never ask the upstream
-        # to truncate a model's native vectors to fit another plan.
-        size = payload.get("dimensions", binding.dimensions)
-        texts = payload.get("input")
-        if (
-            type(size) is not int
-            or size != binding.dimensions
-            or not isinstance(texts, list)
-            or not texts
-            or not all(isinstance(item, str) for item in texts)
-        ):
-            raise GatewayFailure(indeterminate=False)
+    binding.check_request(payload)
     result = await gateway_call(route, payload, provider=binding.provider)
-    binding.check_response(result)
-    if binding.dimensions is not None:
-        rows = result.get("data")
-        if (
-            not isinstance(rows, list)
-            or len(rows) != len(payload["input"])
-            or any(
-                not isinstance(row, dict)
-                or not isinstance(row.get("embedding"), list)
-                or len(row["embedding"]) != binding.dimensions
-                for row in rows
-            )
-        ):
-            raise GatewayFailure(indeterminate=True)
+    binding.check_response(payload, result)
     return result
