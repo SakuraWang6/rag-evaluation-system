@@ -370,7 +370,11 @@ been frozen. The registry rejects the entire attempted publication and
 records the specific evidence in a separate transaction scope. Neither
 the original memberships nor any access pool changes. Verified inputs
 without usable questions, including damaged records with recoverable
-identifiers, can also supply a link. Each verified observation retains a
+identifiers, can also supply a link. For a failed projection the importer
+retains intact source fields such as abstracts, sections, table rows and
+paragraph UIDs for conflict detection only. It never scans questions or
+Gold for these links. The source still requires repair and reimport before
+admission. Each verified observation retains a
 reference to its import ledger. Titles, matching content, paragraph IDs and
 aliases can connect later revisions even if an unrelated record caused the
 batch to fail. Evidence alone never records a development contact or grants

@@ -2,6 +2,7 @@
 
 import pytest
 
+from rag_eval.datasets.public_import import IncompleteSource, verify_public_import
 from tests.rag_eval_platform.test_suite_history import _admissions, _bridge, _open
 from tests.rag_eval_platform.test_suites import _import, _paper, _request, _table
 
@@ -131,4 +132,59 @@ def test_damaged_source_preserves_independent_overlap_evidence(tmp_path, link):
             reopened.verify(key, 1)
     with pytest.raises(ValueError, match="ambiguous overlap"):
         reopened.freeze(_request(held, "renamed"))
+    assert _admissions(reopened) == before
+
+
+@pytest.mark.parametrize("dataset", ["qasper", "tatqa"])
+def test_damaged_source_does_not_recover_links_from_questions_or_gold(
+    tmp_path, dataset
+):
+    excerpt = "An early freeze destroyed most of the regional crop before the harvest."
+    if dataset == "qasper":
+        left = _paper("one", excerpt)
+        right = _paper("two", "Dunes.")
+        damaged = dict(
+            _paper("bridge", "Lakes."), family_aliases=["two"], full_text=None
+        )
+        damaged["qas"] = [
+            {
+                "question_id": "one",
+                "question": excerpt,
+                "answers": [
+                    {"answer": {"extractive_spans": [excerpt], "evidence": [excerpt]}}
+                ],
+            }
+        ]
+    else:
+        left = _table("boats", "acme", "York", excerpt)
+        right = _table("ships", "brand", "Bristol", "Dunes.")
+        left["paragraphs"][0]["uid"] = "p-one"
+        right["paragraphs"][0]["uid"] = "p-two"
+        damaged = _table("books", "third", "Derby", "Lakes.")
+        damaged["paragraphs"][0]["uid"] = "p-two"
+        damaged["table"]["table"] = None
+        damaged["questions"][0].update(
+            uid="p-one", question=excerpt, answer=[excerpt], rel_paragraphs=["p-one"]
+        )
+
+    store = _open(tmp_path)
+    dev, held = store.freeze(
+        _request(_import(store, left), "dev", split="dev"),
+        _request(_import(store, right), "held"),
+    )
+    before = _admissions(store)
+    result = _import(store, damaged, excluded=1)
+    checked = verify_public_import(_open(tmp_path).formal, result.digest)
+    (source,) = checked.excluded_sources
+    assert isinstance(source, IncompleteSource) and not source.content
+    assert (
+        "Lakes." in source.observed_content and excerpt not in source.observed_content
+    )
+    assert "p-one" not in source.paragraph_uids
+    with pytest.raises(ValueError, match="incomplete_source_projection"):
+        store.observe_rejected(checked)
+    reopened = _open(tmp_path)
+    assert reopened.family_conflicts() == []
+    assert reopened.verify("dev", 1) == dev
+    assert reopened.verify("held", 1) == held
     assert _admissions(reopened) == before
