@@ -35,6 +35,11 @@ class ImportIssue(ValueError):
     """A stable exclusion reason for a source document or individual question."""
 
 
+def is_utf8_text(value: Any) -> bool:
+    # JSON permits lone surrogate escapes that XML and the UTF-8 ledger cannot encode.
+    return isinstance(value, str) and not re.search(r"[\ud800-\udfff]", value)
+
+
 class SourceMapping(BaseModel):
     """Pointer relative to the source record, with a Canonical structural witness."""
 
@@ -242,7 +247,7 @@ def recovered_text(record: dict[str, Any], dataset: str) -> str:
     return "\n".join(
         _compact(text)
         for text in _surviving_text(record, dataset)
-        if isinstance(text, str) and text.strip()
+        if is_utf8_text(text) and text.strip()
     )
 
 
@@ -295,6 +300,8 @@ def project(record: dict[str, Any], dataset: str) -> DocxProjection:
         for prefix, obj in (("", record), ("/table", record["table"])):
             for field in ("title", "unit", "scale", "currency", "period"):
                 if obj.get(field) and (prefix or field != "title"):
+                    if type(obj[field]) not in (str, int, Decimal):
+                        raise ImportIssue("invalid_context_label")
                     doc.paragraph(f"{prefix}/{field}", str(obj[field]))
         doc.table(record["table"])
         paragraphs = record.get("paragraphs", [])

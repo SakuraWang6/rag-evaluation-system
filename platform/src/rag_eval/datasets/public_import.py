@@ -14,7 +14,7 @@ from collections import Counter
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, NamedTuple
 
 from pydantic import (
     BaseModel,
@@ -33,6 +33,7 @@ from rag_eval.datasets._public_docx import (
     DocxProjection,
     ImportIssue,
     SourceMapping,
+    is_utf8_text,
     project,
     recovered_text,
 )
@@ -182,11 +183,7 @@ def _records(
             source_id = record.get("id")
         else:
             source_id = table.get("uid") if isinstance(table, dict) else None
-        if (
-            not isinstance(source_id, str)
-            or not source_id.strip()
-            or source_id in records
-        ):
+        if not is_utf8_text(source_id) or not source_id.strip() or source_id in records:
             raise ValueError("missing or duplicate source document ID")
         records[source_id] = record
     return records
@@ -197,14 +194,59 @@ def _questions(record: dict[str, Any], dataset: str) -> list[dict[str, Any]]:
     if dataset == "qasper" and isinstance(items, dict):
         # Hugging Face's columnar variant has one list per field.
         if not isinstance(items.get("question"), list):
-            raise ValueError("missing QASPER question column")
+            raise ImportIssue("missing_question_column")
         size = len(items["question"])
         if any(not isinstance(col, list) or len(col) != size for col in items.values()):
-            raise ValueError("misaligned QASPER question fields")
+            raise ImportIssue("misaligned_question_fields")
         items = [{k: v[i] for k, v in items.items()} for i in range(size)]
     if not isinstance(items, list) or any(not isinstance(q, dict) for q in items):
-        raise ValueError("invalid question list")
+        raise ImportIssue("invalid_question_list")
     return items
+
+
+class _QuestionBatch(NamedTuple):
+    questions: dict[str, list[dict[str, Any]]]
+    exclusions: tuple[ImportExclusionRecord, ...]
+    case_count: int
+
+
+def _question_batch(records: dict[str, dict[str, Any]], dataset: str) -> _QuestionBatch:
+    """Check every container before publishing even the first private Release."""
+    parsed = {}
+    damaged = {}
+    for source_id, record in sorted(records.items()):
+        try:
+            if not is_utf8_text(json.dumps(record, ensure_ascii=False, default=str)):
+                raise ImportIssue("invalid_source_encoding")
+            parsed[source_id] = _questions(record, dataset)
+        except ImportIssue as exc:
+            damaged[source_id] = str(exc)
+    # Only readable containers have an auditable number of questions. A
+    # broken one is a source-level loss, never a guessed set of case IDs.
+    count = sum(map(len, parsed.values()))
+    if not damaged:
+        return _QuestionBatch(parsed, (), count)
+
+    losses = []
+    for source_id in sorted(records):
+        if questions := parsed.get(source_id):
+            losses.extend(
+                ImportExclusionRecord(
+                    source_id=source_id,
+                    question_id=f"index:{i}",
+                    reason="batch_rejected",
+                )
+                for i in range(len(questions))
+            )
+        else:
+            losses.append(
+                ImportExclusionRecord(
+                    source_id=source_id,
+                    question_id=None,
+                    reason=damaged.get(source_id, "missing_questions"),
+                )
+            )
+    return _QuestionBatch({}, tuple(losses), count)
 
 
 def _normalized(text: str) -> str:
@@ -232,7 +274,7 @@ def _paragraph_uids(record: dict[str, Any], dataset: str) -> tuple[str, ...]:
     return tuple(
         p["uid"]
         for p in paragraphs
-        if isinstance(p, dict) and isinstance(p.get("uid"), str) and p["uid"].strip()
+        if isinstance(p, dict) and is_utf8_text(p.get("uid")) and p["uid"].strip()
     )
 
 
@@ -242,10 +284,10 @@ def _source_record(
     family_id = source_id if dataset == "qasper" else record.get("report_id")
     aliases = record.get("family_aliases", [])
     if not isinstance(aliases, list) or any(
-        not isinstance(a, str) or not a.strip() for a in aliases
+        not is_utf8_text(a) or not a.strip() for a in aliases
     ):
         raise ImportIssue("invalid_family_aliases")
-    if family_id is not None and not isinstance(family_id, str):
+    if family_id is not None and not is_utf8_text(family_id):
         raise ImportIssue("invalid_family_id")
     return ProjectedSource(
         source_id=source_id,
@@ -406,15 +448,13 @@ def _excluded_sources(
             excluded.append(
                 IncompleteSource(
                     source_id=source_id,
-                    family_id=family if isinstance(family, str) else None,
+                    family_id=family if is_utf8_text(family) else None,
                     aliases=tuple(
-                        sorted({a for a in aliases if isinstance(a, str) and a.strip()})
+                        sorted({a for a in aliases if is_utf8_text(a) and a.strip()})
                     )
                     if isinstance(aliases, list)
                     else (),
-                    title=record["title"]
-                    if isinstance(record.get("title"), str)
-                    else "",
+                    title=record["title"] if is_utf8_text(record.get("title")) else "",
                     recovered_text=recovered_text(record, dataset),
                     paragraph_uids=_paragraph_uids(record, dataset),
                 )
@@ -437,7 +477,12 @@ def _review(
         )
         for doc in documents
         if not doc.content.strip() or not has_document_family(dataset, doc)
-    ) + tuple(e for e in exclusions if e.reason == "unverifiable_derivation")
+    ) + tuple(
+        e
+        for e in exclusions
+        if e.reason == "unverifiable_derivation"
+        or (e.question_id is None and e.reason != "missing_questions")
+    )
 
 
 def import_public_dataset(
@@ -451,12 +496,11 @@ def import_public_dataset(
     records = _records(source, metadata)
     root = service.releases.root / "public-imports"
     _pin(root / "sources" / f"{metadata.source_sha256}.json", source)
+    batch = _question_batch(records, metadata.dataset)
     documents = []
-    exclusions: list[ImportExclusionRecord] = []
-    case_count = 0
-    for source_id, record in sorted(records.items()):
-        questions = _questions(record, metadata.dataset)
-        case_count += len(questions)
+    exclusions = list(batch.exclusions)
+    for source_id, questions in batch.questions.items():
+        record = records[source_id]
         if not questions:
             exclusions.append(
                 ImportExclusionRecord(
@@ -492,7 +536,7 @@ def import_public_dataset(
             metadata.dataset, (*documents, *excluded_sources), tuple(exclusions)
         ),
         document_count=len(records),
-        case_count=case_count,
+        case_count=batch.case_count,
         digest="0" * 64,
     )
     digest = _digest(result.model_dump(mode="json", exclude={"digest"}))
@@ -544,16 +588,20 @@ def verify_public_import(
     source = (root / "sources" / f"{result.metadata.source_sha256}.json").read_bytes()
     records = _records(source, result.metadata)
     dataset = result.metadata.dataset
+    batch = _question_batch(records, dataset)
     if (
         result.document_count != len(records)
+        or (
+            batch.exclusions
+            and (result.documents or result.exclusions != batch.exclusions)
+        )
         or result.excluded_sources
         != _excluded_sources(records, dataset, result.documents)
         or result.needs_review
         != _review(
             dataset, (*result.documents, *result.excluded_sources), result.exclusions
         )
-        or result.case_count
-        != sum(len(_questions(record, dataset)) for record in records.values())
+        or result.case_count != batch.case_count
         or result.case_count
         != sum(d.case_count for d in result.documents)
         + sum(e.question_id is not None for e in result.exclusions)
@@ -576,7 +624,7 @@ def verify_public_import(
             result.metadata,
             doc.source_id,
             record,
-            _questions(record, dataset),
+            batch.questions[doc.source_id],
             projection,
             objects,
             losses,

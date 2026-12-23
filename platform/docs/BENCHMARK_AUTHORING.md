@@ -380,6 +380,12 @@ aliases can connect later revisions even if an unrelated record caused the
 batch to fail. Evidence alone never records a development contact or grants
 access to a suite.
 
+The importer validates all question containers before the first Release.
+A malformed list, misaligned columns or invalid Unicode rejects the entire
+batch. The ledger counts questions only in readable containers and records
+the rest as source-level exclusions. Source digests and unique document
+IDs must verify before any link can enter the review queue.
+
 Reopen the same home to inspect and adjudicate a link. Use `--managed`
 on each command for a controlled home. Keep the optional audit export
 private. It includes the witness references, reviewer and rationale and
