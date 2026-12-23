@@ -114,7 +114,8 @@ abstract class MeteredStudySupport extends GovernanceSupport {
         for (var arm : domain.required("arms")) {
             int measured = count("""
                     SELECT sum(input_tokens+coalesce(output_tokens,0)) FROM llm_usage_ledger u
-                    JOIN eval_jobs j USING(job_id) JOIN study_arms a USING(arm_id)
+                    JOIN eval_jobs j USING(job_id,registration_id) JOIN eval_runs r USING(job_id,run_id)
+                    JOIN study_arms a USING(arm_id)
                     WHERE a.arm_code=? AND u.phase='query' AND u.outcome='SUCCESS'
                     """, arm.required("arm_code").asText());
             assertThat(arm.required("query_tokens").intValue()).isEqualTo(measured).isPositive();

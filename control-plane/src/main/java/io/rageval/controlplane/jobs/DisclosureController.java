@@ -34,8 +34,9 @@ class DisclosureController {
 
     @PostMapping("/api/v1/reports")
     ResponseEntity<ObjectNode> freeze(HttpServletRequest request, @RequestBody JsonNode body) {
-        return created("reports", "report_id", requests.run(request, "custodian", "report.freeze", null, body,
-                (actor, id, replay) -> reports.freeze(id, actor, body, replay)));
+        return created("reports", "report_id", requests.runPrepared(request, "custodian", "report.freeze", null, body,
+                () -> reports.prepare(body).send(),
+                (actor, id, replay, frozen) -> reports.publish(id, actor, body, replay, frozen)));
     }
 
     @GetMapping("/api/v1/registrations/{id}/reports")

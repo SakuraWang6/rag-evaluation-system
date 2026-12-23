@@ -13,6 +13,9 @@ import java.time.OffsetDateTime;
 import java.time.format.DateTimeParseException;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Supplier;
 import org.slf4j.MDC;
 import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Component;
@@ -25,6 +28,8 @@ class GovernanceRequests {
     private final TrustedIdentity identity;
     private final JobStore store;
     private final TransactionTemplate transactions;
+    private record Key(String actor, String operation, String digest) {}
+    private final ConcurrentHashMap<Key, CompletableFuture<Void>> preparing = new ConcurrentHashMap<>();
 
     GovernanceRequests(TrustedIdentity identity, JobStore store, TransactionTemplate transactions) {
         this.identity = identity;
@@ -36,23 +41,43 @@ class GovernanceRequests {
         ObjectNode apply(String actor, UUID resource, boolean replay);
     }
 
+    interface PreparedOperation<T> {
+        ObjectNode apply(String actor, UUID resource, boolean replay, T prepared);
+    }
+
     ObjectNode run(HttpServletRequest request, String role, String operation, UUID target, JsonNode body,
                    Operation work) {
+        return runPrepared(request, role, operation, target, body, null,
+                (actor, id, replay, unused) -> work.apply(actor, id, replay));
+    }
+
+    /** Run slow preparation outside the transaction. Only the final transaction may publish a result. */
+    <T> ObjectNode runPrepared(HttpServletRequest request, String role, String operation, UUID target, JsonNode body,
+                               Supplier<T> prepare, PreparedOperation<T> work) {
         var actor = identity.read(request);
         String hash = RequestDigest.sha256(request.getMethod() + " " + request.getRequestURI(),
                 body == null ? new byte[0] : CanonicalJson.bytes(body));
         UUID reference = target == null && body != null ? GovernanceController.registrationId(body) : target;
+        Key pending = null;
+        var done = prepare == null ? null : new CompletableFuture<Void>();
         try {
+            require(actor.authenticated(), 401, "UNAUTHENTICATED");
+            require(actor.role().equals(role), 403, "ROLE_FORBIDDEN");
+            String keyDigest = body == null ? null : idempotencyKey(request, body);
+            // Queue same-key retries locally without tying up pool connections. The
+            // unique insert below still decides races across control-plane replicas.
+            if (prepare != null) {
+                pending = new Key(actor.id(), operation, keyDigest);
+                var prior = preparing.put(pending, done);
+                if (prior != null) {
+                    prior.join();
+                }
+            }
+            T prepared = prepare == null || committed(pending) ? null : prepare.get();
             return transactions.execute(tx -> {
-                require(actor.authenticated(), 401, "UNAUTHENTICATED");
-                require(actor.role().equals(role), 403, "ROLE_FORBIDDEN");
                 UUID id = target;
                 boolean replay = false;
                 if (body != null) {
-                    require(body.isObject(), 422, "INVALID_REQUEST");
-                    String key = request.getHeader("Idempotency-Key");
-                    require(key != null && !key.isBlank() && key.length() <= 256, 400, "IDEMPOTENCY_KEY_REQUIRED");
-                    String keyDigest = ServiceTokens.digest(key.getBytes(UTF_8));
                     if (id == null) {
                         id = UUID.randomUUID();
                     }
@@ -69,7 +94,7 @@ class GovernanceRequests {
                         id = UUID.fromString(prior.get("result_ref").toString());
                     }
                 }
-                var result = work.apply(actor.id(), id, replay);
+                var result = work.apply(actor.id(), id, replay, prepared);
                 if ("report.freeze".equals(operation) && !replay && !id.equals(Job.uuid(result, "report_id"))) {
                     UUID original = Job.uuid(result, "report_id");
                     store.jdbc.update("""
@@ -101,7 +126,26 @@ class GovernanceRequests {
         } catch (DataAccessException | TransactionException failed) {
             deny(actor.id(), operation, reference, "POLICY_STORE_ERROR", hash);
             throw failed;
+        } finally {
+            if (pending != null) {
+                done.complete(null);
+                preparing.remove(pending, done);
+            }
         }
+    }
+
+    private boolean committed(Key key) {
+        return store.jdbc.queryForObject("""
+                SELECT EXISTS(SELECT FROM idempotency_records
+                    WHERE principal_id=? AND operation=? AND key_digest=?)
+                """, Boolean.class, key.actor(), key.operation(), key.digest());
+    }
+
+    private String idempotencyKey(HttpServletRequest request, JsonNode body) {
+        require(body.isObject(), 422, "INVALID_REQUEST");
+        String key = request.getHeader("Idempotency-Key");
+        require(key != null && !key.isBlank() && key.length() <= 256, 400, "IDEMPOTENCY_KEY_REQUIRED");
+        return ServiceTokens.digest(key.getBytes(UTF_8));
     }
 
     ObjectNode history(UUID registration, HttpServletRequest request) {

@@ -47,10 +47,10 @@ class StudyMeteringTest extends GatewayTestSupport {
     }
 
     private void addRun(String arm, UUID job, String adapter) {
-        addRun(arm, job, adapter, registration, true);
+        addRun(arm, job, adapter, registration, true, 2);
     }
 
-    private void addRun(String arm, UUID job, String adapter, UUID registration, boolean includeProfile) {
+    private void addRun(String arm, UUID job, String adapter, UUID registration, boolean includeProfile, int verified) {
         var policy = mapper.createObjectNode().put("model_profile", switch (adapter) {
             case "lightrag" -> "native-mix/1";
             case "hybrid-rag" -> "hybrid/1";
@@ -90,8 +90,8 @@ class StudyMeteringTest extends GatewayTestSupport {
         jdbc.update("""
                 INSERT INTO eval_case_checkpoints (run_pk,repetition,case_id,seed,attempt_id,lease_epoch,
                     binding_digest,status,receipt_ref,receipt_digest)
-                SELECT ?,n,'Q',16+n,gen_random_uuid(),1,?,'VERIFIED','receipt',? FROM generate_series(1,2) n
-                """, run, PIN, PIN);
+                SELECT ?,n,'Q',16+n,gen_random_uuid(),1,?,'VERIFIED','receipt',? FROM generate_series(1,?) n
+                """, run, PIN, PIN, verified);
     }
 
     private void call(String arm, String phase, int round, String route) {
@@ -111,9 +111,19 @@ class StudyMeteringTest extends GatewayTestSupport {
     @Test
     void aMissingFrozenMeteringProfileCannotBeInferredFromTheAdapter() {
         var incomplete = randomUUID();
-        addRun("X", randomUUID(), "lightrag", incomplete, false);
+        addRun("X", randomUUID(), "lightrag", incomplete, false, 2);
         assertThat(reports.fullyMetered(incomplete)).isFalse();
         assertThat(reports.meteringGaps(incomplete)).anyMatch(gap -> "UNVERIFIED_PLAN".equals(gap.reason()));
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1, 3})
+    void verifiedQueryCountMustMatchEachJobsPlanEvenWithNoCheckpoints(int verified) {
+        var job = randomUUID();
+        addRun("X", job, "closed-book", registration, true, verified);
+        assertThat(reports.meteringGaps(registration))
+                .filteredOn(gap -> "UNVERIFIED_PLAN".equals(gap.reason()))
+                .extracting(StudyReports.Gap::jobId).containsExactly(job);
     }
 
     @Test

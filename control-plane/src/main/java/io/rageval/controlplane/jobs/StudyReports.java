@@ -33,42 +33,82 @@ class StudyReports {
         var grants = jdbc.queryForList("SELECT grant_id FROM sealed_test_grants WHERE registration_id=?",
                 UUID.class, registration);
         require(!grants.isEmpty() && store.authorized(registration, grants.getFirst()), 403, "GRANT_REVOKED");
-        require(jdbc.queryForObject("SELECT EXISTS(SELECT FROM verified_studies WHERE registration_id=?)",
-                Boolean.class, registration), 409, "BATCH_INCOMPLETE");
+        requireComplete(registration);
     }
 
-    ObjectNode freeze(UUID id, String actor, JsonNode body, boolean replay) {
+    private void requireComplete(UUID registration) {
+        boolean complete = jdbc.queryForObject("SELECT EXISTS(SELECT FROM verified_studies WHERE registration_id=?)",
+                Boolean.class, registration);
+        if (!complete) {
+            // Distinguish a concurrent revocation or expiry from an unfinished run.
+            requireActiveGrants(registration);
+        }
+        require(complete, 409, "BATCH_INCOMPLETE");
+    }
+
+    private void requireActiveGrants(UUID registration) {
+        require(jdbc.queryForObject("""
+                SELECT EXISTS(SELECT FROM sealed_test_grants WHERE registration_id=?)
+                   AND NOT EXISTS(SELECT FROM job_grants WHERE registration_id=?
+                                  AND (revoked_at IS NOT NULL OR expires_at<=clock_timestamp()))
+                """, Boolean.class, registration, registration), 403, "GRANT_REVOKED");
+    }
+
+    record Frozen(String requestDigest, String classification, ObjectNode reply) {}
+
+    interface FreezeRequest {
+        Frozen send();
+    }
+
+    /** Neither locks nor a pooled connection may span the engine's bootstrap and verification. */
+    @Transactional(readOnly = true)
+    FreezeRequest prepare(JsonNode body) {
         UUID registration = uuid(body, "registration_id");
         String pin = digest(body, "registration_digest");
         require(body.size() == 2, 422, "INVALID_REQUEST");
-        verified(registration);
+        requireComplete(registration);
+        var batch = registration(registration, pin);
+        byte[] payload = CanonicalJson.bytes(binding(registration, pin, batch));
+        requireActiveGrants(registration);
+        String classification = batch.classification();
+        return () -> new Frozen(ServiceTokens.digest(payload), classification, python.report(true, payload));
+    }
+
+    private record Batch(String study, JsonNode manifest, String classification) {}
+
+    private Batch registration(UUID registration, String pin) {
         var row = jdbc.queryForMap("""
                 SELECT study_id,registration_digest,manifest,study_classification(registration_id) AS classification
-                FROM experiment_registrations WHERE registration_id=? FOR UPDATE
+                FROM experiment_registrations WHERE registration_id=?
                 """, registration);
         JsonNode manifest = store.json(row.get("manifest").toString());
         require(pin.equals(row.get("registration_digest")) && pin.equals(StudyManifest.fingerprint(manifest)),
                 409, "REGISTRATION_DRIFT");
-        if (replay) {
-            return summary(id);
-        }
-        String classification = row.get("classification").toString();
+        return new Batch(row.get("study_id").toString(), manifest, row.get("classification").toString());
+    }
+
+    private ObjectNode binding(UUID registration, String pin, Batch batch) {
+        String classification = batch.classification();
         boolean metered = fullyMetered(registration);
         if (classification.equals("CONFIRMATORY") && !metered) {
             classification = "EXPLORATORY";
         }
         var request = store.mapper.createObjectNode().put("registration_id", registration.toString())
-                .put("registration_digest", pin).put("study_id", row.get("study_id").toString())
+                .put("registration_digest", pin).put("study_id", batch.study())
                 .put("classification", classification).put("metering_complete", metered);
-        request.set("analysis", manifest.required("analysis"));
+        request.set("analysis", batch.manifest().required("analysis"));
         var runs = request.putArray("runs");
         jdbc.query("""
+                WITH tokens AS (
+                    SELECT job_id,run_id,SUM(input_tokens + COALESCE(output_tokens,0)) AS query_tokens
+                    FROM llm_usage_ledger WHERE registration_id=? AND phase='query' AND outcome='SUCCESS' AND ?
+                    GROUP BY job_id,run_id
+                )
                 SELECT r.run_id,r.artifact_digest,j.plan_digest,s.domain,a.arm_code,j.member_id,j.experiment_id,
-                       a.config_digest, (SELECT SUM(u.input_tokens + COALESCE(u.output_tokens,0))
-                           FROM llm_usage_ledger u WHERE u.job_id=j.job_id AND u.run_id=r.run_id
-                             AND u.registration_id=j.registration_id AND u.phase='query' AND u.outcome='SUCCESS')
+                       a.config_digest,t.query_tokens
                 FROM eval_jobs j JOIN eval_runs r USING (job_id) JOIN benchmark_suites s USING (suite_id)
-                JOIN study_arms a USING (study_id,arm_id) WHERE j.registration_id=?
+                JOIN study_arms a USING (study_id,arm_id) LEFT JOIN tokens t USING(job_id,run_id)
+                WHERE j.registration_id=?
                 ORDER BY s.domain,j.member_id,a.arm_code
                 """, rs -> {
             var run = runs.addObject().put("run_id", rs.getString(1)).put("artifact_digest", rs.getString(2))
@@ -78,23 +118,42 @@ class StudyReports {
             if (metered && rs.getObject(9) != null) {
                 run.put("query_tokens", rs.getLong(9));
             }
-        }, registration);
-        require(runs.size() == manifest.required("plans").size(), 409, "BATCH_INCOMPLETE");
-        var reply = python.report(true, CanonicalJson.bytes(request));
+        }, registration, metered, registration);
+        require(runs.size() == batch.manifest().required("plans").size(), 409, "BATCH_INCOMPLETE");
+        return request;
+    }
+
+    ObjectNode publish(UUID id, String actor, JsonNode body, boolean replay, Frozen frozen) {
+        UUID registration = uuid(body, "registration_id");
+        String pin = digest(body, "registration_digest");
+        // Lock in the same order as study start. Read again after any concurrent revoke commits.
+        jdbc.queryForObject("SELECT registration_id FROM experiment_registrations WHERE registration_id=? FOR UPDATE",
+                UUID.class, registration);
+        verified(registration);
+        var batch = registration(registration, pin);
+        if (replay) {
+            return summary(id);
+        }
+        var request = binding(registration, pin, batch);
+        require(frozen != null && batch.classification().equals(frozen.classification())
+                && StudyManifest.fingerprint(request).equals(frozen.requestDigest()), 409, "REPORT_INPUT_DRIFT");
+        var reply = frozen.reply();
         String result = field(reply, "classification");
         require(reply.path("study_id").equals(request.get("study_id"))
                 && reply.path("registration_id").equals(request.get("registration_id"))
-                && (classification.equals(result) || result.equals("EXPLORATORY")), 409, "ARTIFACT_INVALID");
+                && (request.required("classification").asText().equals(result) || result.equals("EXPLORATORY")),
+                409, "ARTIFACT_INVALID");
         String report = digest(reply, "report_digest");
-        verified(registration);
+        // The grant locks prevent revocation, but cannot stop the clock during metering.
+        requireActiveGrants(registration);
         jdbc.update("""
                 INSERT INTO study_reports (report_id,registration_id,report_digest,classification,frozen_by)
                 VALUES (?,?,?,?,?) ON CONFLICT (registration_id,report_digest) DO NOTHING
                 """, id, registration, report, result, actor);
-        UUID frozen = jdbc.queryForObject("""
+        UUID published = jdbc.queryForObject("""
                 SELECT report_id FROM study_reports WHERE registration_id=? AND report_digest=?
                 """, UUID.class, registration, report);
-        return summary(frozen);
+        return summary(published);
     }
 
     private ObjectNode summary(UUID report) {
@@ -150,10 +209,12 @@ class StudyReports {
                        AND p.mode=a.expected->>'query_mode'
                        AND p.profile=j.execution_policy->>'model_profile'
                     WHERE j.registration_id=?
-                ), expected AS (
+                ), queries AS (
                     SELECT job_id,'query' AS phase,c.repetition,NULL::integer AS warmup_index,c.attempt_id,
                            query_chats AS chats,embeds
                     FROM jobs JOIN eval_case_checkpoints c USING(run_pk) WHERE c.status='VERIFIED'
+                ), expected AS (
+                    SELECT * FROM queries
                     UNION ALL
                     SELECT job_id,'ingestion',n,NULL,NULL,prep_chats,embeds
                     FROM jobs CROSS JOIN LATERAL generate_series(1,rounds) n WHERE builds
@@ -209,8 +270,8 @@ class StudyReports {
                            count(DISTINCT (job_id,run_id,phase,repetition,warmup_index,attempt_id,route,binding))>1
                     UNION ALL
                     SELECT job_id,NULL,NULL,NULL,NULL,'UNVERIFIED_PLAN' FROM jobs j
-                    WHERE profile IS NULL OR builds IS NULL OR total<>(
-                        SELECT count(*) FROM expected e WHERE e.job_id=j.job_id AND e.phase='query')
+                    LEFT JOIN (SELECT job_id,count(*) AS verified FROM queries GROUP BY job_id) q USING(job_id)
+                    WHERE profile IS NULL OR builds IS NULL OR total<>coalesce(q.verified,0)
                     UNION ALL
                     SELECT NULL,NULL,NULL,NULL,NULL,'EMPTY_BATCH' WHERE NOT EXISTS (TABLE jobs)
                 )

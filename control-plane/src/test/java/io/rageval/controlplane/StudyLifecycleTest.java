@@ -4,11 +4,13 @@ import static java.util.UUID.randomUUID;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.rageval.controlplane.jobs.ReportBarrier;
 import java.nio.file.Files;
 import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -250,17 +252,94 @@ class StudyLifecycleTest extends GovernanceSupport {
         return response.body().required("disclosure_id").asText();
     }
 
-    @Test
-    void decisionsAreVersionedAndEveryReadRequiresLiveOneTimeAuthorization() throws Exception {
+    private ObjectNode completePair() throws Exception {
         var registered = startPair();
-        var id = registered.remove("study_id").asText();
-        String studyPath = API + "studies/" + id;
-        String report = studyPath + "/report?disclosure_id=";
+        registered.remove("study_id");
         for (var job : jdbc.queryForList("SELECT job_id FROM eval_jobs ORDER BY experiment_id", UUID.class)) {
             dispatch(job);
             expect(job, "COMPLETED");
         }
+        return registered;
+    }
+
+    @Test
+    void grantRevocationCommitsWhileFreezingAndPreventsPublicationAndReplay() throws Exception {
+        var registration = completePair();
+        UUID grant = jdbc.queryForObject("SELECT grant_id FROM sealed_test_grants", UUID.class);
+        var reason = mapper.createObjectNode().put("reason", "withdraw before freeze");
+        try (var pool = Executors.newVirtualThreadPerTaskExecutor(); var barrier = new ReportBarrier(stubPython, true)) {
+            var freeze = pool.submit(() -> write("curator", "custodian", API + "reports", registration, "slow"));
+            barrier.awaitResponse();
+            var revoke = pool.submit(() -> write("reviewer", "approver", API + "grants/" + grant + "/revoke",
+                    reason, "revoke"));
+            assertThat(revoke.get(3, TimeUnit.SECONDS).status()).isEqualTo(200);
+            assertThat(count("SELECT count(*) FROM execution_revocations")).isOne();
+            assertThat(freeze.isDone()).isFalse();
+            barrier.resume();
+            var denied = freeze.get(4, TimeUnit.SECONDS);
+            assertThat(denied.status()).isEqualTo(403);
+            assertThat(denied.body().required("code").asText()).isEqualTo("GRANT_REVOKED");
+            assertThat(write("curator", "custodian", API + "reports", registration, "slow").status()).isEqualTo(403);
+            barrier.check();
+        }
+        assertThat(count("SELECT count(*) FROM study_reports")).isZero();
+        assertThat(count("SELECT count(*) FROM idempotency_records WHERE operation='report.freeze'")).isZero();
+        assertThat(count("""
+                SELECT count(*) FROM audit_logs WHERE registration_id=? AND action='report.freeze'
+                    AND decision='DENY' AND reason_code='GRANT_REVOKED'
+                """, UUID.fromString(registration.required("registration_id").asText()))).isEqualTo(2);
+    }
+
+    @Test
+    void sameKeyFreezesOnlyOnceAndADisclosureCanBeRevokedDuringDelivery() throws Exception {
+        var registration = completePair();
+        ObjectNode report;
+        try (var pool = Executors.newVirtualThreadPerTaskExecutor(); var barrier = new ReportBarrier(stubPython, true)) {
+            var first = pool.submit(() -> freeze(registration, "same"));
+            barrier.awaitResponse();
+            var retry = pool.submit(() -> freeze(registration, "same"));
+            barrier.resume();
+            report = first.get(4, TimeUnit.SECONDS);
+            assertThat(retry.get(4, TimeUnit.SECONDS)).isEqualTo(report);
+            var changed = registration.deepCopy().put("registration_digest", EVIDENCE);
+            assertThat(write("curator", "custodian", API + "reports", changed, "same").status()).isEqualTo(409);
+            barrier.check();
+        }
+        assertThat(count("SELECT count(*) FROM study_reports")).isOne();
+        assertThat(count("SELECT count(*) FROM audit_logs WHERE action='report.freeze' AND reason_code='REPLAY'"))
+                .isOne();
+        String access = disclose(permission(report, Instant.now().plusSeconds(300)), "disclose");
+        String path = API + "studies/" + report.required("study_id").asText() + "/report?disclosure_id=" + access
+                + "&report_digest=" + report.required("report_digest").asText();
+        try (var pool = Executors.newVirtualThreadPerTaskExecutor(); var barrier = new ReportBarrier(stubPython, false)) {
+            var delivery = pool.submit(() -> read(path));
+            barrier.awaitResponse();
+            var headers = headers("reviewer", "approver");
+            headers.put("If-Match", "\"disclosure-v1\"");
+            headers.put("Idempotency-Key", "withdraw");
+            var revoke = pool.submit(() -> exchange("POST", API + "disclosures/" + access + "/revoke",
+                    mapper.createObjectNode().put("reason", "stop delivery"), headers));
+            assertThat(revoke.get(3, TimeUnit.SECONDS).status()).isEqualTo(200);
+            assertThat(delivery.isDone()).isFalse();
+            barrier.resume();
+            var denied = delivery.get(4, TimeUnit.SECONDS);
+            assertThat(denied.status()).isEqualTo(403);
+            assertThat(denied.body().toString()).doesNotContain("domains", "case_index", "report_digest");
+            assertThat(read(path).status()).isEqualTo(403);
+            barrier.check();
+        }
+        assertThat(count("SELECT count(*) FROM disclosure_redemptions")).isOne();
+        assertThat(count("SELECT count(*) FROM audit_logs WHERE action='report.read' AND decision='DENY'")).isOne();
+        assertThat(count("SELECT count(*) FROM audit_logs WHERE action='report.read' AND decision='ALLOW'")).isZero();
+    }
+
+    @Test
+    void decisionsAreVersionedAndEveryReadRequiresLiveOneTimeAuthorization() throws Exception {
+        var registered = completePair();
         var first = freeze(registered, "freeze-A");
+        var id = first.required("study_id").asText();
+        String studyPath = API + "studies/" + id;
+        String report = studyPath + "/report?disclosure_id=";
         assertThat(freeze(registered, "another")).isEqualTo(first);
         assertThat(freeze(registered, "another")).isEqualTo(first);
         String pin = first.required("report_digest").asText();
