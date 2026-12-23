@@ -8,7 +8,7 @@
 
 [历史实验](../adapters/lightrag/docs/historical-experiments.md)在一份已知文档的 42 道可回答题上，两种回答模型分别多通过 3 题（+7.14 个百分点）。这是经过事后 Gold 清理的离线结果，四项比较经 Holm 校正后的 p 值均为 1。它提供了待检验的假设。后续报告应将开发回归、留出验证和后端性能分开。
 
-本文保留原排期和验收标准。2026-12-23 已完成[合成托管演示](../demo/README.md)、[公开开发预览](research/PUBLIC_DEV.md)和[后端压测](../benchmarks/README.md)。[两域留出验证](research/HOLDOUT.md)等待原报告映射和独立授权，保持封存。可运行能力见[项目首页](../README.md)，各项进度见 [GitHub Issues](https://github.com/SakuraWang6/rag-evaluation-system/issues)。
+本文保留原排期和验收标准。2026-12-24 已复验[合成托管演示](../demo/README.md)、[公开开发预览](research/PUBLIC_DEV.md)和[后端压测](../benchmarks/README.md)。[两域留出验证](research/HOLDOUT.md)等待原报告映射和独立授权，保持封存。可运行能力见[项目首页](../README.md)，各项进度见 [GitHub Issues](https://github.com/SakuraWang6/rag-evaluation-system/issues)。
 
 ## 2026-12-23 历史变更复审
 
@@ -28,23 +28,40 @@
 
 **历史资料**　[旧版基准蓝图和协议](../platform/src/rag_eval/resources/benchmark-v0/)内有 15 处指向旧工作站的失效链接。[旧版组合基准](../platform/src/rag_eval/datasets/portfolio.py)对这两份文件本身和两个 CSV 计算摘要，不会读取链接目标。本次保留原文件以便复核历史，当前编制请使用[编制规范](../platform/docs/BENCHMARK_AUTHORING.md)。
 
-## 2026-12-23 开发验收记录
+## 2026-12-24 第三轮复审
+
+本轮从 `39035e1` 复现 11 个问题，分开执行规划、开发、回归测试和独立复核。回看 `49bdeba..39035e1` 的七笔提交，重点核对了以下流程。
+
+- 从 `2e04ee3` 的来源与判分规则追到实际发布的 Gold 和初始裁决。重新导入时要核对原套件发布后出现的关联证据。
+- 从 `5af4dae`、`1adb9d9` 和 `46e164a` 的计划与配置追到执行回执。配置不同但发出的模型请求相同时，不能据此判胜。
+- 从 `adb9fd8` 和 `4ea56f4` 的统计与界面追到获批报告。新研究按可回答题冻结主指标分母。历史报告按自己的版本和摘要核验，证据不足时不补推结论。
+- 复验 `39035e1` 的合成样本锁定流程。投影版本变化后，同步更新演示、压测和发布示例中的套件摘要。
+
+| 问题 | 已验证的行为 | 复验入口 |
+| --- | --- | --- |
+| #18 | 空导入、损坏原件和事后发现的同源证据可以隔离已登记家族。撤销误关联后恢复资格，不改历史或额度。跨域分批时每一批都核验所有套件 | [晚到关联](../platform/tests/rag_eval_platform/test_excluded_family_links.py) · [整批拒收](../platform/tests/rag_eval_platform/test_question_batch_integrity.py) · [跨批复验](../platform/tests/rag_eval_platform/test_batch_membership.py) |
+| #19、#20、#34、#40、#43 | 导入和判分核对金额、量级、分母、方向、业务指标、百分点、基点及计数对象。拒答须针对题目，请求失败不计成功。版本和算例已同步 | [财报投影](../platform/tests/rag_eval_platform/test_financial_projection.py) · [判分语义](../platform/tests/rag_eval_platform/test_financial_semantics.py) · [拒答和题目范围](../platform/tests/rag_eval_platform/test_answer_scope.py) · [评分规则](design/02-evaluation.md) |
+| #38 | 比对冻结请求和逐题实际策略。两组相同、缺失或调换均不能严格判胜 | [执行回执](../platform/tests/rag_eval_platform/test_observed_policy.py)、[实际请求与默认值](../platform/tests/rag_eval_platform/test_policy_value_types.py) |
+| #35、#42 | 授权前只统计含可答题的主指标家族。报告区分拒答、不适用、缺失和未观测，另列可观测题次中的完整、部分、全缺证据 | [托管报告](../platform/tests/rag_eval_platform/test_managed_reports.py) |
+| #39、#41 | 发起人能区分审批决定和任务状态。审批通过后须显式启动。大批量准入、报告冻结和交付按授权分步复验 | [审批状态](../control-plane/src/test/java/io/rageval/controlplane/OwnerApprovalTest.java) · [容量边界](research/HOLDOUT.md#规模核验的边界) |
+
+## 2026-12-24 开发验收记录
 
 以下结果来自本地开发验收。公开开发数据只进行转换和复验。执行、故障注入与披露测试使用合成材料。各行有交叉覆盖，不能相加作为独立用例总数。
 
 | 复验范围 | 本次结果 | 复现入口 |
 | --- | --- | --- |
-| 数据、判分与计划 | Python 3.11.15 平台 1,125 项通过，38 份 Schema 一致。启用 `typed-answer` 1.6、`public-docx-projection/3` 和 `benchmark-suite/2`。已冻结的实验和判分保留原记录 | [判分规则](../platform/docs/BENCHMARK_AUTHORING.md#reserve-families-before-development) · [单机升级](../platform/docs/QUICK_START.md#数据目录与升级) · [基线配置](../ci/known-baseline.yaml) |
+| 数据、判分与计划 | Python 3.11.15 平台 1,568 项通过，38 份 Schema 一致。启用 `typed-answer` 1.7、`public-docx-projection/4` 和 `benchmark-suite/2`。已冻结的实验和判分保留原记录 | [判分规则](../platform/docs/BENCHMARK_AUTHORING.md#reserve-families-before-development) · [单机升级](../platform/docs/QUICK_START.md#数据目录与升级) · [基线配置](../ci/known-baseline.yaml) |
 | 适配器及网关 | 5 组适配器测试共 227 项通过。原生 LightRAG、Hybrid 和 Closed-Book 经 Java 网关对账。本轮使用模拟上游。`beea0c8` 中另有本机 BGE-M3 1024 维嵌入验收 | [网关与原生 Worker](../control-plane/README.md#本地验证) · [嵌入验收](../control-plane/README.md#本机-bge-m3-集成验收) |
-| 调度、审批和披露 | Java 21 共 295 项通过，含原生集成、恢复、SSE 和 ST-024。合成研究有 30 个运行、300 个题次。可选 MCP 桥接另有 10 项通过 | [从空目录准入](../control-plane/README.md#从空目录准入) · [只读诊断](../diagnosis/README.md#本地验收) |
-| 报告与 WebUI | 219 项前端测试通过，单机和托管构建完成。浏览器核对首次加载和 SSE 事件两种待复核入口、同页自动更新、双角色对照、字段冲突与窄屏可读性 | [WebUI](../webui/README.md) · [分域推断与归因](research/HOLDOUT.md#报告怎样产生) |
-| 演示与性能 | 干净副本中 10 题完成、2 份原件核验通过、22 次模拟调用。Redis 停止时就绪检查失败，重启重放未重复调用。压测另用隔离项目 | [Compose 验收](../demo/README.md#本地验收) · [耗时与故障恢复](../benchmarks/README.md#复现) |
+| 调度、审批和披露 | Java 21 启用最大报告场景后共 342 项通过，含原生集成、恢复、SSE、ST-024、大批量披露和账本核对。合成研究有 30 个运行、300 个题次。可选 MCP 桥接另有 10 项通过 | [从空目录准入](../control-plane/README.md#从空目录准入) · [只读诊断](../diagnosis/README.md#本地验收) |
+| 报告与 WebUI | Node 24.12.0 和 24.22.1 各通过 274 项测试与两种构建。浏览器用合成响应核对审批决定、受限快照、双语大报告分页、完整 ID 检索与窄屏布局 | [WebUI](../webui/README.md) · [分域推断与归因](research/HOLDOUT.md#报告怎样产生) |
+| 演示与性能 | 干净副本中 10 题完成、2 份原件核验通过、22 次模拟调用。Redis 停止时就绪检查失败，重启重放未重复调用。两个独立压测项目的冷缓存并发提速分别为 3.032 倍和 2.849 倍，6 次中断均无已完成题次重放 | [Compose 验收](../demo/README.md#本地验收) · [耗时与故障恢复](../benchmarks/README.md#复现) |
 
-**原生验收范围**　LightRAG 的包版本同为 1.5.7，能力取决于源码。此次使用本机目标 `27c656d4` 的 169 个 Python 文件，按[适配器方法](../adapters/lightrag/README.md#本地开发与同索引对照)核对源码摘要 `sha256:bb267436f9343fb6733dca4f0dff4516111874c2ef6cecda697dbf15ba4ad00e`。在 1,024 和 1,536 维模拟嵌入下分别验证同一套件。A/B/C 与 A/B/C/D 各转发 38 次和 40 次，分别记录 44 行和 46 行账本。每批额外 6 行是本地并发限制，按相同调用标识核对，未额外转发。生产环境的实测行数会随调度变化。现有[镜像锁](../ci/worker-runtime-lock.yaml)的 `6eff0064` 只覆盖 `naive` 模式，不能用于原生 Mix 研究。
+**原生验收范围**　LightRAG 的包版本同为 1.5.7，能力取决于源码。此次使用本机目标 `27c656d4` 的 169 个 Python 文件，按[适配器方法](../adapters/lightrag/README.md#本地开发与同索引对照)核对源码摘要 `sha256:bb267436f9343fb6733dca4f0dff4516111874c2ef6cecda697dbf15ba4ad00e`。在 1,024 和 1,536 维模拟嵌入下分别验证同一套件。A/B/C 与 A/B/C/D 分别转发 38 次和 40 次。1,024 维验收分别记录 44 行和 46 行账本，1,536 维两次验收中，A/B/C 分别记录 44 行和 42 行，A/B/C/D 分别记录 42 行和 44 行。多出的行记录的是本地并发限制，按相同调用标识核对，未额外转发。账本行数会随调度变化。现有[镜像锁](../ci/worker-runtime-lock.yaml)的 `6eff0064` 只覆盖 `naive` 模式，不能用于原生 Mix 研究。
 
 另在隔离的原生 Worker 环境运行[单机开发对照](../adapters/lightrag/tests/managed_development.py)，7 项通过。12 份计划全部绑定 `lightrag@1.1.0`，覆盖 `naive`、四种图谱模式、1,120 token 的 Mix 预算和首题完成后中断恢复。60 个完成题次各有一次原生查询，推理端点为随机回环端口上的模拟服务。
 
-独立副本使用 Python 3.12.12 重跑平台与适配器，1,352 项全部通过。CI 工具和文档检查 33 项通过。Ruff 相对仓库基线没有新增问题。托管版主包 435.41 kB，单机版主包 612.16 kB，构建时提示超过 500 kB，Python 测试仍有 Starlette 引用旧版 AnyIO 别名的弃用警告。
+独立副本使用 Python 3.12.12 重跑平台与适配器，1,795 项全部通过。15 组参数共 6,000 批[统计校准](research/inference-calibration.json)逐字节复现。CI 工具和文档检查 33 项通过。用 uv 0.9.18 独立构建了平台和四个适配器的源码包与 wheel。分别在空环境中核验依赖、命令行、资源及各 Worker 的工厂加载和包隔离。再将本轮 wheel 装入锁定的基础镜像，LightRAG 1.5.7 和 RAG-Anything 1.3.1 均通过[容器生命周期检查](../ci/run_worker_smoke.py)。Ruff 相对仓库基线没有新增问题。托管版主包 454.41 kB，单机版主包 620.84 kB，构建时提示超过 500 kB，Python 测试仍有 Starlette 引用旧版 AnyIO 别名的弃用警告。
 
 在仓库根目录按[控制面](../control-plane/README.md#本地验证)准备全套开发依赖后，可按下列顺序复验。Java 集成命令额外需要独立 LightRAG Worker、分词器缓存和[诊断测试环境](../diagnosis/README.md#本地验收)。常规演示无需这些可选依赖。
 
@@ -52,9 +69,11 @@
 .venv/bin/python -m pytest -q platform/tests adapters
 python3 -m unittest discover -s demo
 python3 -m unittest discover -s benchmarks
+bash ci/package_smoke.sh
 (cd webui && npm ci && npm test && npm run build && npm run build:managed)
 python3 demo/acceptance.py
-./mvnw -f control-plane/pom.xml clean test -Drageval.it.diagnosis=true -Dtest='*Test,NativeLightRagGatewayIT'
+./mvnw -f control-plane/pom.xml clean test -Drageval.it.diagnosis=true -Drageval.it.embedding1024=true -Drageval.it.maxReport=true -Dtest='*Test,NativeLightRagGatewayIT,StudyCapacityIT,StudyMeteringCapacityIT'
+./mvnw -f control-plane/pom.xml test -Dtest=NativeLightRagGatewayIT
 .venv/bin/python platform/scripts/calibrate_inference.py --check docs/research/inference-calibration.json
 ```
 
@@ -99,7 +118,7 @@ python3 demo/acceptance.py
 1. **文档没有交叉。** 本轮只用 S2A2G2 做策略调参和内部回归，独立的公开开发材料仅用于接口验证、演示与压测。相同论文、同一财报的多个片段、修订版及近重复内容必须同组。无法还原原报告分组时，隔离相关条目或明确降级为上下文级探索。不可把按题随机切分称为文档留出。
 2. **输入和答案可追溯。** 现有正式运行一次使用一份 DOCX。转换时保留原段落、表格单元格、数值单位及证据对照，记录损失和拒收原因。套件清单将多个 Release 组合起来。若官方测试划分缺少可核验的答案，先从未参与调参的有标注材料中划出内部留出集，公开说明区别。仅发布允许分发的代码、演示和摘要。
 3. **比较对象已冻结。** 在目标 RAG 仓库完成策略实现并提交，适配器调用实际版本。主比较仅改变上下文策略。A/B 可预登记共用[已核验的索引快照](design/02-evaluation.md)。若实现还改变检索或索引，报告完整配置差异并限制归因。冻结提交或镜像摘要、模型、提示、分词器、索引构建参数、预算、题目范围、种子和重复次数。
-4. **结论规则先于结果。** 预登记两个领域各自的主比较、回答评分规则与通过判据、最小实用提升、证据覆盖下限、缺失与失败处理、文档数要求和多重比较规则。回答通过率单独评分，不能用七项检索指标替代。按题配对，先汇总同题重复，再按文档和领域报告。使用独立的文档级分析方案估计不确定性。现有 [AnalysisContract](../platform/src/rag_eval/contracts/research.py) 以题为单位，不能直接推断跨文档效果。
+4. **结论规则先于结果。** 预登记两个领域各自的主比较、回答评分规则与通过判据、最小实用提升、证据可观测率下限、缺失与失败处理、文档数要求和多重比较规则。回答通过率单独评分，不能用七项检索指标替代。按题配对，先汇总同题重复，再按文档和领域报告。使用独立的文档级分析方案估计不确定性。现有 [AnalysisContract](../platform/src/rag_eval/contracts/research.py) 以题为单位，不能直接推断跨文档效果。
 5. **封存路径已经受控。** 每个领域的封存套件默认仅授权一个登记批次，覆盖清单内所有文档、配置和重复。并发申请、改名重提或恢复任务均不得增加机会。中断后已暴露的材料不退额度。受控执行期间只给开发者汇总进度，限制 API、CLI、日志、缓存、结果和导出。保留授权、拒绝、恢复、揭盲和例外记录。
 
 若资格或预算检查失败，停止正式执行。已经查看结果再修改策略的复测归入探索，下一次确认性评测需使用独立留出材料。公开数据上的封存仅约束本次开发流程，不能排除预训练接触。

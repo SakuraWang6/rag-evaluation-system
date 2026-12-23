@@ -95,7 +95,11 @@ flowchart TD
 | 观测 | `AdapterRunResultV2` 记录同次执行的回答与 `UnifiedTrace`，明确阶段缺失和来源映射限制 |
 | 评分与结果 | 统一评分器核验来源和证据，发布带完整性校验的 Artifact 2.0。人工与模型复核单独保存，保留原始结果 |
 
-每份运行计划以**单份原始 DOCX** 为输入。多文档套件按成员绑定多个 Release。单机和托管各用独立目录。托管路径由保管员核定原文档家族。相同套件可追加多批成员计划。研究者选定批次，和独立审批者分别核对每组部署版本、模型、受控差异、运行种子、重复次数与预算。审批前校验每域独立文档数。换批需要重新审批，沿用同一额度池。取消或撤销保留已分配额度。接管从已核验检查点继续，调用结果不明时进入复核。执行授权只允许查看封存汇总进度，报告与案例须另获披露批准。见[控制面操作](control-plane/README.md)、[架构图](docs/architecture/CURRENT_ARCHITECTURE.md)和[决策记录](docs/decisions/0005-managed-evaluation.md)。
+每份运行计划以**单份原始 DOCX** 为输入。多文档套件按成员绑定多个 Release。单机和托管各用独立目录。托管路径由保管员核定原文档家族。相同套件可追加多批成员计划。研究者选定批次，和独立审批者分别核对每组部署版本、模型、受控差异、运行种子、重复次数与预算。
+
+审批前逐域校验样本量。只有至少含一道可回答题的独立文档家族计入主指标下限。仅含拒答题的文档仍须执行，结果单独统计。换批需要重新审批，沿用同一额度池。取消或撤销保留已分配额度。
+
+审批通过后，研究者可查看授权期限并手动启动。任务接管从已核验检查点继续，调用结果不明时进入复核。执行授权只允许查看封存汇总进度，报告与案例须另获披露批准。见[控制面操作](control-plane/README.md)、[架构图](docs/architecture/CURRENT_ARCHITECTURE.md)和[决策记录](docs/decisions/0005-managed-evaluation.md)。
 
 平台支持接入遵循 Direct Worker 2.0 的系统。普通 HTTP 问答接口也需要适配器，把请求、身份和可观测范围转换为统一协议。
 
@@ -125,11 +129,11 @@ flowchart TD
 
 **两域留出对照仍在等待前置条件。** [#13 研究状态](docs/research/HOLDOUT.md)记录 QASPER 与 TAT-QA 的分母、配对规则、整文档重采样、有界均值保护和 Holm 校正方案。财报原件映射与独立授权尚未就绪，保持封存。当前没有可报告的两域效应、区间或机制结论。
 
-- [公开开发预览](docs/research/PUBLIC_DEV.md)在 QASPER 的 1,005 题中保留 320 题，在 TAT-QA 的 1,668 题中保留 525 题。财报的 278 个上下文均缺已核实的原报告身份。这些开发数据不能计入留出分母。
+- [公开开发预览](docs/research/PUBLIC_DEV.md)在 QASPER 的 1,005 题中保留 320 题，在 TAT-QA 的 1,668 题中保留 466 题。财报的 278 个上下文均缺已核实的原报告身份。这些开发数据不能计入留出分母。
 - [合成校准](docs/research/HOLDOUT.md#合成校准与功效限制)在两个零均值、每域 8 文档且存在罕见大幅下降的模拟领域中复现了旧方法的误判。400 批里有 73 批被判为两域都改善。新方法在这 400 批中没有误判，代价是小样本下检出改善更难。
 - [早期回顾性实验](adapters/lightrag/docs/historical-experiments.md)在一份已知文档的 42 道可回答题上观察到 +7.14 个百分点。经过事后 Gold 清理，四项比较经 Holm 校正后的 p 值均为 1。
-- [原生验收](docs/ROADMAP.md#2026-12-23-开发验收记录)使用 LightRAG `27c656d4`、合成文档和模拟上游，核对索引共享、两种向量维度和调用账本。当前锁定镜像只覆盖 `naive` 模式。[本机 BGE-M3 验收](control-plane/README.md#本机-bge-m3-集成验收)另行记录。
-- [#16 后端实测](benchmarks/README.md)在 Apple M4、10 vCPU、11.73 GiB 的 Linux 容器环境运行，每次模拟调用增加 150 ms。4 任务共 20 题次，3 轮冷缓存批次耗时中位数从串行 17.939 秒降到并发 6.072 秒（2.954 倍）。三次中断后恢复均无已完成题次重放，每次另有两次建库嵌入。用 `python3 benchmarks/report.py` 复算[原始测量汇总](benchmarks/measurements.json)，用 `python3 benchmarks/run.py` 独立重跑。结果仅适用于本机模拟负载。
+- [原生验收](docs/ROADMAP.md#2026-12-24-开发验收记录)使用 LightRAG `27c656d4`、合成文档和模拟上游，核对索引共享、两种向量维度和调用账本。当前锁定镜像只覆盖 `naive` 模式。[本机 BGE-M3 验收](control-plane/README.md#本机-bge-m3-集成验收)另行记录。
+- [#16 后端实测](benchmarks/README.md)在 Apple M4、10 vCPU、11.73 GiB 的 Linux 容器环境运行，每次模拟调用增加 150 ms。4 任务共 20 题次，3 轮冷缓存批次耗时中位数从串行 17.796 秒降到并发 5.870 秒（3.032 倍）。[独立复跑](benchmarks/reproduction.json)提速 2.849 倍。两轮共 6 次中断恢复均无已完成题次重放，每次另有两次建库嵌入。用 `python3 benchmarks/report.py` 复算[原始测量汇总](benchmarks/measurements.json)，用 `python3 benchmarks/run.py` 独立重跑。结果仅适用于本机模拟负载。
 
 ## 代码导航
 
@@ -177,6 +181,9 @@ npm run build:managed --prefix webui
 uv sync --locked --python 3.12.12 --all-packages --extra test
 .venv/bin/python -m pytest -q -rs platform/tests adapters
 uv run --no-project --python 3.11.15 --with pytest==9.1.1 --with pyyaml==6.0.3 pytest -q ci/tests
+
+# 分别安装和核验平台与四个 Worker 的发行包
+bash ci/package_smoke.sh
 
 # 检查公开 Schema
 check_dir="$(mktemp -d)"
