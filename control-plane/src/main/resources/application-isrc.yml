@@ -1,0 +1,14 @@
+gateway:
+  providers:
+    isrc:
+      base-url: ${ISRC_LLM_BASE_URL:https://llmapi.isrc.ac.cn/v1}
+      api-key: ${ISRC_LLM_API_KEY:}
+  models:
+    - provider: isrc
+      model: ${ISRC_LLM_MODEL}
+      revision: ${ISRC_LLM_REVISION}
+      routes: [/v1/chat/completions]
+      rps: ${ISRC_LLM_RPS:1}
+      tpm: ${ISRC_LLM_TPM:10000}
+      minimum-tokens: ${ISRC_LLM_MINIMUM_TOKENS:512}
+      concurrency: ${ISRC_LLM_CONCURRENCY:1}
