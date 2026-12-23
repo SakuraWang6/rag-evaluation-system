@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { BarChart3, Files, Fingerprint, Waypoints } from 'lucide-react'
 import { Cases } from './Cases'
 import { methodVersion } from './comparison'
+import { ReportRows } from './ReportRows'
 import { Reference, shortId, useCopy } from './shared'
 import type { Arm, Disclosure, Domain, Report } from './types'
 
@@ -57,13 +58,68 @@ function Effect({ method, effect, status }: { method: string | null; effect: str
   return <p className={status ? 'verdict' : undefined}>{status && code(status) + ' · '}{code(effect)}</p>
 }
 
+const evidenceReasons = ['execution_failed', 'no_trace', 'unlocalized'] as const
+
+function Evidence({ version, arms }: { version: Report['version']; arms: Arm[] }) {
+  const { m, t, percent } = useCopy()
+  const current = version === 'managed-report/3'
+  if (!current && version !== 'managed-report/2') return null
+  const unknown = t('common.unknown')
+  const ratio = (value: number | null | undefined, numerator?: number, denominator?: number) => <>
+    <strong>{denominator === 0 && value == null ? m('notApplicable') : percent(value, 6)}</strong>
+    <small>{numerator ?? unknown} / {denominator ?? unknown}</small>
+  </>
+  return <>
+    <h3>{m('contextEvidence')}</h3>
+    <p className="muted">{m(current ? 'evidenceRule' : 'historicalEvidence')}</p>
+    <div className="table-scroll evidence-wrap" role="region" tabIndex={0} aria-label={m('contextEvidence')}>
+      <table className="evidence-table">
+        <thead><tr>
+          <th>{m('arm')}</th>
+          <th>{m('observationRate')}<small>{m('observedRatio')}</small></th>
+          {current && <>
+            <th>{m('completeRate')}<small>{m('completeRatio')}</small></th>
+            <th>{m('partialEvidence')}</th><th>{m('missingEvidence')}</th><th>{m('unobservedEvidence')}</th>
+          </>}
+        </tr></thead>
+        <tbody>{arms.map(arm => <tr key={arm.arm_code}>
+          <th scope="row">{arm.arm_code} {arm.primary && <small>{m('primary')}</small>}</th>
+          <td data-label={m('observationRate')} data-ratio={m('observedRatio')}>
+            {ratio(current ? arm.evidence_observation_rate : arm.evidence_coverage, arm.evidence_observed, arm.answerable)}
+          </td>
+          {current && <>
+            <td data-label={m('completeRate')} data-ratio={m('completeRatio')}>
+              {ratio(arm.evidence_complete_rate, arm.evidence_complete, arm.evidence_observed)}
+            </td>
+            <td data-label={m('partialEvidence')}>{arm.evidence_partial ?? unknown}</td>
+            <td data-label={m('missingEvidence')}>{arm.evidence_missing ?? unknown}</td>
+            <td data-label={m('unobservedEvidence')}>{arm.evidence_unavailable ?? unknown}
+              {evidenceReasons.map(reason => {
+                const count = arm.evidence_unavailable_reasons?.[reason]
+                return count != null && <small key={reason}>{m(`reason.${reason}`)} · {count}</small>
+              })}
+            </td>
+          </>}
+        </tr>)}</tbody>
+      </table>
+    </div>
+  </>
+}
+
 function Comparison({ report, domain }: { report: Report; domain: Domain }) {
   const { t, m, percent, points, code, formatNumber } = useCopy()
   const unavailable = t('common.unavailable')
   const unknown = t('common.unknown')
   const inference = domain.inference
   const plan = inconsistent(report.inference) ? undefined : report.inference
+  const current = report.version === 'managed-report/3'
   return <>
+    {current && <p className="document-scope">
+      <span>{m('docs')} <b>{domain.documents}</b></span>
+      <span>{m('applicable')} <b>{domain.primary_documents ?? unknown}</b></span>
+      <span>{m('refusalOnly')} <b>{domain.refusal_only_documents ?? unknown}</b></span>
+      <small>{m('documentRule')}</small>
+    </p>}
     <div className="stats">
       <div><small>{m('delta')}</small><strong>{points(domain.delta)}</strong></div>
       <div><small>{m('paired')}</small><strong>{domain.paired} / {domain.planned ?? unknown}</strong></div>
@@ -78,11 +134,13 @@ function Comparison({ report, domain }: { report: Report; domain: Domain }) {
           {inference.reasons.length > 0 && <p className="explain">{inference.reasons.map(code).join(' · ')}</p>}
           <dl>
             <dt>{m('completeDocs')}</dt><dd>{inference.complete_documents} / {inference.minimum_documents ?? unknown}</dd>
-            <dt>{m('threshold')}</dt><dd>{points(inference.minimum_gain)}</dd>
-            <dt>{m('floor')}</dt><dd>{percent(inference.evidence_coverage)}</dd>
+            <dt>{m('threshold')}</dt><dd>{points(inference.minimum_gain, 6)}</dd>
+            <dt>{m('floor')}</dt><dd>{percent(current
+              ? inference.minimum_evidence_observation_rate : inference.evidence_coverage, 6)}</dd>
             <dt>{m('interval')} {plan.confidence_level != null && percent(plan.confidence_level)}</dt>
             <dd>{inference.lower != null && inference.upper != null
-              ? `[${points(inference.lower)}, ${points(inference.upper)}]` : unavailable}</dd>
+              ? `[${points(inference.lower, 6)}, ${points(inference.upper, 6)}]` : unavailable}</dd>
+            <dt>p</dt><dd>{inference.p_value ?? unavailable}</dd>
             <dt>Holm · p</dt><dd>{inference.adjusted_p_value ?? unavailable}</dd>
           </dl>
         </> : <p>{unavailable}</p>}
@@ -93,19 +151,20 @@ function Comparison({ report, domain }: { report: Report; domain: Domain }) {
       <table>
         <thead><tr>
           <th>{m('arm')}</th><th>{m('pass')}</th><th>{m('rowCount')}</th><th>{m('refusals')}</th>
-          <th>{m('coverage')}</th><th>{m('tokens')}</th><th>{m('tokensTotal')}</th><th>{m('failures')}</th>
+          <th>{m('tokens')}</th><th>{m('tokensTotal')}</th><th>{m('failures')}</th>
           <th>{m('review')}</th><th>{m('unavailable')}</th>
         </tr></thead>
         <tbody>{domain.arms.map(item => <tr key={item.arm_code}>
           <th scope="row">{item.arm_code} {item.primary && <small>{m('primary')}</small>}</th>
           <td>{percent(item.pass_rate)}</td><td>{item.correct} / {item.judged} / {item.answerable}</td>
-          <td>{item.correct_refusals} / {item.unanswerable}</td><td>{percent(item.evidence_coverage)}</td>
+          <td>{item.correct_refusals} / {item.unanswerable}</td>
           <td>{item.tokens_per_query == null ? unknown : formatNumber(item.tokens_per_query)}</td>
           <td>{item.query_tokens == null ? unknown : formatNumber(item.query_tokens)}</td>
           <td>{item.failed ?? unavailable}</td><td>{item.needs_review ?? unavailable}</td><td>{item.unavailable ?? unavailable}</td>
         </tr>)}</tbody>
       </table>
     </div>
+    <Evidence arms={domain.arms} version={report.version} />
     <details>
       <summary><Fingerprint size={17} />{m('identities')}</summary>
       <dl className="identities">
@@ -130,27 +189,37 @@ function Comparison({ report, domain }: { report: Report; domain: Domain }) {
   </>
 }
 
-function DetailTables({ domain }: { domain: Domain }) {
+type DocumentResult = NonNullable<Domain['document_results']>[number]
+const matchesDocument = (doc: DocumentResult, query: string) =>
+  doc.member_id.toLowerCase().includes(query) || doc.arms.some(arm => arm.run_id.toLowerCase().includes(query))
+
+function DetailTables({ domain, current }: { domain: Domain; current: boolean }) {
   const { m, code, percent, points, t } = useCopy()
   const info = domain.attribution
   return <>
     <details>
       <summary><Files size={17} />{m('byDoc')} · {domain.documents}</summary>
-      {domain.document_results?.length ? <div className="table-scroll"><table>
+      {domain.document_results?.length ? <ReportRows kind="byDoc" rows={domain.document_results} matches={matchesDocument}>
+        {page => <div className="table-scroll" role="region" tabIndex={0} aria-label={m('byDoc')}><table>
         <thead><tr>
-          <th>{m('docs')}</th><th>{m('questions')}</th><th>{m('paired')}</th><th>{m('missing')}</th>
-          <th>{m('delta')}</th>{domain.arms.map(a => <th key={a.arm_code}>{a.arm_code} · {m('pass')}</th>)}
+          <th>{m('docs')}</th><th>{m('answerableQuestions')}</th><th>{m('paired')}</th><th>{m('missing')}</th>
+          <th>{m('delta')}</th>{domain.arms.map(a => <th key={a.arm_code}>{a.arm_code} · {m('pass')}
+            <small>{m('rowCount')}</small><small>{m('refusals')}</small></th>)}
         </tr></thead>
-        <tbody>{domain.document_results.map(doc => <tr key={doc.member_id}>
-          <th title={doc.member_id}>{shortId(doc.member_id)}</th><td>{doc.questions}</td>
-          <td>{doc.paired} / {doc.planned}</td><td>{doc.missing}</td><td>{points(doc.delta)}</td>
+        <tbody>{page.map(doc => <tr key={doc.member_id}>
+          <th scope="row" title={doc.member_id}>{shortId(doc.member_id)}
+            {current && doc.planned === 0 && <small>{m('refusalOnly')}</small>}
+          </th><td>{doc.questions}</td>
+          <td>{doc.paired} / {doc.planned}</td><td>{doc.missing}</td>
+          <td>{current && doc.planned === 0 ? m('notApplicable') : points(doc.delta)}</td>
           {domain.arms.map(target => {
             const arm = doc.arms.find(item => item.arm_code === target.arm_code)
             return <td key={target.arm_code} title={arm?.run_id}>{percent(arm?.pass_rate)}
-              {arm && <small>{arm.correct} / {arm.judged} / {arm.answerable}</small>}</td>
+              {arm && <><small>{arm.correct} / {arm.judged} / {arm.answerable}</small>
+                <small>{arm.correct_refusals} / {arm.unanswerable}</small></>}</td>
           })}
         </tr>)}</tbody>
-      </table></div> : <p>{t('common.unavailable')}</p>}
+      </table></div>}</ReportRows> : <p>{t('common.unavailable')}</p>}
     </details>
     <details>
       <summary><Waypoints size={17} />{m('stageComparison')} · {info ? code(info.scope) : t('common.unavailable')}</summary>
@@ -168,7 +237,9 @@ function DetailTables({ domain }: { domain: Domain }) {
   </>
 }
 
-export function ReportView({ report, grant, onDenied }: { report: Report; grant: Disclosure; onDenied: () => void }) {
+export function ReportView({ report, grant, onDenied }: {
+  report: Report; grant: Disclosure; onDenied: (error?: unknown) => void
+}) {
   const { m, code } = useCopy()
   const [index, choose] = useState(0)
   const domain = report.domains[index]
@@ -195,7 +266,7 @@ export function ReportView({ report, grant, onDenied }: { report: Report; grant:
     </nav>
     {domain && <div key={domain.domain}>
       <Comparison report={report} domain={domain} />
-      <DetailTables domain={domain} />
+      <DetailTables domain={domain} current={report.version === 'managed-report/3'} />
       <Cases report={report} domain={domain.domain} grant={grant} onDenied={onDenied} />
     </div>}
   </article>

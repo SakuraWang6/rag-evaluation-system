@@ -9,25 +9,55 @@ function path(id: string) {
   return encodeURIComponent(id)
 }
 
+const reportErrors = {
+  REPORT_CAPACITY_EXCEEDED: 422, INVALID_REPORT_IDENTIFIER: 422, ENGINE_RESPONSE_TOO_LARGE: 502, REPORT_TIMEOUT: 504,
+} as const
+export type ReportErrorCode = keyof typeof reportErrors
+
 export class RequestError extends Error {
-  constructor(public status: number) { super('REQUEST_FAILED') }
+  constructor(public status: number, public code?: ReportErrorCode) { super('REQUEST_FAILED') }
 }
 
-async function request<T>(route: string, signal?: AbortSignal, body?: object, match?: string): Promise<T> {
-  const deadline = AbortSignal.timeout(body ? 90000 : 12000)
-  const response = await fetch(base + route, {
-    method: body ? 'POST' : 'GET',
-    redirect: 'error', cache: 'no-store', credentials: 'same-origin', mode: 'same-origin', referrerPolicy: 'no-referrer',
-    signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
-    headers: {
-      Accept: 'application/json',
-      ...(body && { 'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID() }),
-      ...(match && { 'If-Match': match }),
-    },
-    body: body && JSON.stringify(body),
-  })
-  if (!response.ok) throw new RequestError(response.status)
-  return response.json() as Promise<T>
+export function reportError(error: unknown) {
+  return error instanceof RequestError ? error.code : undefined
+}
+
+async function failure(response: Response) {
+  // Never display an arbitrary server message, including in a failed disclosure.
+  if (response.status === 422 || response.status === 502 || response.status === 504) {
+    const code = (await response.json().catch(() => null))?.code
+    if (typeof code === 'string' && Object.hasOwn(reportErrors, code)
+      && reportErrors[code as ReportErrorCode] === response.status) {
+      return new RequestError(response.status, code as ReportErrorCode)
+    }
+  }
+  return new RequestError(response.status)
+}
+
+// The engine has two hours to freeze or revalidate the entire batch, even for one case.
+const reportTimeout = 125 * 60_000
+type Options = { body?: object; match?: string; report?: boolean }
+
+async function request<T>(route: string, signal?: AbortSignal, { body, match, report }: Options = {}): Promise<T> {
+  const deadline = AbortSignal.timeout(report ? reportTimeout : body ? 90_000 : 12_000)
+  try {
+    const response = await fetch(base + route, {
+      method: body ? 'POST' : 'GET',
+      redirect: 'error', cache: 'no-store', credentials: 'same-origin', mode: 'same-origin', referrerPolicy: 'no-referrer',
+      signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
+      headers: {
+        Accept: 'application/json',
+        ...(body && { 'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID() }),
+        ...(match && { 'If-Match': match }),
+      },
+      body: body && JSON.stringify(body),
+    })
+    if (!response.ok) throw await failure(response)
+    return await response.json()
+  } catch (error) {
+    if (report && deadline.aborted && !signal?.aborted) throw new RequestError(504, 'REPORT_TIMEOUT')
+    throw error
+  }
 }
 
 const pin = (grant: Disclosure) => new URLSearchParams({
@@ -62,14 +92,14 @@ export const api = {
     request<Page<Disclosure>>('/disclosures?study_id=' + path(study), signal),
   async report(study: string, grant: Disclosure, signal?: AbortSignal) {
     if (!validGrant(grant)) throw new RequestError(403)
-    const data = await request<Report>(`/studies/${path(study)}/report?${pin(grant)}`, signal)
+    const data = await request<Report>(`/studies/${path(study)}/report?${pin(grant)}`, signal, { report: true })
     return checkRead(data, study, grant)
   },
   async inspect(study: string, grant: Disclosure, row: Coordinate, signal?: AbortSignal) {
     if (!validGrant(grant)) throw new RequestError(403)
     const query = pin(grant)
     query.set('repetition', String(row.repetition))
-    const data = await request<CaseDetail>(`/runs/${path(row.run_id)}/cases/${path(row.case_id)}?${query}`, signal)
+    const data = await request<CaseDetail>(`/runs/${path(row.run_id)}/cases/${path(row.case_id)}?${query}`, signal, { report: true })
     if (data.run_id !== row.run_id || data.case_id !== row.case_id || data.repetition !== row.repetition
       || data.domain !== row.domain || data.arm_code !== row.arm_code) throw new RequestError(403)
     return checkRead(data, study, grant)
@@ -83,12 +113,12 @@ export const api = {
   versions: (id: string, signal?: AbortSignal) => request<Page<Version>>(`/registrations/${path(id)}/reports`, signal),
   audit: (id: string, after: number, signal?: AbortSignal) =>
     request<Page<Audit> & { cursor?: number }>(`/audit-logs?registration_id=${path(id)}&after=${after}`, signal),
-  approve: (body: object) => request<{ decision: string }>('/grants', undefined, body),
-  reject: (id: string, body: object) => request<{ decision: string }>(`/registrations/${path(id)}/reject`, undefined, body),
-  freeze: (body: object) => request<Version>('/reports', undefined, body),
-  disclose: (body: object) => request<{ disclosure_id: string }>('/disclosures', undefined, body),
+  approve: (body: object) => request<{ decision: string }>('/grants', undefined, { body }),
+  reject: (id: string, body: object) => request<{ decision: string }>(`/registrations/${path(id)}/reject`, undefined, { body }),
+  freeze: (body: object, signal?: AbortSignal) => request<Version>('/reports', signal, { body, report: true }),
+  disclose: (body: object) => request<{ disclosure_id: string }>('/disclosures', undefined, { body }),
   revoke: (id: string, body: object) =>
-    request<{ active: boolean }>(`/disclosures/${path(id)}/revoke`, undefined, body, '"disclosure-v1"'),
+    request<{ active: boolean }>(`/disclosures/${path(id)}/revoke`, undefined, { body, match: '"disclosure-v1"' }),
 }
 
 export function streamPath(target: Target, cursor: string) {

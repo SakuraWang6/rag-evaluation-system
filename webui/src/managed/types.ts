@@ -3,6 +3,11 @@ export type Page<T> = { items: T[]; next_cursor?: string | null }
 export type Job = { job_id: string; run_id: string; status: string; reason_code?: string | null; completed: number; total: number }
 export type Study = { study_id: string; owned: boolean }
 export type Target = { kind: 'run' | 'study'; id: string }
+export type StudyApproval = {
+  approval_status: 'UNREGISTERED' | 'PENDING' | 'REJECTED' | 'APPROVED' | 'REVOKED' | 'EXPIRED' | 'UNAVAILABLE'
+  can_start: boolean
+  start_before?: string
+}
 export type Snapshot = {
   schema_version: 1
   run_id?: string
@@ -15,8 +20,9 @@ export type Snapshot = {
   repetition?: number
 } & (
   | { visibility: 'DEV'; study_id?: never; subscription_allowed?: never }
-  | { visibility: 'SEALED_PROGRESS_ONLY' | 'DISCLOSED'; study_id: string; subscription_allowed: boolean }
+  | StudyApproval & { visibility: 'SEALED_PROGRESS_ONLY' | 'DISCLOSED'; study_id: string; subscription_allowed: boolean }
 )
+export type StudySnapshot = Extract<Snapshot, { study_id: string }>
 export type Disclosure = { disclosure_id: string; report_digest: string; expires_at: string; scope: 'DISCLOSED' }
 export type Coordinate = { run_id: string; domain: string; arm_code: string; case_id: string; repetition: number }
 export type Pin = { study_id: string; registration_id: string; report_digest: string; visibility: 'DISCLOSED' }
@@ -46,15 +52,21 @@ type Counts = {
 export type Arm = Counts & {
   primary?: boolean; adapter_id?: string; config_digest?: string | null; worker_identity_digest?: string | null
   queries?: number; failed?: number; needs_review?: number; unavailable?: number
-  evidence_observed?: number; evidence_coverage?: number | null; query_tokens?: number | null; tokens_per_query?: number | null
+  query_tokens?: number | null; tokens_per_query?: number | null
+  evidence_observed?: number
+  evidence_coverage?: number | null // Frozen managed-report/2 observation rate only.
+  evidence_observation_rate?: number | null; evidence_complete_rate?: number | null
+  evidence_complete?: number; evidence_partial?: number; evidence_missing?: number; evidence_unavailable?: number
+  evidence_unavailable_reasons?: { execution_failed?: number; no_trace?: number; unlocalized?: number }
 }
 type Pairs = { planned?: number; questions?: number; paired: number; missing: number; delta: number | null }
 export type Domain = Pairs & {
   domain: string; documents: number; wins: number; losses: number; ties: number; arms: Arm[]
+  primary_documents?: number; refusal_only_documents?: number
   document_results?: (Pairs & { member_id: string; arms: (Counts & { run_id: string })[] })[]
   inference?: {
     status: string; effect: string; complete_documents: number; minimum_documents: number | null
-    minimum_gain: number | null; evidence_coverage: number | null
+    minimum_gain: number | null; minimum_evidence_observation_rate?: number | null; evidence_coverage?: number | null
     lower: number | null; upper: number | null; p_value: number | null; adjusted_p_value: number | null; reasons: string[]
   }
   attribution?: {
@@ -65,7 +77,7 @@ export type Domain = Pairs & {
 }
 export type Report = Pin & {
   classification: string
-  version?: 'managed-report/2'
+  version?: 'managed-report/2' | 'managed-report/3'
   protocol_version?: string
   metering_complete?: boolean
   comparison_eligible?: boolean
@@ -86,7 +98,7 @@ export type StudyPlan = {
   budgets?: { suite_id: string; batches_remaining: number }[]
   protocol?: unknown; comparison?: unknown
 }
-export type Preview = StudyPlan & { preview_digest: string }
+export type Preview = StudyPlan & StudyApproval & { preview_digest: string }
 export type Registration = StudyPlan & {
   registration_id: string; registration_digest: string; decision: string; domains: string[]
   exception_reason?: string; exception_digest?: string; reference_registration_id?: string

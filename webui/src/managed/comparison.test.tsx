@@ -1,10 +1,11 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
+import fixtures from '../../../contracts/managed-progress-v1.json'
 import { LocaleProvider } from '../i18n/LocaleProvider'
 import { projectExecution, visibleReason } from './comparison'
 import { ExecutionComparison, OwnerPreview } from './ExecutionComparison'
 import { ReviewActions } from './Governance'
-import type { Preview, Registration } from './types'
+import type { Preview, Registration, StudySnapshot } from './types'
 
 const study = '10000000-0000-4000-8000-000000000024'
 const suite = '20000000-0000-4000-8000-000000000024'
@@ -36,7 +37,8 @@ const comparison = {
   version: 'execution-comparison/1', protocol_version: protocol.version, bootstrap_seed: 17,
   share_index: true, concurrency: 1, failure_policy: 'fail',
   suites: [{ suite_id: suite, batch_id: batch, revision: 3, domain: 'papers',
-    source_dataset: 'qasper', synthetic_source: true, family_count: 5, minimum_documents: 20 }],
+    source_dataset: 'qasper', synthetic_source: true, family_count: 5,
+    primary_family_count: 5, refusal_only_family_count: 0, minimum_documents: 20 }],
   arms: [arm, { ...arm, role: 'candidate', code: 'B', config_digest: pin('b'), index: 'mount',
     context_policy: 'protected_text_kg' }],
 }
@@ -45,7 +47,7 @@ const analysis = {
   inference: {
     version: 'document-bootstrap/2', seed: 17, primary_test: 'hoeffding_guarded_bootstrap_greater',
     resamples: 2000, confidence_level: 0.95, data_kind: 'SYNTHETIC',
-    domains: { papers: { minimum_documents: 20, minimum_gain: 0.03, evidence_coverage: 0.8 } },
+    domains: { papers: { minimum_documents: 20, minimum_gain: 0.03, minimum_evidence_observation_rate: 0.8 } },
   },
 }
 const common = {
@@ -53,7 +55,7 @@ const common = {
   design_classification: 'EXPLORATORY', classification: 'EXPLORATORY', protocol,
   budgets: [{ suite_id: suite, batches_remaining: 0 }], arms: { A: pin('a'), B: pin('b') }, comparison, analysis,
 }
-const preview: Preview = { ...common, preview_digest: pin('0') }
+const preview: Preview = { ...common, preview_digest: pin('0'), approval_status: 'UNREGISTERED', can_start: false }
 const record: Registration = {
   ...common, registration_id: '40000000-0000-4000-8000-000000000024',
   registration_digest: pin('0'), decision: 'PENDING', domains: ['papers'],
@@ -124,10 +126,10 @@ describe('execution eligibility before approval', () => {
 describe('frozen study comparison', () => {
   const second = '30000000-0000-4000-8000-000000000025'
   const third = '30000000-0000-4000-8000-000000000026'
-  const left = { ...comparison.suites[0], family_count: 2, minimum_documents: 4 }
+  const left = { ...comparison.suites[0], family_count: 2, primary_family_count: 2, minimum_documents: 4 }
   const right = { ...left, suite_id: second, batch_id: second }
   const finance = { ...left, suite_id: third, batch_id: third, domain: 'finance', source_dataset: 'tatqa',
-    minimum_documents: 3, family_count: 5 }
+    minimum_documents: 3, family_count: 5, primary_family_count: 5 }
   const multiple = {
     ...record, comparison: { ...comparison, suites: [left, finance, right] },
     budgets: [...common.budgets, { suite_id: second, batches_remaining: 1 }, { suite_id: third, batches_remaining: 3 }],
@@ -151,9 +153,57 @@ describe('frozen study comparison', () => {
   })
 
   it.each([{ family_count: null }, { family_count: -1 }, { family_count: Number.MAX_SAFE_INTEGER },
+    { primary_family_count: null }, { primary_family_count: -1 }, { primary_family_count: 0.5 },
+    { refusal_only_family_count: undefined }, { refusal_only_family_count: -1 }, { refusal_only_family_count: 2 },
     { suite_id: suite }, { suite_id: null }])('does not invent a total from incomplete or duplicate inputs', invalid => {
     const plan = projectExecution({ ...multiple, comparison: { ...comparison, suites: [left, { ...right, ...invalid }] } })
-    expect(plan.totals[0]).toMatchObject({ families: null, minimum: 4 })
+    expect(plan.totals[0]).toMatchObject({ families: null, primary: null, refusalOnly: null, minimum: 4 })
+    expect(plan.conflict).toBe(true)
+  })
+
+  it.each([8, 9, 64])('checks only eligible families against the minimum for a %i-family domain', total => {
+    const suites = [
+      { ...left, minimum_documents: 8, family_count: total - 1, primary_family_count: total - 1 },
+      { ...right, minimum_documents: 8, family_count: 1, primary_family_count: 0, refusal_only_family_count: 1 },
+      finance,
+    ].map(row => ({ ...row, synthetic_source: false }))
+    const inference = multiple.analysis.inference
+    const input = { ...multiple, comparison: { ...comparison, suites }, analysis: { ...analysis, inference: {
+      ...inference, data_kind: 'PUBLIC_HOLDOUT', domains: { ...inference.domains,
+        papers: { ...inference.domains.papers, minimum_documents: 8 } },
+    } } }
+    const plan = projectExecution(input)
+    expect(plan.totals[0]).toMatchObject({
+      families: total, primary: total - 1, refusalOnly: 1, insufficient: total === 8, minimumObservation: 0.8,
+    })
+    expect(plan.conflict).toBe(total === 8)
+    expect(actions(input).includes('<option value="approve" disabled=""')).toBe(total === 8)
+    const html = render(input)
+    expect(html).toContain((total - 1) + ' / 8')
+    expect(html).toContain('Total ' + total + ' · Refusal only 1')
+    expect(html).toContain('Minimum evidence observation rate')
+    expect(html).toContain('80%')
+    expect(html).not.toMatch(/Coverage threshold|Evidence coverage/)
+  })
+
+  it('keeps a refusal-only synthetic rehearsal reviewable without claiming it meets the minimum', () => {
+    const suite = { ...comparison.suites[0], primary_family_count: 0, refusal_only_family_count: 5 }
+    const input = { ...record, comparison: { ...comparison, suites: [suite] } }
+    expect(projectExecution(input).conflict).toBe(false)
+    expect(render(input)).toContain('0 / 20')
+    expect(render(input)).toContain('Below domain minimum')
+    expect(actions(input)).toContain('<option value="approve">')
+  })
+
+  it('requires the registered observation rate for new approvals and rejects ambiguous legacy rules', () => {
+    const current = analysis.inference.domains.papers
+    const old = { minimum_documents: 20, minimum_gain: 0.03, evidence_coverage: 0.8 }
+    for (const papers of [old, { ...current, ...old }, { ...current, minimum_evidence_observation_rate: -1 },
+      { ...current, minimum_evidence_observation_rate: 1.1 }, { ...current, minimum_evidence_observation_rate: null }]) {
+      const value = { ...record, analysis: { ...analysis, inference: { ...analysis.inference, domains: { papers } } } }
+      expect(projectExecution(value).conflict).toBe(true)
+      expect(actions(value)).toContain('<option value="approve" disabled=""')
+    }
   })
 
   it('does not display a contradictory domain minimum', () => {
@@ -380,7 +430,7 @@ describe('frozen study comparison', () => {
 
   it('renders no preview or control for a shared study', () => {
     expect(renderToStaticMarkup(<LocaleProvider>
-      <OwnerPreview study={{ study_id: study, owned: false }} pending />
+      <OwnerPreview study={{ study_id: study, owned: false }} progress={fixtures.awaitingApproval as StudySnapshot} />
     </LocaleProvider>)).toBe('')
   })
 })

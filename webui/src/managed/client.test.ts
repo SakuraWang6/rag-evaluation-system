@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import contract from '../../../contracts/webui-critical-api.json'
-import { api, streamPath } from './client'
+import { api, reportError, streamPath } from './client'
 import type { Coordinate, Disclosure } from './types'
 
 const id = '10000000-0000-4000-8000-000000000024'
@@ -21,7 +21,10 @@ const bodies: Record<string, unknown[]> = {
   approve: [{}], reject: [id, {}], freeze: [{}], disclose: [{}], revoke: [id, {}],
 }
 
-afterEach(() => vi.unstubAllGlobals())
+afterEach(() => {
+  vi.unstubAllGlobals()
+  vi.restoreAllMocks()
+})
 
 describe.each(contract.managed_operations)('trusted API · $id', operation => {
   it('matches route, method, scope, cache and credential boundaries', async () => {
@@ -35,8 +38,11 @@ describe.each(contract.managed_operations)('trusted API · $id', operation => {
       const fetcher = vi.fn(async (_url: string, _init: RequestInit) =>
         Response.json(payload, { status: Number(operation.success_status) }))
       vi.stubGlobal('fetch', fetcher)
+      const timeout = vi.spyOn(AbortSignal, 'timeout')
       const send = api[operation.id as keyof typeof api] as (...args: unknown[]) => Promise<unknown>
       await send(...bodies[operation.id])
+      const report = ['freeze', 'report', 'inspect'].includes(operation.id)
+      expect(timeout).toHaveBeenCalledWith(report ? 125 * 60_000 : operation.method === 'POST' ? 90_000 : 12_000)
       const [url, init] = fetcher.mock.calls[0]
       expect(init).toMatchObject({
         cache: 'no-store', credentials: 'same-origin', redirect: 'error', mode: 'same-origin',
@@ -56,6 +62,70 @@ describe.each(contract.managed_operations)('trusted API · $id', operation => {
       expect(url.searchParams.get('disclosure_id')).toBe(grant.disclosure_id)
       expect(url.searchParams.get('report_digest')).toBe(grant.report_digest)
     }
+  })
+})
+
+describe('long report requests', () => {
+  const operations = {
+    freeze: (signal: AbortSignal) => api.freeze({}, signal),
+    report: (signal: AbortSignal) => api.report(id, grant, signal),
+    inspect: (signal: AbortSignal) => api.inspect(id, grant, row, signal),
+  }
+  const pending = () => {
+    const fetcher = vi.fn((_url: string, options: RequestInit) => new Promise<Response>((_, reject) => {
+      const signal = options.signal!
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+    }))
+    vi.stubGlobal('fetch', fetcher)
+    return fetcher
+  }
+  it.each(Object.entries(operations))('aborts %s immediately when the owning view is cleared', async (_, send) => {
+    const fetcher = pending()
+    const controller = new AbortController()
+    const request = send(controller.signal)
+    controller.abort()
+    await expect(request).rejects.toMatchObject({ name: 'AbortError' })
+    expect(fetcher).toHaveBeenCalledTimes(1)
+    expect(fetcher.mock.calls[0][1].signal?.aborted).toBe(true)
+  })
+
+  it('reports an expired client deadline without replaying a freeze', async () => {
+    const fetcher = pending()
+    const deadline = new AbortController()
+    vi.spyOn(AbortSignal, 'timeout').mockReturnValue(deadline.signal)
+    const request = api.freeze({})
+    deadline.abort(new DOMException('expired', 'TimeoutError'))
+    await expect(request).rejects.toMatchObject({ status: 504, code: 'REPORT_TIMEOUT' })
+    expect(fetcher).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([
+    [422, 'REPORT_CAPACITY_EXCEEDED'], [422, 'INVALID_REPORT_IDENTIFIER'],
+    [502, 'ENGINE_RESPONSE_TOO_LARGE'], [504, 'REPORT_TIMEOUT'],
+  ] as const)('allows only the expected message for %i %s', async (status, code) => {
+    const privateData = { message: 'secret path', details: 'private text' }
+    const fetcher = vi.fn().mockResolvedValueOnce(Response.json({ code, ...privateData }, { status }))
+      .mockResolvedValueOnce(Response.json({ code, ...privateData }, { status: 403 }))
+      .mockResolvedValueOnce(Response.json({ code: 'secret path' }, { status }))
+      .mockResolvedValueOnce(new Response('private text', { status }))
+    vi.stubGlobal('fetch', fetcher)
+    const error = await api.report(id, grant).catch((reason: unknown) => reason)
+    expect(reportError(error)).toBe(code)
+    expect(JSON.stringify(error)).not.toMatch(/secret path|private text/)
+    for (const expected of [403, status, status]) {
+      const hidden = await api.report(id, grant).catch((reason: unknown) => reason)
+      expect(hidden).toMatchObject({ status: expected })
+      expect(reportError(hidden)).toBeUndefined()
+    }
+  })
+
+  it('rechecks disclosure expiry after the response arrives', async () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2098-12-31T23:59:59Z'))
+    vi.stubGlobal('fetch', async () => {
+      clock.mockReturnValue(Date.parse(grant.expires_at))
+      return Response.json(payload)
+    })
+    await expect(api.report(id, grant)).rejects.toMatchObject({ status: 403 })
   })
 })
 

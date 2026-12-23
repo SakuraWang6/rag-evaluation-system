@@ -1,21 +1,28 @@
 import { useCallback, useEffect, useState } from 'react'
 import { ArrowUpRight, CheckCircle2, Clock3, KeyRound, LockKeyhole, Radio, RefreshCw, X } from 'lucide-react'
 import { sameGrant, watchAccess } from './access'
-import { api, validGrant } from './client'
+import { api, reportError, validGrant, type ReportErrorCode } from './client'
 import { OwnerPreview } from './ExecutionComparison'
 import { watchProgress, type Progress } from './progress'
 import { ReportView } from './ReportView'
 import { Notice, Reference, shortId, useCopy } from './shared'
-import type { Disclosure, Report, Session, Study, Target } from './types'
+import type { Disclosure, Report, Session, Study, StudySnapshot, Target } from './types'
+
+function startState(approval: StudySnapshot) {
+  if (approval.approval_status !== 'APPROVED') return approval.approval_status
+  if (!approval.subscription_allowed || !approval.can_start || !approval.start_before) return 'UNAVAILABLE'
+  return Date.parse(approval.start_before) > Date.now() ? 'APPROVED' : 'EXPIRED'
+}
 
 export function ProgressView({ progress, refresh }: { progress: Progress; refresh?: () => void }) {
-  const { m, code, formatNumber, formatPercent } = useCopy()
+  const { m, code, formatNumber, formatPercent, formatDate } = useCopy()
   const { value, phase } = progress
   if (!value) return <Notice failed={phase === 'denied'} text={code(phase)} />
   const { completed, total, status, visibility } = value
   const ratio = total ? completed / total : 0
   const dev = visibility === 'DEV'
   const sealed = visibility === 'SEALED_PROGRESS_ONLY'
+  const beforeStart = !dev && status === 'PENDING' ? startState(value) : undefined
   const Marker = status === 'COMPLETED' ? CheckCircle2 : phase === 'live' ? Radio : Clock3
   return <>
     <section className="progress" aria-label={m('progress')}>
@@ -23,8 +30,11 @@ export function ProgressView({ progress, refresh }: { progress: Progress; refres
         <span className="overline">{dev ? m('development') : m('studyTitle')}</span>
         <span className="feed"><Marker size={16} />{code(phase)}</span>
       </div>
-      <h2>{code(status)}</h2>
+      <h2 aria-live="polite">{beforeStart ? m(`approval.${beforeStart}`) : code(status)}</h2>
       <Reference value={dev ? value.run_id : value.study_id} />
+      {beforeStart && <p>{m(`start.${beforeStart}`)}</p>}
+      {!dev && beforeStart === 'APPROVED' && value.start_before &&
+        <small>{m('expires')} · <time dateTime={value.start_before}>{formatDate(value.start_before)}</time></small>}
       <div className="counts" aria-live="polite">
         <span><strong>{formatNumber(completed)}</strong> / {formatNumber(total)}</span>
         <span>{m('completed')}</span>
@@ -32,6 +42,8 @@ export function ProgressView({ progress, refresh }: { progress: Progress; refres
       </div>
       <progress max={total || 1} value={completed} aria-label={m('completed')} />
       {phase === 'readonly' && <div className="row">
+        {!dev && !beforeStart && ['REVOKED', 'EXPIRED', 'UNAVAILABLE'].includes(value.approval_status)
+          && <strong>{m(`approval.${value.approval_status}`)}</strong>}
         <p className="muted">{m('readOnlyHint')}</p>
         {refresh && <button type="button" onClick={refresh}><RefreshCw size={16} />{m('refreshStatus')}</button>}
       </div>}
@@ -50,24 +62,30 @@ export function ProgressView({ progress, refresh }: { progress: Progress; refres
   </>
 }
 
-function OpenReport({ study, grant, close }: { study: string; grant: Disclosure; close: () => void }) {
+function OpenReport({ study, grant, close }: { study: string; grant: Disclosure; close: (error?: unknown) => void }) {
   const [report, set] = useState<Report>()
   useEffect(() => {
     const controller = new AbortController()
     api.report(study, grant, controller.signal)
       .then(value => { if (!controller.signal.aborted && validGrant(grant)) set(value) })
-      .catch(() => { if (!controller.signal.aborted) close() })
+      .catch(error => { if (!controller.signal.aborted) close(error) })
     return () => controller.abort()
   }, [study, grant, close])
   return report && validGrant(grant) ? <ReportView report={report} grant={grant} onDenied={close} /> : <Notice />
 }
 
 function Released({ study, session }: { study: string; session: Session }) {
-  const { m, formatDate } = useCopy()
+  const { m, code, formatDate } = useCopy()
   const [grants, set] = useState<Disclosure[]>()
   const [selected, choose] = useState<Disclosure>()
   const [denied, deny] = useState(false)
-  const close = useCallback(() => { choose(undefined); deny(true) }, [])
+  const [issue, setIssue] = useState<ReportErrorCode>()
+  const close = useCallback((error?: unknown) => {
+    choose(undefined)
+    const reason = reportError(error)
+    setIssue(reason)
+    deny(!reason)
+  }, [])
   useEffect(() => watchAccess(study, session, list => {
     set(list)
     choose(current => current && list.some(item => sameGrant(item, current)) ? current : undefined)
@@ -83,11 +101,15 @@ function Released({ study, session }: { study: string; session: Session }) {
       return <div key={item.disclosure_id} className="grant">
         <div><code title={item.report_digest}>{shortId(item.report_digest)}</code>
           <small>{m('expires')} · {formatDate(item.expires_at)}</small></div>
-        <button type="button" className={opened ? '' : 'primary'} onClick={() => choose(opened ? undefined : item)}>
+        <button type="button" className={opened ? '' : 'primary'} onClick={() => {
+          setIssue(undefined)
+          choose(opened ? undefined : item)
+        }}>
           {m(opened ? 'clear' : 'open')}{opened ? <X size={15} /> : <ArrowUpRight size={16} />}
         </button>
       </div>
     })}
+    {issue && <Notice failed text={code(issue)} />}
     {active && <OpenReport key={active.disclosure_id} study={study} grant={active} close={close} />}
   </section>
 }
@@ -98,14 +120,17 @@ export function ReviewPanel({ target, study, session }: { target: Target; study?
   const [revision, refresh] = useState(0)
   const { kind, id } = target
   const shared = kind === 'study' && (study?.owned !== true || study.study_id !== id)
+  const allowed = kind === 'run' || session?.role === 'researcher'
+  const current = progress.value
   useEffect(() => {
-    if (!shared) return watchProgress({ kind, id }, set)
-  }, [kind, id, shared, revision])
+    if (allowed && !shared) return watchProgress({ kind, id }, set)
+  }, [kind, id, shared, allowed, revision])
+  if (!allowed) return <Notice failed />
   return <>
     {shared ? <div className="progress"><h2>{m('sharedTitle')}</h2><Reference value={id} /></div>
       : <ProgressView progress={progress} refresh={() => refresh(n => n + 1)} />}
-    {!shared && kind === 'study' && study && session?.role === 'researcher' && progress.phase !== 'denied'
-      && <OwnerPreview study={study} pending={progress.phase !== 'readonly' && progress.value?.status === 'PENDING'} />}
+    {!shared && kind === 'study' && study && current?.study_id === id
+      && <OwnerPreview key={`${current.approval_status}-${current.can_start}`} study={study} progress={current} />}
     {session && kind === 'study' && (shared || progress.value?.visibility === 'DISCLOSED')
       && <Released study={id} session={session} />}
   </>

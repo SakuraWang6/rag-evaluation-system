@@ -14,9 +14,9 @@ export function useCopy() {
     return label === key ? value : label
   }
   const numeric = (v?: number | null) => typeof v === 'number' && Number.isFinite(v)
-  const percent = (v?: number | null) => numeric(v) ? locale.formatPercent(v!, 2) : locale.t('common.unknown')
-  const points = (v?: number | null) => numeric(v) ? locale.formatNumber(v! * 100, {
-    maximumFractionDigits: 2, signDisplay: 'exceptZero',
+  const percent = (v?: number | null, digits = 2) => numeric(v) ? locale.formatPercent(v!, digits) : locale.t('common.unknown')
+  const points = (v?: number | null, digits = 2) => numeric(v) ? locale.formatNumber(v! * 100, {
+    maximumFractionDigits: digits, signDisplay: 'exceptZero',
   }) + ' pp' : locale.t('common.unavailable')
   return { ...locale, m, code, percent, points }
 }

@@ -131,6 +131,8 @@ export function projectExecution(record: Preview | Registration) {
   const policy = object(record.execution_policy)
   const analysis = object(record.analysis)
   const inference = object(analysis.inference)
+  const rules = object(inference.domains)
+  const data = oneOf(inference.data_kind, ['SYNTHETIC', 'PUBLIC_HOLDOUT'])
   const design = oneOf(record.design_classification, classifications)
   const classification = oneOf(record.classification, classifications)
   const protocol = oneOf(comparison.protocol_version, [...protocols.keys()])
@@ -167,12 +169,17 @@ export function projectExecution(record: Preview | Registration) {
   const suites = list(comparison.suites).map(object).map(row => {
     const id = uuid(row.suite_id)
     const domain = identity(row.domain)
-    const rule = object(object(inference.domains)[domain ?? ''])
+    const rule = object(rules[domain ?? ''])
+    const families = count(row.family_count, 1)
+    const primary = count(row.primary_family_count)
+    const refusalOnly = count(row.refusal_only_family_count)
+    const validScope = primary != null && refusalOnly != null && primary + refusalOnly === families
     return {
       id, batch: uuid(row.batch_id), domain, revision: count(row.revision, 1),
       source: oneOf(row.source_dataset, ['qasper', 'tatqa']), synthetic: flag(row.synthetic_source),
-      families: count(row.family_count, 1),
-      minimum: count(row.minimum_documents, 2), gain: rate(rule.minimum_gain), coverage: rate(rule.evidence_coverage),
+      families, primary: validScope ? primary : null, refusalOnly: validScope ? refusalOnly : null,
+      minimum: count(row.minimum_documents, 2), gain: rate(rule.minimum_gain),
+      minimumObservation: rate(rule.minimum_evidence_observation_rate),
       left: id ? budgets.find(budget => budget.id === id)?.left ?? null : null,
     }
   })
@@ -189,21 +196,27 @@ export function projectExecution(record: Preview | Registration) {
     if (suite.id) ids.add(suite.id)
   })
   const totals = Array.from(groups.values(), members => {
-    const { domain, minimum, gain, coverage } = members[0]
-    const rule = object(object(inference.domains)[domain ?? ''])
-    const complete = domain && members.every(row => row.id && !duplicates.has(row.id) && row.families != null)
-    const consistent = domain && members.every(row => row.minimum === minimum)
-      && (rule.minimum_documents == null || minimum === rule.minimum_documents)
+    const { domain, gain, minimumObservation } = members[0]
+    const rule = object(rules[domain ?? ''])
+    const complete = domain && members.every(row => row.id && !duplicates.has(row.id)
+      && row.families != null && row.primary != null && row.refusalOnly != null)
+    const registered = count(rule.minimum_documents, 2)
+    const minimum = registered != null && registered <= 1_000_000 && members.every(row => row.minimum === registered)
+      ? registered : null
+    const families = complete ? count(members.reduce((sum, row) => sum + row.families!, 0), 1) : null
+    const primary = families == null ? null : members.reduce((sum, row) => sum + row.primary!, 0)
+    const refusalOnly = families == null ? null : members.reduce((sum, row) => sum + row.refusalOnly!, 0)
     return {
-      domain, gain, coverage, members, minimum: consistent ? minimum : null,
-      families: complete ? count(members.reduce((sum, row) => sum + row.families!, 0), 1) : null,
+      domain, gain, minimumObservation, members, minimum, families, primary, refusalOnly,
+      insufficient: minimum != null && primary != null && primary < minimum,
     }
   })
   // A single-batch creation request may omit plan_batches. Its frozen projection
   // must still identify the exact batch selected for every suite.
-  const invalidSuites = !suites.length || duplicates.size > 0
+  const invalidSuites = !data || !suites.length || duplicates.size > 0 || totals.length !== Object.keys(rules).length
     || suites.some(row => !row.id || !row.batch || !row.source || row.synthetic == null)
-    || totals.some(row => row.families == null || row.minimum == null)
+    || totals.some(row => row.families == null || row.minimum == null || row.minimumObservation == null || row.gain == null
+      || Object.keys(object(rules[row.domain ?? ''])).length !== 3 || (data === 'PUBLIC_HOLDOUT' && row.insufficient))
   return {
     digest: digest('registration_digest' in record ? record.registration_digest : record.preview_digest),
     protocol, pair, treatment, controls, arms, suites, totals, supported, conflict: conflict || invalidSuites,
@@ -212,7 +225,7 @@ export function projectExecution(record: Preview | Registration) {
     runs: count(record.run_count), queries: count(record.queries), preparations: count(record.prepare_upper_bound),
     sharing: flag(comparison.share_index), concurrency: count(comparison.concurrency, 1),
     failure: oneOf(comparison.failure_policy, ['fail', 'unavailable']),
-    data: oneOf(inference.data_kind, ['SYNTHETIC', 'PUBLIC_HOLDOUT']), bootstrapSeed, method,
+    data, bootstrapSeed, method,
     resamples: count(inference.resamples, 1), confidence: rate(inference.confidence_level),
     correction: oneOf(analysis.correction, ['holm']), metric: oneOf(analysis.primary_metric, ['answer_pass_rate']),
     scoring: oneOf(analysis.scoring_rubric, ['v1']),

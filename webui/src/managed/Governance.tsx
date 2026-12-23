@@ -1,28 +1,36 @@
-import { useCallback, useState, type FormEvent, type ReactNode } from 'react'
+import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from 'react'
 import { ArrowRight, FileLock2, History } from 'lucide-react'
-import { api } from './client'
+import { api, reportError, type ReportErrorCode } from './client'
 import { projectExecution, visibleReason } from './comparison'
 import { ExecutionComparison } from './ExecutionComparison'
 import { Notice, Reference, shortId, useCopy, useRead } from './shared'
 import type { Audit, Registration, Review, Session, Version } from './types'
 
-function Form({ label, children, save, blocked, done }: {
-  label: string; children: ReactNode; save: (data: FormData) => Promise<string>; blocked?: boolean; done?: () => void
+function Form({ label, children, save, blocked, done, freeze }: {
+  label: string; children: ReactNode; save: (data: FormData, signal: AbortSignal) => Promise<string>
+  blocked?: boolean; done?: () => void; freeze?: boolean
 }) {
-  const { m } = useCopy()
-  const [pending, wait] = useState(false)
+  const { m, code } = useCopy()
+  const [request, wait] = useState<AbortController>()
+  const pending = !!request
   const [receipt, set] = useState('')
-  const [failed, fail] = useState(false)
+  const [failed, fail] = useState<ReportErrorCode | 'writeError' | 'waitStopped'>()
+  useEffect(() => () => request?.abort(), [request])
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (blocked || pending || receipt) return
     const data = new FormData(event.currentTarget)
-    wait(true)
-    fail(false)
+    const controller = new AbortController()
+    wait(controller)
+    fail(undefined)
     try {
-      set(await save(data))
+      const result = await save(data, controller.signal)
+      controller.signal.throwIfAborted()
+      set(result)
       done?.()
-    } catch { fail(true) } finally { wait(false) }
+    } catch (error) {
+      fail(controller.signal.aborted ? 'waitStopped' : reportError(error) ?? 'writeError')
+    } finally { wait(undefined) }
   }
   if (receipt) return <div className="receipt"><Notice text={m('saved')} /><Reference value={receipt} /></div>
   return <form autoComplete="off" onSubmit={submit}>
@@ -31,8 +39,12 @@ function Form({ label, children, save, blocked, done }: {
       <label className="confirm"><input type="checkbox" required />{m('changeNote')}</label>
       <button type="submit" disabled={blocked || pending} className="primary">{label}</button>
       {blocked && <p className="explain">{m('blocked')}</p>}
-      {failed && <Notice failed text={m('writeError')} />}
+      {failed && <Notice failed text={failed === 'writeError' || failed === 'waitStopped' ? m(failed) : code(failed)} />}
     </fieldset>
+    {freeze && request && <div className="row">
+      <p role="status">{m('freezing')}</p>
+      <button type="button" onClick={() => request.abort()}>{m('stopWaiting')}</button>
+    </div>}
   </form>
 }
 
@@ -53,9 +65,9 @@ export function Custody() {
     <div className="title"><h1>{m('freeze')}</h1></div>
     <section className="paper padded">
       <p>{m('freezeHint')}</p>
-      <Form label={m('freeze')} save={async data => (await api.freeze({
+      <Form freeze label={m('freeze')} save={async (data, signal) => (await api.freeze({
         registration_id: field(data, 'registration_id'), registration_digest: field(data, 'registration_digest'),
-      })).report_digest}>
+      }, signal)).report_digest}>
         <label>{m('regId')}<input name="registration_id" required /></label>
         <label>{m('regDigest')}<input name="registration_digest" required pattern="sha256:[0-9a-f]{64}" /></label>
       </Form>

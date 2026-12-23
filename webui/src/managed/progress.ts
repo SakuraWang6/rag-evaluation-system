@@ -1,9 +1,16 @@
 import { api, RequestError, streamPath } from './client'
-import type { Snapshot, Target } from './types'
+import type { Snapshot, StudyApproval, Target } from './types'
 
 type Phase = 'loading' | 'connecting' | 'live' | 'reconnecting' | 'polling' | 'terminal' | 'readonly' | 'denied'
 export type Progress = { phase: Phase; value?: Snapshot }
 const streamEnds = new Set(['COMPLETED', 'CANCELLED', 'FAILED', 'STOPPED', 'STOPPED_PENDING_REVIEW'])
+const approvals = new Set<StudyApproval['approval_status']>([
+  'UNREGISTERED', 'PENDING', 'REJECTED', 'APPROVED', 'REVOKED', 'EXPIRED', 'UNAVAILABLE',
+])
+
+function terminal(value: Snapshot) {
+  return streamEnds.has(value.status) || (value.visibility !== 'DEV' && value.approval_status === 'REJECTED')
+}
 
 export function snapshot(target: Target, raw: Snapshot): Snapshot {
   const { status, completed, total, cursor, visibility } = raw
@@ -15,7 +22,23 @@ export function snapshot(target: Target, raw: Snapshot): Snapshot {
   if (target.kind === 'study' && raw.study_id === target.id
     && (visibility === 'SEALED_PROGRESS_ONLY' || visibility === 'DISCLOSED')
     && typeof raw.subscription_allowed === 'boolean') {
-    return { ...common, visibility, study_id: target.id, subscription_allowed: raw.subscription_allowed }
+    const { approval_status, can_start, start_before, subscription_allowed } = raw
+    const prestart = status === 'PENDING'
+    const blocked = ['REVOKED', 'EXPIRED', 'UNAVAILABLE'].includes(approval_status)
+    if (!approvals.has(approval_status) || typeof can_start !== 'boolean'
+      || (prestart && (completed !== 0 || visibility !== 'SEALED_PROGRESS_ONLY'))
+      || (!prestart && ['UNREGISTERED', 'PENDING', 'REJECTED'].includes(approval_status))
+      || (blocked && subscription_allowed)) throw new RequestError(403)
+    const aggregate = { ...common, visibility, study_id: target.id, subscription_allowed, approval_status, can_start }
+    if (!can_start) return aggregate
+    if (!prestart || !subscription_allowed || approval_status !== 'APPROVED' || typeof start_before !== 'string'
+      || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z$/.test(start_before)
+      || !Number.isFinite(Date.parse(start_before))) throw new RequestError(403)
+    // A response may reach the browser after the batch's earliest expiry.
+    if (Date.parse(start_before) <= Date.now()) {
+      return { ...aggregate, approval_status: 'EXPIRED', can_start: false, subscription_allowed: false }
+    }
+    return { ...aggregate, start_before }
   }
   if (target.kind === 'run' && raw.run_id === target.id && visibility === 'DEV') {
     return { ...common, visibility, run_id: target.id, transition: raw.transition, case_id: raw.case_id, repetition: raw.repetition }
@@ -29,6 +52,7 @@ export function watchProgress(target: Target, update: (progress: Progress) => vo
   let stream: EventSource | undefined
   let value: Snapshot | undefined
   let timer: ReturnType<typeof setTimeout>
+  let expiry: ReturnType<typeof setTimeout>
   let failures = 0
   function close() {
     stream?.close()
@@ -38,6 +62,7 @@ export function watchProgress(target: Target, update: (progress: Progress) => vo
   function failed(error?: unknown) {
     if (signal.aborted) return
     close()
+    clearTimeout(expiry)
     if (error instanceof RequestError && [401, 403, 404].includes(error.status)) {
       value = undefined
       update({ phase: 'denied' })
@@ -45,11 +70,12 @@ export function watchProgress(target: Target, update: (progress: Progress) => vo
     }
     // Native reconnect cannot distinguish an expired scope from a broken link.
     // Re-read the authorized resource on each new connection.
-    if (value?.visibility === 'DISCLOSED') value = undefined
+    if (value?.visibility === 'DISCLOSED' || value?.status === 'PENDING') value = undefined
     timer = setTimeout(refresh, Math.min(15000, 1000 * 2 ** failures++))
     update({ phase: 'reconnecting', value })
   }
   function show(next: Snapshot) {
+    clearTimeout(expiry)
     value = next
     // The owner can still read an aggregate after revocation or expiry.
     // Its read permission alone never authorizes an event stream or polling.
@@ -58,16 +84,27 @@ export function watchProgress(target: Target, update: (progress: Progress) => vo
       update({ phase: 'readonly', value })
       return false
     }
-    if (!streamEnds.has(next.status)) return true
-    close()
-    failures = 0
-    // Cancellation ends the stream. Reviewing a receipt or a publication can
-    // still change the aggregate. Schedule only after each authorized read.
-    if (target.kind === 'study' && next.status === 'STOPPED_PENDING_REVIEW') {
-      timer = setTimeout(refresh, 4000)
+    // Approval can change before jobs exist. A receipt or publication review
+    // can also change the aggregate after cancellation ends the stream.
+    if (next.visibility !== 'DEV' && (next.status === 'STOPPED_PENDING_REVIEW'
+      || (next.status === 'PENDING' && next.approval_status !== 'REJECTED'))) {
+      close()
+      failures = 0
+      const remaining = next.start_before ? Date.parse(next.start_before) - Date.now() : Infinity
+      if (next.can_start) {
+        // Keep the deadline active even while a recheck is in flight.
+        expiry = setTimeout(() => {
+          value = undefined
+          update({ phase: 'loading' })
+        }, Math.min(remaining, 2_147_483_647))
+      }
+      timer = setTimeout(refresh, Math.min(4000, remaining))
       update({ phase: 'polling', value })
       return false
     }
+    if (!terminal(next)) return true
+    close()
+    failures = 0
     // A sealed completion may receive a separate, later approval.
     if (target.kind === 'study' && next.status === 'COMPLETED') timer = setTimeout(refresh, 8000)
     update({ phase: 'terminal', value })
@@ -108,7 +145,7 @@ export function watchProgress(target: Target, update: (progress: Progress) => vo
           try {
             const { data, lastEventId } = event as MessageEvent
             const item = snapshot(target, JSON.parse(data))
-            if (item.cursor !== lastEventId || (name === 'terminal') !== streamEnds.has(item.status)) throw new Error()
+            if (item.cursor !== lastEventId || (name === 'terminal') !== terminal(item)) throw new Error()
             if (show(item)) update({ phase: 'live', value })
           } catch (error) { failed(error) }
         })
@@ -119,5 +156,5 @@ export function watchProgress(target: Target, update: (progress: Progress) => vo
   }
   update({ phase: 'loading' })
   void refresh()
-  return () => { controller.abort(); close() }
+  return () => { controller.abort(); close(); clearTimeout(expiry) }
 }

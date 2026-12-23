@@ -3,7 +3,7 @@ import { Columns2, Fingerprint } from 'lucide-react'
 import { api } from './client'
 import { projectExecution, type Execution } from './comparison'
 import { Notice, Reference, shortId, useCopy, useRead } from './shared'
-import type { Study } from './types'
+import type { Study, StudySnapshot } from './types'
 
 const sections = {
   targets: ['system_id', 'system_version', 'adapter_id', 'adapter_version', 'context_policy', 'query_mode',
@@ -51,25 +51,33 @@ function Domains({ plan }: { plan: Execution }) {
   return <>
     <h4>{m('plan.scope')}</h4>
     {plan.suites.length ? <>
+      <p className="muted">{m('plan.familyRule')} {m('plan.observationRule')}</p>
       <div className="table-scroll">
         <table aria-label={m('plan.scope')} className="plan-suites">
           <thead><tr>
             <th>{m('domain')}</th><th>{m('plan.families')}</th><th>{m('threshold')}</th>
             <th>{m('floor')}</th><th>{m('plan.data')}</th><th>{m('quota')}</th>
           </tr></thead>
-          {plan.totals.map(({ domain, families, minimum, members, gain, coverage }, group) => <tbody key={group}>
+          {plan.totals.map(({ domain, families, primary, refusalOnly, minimum, insufficient,
+            members, gain, minimumObservation }, group) => <tbody key={group}>
             {members.map((suite, i) => <tr key={i}>
               {i === 0 && <>
                 <th scope="rowgroup" rowSpan={members.length}>{domain ?? missing}
                   {members.length === 1 && <small>{m('plan.revision')} {suite.revision ?? missing}</small>}
                 </th>
-                <td rowSpan={members.length}>{families ?? missing} / {minimum ?? missing}</td>
-                <td rowSpan={members.length}>{points(gain)}</td><td rowSpan={members.length}>{percent(coverage)}</td>
+                <td rowSpan={members.length}>
+                  <strong>{primary ?? missing} / {minimum ?? missing}</strong>
+                  <small>{m('plan.total')} {families ?? missing} · {m('refusalOnly')} {refusalOnly ?? missing}</small>
+                  {insufficient && <small className="explain">{m('plan.insufficient')}</small>}
+                </td>
+                <td rowSpan={members.length}>{points(gain, 6)}</td>
+                <td rowSpan={members.length}>{percent(minimumObservation, 6)}</td>
               </>}
               <td>{suite.source ?? missing}
                 {members.length > 1 && <>
                   <small>{suite.id ? shortId(suite.id) : missing} · {m('plan.revision')} {suite.revision ?? missing}</small>
                   <small>{m('plan.contribution')} · {suite.families ?? missing}</small>
+                  <small>{m('applicable')} {suite.primary ?? missing} · {m('refusalOnly')} {suite.refusalOnly ?? missing}</small>
                 </>}
                 <small>{m('plan.synthetic')} · {suite.synthetic == null
                   ? missing : m(suite.synthetic ? 'plan.yes' : 'plan.no')}</small>
@@ -162,11 +170,13 @@ function PreviewContents({ study }: { study: Study }) {
   return data ? <ExecutionComparison plan={projectExecution(data)} /> : <Notice failed={failed} />
 }
 
-export function OwnerPreview({ study, pending }: { study: Study; pending: boolean }) {
+export function OwnerPreview({ study, progress }: { study: Study; progress: StudySnapshot }) {
   const { m } = useCopy()
   const [selected, setOpen] = useState<boolean>()
-  const open = selected ?? pending
-  if (study.owned !== true) return null
+  if (study.owned !== true || study.study_id !== progress.study_id) return null
+  const beforeStart = progress.status === 'PENDING' && progress.subscription_allowed
+    && (progress.approval_status === 'UNREGISTERED' || progress.approval_status === 'PENDING' || progress.can_start)
+  const open = selected ?? beforeStart
   return <details className="owner-preview" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
     <summary>{m('plan.preview')}</summary>
     {open && <PreviewContents study={study} />}
