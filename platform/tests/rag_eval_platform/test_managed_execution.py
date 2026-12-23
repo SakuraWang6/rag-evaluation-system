@@ -192,6 +192,9 @@ def test_only_internal_authenticated_metadata_before_grant(engine, monkeypatch):
     service, client = engine
     route = "/internal/v1/plans/resolve"
     body = b'{"experiment_id":"one"}'
+    health = client.get("/internal/v1/health")
+    assert health.json() == {"status": "ready"}
+    assert health.headers["cache-control"] == "no-store"
     assert client.get("/api/v1/jobs").status_code == 404
     assert client.get("/openapi.json").status_code == 404
     assert client.post(route, content=body).status_code == 401

@@ -118,6 +118,12 @@ def create_managed_app(
             status_code=409, content={"code": "IDENTITY_OR_CONTENT_INVALID"}
         )
 
+    @app.get("/internal/v1/health")
+    async def health():
+        # The process has opened its protected home and initialized the engine.
+        # This private readiness response exposes no catalog or job metadata.
+        return {"status": "ready"}
+
     @app.post("/internal/v1/plans/resolve")
     async def resolve_plan(request: Request):
         body = await request.body()

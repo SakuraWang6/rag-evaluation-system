@@ -20,7 +20,7 @@ function Development() {
     } while (next && !signal.aborted)
     return jobs
   }, [])
-  const { data, failed } = useRead(load)
+  const { data, failed } = useRead(load, 10000)
   const [id, select] = useState<string>()
   if (!data) return <Notice failed={failed} />
   const active = data.find(item => item.run_id === id) ?? data[0]
@@ -64,7 +64,7 @@ function Studies({ session, studies }: { session: Session; studies: Study[] }) {
 
 function Research({ session }: { session: Session }) {
   const { m } = useCopy()
-  const { data, failed } = useRead(api.studies)
+  const { data, failed } = useRead(api.studies, 15000)
   const [view, select] = useState<'runs' | 'studies'>()
   if (!data) return <Notice failed={failed} />
   const selected = view ?? (data.items.length ? 'studies' : 'runs')
@@ -144,6 +144,7 @@ export function Workspace() {
     <header className="mast"><div>
       <div className="brand"><span className="mark" aria-hidden="true"><i /><i /><i /></span>
         <strong>{t('app.product')}</strong><span>{m('secure')}</span>
+        {import.meta.env.VITE_SYNTHETIC_DEMO === '1' && <b className="demo-label">{code('SYNTHETIC')}</b>}
       </div>
       <div className="account">
         {session && <span><CircleUserRound size={16} />{session.subject_id} · {code(session.role)}</span>}

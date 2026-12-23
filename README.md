@@ -6,6 +6,10 @@
 
 **平台负责测量，目标仓库负责改进。** 平台管理基准、任务、评分、复核和对比。每个被测系统由适配器接入，在独立的 Worker 进程或容器中执行。平台可以单独安装、启动和测试，无需克隆任何被测项目。
 
+## 一键查看托管评测
+
+在仓库根目录运行 `python3 demo/quick_demo.py`，打开 [本机演示](http://127.0.0.1:4179)。Docker Compose 会启动 Java、Python、Hybrid Worker、PostgreSQL、Redis 和界面，使用模拟模型完成两域共 10 道合成开发题，自动校验两份产物。详见[演示环境、复验与清理](demo/README.md)。
+
 ## 先跑一次完整评测
 
 需要 Git、[uv](https://docs.astral.sh/uv/) 和可用的本机回环端口。在 Bash 或 zsh 中运行下面的命令。已有工作副本可以直接从安装步骤开始。

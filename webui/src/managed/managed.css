@@ -50,7 +50,8 @@ main { min-height: calc(100svh - 170px); padding: 44px 0 58px }
 .mast { background: #103d34; color: #fffefa }
 .mast > div { min-height: 70px; justify-content: space-between }
 .brand strong { font-family: var(--serif); font-weight: 500; font-size: 1.4rem; letter-spacing: -.02em }
-.brand > span:last-child { font-size: .81rem; color: #bed6c9; padding-left: 17px; margin-left: 7px; border-left: 1px solid #477366 }
+.brand > span:nth-child(3) { font-size: .81rem; color: #bed6c9; padding-left: 17px; margin-left: 7px; border-left: 1px solid #477366 }
+.demo-label { font-size: .78rem; color: #f4ce86 }
 .mark { display: flex; align-items: end; gap: 3px; transform: skew(-15deg); height: 24px; margin-right: 6px }
 .mark i { width: 6px; height: 70%; background: #abddbc }
 .mark i:nth-child(2) { height: 100%; background: #fffefa }
@@ -171,12 +172,14 @@ fieldset button { justify-self: start }
   .index { display: flex; align-items: stretch; overflow-x: auto; padding-bottom: 7px }
   .index h2 { display: none }
   .index button { min-width: 180px; width: auto; border-top: none; border-right: 1px solid var(--line) }
-  .index button svg, .brand > span:last-child { display: none }
+  .index button svg, .brand > span:nth-child(3) { display: none }
 }
 @media (max-width: 680px) {
   :root { font-size: 14px }
   main { padding-top: 24px }
   .title { margin-bottom: 16px; align-items: start; flex-direction: column; gap: 19px }
+  .brand { flex-wrap: wrap; row-gap: 0 }
+  .demo-label { flex-basis: 100% }
   .account { gap: 5px }
   .account > span { max-width: 84px; font-size: .76rem; margin-right: 0; line-height: 1.2 }
   .account span svg, .account button:first-of-type svg { display: none }

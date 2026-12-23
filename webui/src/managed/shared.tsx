@@ -21,15 +21,24 @@ export function useCopy() {
   return { ...locale, m, code, percent, points }
 }
 
-export function useRead<T>(load: (signal: AbortSignal) => Promise<T>) {
+export function useRead<T>(load: (signal: AbortSignal) => Promise<T>, refreshMs?: number) {
   const [state, set] = useState<{ source?: typeof load; data?: T; failed?: boolean }>({})
   useEffect(() => {
     const controller = new AbortController()
     const { signal } = controller
-    load(signal).then(data => { if (!signal.aborted) set({ data, source: load }) })
-      .catch(() => { if (!signal.aborted) set({ failed: true, source: load }) })
-    return () => controller.abort()
-  }, [load])
+    let timer: ReturnType<typeof setTimeout>
+    async function refresh() {
+      try {
+        const data = await load(signal)
+        if (!signal.aborted) set({ data, source: load })
+      } catch {
+        if (!signal.aborted) set({ failed: true, source: load })
+      }
+      if (refreshMs && !signal.aborted) timer = setTimeout(refresh, refreshMs)
+    }
+    void refresh()
+    return () => { controller.abort(); clearTimeout(timer) }
+  }, [load, refreshMs])
   return state.source === load ? state : { data: undefined, failed: false }
 }
 
