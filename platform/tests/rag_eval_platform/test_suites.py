@@ -417,3 +417,58 @@ def test_excluded_source_still_links_its_family_aliases(
             _request(result, "public", 0, split="dev"), _request(result, "private", 1)
         )
     _assert_empty(store)
+
+
+def test_broken_source_cannot_hide_a_family_link_or_leave_pool_state(
+    store, monkeypatch
+):
+    one, two = _paper("one", "Gardens."), _paper("two", "Caves.")
+    bridge = _paper("bridge", "An unlabeled source.")
+    bridge.update(qas=[], family_aliases=["one", "two"], full_text=None)
+    broken = _import(store, one, bridge, two, excluded=1)
+    assert _import(store, one, bridge, two, excluded=1) == broken
+    assert broken.excluded_sources[0].aliases == ("one", "two")
+    assert [(e.source_id, e.reason) for e in broken.needs_review] == [
+        ("bridge", "incomplete_source_projection")
+    ]
+    options = {
+        "suite_key": "trial",
+        "revision": 1,
+        "domain": "qasper",
+        "holdout_families": 1,
+    }
+    with pytest.raises(ValueError, match="incomplete"):
+        store.partition(broken, **options)
+    with pytest.raises(ValueError, match="incomplete"):
+        store.freeze(
+            _request(broken, "dev", 0, split="dev"), _request(broken, "sealed", 1)
+        )
+    with pytest.raises(ValueError, match="incomplete"):
+        store.record_development_contact(broken)
+    _assert_empty(store)
+    bridge["full_text"] = []
+    repaired = _import(store, one, bridge, two, excluded=1)
+    assert not repaired.needs_review
+    with pytest.raises(ValueError, match="independent"):
+        store.partition(repaired, **options)
+    _assert_empty(store)
+    clean = _import(store, one, two)
+    dev, sealed = store.freeze(*store.partition(clean, **options))
+    for suite in (dev, sealed):
+        assert store.verify(suite.suite_key, 1, suite.manifest_digest) == suite
+    # Even an earlier import reader returning a partial projection is unsafe.
+    monkeypatch.setattr(
+        "rag_eval.datasets.suites.verify_public_import", lambda *_: broken
+    )
+    with pytest.raises(ValueError, match="incomplete"):
+        store.verify(sealed.suite_key, 1)
+
+
+def test_unreadable_alias_metadata_blocks_direct_freeze(store):
+    invalid = _paper("unreadable", "Unknown relationships.")
+    invalid.update(qas=[], family_aliases=[None])
+    result = _import(store, _paper("one", "Caves."), invalid, excluded=1)
+    assert result.needs_review[0].source_id == "unreadable"
+    with pytest.raises(ValueError, match="incomplete"):
+        store.freeze(_request(result, "sealed"))
+    _assert_empty(store)

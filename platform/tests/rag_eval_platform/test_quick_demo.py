@@ -22,6 +22,7 @@ from rag_eval.datasets.public_import import (
 )
 from rag_eval.datasets.quick_demo import build_quick_demo, run_quick_demo
 from rag_eval.datasets.suites import SuiteRequest
+from rag_eval.evaluation.answers import ANSWER_SCORER_DIGEST, ANSWER_SCORER_VERSION
 from rag_eval.runs import RunRecordStateV2
 from rag_eval.service import PlatformService
 from rag_eval.storage.layout import PlatformPaths
@@ -189,7 +190,7 @@ def test_quick_demo_runs_and_verifies_ten_dev_cases(
                     *home,
                     "verify-suite",
                     suite.suite_key,
-                    "1",
+                    str(suite.revision),
                     "--digest",
                     suite.manifest_digest,
                 ]
@@ -218,6 +219,11 @@ def test_quick_demo_runs_and_verifies_ten_dev_cases(
             == suite.members[0].release_digest
         )
         cases = reader.cases()
+        assert all(
+            c.answer_judgment.scorer_version == ANSWER_SCORER_VERSION
+            and c.answer_judgment.scorer_digest == ANSWER_SCORER_DIGEST
+            for c in cases
+        )
         assert len(cases) == run["verified_cases"] == 5
         assert sorted(case.case_id for case in cases) == list(plan.case_ids)
         for case in cases:
@@ -313,4 +319,4 @@ def test_quick_demo_cannot_run_a_previously_sealed_family(tmp_path: Path) -> Non
     assert service.formal_datasets.releases.list() == []
     assert store.verify("sealed", 1, sealed.manifest_digest).pool_key == sealed.pool_key
     with pytest.raises((FileNotFoundError, ValueError)):
-        store.verify("quick-demo-qasper", 1)
+        store.verify("quick-demo-qasper", 2)

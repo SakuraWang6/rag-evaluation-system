@@ -1,5 +1,5 @@
 schema_version: 2
-captured_at: "2026-12-23T15:41:00+08:00"
+captured_at: "2026-12-23T17:47:00+08:00"
 
 adapter_pytest:
   python: "3.11.15"
@@ -160,8 +160,11 @@ platform_pytest:
   pytest: "9.1.1"
   test_paths:
     - platform/tests
-  expected_collected: 625
+  expected_collected: 677
   required_passed_node_ids:
+    - platform/tests/rag_eval_platform/test_suites.py::test_broken_source_cannot_hide_a_family_link_or_leave_pool_state
+    - platform/tests/rag_eval_platform/test_public_import.py::test_exact_arithmetic_supports_grouping_and_compatible_symbols
+    - platform/tests/rag_eval_platform/test_numeric_judgments.py::test_answer_scorer_is_frozen_and_legacy_judgments_are_readable
     - platform/tests/rag_eval_platform/test_managed_qualification.py::test_native_config_cannot_override_approved_routes
     - platform/tests/rag_eval_platform/test_managed_qualification.py::test_native_launch_uses_only_operator_pins_and_command_bindings
     - platform/tests/rag_eval_platform/test_contracts.py::test_all_public_contracts_emit_json_schema

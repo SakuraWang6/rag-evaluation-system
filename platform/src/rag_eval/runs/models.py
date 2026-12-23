@@ -86,6 +86,9 @@ class ArtifactAnswerJudgment(ArtifactV2Model):
     status: ArtifactAnswerStatus
     value: Literal["correct", "incorrect"] | None = None
     reason: str | None = None
+    # No synthetic version or digest for historical judgments.
+    scorer_version: str | None = None
+    scorer_digest: str | None = Field(default=None, pattern=r"^sha256:[a-f0-9]{64}$")
 
     @model_validator(mode="after")
     def validate_value(self) -> ArtifactAnswerJudgment:

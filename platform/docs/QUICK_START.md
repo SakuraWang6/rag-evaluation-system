@@ -26,8 +26,8 @@ uv run --project platform --frozen --python 3.12.12 rag-eval quick-demo
 命令从随包分发的合成论文和财报各构建 5 题，冻结两个 `dev` 套件，使用内置 FakeAdapter 各执行一次，再读回并校验两个 Artifact 2.0。`verified_cases` 应为 10，表示完成核验的题数，不代表回答准确率。保留输出的清单摘要和 Run ID，便于独立复验。
 
 ```bash
-.venv/bin/rag-eval verify-suite quick-demo-qasper 1
-.venv/bin/rag-eval verify-suite quick-demo-tatqa 1
+.venv/bin/rag-eval verify-suite quick-demo-qasper 2
+.venv/bin/rag-eval verify-suite quick-demo-tatqa 2
 .venv/bin/rag-eval verify-run RUN_ID
 ```
 

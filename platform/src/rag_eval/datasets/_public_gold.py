@@ -16,6 +16,7 @@ from rag_eval.authoring.ledger import (
     MsesPath,
 )
 from rag_eval.contracts.canonical import CanonicalObject, canonical_json
+from rag_eval.datasets._derivation import verify_derivation
 from rag_eval.datasets._public_docx import ImportIssue
 
 _Objects = dict[str, CanonicalObject]
@@ -196,8 +197,10 @@ def _qasper(
         if not path:
             raise ImportIssue("missing_evidence")
         for span in annotation.get("extractive_spans") or []:
+            numeric = bool(_NUMBER.fullmatch(span.strip()))
             if not any(
-                _normalized(span) in _normalized(item.canonical_value) for item in path
+                _supports_span(item.canonical_value, span, numeric=numeric)
+                for item in path
             ):
                 raise ImportIssue("unmappable_evidence")
         paths.append(path)
@@ -258,16 +261,68 @@ _NUMBER = re.compile(
 )
 
 
-def _amounts(text: str) -> set[Decimal]:
-    return {
-        Decimal(m["number"].replace(",", "")).copy_abs() for m in _NUMBER.finditer(text)
-    }
+_CURRENCY_NAMES = {"$": "USD", "€": "EUR", "£": "GBP", "%": "percent"}
+_CURRENCY_TOKEN = re.compile(
+    r"(?<![A-Za-z])(?:USD|EUR|GBP|JPY|CNY|CAD|AUD|HKD|INR|CHF|USDT)(?![A-Za-z])|[$€£¥]",
+    re.IGNORECASE,
+)
+
+
+def _currency(name: str) -> str:
+    value = name.strip()
+    return _CURRENCY_NAMES.get(value, value).casefold()
+
+
+def _check_currency(
+    unit: str,
+    symbol: str,
+    q: dict[str, Any],
+    record: dict[str, Any],
+    evidence: list[CanonicalObject],
+) -> None:
+    expected = _currency(unit)
+    if (
+        symbol
+        and _currency(symbol) != expected
+        and not (symbol == "¥" and expected in {"cny", "jpy"})
+    ):
+        raise ImportIssue("conflicting_annotations")
+    if expected in {"percent", "count"}:
+        return
+    # Do not derive a missing unit from the surrounding document. These
+    # declarations can disprove, but cannot supply, an annotation.
+    context = [
+        q["question"],
+        str(record.get("currency") or ""),
+        *(item.canonical_value for item in evidence),
+    ]
+    if q.get("answer_from") in ("table", "table-text") or q.get("table_cells"):
+        table = record["table"]
+        context.append(str(table.get("currency") or ""))
+        rows = table.get("header_rows", 1)
+        if type(rows) is int and rows > 0:
+            context.extend(str(c) for row in table["table"][:rows] for c in row)
+    for text in context:
+        for marker in _CURRENCY_TOKEN.findall(text):
+            if marker == "¥" and expected in {"cny", "jpy"}:
+                continue
+            if _currency(marker) != expected:
+                raise ImportIssue("conflicting_annotations")
 
 
 def _supports_span(text: str, span: str, *, numeric: bool) -> bool:
     # A part of a year, decimal or thousands group is not a quoted amount.
-    before = r"(?<![\w.+-])(?<!\d,)" if numeric else r"(?<!\w)"
-    after = r"(?!\w|[.,]\d)" if numeric else r"(?!\w)"
+    # CJK answers may touch other characters without whitespace.
+    before = (
+        r"(?<![a-z0-9_.+-])(?<!\d,)"
+        if numeric
+        else (r"(?<![a-z0-9_])" if span[0].isascii() and span[0].isalnum() else "")
+    )
+    after = (
+        r"(?![a-z0-9_]|[.,]\d)"
+        if numeric
+        else (r"(?![a-z0-9_])" if span[-1].isascii() and span[-1].isalnum() else "")
+    )
     return (
         re.search(before + re.escape(_normalized(span)) + after, _normalized(text))
         is not None
@@ -311,7 +366,7 @@ def _tatqa(q: dict[str, Any], record: dict[str, Any], objects: _Objects) -> Gold
             (unit in ("%", "percent")) != (scale == "percent")
             or (number["percent"] and scale != "percent")
             or (scale == "percent" and (number["currency"] or q.get("currency")))
-            or (q.get("currency") and q["currency"].strip() != unit)
+            or (q.get("currency") and _currency(q["currency"]) != _currency(unit))
         ):
             raise ImportIssue("conflicting_annotations")
         if kind == "arithmetic" and not derivation.strip():
@@ -323,14 +378,15 @@ def _tatqa(q: dict[str, Any], record: dict[str, Any], objects: _Objects) -> Gold
             raise ImportIssue("ambiguous_gold")
         answer = _span_answer(spans)
     evidence = _tatqa_evidence(q, record, objects)
+    if number:
+        _check_currency(unit, number["currency"], q, record, evidence)
     if kind == "arithmetic":
-        # Check only the declared witnesses. Never infer an operand location
-        # from another cell, or execute arbitrary source derivation strings.
-        operands = _amounts(derivation)
-        supported = set().union(*(_amounts(item.canonical_value) for item in evidence))
-        constants = {Decimal(100)} if scale == "percent" else set()
-        if not operands.intersection(supported) or operands - supported - constants:
-            raise ImportIssue("unmappable_evidence")
+        verify_derivation(
+            derivation,
+            Decimal(number["number"].replace(",", "")),
+            [item.canonical_value for item in evidence],
+            percent=scale == "percent",
+        )
     elif kind in ("span", "multi-span"):
         for span in spans:
             if not any(

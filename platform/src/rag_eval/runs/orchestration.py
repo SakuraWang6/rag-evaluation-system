@@ -21,7 +21,12 @@ from rag_eval.contracts.observation import (
     ObservationStatus,
     StageName,
 )
-from rag_eval.evaluation.answers import AnswerVerdict, score_answer
+from rag_eval.evaluation.answers import (
+    ANSWER_SCORER_DIGEST,
+    ANSWER_SCORER_VERSION,
+    AnswerVerdict,
+    score_answer,
+)
 from rag_eval.evaluation.unified.models import (
     FORMAL_CORE_METRIC_IDS,
     UNIFIED_SCORER_ID,
@@ -275,16 +280,20 @@ class EvaluationEngine:
                 reason=observation.reason or "answer is not observed",
             )
         answer = score_answer(observation.content, gold)
+        scorer = {
+            "scorer_version": ANSWER_SCORER_VERSION,
+            "scorer_digest": ANSWER_SCORER_DIGEST,
+        }
         if answer.verdict == AnswerVerdict.NEEDS_REVIEW:
             return ArtifactAnswerJudgment(
+                **scorer,
                 status=ArtifactAnswerStatus.NEEDS_REVIEW,
                 reason=answer.reason,
             )
         return ArtifactAnswerJudgment(
+            **scorer,
             status=ArtifactAnswerStatus.OBSERVED,
-            value=(
-                "correct" if answer.verdict == AnswerVerdict.PASS else "incorrect"
-            ),
+            value=("correct" if answer.verdict == AnswerVerdict.PASS else "incorrect"),
             reason=answer.reason,
         )
 

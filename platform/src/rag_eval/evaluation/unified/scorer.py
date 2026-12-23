@@ -7,6 +7,7 @@ from pathlib import Path
 
 from rag_eval.contracts.benchmark import BenchmarkAnswerV2, BenchmarkGoldV2
 from rag_eval.contracts.observation import StageName, UnifiedTrace
+from rag_eval.evaluation import answers
 from rag_eval.evaluation.unified.failures import failure_attribution
 from rag_eval.evaluation.unified.models import (
     UNIFIED_SCORER_ID,
@@ -28,6 +29,13 @@ from rag_eval.evaluation.unified.ranking import (
 
 def scorer_source_digest() -> str:
     digest = hashlib.sha256()
+    for value in (
+        answers.ANSWER_SCORER_ID,
+        answers.ANSWER_SCORER_VERSION,
+        answers.ANSWER_SCORER_DIGEST,
+    ):
+        digest.update(value.encode("utf-8"))
+        digest.update(b"\0")
     root = Path(__file__).parent
     for path in sorted(root.glob("*.py")):
         digest.update(path.name.encode("utf-8"))

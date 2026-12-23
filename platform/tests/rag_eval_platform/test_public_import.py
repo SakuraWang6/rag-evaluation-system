@@ -340,3 +340,73 @@ def test_malformed_source_structure_cannot_change_coordinate_meaning(formal):
     with pytest.raises(ValueError, match="identity"):
         _import(formal, "qasper", {"other-paper": {"id": "original-paper"}})
     assert not formal.releases.list()
+
+
+@pytest.mark.parametrize(
+    "patch,reason",
+    [
+        ({"answer": 18}, "arithmetic_mismatch"),
+        ({"answer": "$17", "unit": "EUR"}, "conflicting_annotations"),
+        ({"answer": "€17", "unit": "USD"}, "conflicting_annotations"),
+        ({"unit": "EUR"}, "conflicting_annotations"),
+        ({"derivation": "97 - 80 + 0"}, "unmappable_evidence"),
+        ({"derivation": "97 - 80 + eval('0')"}, "unverifiable_derivation"),
+        ({"derivation": "97 / (80 - 80)"}, "unverifiable_derivation"),
+        ({"derivation": "(97 - 80) ** 1"}, "unverifiable_derivation"),
+        ({"derivation": "(" * 600 + "97 - 80" + ")" * 600}, "unverifiable_derivation"),
+    ],
+)
+def test_tatqa_requires_a_verified_result_currency_and_evidence(formal, patch, reason):
+    source = _fixture("tatqa")
+    question = source[0]["questions"][1]
+    question.update(patch)
+    result = _import(formal, "tatqa", source)
+    assert result.documents[0].case_count == 4
+    (loss,) = result.exclusions
+    assert (loss.source_id, loss.question_id, loss.reason) == (
+        source[0]["table"]["uid"],
+        question["uid"],
+        reason,
+    )
+    if reason == "unverifiable_derivation":
+        assert loss in result.needs_review
+
+
+@pytest.mark.parametrize("evidence", ["1200", "120.50", "1,120", "-120", "A120"])
+def test_qasper_extractive_number_needs_a_complete_witness(formal, evidence):
+    data = _fixture("qasper")
+    doc = next(iter(data.values()))
+    doc["abstract"] = f"The project employed {evidence} research assistants."
+    question = doc["qas"][0]
+    question["question"] = "How many assistants were employed?"
+    question["answers"] = [
+        {"answer": {"extractive_spans": ["120"], "evidence": [doc["abstract"]]}}
+    ]
+    doc["qas"] = [question]
+    result = _import(formal, "qasper", data)
+    assert not result.documents
+    assert result.exclusions[0].reason == "unmappable_evidence"
+    assert result.exclusions[0].question_id == question["question_id"]
+
+
+@pytest.mark.parametrize("alias", ["human review", "HR"])
+def test_question_must_not_disclose_an_accepted_alias(formal, alias):
+    data = _fixture("qasper")
+    doc = next(iter(data.values()))
+    question = doc["qas"][1]
+    if alias not in question["accepted_answers"]:
+        question["accepted_answers"].append(alias)
+    question["question"] += f" Was it {alias.upper()}?"
+    result = _import(formal, "qasper", data)
+    assert result.documents[0].case_count == 4
+    assert [(e.question_id, e.reason) for e in result.exclusions] == [
+        ("labels", "answer_leakage")
+    ]
+
+
+def test_exact_arithmetic_supports_grouping_and_compatible_symbols(formal):
+    data = _fixture("tatqa")
+    q = data[0]["questions"][1]
+    q.update(answer="$17", derivation="(97-80)")
+    result = _import(formal, "tatqa", data)
+    assert not result.exclusions and result.documents[0].case_count == 5

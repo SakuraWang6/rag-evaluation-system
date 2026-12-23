@@ -251,6 +251,11 @@ fails. Use a new revision for changes. Repeating an identical import is safe.
 
 ### Supported projections
 
+New imports use `public-docx-projection/2`. Reverification checks the pinned
+source, eligibility and Gold again, including for older imports. Publish a new
+suite revision after corrections. The bundled demo uses revision 2 to preserve
+existing revision 1 suites and runs.
+
 - **QASPER** accepts a paper-ID map, individual record or list with `id`,
   including columnar sections and questions. Supply `question_id`, `question`
   and `answers[].answer`. Each annotation has one of `extractive_spans`,
@@ -259,7 +264,9 @@ fails. Use a new revision for changes. Repeating an identical import is safe.
   `accepted_answers`. Alternatives are scored separately. An answerable
   annotation needs exact, unique paragraph text in `evidence` or a zero-based
   pointer such as `{"section":0,"paragraph":1}`. An optional `text` must match.
-  Unanswerable cases use the projected paper as their negative scope.
+  Unanswerable cases use the projected paper as their negative scope. Numeric
+  spans must match complete numbers. Questions that reveal the canonical
+  answer or a reviewed alias are excluded.
 - **TAT-QA** accepts a list of contexts with `table.uid`, rectangular
   `table.table`, `paragraphs` and `questions`. Supply a verified `report_id`
   for document-level suites. Without one, restrict the material to context
@@ -270,9 +277,11 @@ fails. Use a new revision for changes. Repeating an identical import is safe.
   evidence. Blank cells remain mapped and cannot serve as evidence.
   Numeric answers require a unit or currency and a scale (`ones` for unscaled
   values). Percent and count carry their own units. Numeric multi-span sets
-  are held for review. Arithmetic requires a derivation and checks amounts
-  against the cited witnesses without executing expressions. Custodians
-  review the calculation. The derivation stays on the scoring side.
+  are held for review. The importer checks currency declarations, cited
+  operands and the exact result of arithmetic using decimal literals,
+  parentheses and the four basic operations. Unsupported derivations and
+  division by zero go to review. Source code is never executed. The derivation
+  stays on the scoring side.
 - See the synthetic [paper](../src/rag_eval/resources/quick-demo/qasper.json)
   and [financial report](../src/rag_eval/resources/quick-demo/tatqa.json).
   Both formats support document-level `family_aliases`. These are platform
@@ -280,6 +289,16 @@ fails. Use a new revision for changes. Repeating an identical import is safe.
   interpretation.
 
 ### Reserve families before development
+
+An excluded source can still link multiple families. A damaged projection
+keeps its readable identifiers and requires review. Repair and reimport the
+source before partitioning, freezing or recording development contact.
+
+Numeric scorer `typed-answer` 1.4 checks each amount with its adjacent scale
+and currency, converts compatible magnitudes to the Gold unit and applies
+the declared tolerance. Negations and competing values require review. New
+answer judgments record the scorer version and source digest. Historical
+judgments retain their original results.
 
 Register previously exposed sources even if their questions lack Gold. Use
 `import-public FILE --metadata META --record-development-contact`. For a new

@@ -126,7 +126,7 @@ def _preview(source: bytes, metadata: PublicSourceMetadata, output: Path) -> dic
             "preview": str(output),
             "import_digest": result.digest,
             "exclusion_counts": result.exclusion_counts,
-            "documents_needing_review": len(result.needs_review),
+            "documents_needing_review": len({e.source_id for e in result.needs_review}),
         }
 
 
@@ -168,10 +168,10 @@ def run_dataset_command(service: PlatformService, args: argparse.Namespace) -> o
         raise ValueError(
             f"no admitted documents for import {result.digest}: {result.exclusion_counts}"
         )
-    if result.needs_review:
+    unresolved = {e.reason for e in result.needs_review if e.question_id is None}
+    if unresolved:
         raise ValueError(
-            f"unknown_document_family in {len(result.needs_review)} document(s), "
-            f"context-level review only (import {result.digest})"
+            f"{', '.join(sorted(unresolved))} requires source review (import {result.digest})"
         )
     if args.record_development_contact:
         store.record_development_contact(result)

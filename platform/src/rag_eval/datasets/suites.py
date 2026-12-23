@@ -177,6 +177,16 @@ def _lineage(db: sqlite3.Connection) -> dict[str, tuple[str, str | None]]:
 def _group(
     db: sqlite3.Connection, results: tuple[PublicImportResult, ...]
 ) -> FamilyAssignments:
+    for result in results:
+        sources = (*result.documents, *result.excluded_sources)
+        if (
+            len({source.source_id for source in sources}) != result.document_count
+            or len(sources) != result.document_count
+            or any(not source.content.strip() for source in sources)
+        ):
+            raise ValueError(
+                "incomplete source provenance; review and reimport before grouping"
+            )
     if db.execute("PRAGMA foreign_key_check").fetchone():
         raise ValueError("missing historical family, suite or holdout pool")
     history = []
@@ -320,10 +330,7 @@ class BenchmarkSuiteStore:
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             verified = self._verified(results)
-            if not verified or any(
-                len(r.documents) + len(r.excluded_sources) != r.document_count
-                for r in verified
-            ):
+            if not verified:
                 raise ValueError("incomplete development contact provenance")
             groups = _group(db, verified)
             for family, evidence in groups.evidence.items():

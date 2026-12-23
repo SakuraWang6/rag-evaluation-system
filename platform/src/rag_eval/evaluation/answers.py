@@ -1,4 +1,4 @@
-"""Typed deterministic answer scorer v1.3.
+"""Typed deterministic answer scorer v1.4.
 
 The scorer owns only outcomes it can establish without interpretation.  Text
 answers which are neither an exact match nor a mechanical contradiction are
@@ -13,14 +13,14 @@ import hashlib
 import re
 import unicodedata
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, localcontext
 from enum import StrEnum
 from pathlib import Path
 
 from rag_eval.contracts.benchmark import BenchmarkAnswerKindV2, BenchmarkAnswerV2
 
 ANSWER_SCORER_ID = "typed-answer"
-ANSWER_SCORER_VERSION = "1.3"
+ANSWER_SCORER_VERSION = "1.4"
 
 
 def scorer_source_digest() -> str:
@@ -195,18 +195,96 @@ def _is_unambiguous_value_statement(answer: str, accepted: list[str]) -> bool:
 
 
 _NUMBER_RE = re.compile(
-    r"(?<![\d.])([-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(?![\d.])"
+    r"(?<![\d.])(?<!\d,)([-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(?!\d|[.,]\d)"
 )
+_UNCERTAIN_AMOUNT = re.compile(
+    r"\b(?:not|no|neither|nor|or|either|incorrect|wrong|false|except|excluding|"
+    r"less than|more than|at least|at most|under|over|approximately|maybe|possibly|"
+    r"negative|minus|never|isn't|wasn't|isn’t|wasn’t|unlikely|inaccurate|"
+    r"between|versus|vs|instead|doubt)\b|[≠<>?]|\(\s*[$€£¥]?\s*\d[^)]*\)|"
+    r"不是|并非|不正确|错误|有误|不对|否认|不是指|或|不足|超过|少于|至少|至多|不等于|负",
+    re.IGNORECASE,
+)
+_CURRENCIES = {
+    "$": "usd",
+    "us$": "usd",
+    "€": "eur",
+    "£": "gbp",
+    "¥": "jpy",
+    "￥": "jpy",
+    "usd": "usd",
+    "eur": "eur",
+    "gbp": "gbp",
+    "cny": "cny",
+    "jpy": "jpy",
+    "cad": "cad",
+    "aud": "aud",
+    "hkd": "hkd",
+    "inr": "inr",
+    "chf": "chf",
+    "usdt": "usdt",
+    "dollars": "usd",
+    "dollar": "usd",
+}
+_SCALES = {
+    "thousand": 1000,
+    "million": 10**6,
+    "billion": 10**9,
+    "trillion": 10**12,
+    "k": 1000,
+    "m": 10**6,
+    "mn": 10**6,
+    "bn": 10**9,
+    "b": 10**9,
+    "tn": 10**12,
+}
+_CURRENCY = r"(?:us\$|[$€£¥]|(?:usd|eur|gbp|cny|jpy|cad|aud|hkd|inr|chf|usdt|dollars?)(?![a-z0-9_]))"
+_PREFIX = re.compile(rf"(?<![a-z_])([+-]?)({_CURRENCY})\s*$")
+_SUFFIX = re.compile(
+    rf"\s*(?:(thousands?|millions?|billions?|trillions?|mn|bn|tn|[kmb])(?![a-z_])\s*)?"
+    rf"({_CURRENCY})?"
+)
+_PERCENT = re.compile(r"\s*(?:%|percent(?:age)?(?![a-z_])|per\s+cent(?![a-z_]))")
 
 
-def _numbers(text: str) -> list[Decimal]:
-    values: list[Decimal] = []
-    for match in _NUMBER_RE.finditer(unicodedata.normalize("NFKC", text)):
-        try:
-            values.append(Decimal(match.group(1).replace(",", "")))
-        except InvalidOperation:
-            continue
-    return values
+def _amount(text: str, match: re.Match[str], unit: str) -> Decimal | None:
+    """Value in the Gold unit. Only consume markers touching this number."""
+    value = Decimal(match[1].replace(",", ""))
+    left, right = text[: match.start()], text[match.end() :]
+    prefix = _PREFIX.search(left)
+    suffix = _SUFFIX.match(right)
+    scale, currency = suffix.groups()
+    declared = unit.split()
+    base = _CURRENCIES.get(declared[-1]) if declared else None
+    if base and (
+        len(declared) == 1
+        or (len(declared) == 2 and declared[0].removesuffix("s") in _SCALES)
+    ):
+        markers = [code for code in (prefix[2] if prefix else None, currency) if code]
+        if not markers or any(_CURRENCIES[code] != base for code in markers):
+            return None
+        remainder = right[suffix.end() :]
+        if _PERCENT.match(remainder) or any(_SUFFIX.match(remainder).groups()):
+            return None
+        if prefix and prefix[1] == "-":
+            value = -value
+        given = _SCALES[scale.removesuffix("s")] if scale else 1
+        expected = _SCALES[declared[0].removesuffix("s")] if len(declared) == 2 else 1
+        return value * given / expected
+
+    if unit in {"%", "percent", "percentage", "per cent"}:
+        if (not prefix and _PERCENT.match(right)) or left.endswith("百分之"):
+            return value
+        return None
+    if not unit:
+        return None if prefix or scale or currency or _PERCENT.match(right) else value
+
+    # General units (kg, 万元, kWh, ...). An ASCII name may touch the
+    # number, but must not be a prefix of a longer identifier.
+    end = r"(?![a-z0-9_])" if unit[-1].isascii() and unit[-1].isalnum() else ""
+    if not prefix and re.match(r"\s*" + re.escape(unit) + end, right):
+        return value
+    return None
 
 
 def _score_numeric(
@@ -215,42 +293,38 @@ def _score_numeric(
     unit: str | None,
     tolerance: Decimal | None,
 ) -> AnswerScore:
-    expected_numbers = [number for value in accepted for number in _numbers(value)]
-    answer_numbers = _numbers(answer)
-    if not expected_numbers or not answer_numbers:
-        return AnswerScore(AnswerVerdict.FAIL, "numeric answer has no parseable value")
-    allowed = tolerance or Decimal(0)
-    matching = [
-        value
-        for value in answer_numbers
-        if any(abs(expected - value) <= allowed for expected in expected_numbers)
+    text = normalize_text(_REFERENCE_SECTION.split(answer, maxsplit=1)[0]).replace(
+        "−", "-"
+    )
+    expected = [
+        Decimal(found[1].replace(",", ""))
+        for value in accepted
+        for found in _NUMBER_RE.finditer(normalize_text(value))
     ]
-    if not matching:
-        return AnswerScore(AnswerVerdict.FAIL, "numeric value did not match")
-    if len(matching) != len(answer_numbers):
+    matches = list(_NUMBER_RE.finditer(text))
+    if not expected or not matches:
+        return AnswerScore(AnswerVerdict.FAIL, "numeric answer has no parseable value")
+    if len(matches) > 32 or any(len(m[1]) > 128 for m in matches):
         return AnswerScore(
-            AnswerVerdict.NEEDS_REVIEW,
-            "numeric answer contains an additional contradictory or ambiguous value",
+            AnswerVerdict.NEEDS_REVIEW, "numeric expression exceeds supported precision"
         )
-    if unit is not None and not _contains_unit(answer, unit):
-        return AnswerScore(AnswerVerdict.FAIL, "numeric answer has an incorrect or missing unit")
+    allowed = tolerance or Decimal(0)
+    with localcontext() as context:
+        context.prec = 160
+        values = [_amount(text, m, normalize_text(unit or "")) for m in matches]
+        correct = [
+            v is not None and any(abs(target - v) <= allowed for target in expected)
+            for v in values
+        ]
+    if not any(correct):
+        return AnswerScore(
+            AnswerVerdict.FAIL, "numeric value or local unit did not match"
+        )
+    if not all(correct) or _UNCERTAIN_AMOUNT.search(text):
+        return AnswerScore(
+            AnswerVerdict.NEEDS_REVIEW, "numeric claim is negated or ambiguous"
+        )
     return AnswerScore(AnswerVerdict.PASS, "unambiguous numeric value and unit matched")
-
-
-def _contains_unit(answer: str, unit: str) -> bool:
-    normalized_answer = normalize_text(answer)
-    normalized_unit = normalize_text(unit)
-    if not normalized_unit:
-        return False
-    if normalized_unit.isascii() and normalized_unit.isalpha():
-        return (
-            re.search(
-                rf"(?<![a-z]){re.escape(normalized_unit)}(?![a-z])",
-                normalized_answer,
-            )
-            is not None
-        )
-    return normalized_unit in normalized_answer
 
 
 def canonical_formula(value: str) -> str:

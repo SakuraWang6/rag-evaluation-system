@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import unicodedata
 from collections import Counter
 from decimal import Decimal
 from pathlib import Path
@@ -32,7 +33,7 @@ from rag_eval.datasets.formal import FormalDatasetReleaseService
 from rag_eval.datasets.public_release import PublicCase, publish_public_release
 from rag_eval.storage.atomic import atomic_write_bytes
 
-_CONVERTER = "public-docx-projection/1"
+_CONVERTER = "public-docx-projection/2"
 _Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 _RequiredText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
@@ -84,7 +85,9 @@ class ImportedDocument(ProjectedSource):
 
 
 class PublicImportResult(_ImportModel):
-    converter: Literal["public-docx-projection/1"] = _CONVERTER
+    converter: Literal["public-docx-projection/1", "public-docx-projection/2"] = (
+        _CONVERTER
+    )
     metadata: PublicSourceMetadata
     documents: tuple[ImportedDocument, ...]
     excluded_sources: tuple[ProjectedSource, ...]
@@ -100,8 +103,10 @@ def _digest(payload: object) -> str:
     return hashlib.sha256(canonical_json(payload).encode()).hexdigest()
 
 
-def _conversion_digest(metadata: PublicSourceMetadata, source_id: str) -> str:
-    return _digest([_CONVERTER, metadata.model_dump(mode="json"), source_id])
+def _conversion_digest(
+    metadata: PublicSourceMetadata, source_id: str, converter: str = _CONVERTER
+) -> str:
+    return _digest([converter, metadata.model_dump(mode="json"), source_id])
 
 
 def _unique_keys(items: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -166,7 +171,21 @@ def _questions(record: dict[str, Any], dataset: str) -> list[dict[str, Any]]:
 
 
 def _normalized(text: str) -> str:
-    return re.sub(r"\s+", "", text).casefold()
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", text)).casefold()
+
+
+def _disclosed(question: str, value: str) -> bool:
+    candidate = _normalized(value)
+    if not candidate:
+        return False
+    if len(candidate) >= 3:
+        return candidate in _normalized(question)
+    # Short answers such as "no" or "17" can occur inside words or years.
+    tokens = unicodedata.normalize("NFKC", question).casefold()
+    return (
+        re.search(r"(?<![a-z0-9])" + re.escape(candidate) + r"(?![a-z0-9])", tokens)
+        is not None
+    )
 
 
 def _source_record(
@@ -174,7 +193,9 @@ def _source_record(
 ) -> ProjectedSource:
     family_id = source_id if dataset == "qasper" else record.get("report_id")
     aliases = record.get("family_aliases", [])
-    if not isinstance(aliases, list) or any(not isinstance(a, str) for a in aliases):
+    if not isinstance(aliases, list) or any(
+        not isinstance(a, str) or not a.strip() for a in aliases
+    ):
         raise ImportIssue("invalid_family_aliases")
     if family_id is not None and not isinstance(family_id, str):
         raise ImportIssue("invalid_family_id")
@@ -232,8 +253,8 @@ def _cases(
             value = gold.answer.canonical
             values = value if isinstance(value, tuple) else (value,)
             if any(
-                v and len(_normalized(v)) >= 3 and _normalized(v) in text
-                for v in values
+                v and _disclosed(q["question"], v)
+                for v in (*values, *gold.answer.accepted_values)
             ):
                 raise ImportIssue("answer_leakage")
             cases.append(PublicCase(case_id=case_id, question=q["question"], gold=gold))
@@ -332,22 +353,45 @@ def _excluded_sources(
                 _source_record(record, source_id, dataset, project(record, dataset))
             )
         except ImportIssue:
-            # The structural loss is already in the case exclusion ledger.
-            # Contact registration rejects incomplete source coverage.
-            continue
+            # Preserve identity even when the DOCX cannot be projected.
+            # Empty content is deliberately ineligible for family grouping.
+            family = source_id if dataset == "qasper" else record.get("report_id")
+            aliases = record.get("family_aliases")
+            excluded.append(
+                ProjectedSource(
+                    source_id=source_id,
+                    family_id=family if isinstance(family, str) else None,
+                    aliases=tuple(
+                        sorted({a for a in aliases if isinstance(a, str) and a.strip()})
+                    )
+                    if isinstance(aliases, list)
+                    else (),
+                    title=record["title"]
+                    if isinstance(record.get("title"), str)
+                    else "",
+                    content="",
+                    paragraph_uids=(),
+                )
+            )
     return tuple(excluded)
 
 
-def _family_review(
-    dataset: str, documents: tuple[ProjectedSource, ...]
+def _review(
+    dataset: str,
+    documents: tuple[ProjectedSource, ...],
+    exclusions: tuple[ImportExclusionRecord, ...],
 ) -> tuple[ImportExclusionRecord, ...]:
     return tuple(
         ImportExclusionRecord(
-            source_id=doc.source_id, question_id=None, reason="unknown_document_family"
+            source_id=doc.source_id,
+            question_id=None,
+            reason="unknown_document_family"
+            if doc.content.strip()
+            else "incomplete_source_projection",
         )
         for doc in documents
-        if not has_document_family(dataset, doc)
-    )
+        if not doc.content.strip() or not has_document_family(dataset, doc)
+    ) + tuple(e for e in exclusions if e.reason == "unverifiable_derivation")
 
 
 def import_public_dataset(
@@ -397,7 +441,9 @@ def import_public_dataset(
         documents=tuple(documents),
         exclusions=tuple(exclusions),
         exclusion_counts=dict(Counter(item.reason for item in exclusions)),
-        needs_review=_family_review(metadata.dataset, (*documents, *excluded_sources)),
+        needs_review=_review(
+            metadata.dataset, (*documents, *excluded_sources), tuple(exclusions)
+        ),
         document_count=len(records),
         case_count=case_count,
         digest="0" * 64,
@@ -431,7 +477,9 @@ def verify_public_import(
         or result.excluded_sources
         != _excluded_sources(records, dataset, result.documents)
         or result.needs_review
-        != _family_review(dataset, (*result.documents, *result.excluded_sources))
+        != _review(
+            dataset, (*result.documents, *result.excluded_sources), result.exclusions
+        )
         or result.case_count
         != sum(len(_questions(record, dataset)) for record in records.values())
         or result.case_count
@@ -449,21 +497,34 @@ def verify_public_import(
         canonical = benchmark.canonical_snapshot
         record = records[doc.source_id]
         projection = project(record, dataset)
-        mapping, _ = projection.crosswalk(canonical.objects)
-        id_field = "question_id" if dataset == "qasper" else "uid"
-        questions = {
-            str(q.get(id_field)): q.get("question") for q in _questions(record, dataset)
-        }
+        mapping, objects = projection.crosswalk(canonical.objects)
+        # Recheck eligibility even for older pinned conversions. An immutable
+        # digest authenticates the old projection, not the quality of its Gold.
+        losses: list[ImportExclusionRecord] = []
+        cases, ids = _cases(
+            result.metadata,
+            doc.source_id,
+            record,
+            _questions(record, dataset),
+            projection,
+            objects,
+            losses,
+        )
+        by_id = {case.case_id: case for case in cases}
         if (
             ProjectedSource.model_validate(
                 doc.model_dump(include=set(ProjectedSource.model_fields))
             )
             != _source_record(record, doc.source_id, dataset, projection)
             or doc.release_digest != benchmark.release_digest
+            or ids != doc.question_ids
+            or losses != [e for e in result.exclusions if e.source_id == doc.source_id]
             or set(doc.question_ids) != set(benchmark.case_ids)
             or any(_case_id(qid) != key for key, qid in doc.question_ids.items())
             or any(
-                questions.get(doc.question_ids[c.case_id]) != c.question
+                by_id[c.case_id].question != c.question
+                or by_id[c.case_id].gold.answer.model_dump(mode="json")
+                != c.gold.answer.model_dump(mode="json")
                 for c in benchmark.cases
             )
             or doc.case_count != len(benchmark.cases)
@@ -475,7 +536,7 @@ def verify_public_import(
             != CanonicalConformanceSuite().evaluate(canonical).report_digest
             or doc.conversion_digest != canonical.manifest.configuration_digest
             or doc.conversion_digest
-            != _conversion_digest(result.metadata, doc.source_id)
+            != _conversion_digest(result.metadata, doc.source_id, result.converter)
             or doc.mapping != mapping
             or doc.mapping_digest
             != _digest([item.model_dump(mode="json") for item in mapping])

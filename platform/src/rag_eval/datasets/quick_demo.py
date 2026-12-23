@@ -50,7 +50,7 @@ def build_quick_demo(service: PlatformService) -> tuple[BenchmarkSuiteManifest, 
         requests.append(
             SuiteRequest(
                 suite_key=f"quick-demo-{dataset}",
-                revision=1,
+                revision=2,
                 domain=dataset,
                 split="dev",
                 imports=(result,),
