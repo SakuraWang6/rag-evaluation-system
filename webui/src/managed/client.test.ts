@@ -41,8 +41,8 @@ describe.each(contract.managed_operations)('trusted API · $id', operation => {
       const timeout = vi.spyOn(AbortSignal, 'timeout')
       const send = api[operation.id as keyof typeof api] as (...args: unknown[]) => Promise<unknown>
       await send(...bodies[operation.id])
-      const report = ['freeze', 'report', 'inspect'].includes(operation.id)
-      expect(timeout).toHaveBeenCalledWith(report ? 125 * 60_000 : operation.method === 'POST' ? 90_000 : 12_000)
+      const batch = ['approve', 'freeze', 'report', 'inspect'].includes(operation.id)
+      expect(timeout).toHaveBeenCalledWith(batch ? 125 * 60_000 : operation.method === 'POST' ? 90_000 : 12_000)
       const [url, init] = fetcher.mock.calls[0]
       expect(init).toMatchObject({
         cache: 'no-store', credentials: 'same-origin', redirect: 'error', mode: 'same-origin',
@@ -65,8 +65,9 @@ describe.each(contract.managed_operations)('trusted API · $id', operation => {
   })
 })
 
-describe('long report requests', () => {
+describe('long batch requests', () => {
   const operations = {
+    approve: (signal: AbortSignal) => api.approve({}, signal),
     freeze: (signal: AbortSignal) => api.freeze({}, signal),
     report: (signal: AbortSignal) => api.report(id, grant, signal),
     inspect: (signal: AbortSignal) => api.inspect(id, grant, row, signal),
@@ -97,6 +98,17 @@ describe('long report requests', () => {
     deadline.abort(new DOMException('expired', 'TimeoutError'))
     await expect(request).rejects.toMatchObject({ status: 504, code: 'REPORT_TIMEOUT' })
     expect(fetcher).toHaveBeenCalledTimes(1)
+  })
+
+  it('times out a single approval without replaying it or reporting a freeze failure', async () => {
+    const fetcher = pending()
+    const deadline = new AbortController()
+    vi.spyOn(AbortSignal, 'timeout').mockReturnValue(deadline.signal)
+    const request = api.approve({ registration_id: id })
+    deadline.abort(new DOMException('expired', 'TimeoutError'))
+    await expect(request).rejects.toMatchObject({ status: 504, code: undefined })
+    expect(fetcher).toHaveBeenCalledTimes(1)
+    expect(fetcher.mock.calls[0][0]).toBe('/api/v1/grants')
   })
 
   it.each([

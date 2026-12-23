@@ -34,12 +34,13 @@ async function failure(response: Response) {
   return new RequestError(response.status)
 }
 
-// The engine has two hours to freeze or revalidate the entire batch, even for one case.
-const reportTimeout = 125 * 60_000
-type Options = { body?: object; match?: string; report?: boolean }
+// Approval, freezing and disclosed reads all revalidate a batch. Allow five
+// minutes beyond the engine's two-hour call deadline, without extending a grant.
+const batchTimeout = 125 * 60_000
+type Options = { body?: object; match?: string; batch?: 'approval' | 'report' }
 
-async function request<T>(route: string, signal?: AbortSignal, { body, match, report }: Options = {}): Promise<T> {
-  const deadline = AbortSignal.timeout(report ? reportTimeout : body ? 90_000 : 12_000)
+async function request<T>(route: string, signal?: AbortSignal, { body, match, batch }: Options = {}): Promise<T> {
+  const deadline = AbortSignal.timeout(batch ? batchTimeout : body ? 90_000 : 12_000)
   try {
     const response = await fetch(base + route, {
       method: body ? 'POST' : 'GET',
@@ -55,7 +56,9 @@ async function request<T>(route: string, signal?: AbortSignal, { body, match, re
     if (!response.ok) throw await failure(response)
     return await response.json()
   } catch (error) {
-    if (report && deadline.aborted && !signal?.aborted) throw new RequestError(504, 'REPORT_TIMEOUT')
+    if (batch && deadline.aborted && !signal?.aborted) {
+      throw new RequestError(504, batch === 'report' ? 'REPORT_TIMEOUT' : undefined)
+    }
     throw error
   }
 }
@@ -92,14 +95,14 @@ export const api = {
     request<Page<Disclosure>>('/disclosures?study_id=' + path(study), signal),
   async report(study: string, grant: Disclosure, signal?: AbortSignal) {
     if (!validGrant(grant)) throw new RequestError(403)
-    const data = await request<Report>(`/studies/${path(study)}/report?${pin(grant)}`, signal, { report: true })
+    const data = await request<Report>(`/studies/${path(study)}/report?${pin(grant)}`, signal, { batch: 'report' })
     return checkRead(data, study, grant)
   },
   async inspect(study: string, grant: Disclosure, row: Coordinate, signal?: AbortSignal) {
     if (!validGrant(grant)) throw new RequestError(403)
     const query = pin(grant)
     query.set('repetition', String(row.repetition))
-    const data = await request<CaseDetail>(`/runs/${path(row.run_id)}/cases/${path(row.case_id)}?${query}`, signal, { report: true })
+    const data = await request<CaseDetail>(`/runs/${path(row.run_id)}/cases/${path(row.case_id)}?${query}`, signal, { batch: 'report' })
     if (data.run_id !== row.run_id || data.case_id !== row.case_id || data.repetition !== row.repetition
       || data.domain !== row.domain || data.arm_code !== row.arm_code) throw new RequestError(403)
     return checkRead(data, study, grant)
@@ -113,9 +116,10 @@ export const api = {
   versions: (id: string, signal?: AbortSignal) => request<Page<Version>>(`/registrations/${path(id)}/reports`, signal),
   audit: (id: string, after: number, signal?: AbortSignal) =>
     request<Page<Audit> & { cursor?: number }>(`/audit-logs?registration_id=${path(id)}&after=${after}`, signal),
-  approve: (body: object) => request<{ decision: string }>('/grants', undefined, { body }),
+  approve: (body: object, signal?: AbortSignal) =>
+    request<{ decision: string }>('/grants', signal, { body, batch: 'approval' }),
   reject: (id: string, body: object) => request<{ decision: string }>(`/registrations/${path(id)}/reject`, undefined, { body }),
-  freeze: (body: object, signal?: AbortSignal) => request<Version>('/reports', signal, { body, report: true }),
+  freeze: (body: object, signal?: AbortSignal) => request<Version>('/reports', signal, { body, batch: 'report' }),
   disclose: (body: object) => request<{ disclosure_id: string }>('/disclosures', undefined, { body }),
   revoke: (id: string, body: object) =>
     request<{ active: boolean }>(`/disclosures/${path(id)}/revoke`, undefined, { body, match: '"disclosure-v1"' }),

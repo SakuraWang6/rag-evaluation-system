@@ -1,50 +1,54 @@
 import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from 'react'
 import { ArrowRight, FileLock2, History } from 'lucide-react'
-import { api, reportError, type ReportErrorCode } from './client'
+import { api } from './client'
 import { projectExecution, visibleReason } from './comparison'
 import { ExecutionComparison } from './ExecutionComparison'
 import { Notice, Reference, shortId, useCopy, useRead } from './shared'
+import { createSubmission, type BatchWrite, type Submission } from './submission'
 import type { Audit, Registration, Review, Session, Version } from './types'
 
-function Form({ label, children, save, blocked, done, freeze }: {
-  label: string; children: ReactNode; save: (data: FormData, signal: AbortSignal) => Promise<string>
-  blocked?: boolean; done?: () => void; freeze?: boolean
-}) {
-  const { m, code } = useCopy()
-  const [request, wait] = useState<AbortController>()
-  const pending = !!request
-  const [receipt, set] = useState('')
-  const [failed, fail] = useState<ReportErrorCode | 'writeError' | 'waitStopped'>()
-  useEffect(() => () => request?.abort(), [request])
-  async function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    if (blocked || pending || receipt) return
-    const data = new FormData(event.currentTarget)
-    const controller = new AbortController()
-    wait(controller)
-    fail(undefined)
-    try {
-      const result = await save(data, controller.signal)
-      controller.signal.throwIfAborted()
-      set(result)
-      done?.()
-    } catch (error) {
-      fail(controller.signal.aborted ? 'waitStopped' : reportError(error) ?? 'writeError')
-    } finally { wait(undefined) }
-  }
-  if (receipt) return <div className="receipt"><Notice text={m('saved')} /><Reference value={receipt} /></div>
-  return <form autoComplete="off" onSubmit={submit}>
+type FormProps = { label: string; children: ReactNode; blocked?: boolean; done?: () => void; batch?: BatchWrite }
+
+export function FormControls({ label, children, blocked, done, batch, state }: FormProps & { state?: Submission }) {
+  const { m } = useCopy()
+  const pending = state?.phase === 'pending'
+  if (state?.phase === 'saved') return <div className="receipt">
+    <Notice text={m('saved')} /><Reference value={state.receipt} />
+  </div>
+  if (state?.phase === 'verify') return <>
+    <Notice failed text={m(state.message)} />
+    <button type="button" onClick={done}>{m('refreshDecision')}</button>
+  </>
+  return <>
     <fieldset disabled={pending}>
       {children}
       <label className="confirm"><input type="checkbox" required />{m('changeNote')}</label>
       <button type="submit" disabled={blocked || pending} className="primary">{label}</button>
       {blocked && <p className="explain">{m('blocked')}</p>}
-      {failed && <Notice failed text={failed === 'writeError' || failed === 'waitStopped' ? m(failed) : code(failed)} />}
+      {state?.phase === 'failed' && <Notice failed text={m(state.message)} />}
     </fieldset>
-    {freeze && request && <div className="row">
-      <p role="status">{m('freezing')}</p>
-      <button type="button" onClick={() => request.abort()}>{m('stopWaiting')}</button>
+    {batch && pending && <div className="row">
+      <p role="status">{m(batch === 'approval' ? 'approving' : 'freezing')}</p>
+      <button type="button" onClick={state.stop}>{m('stopWaiting')}</button>
     </div>}
+  </>
+}
+
+function Form({ save, ...props }: FormProps & { save: (data: FormData, signal: AbortSignal) => Promise<string> }) {
+  const [request] = useState(createSubmission)
+  const [state, set] = useState<Submission>()
+  useEffect(() => request.clear, [request])
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (props.blocked) return
+    const data = new FormData(event.currentTarget)
+    void request.submit(props.batch, signal => save(data, signal), next => {
+      set(next)
+      if (next.phase === 'saved') props.done?.()
+    })
+  }
+  return <form autoComplete="off" onSubmit={submit}>
+    <FormControls {...props} state={state} />
   </form>
 }
 
@@ -65,7 +69,7 @@ export function Custody() {
     <div className="title"><h1>{m('freeze')}</h1></div>
     <section className="paper padded">
       <p>{m('freezeHint')}</p>
-      <Form freeze label={m('freeze')} save={async (data, signal) => (await api.freeze({
+      <Form batch="freeze" label={m('freeze')} save={async (data, signal) => (await api.freeze({
         registration_id: field(data, 'registration_id'), registration_digest: field(data, 'registration_digest'),
       }, signal)).report_digest}>
         <label>{m('regId')}<input name="registration_id" required /></label>
@@ -86,12 +90,13 @@ function Decision({ record, conflict, done }: { record: Registration; conflict: 
   const { registration_id, registration_digest, exception_digest } = record
   return <section>
     <h3>{m('reviewExec')}</h3>
-    <Form key={String(approve)} label={m(approve ? 'approve' : 'reject')} done={done} save={async data => {
+    <Form key={String(approve)} batch={approve ? 'approval' : undefined}
+      label={m(approve ? 'approve' : 'reject')} done={done} save={async (data, signal) => {
       if (approve && conflict) throw new Error('PLAN_CONFLICT')
       const body = { registration_digest, reason: field(data, 'reason') }
       const result = approve ? await api.approve({
         ...body, registration_id, expires_at: expiry(data), exception_digest,
-      }) : await api.reject(registration_id, body)
+      }, signal) : await api.reject(registration_id, body)
       return code(result.decision)
     }}>
       <label>{m('decision')}<select value={approve ? 'approve' : 'reject'} onChange={e => choose(e.target.value === 'approve')}>
