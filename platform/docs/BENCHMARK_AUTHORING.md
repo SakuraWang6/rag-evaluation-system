@@ -268,14 +268,14 @@ fails. Use a new revision for changes. Repeating an identical import is safe.
 
 ### Supported projections
 
-The current importer accepts `public-docx-projection/3`. Each dataset ID
+The current importer accepts `public-docx-projection/4`. Each dataset ID
 binds the conversion digest and every complete case, including the question,
 answer, aliases, evidence paths and dependencies. Verification reconstructs
 these from the pinned source. A correction requires a fresh review and suite
 revision even when the DOCX bytes stay the same. Earlier import ledgers and
 public Releases cannot enter new evaluations, including Releases already
 copied to a standalone development catalog. The bundled `quick-demo` freezes
-suite revision 3 for both datasets.
+suite revision 4 for both datasets.
 
 - **QASPER** accepts a paper-ID map, individual record or list with `id`,
   including columnar sections and questions. Supply `question_id`, `question`
@@ -303,6 +303,11 @@ suite revision 3 for both datasets.
   and units in the cell. For example, a bare 97 in a column headed
   `FY2024 (%)` cannot support a dollar total. A currency label on an unrelated
   column does not change the unit of the cited amount.
+  Check document and table declarations, headings, the question, the answer
+  and each cited quantity together. Keep a compound unit such as `万元` with
+  scale `ones`. Use an explicit currency code to disambiguate `¥`. A numeric
+  span cannot silently become text. Mark per-share derivations for review
+  when the source cannot establish the denominator.
   Accounting parentheses and a trailing minus
   indicate a negative value, so `(97)`, `97-` and `97−` cannot witness `+97`.
   Dollar amounts can support a growth percentage through division of like
@@ -325,12 +330,38 @@ suite revision 3 for both datasets.
 
 ### Score numeric answers
 
-`typed-answer` 1.6 checks sign, magnitude, currency and denominator
-together. It converts compatible scales before applying the declared
-tolerance. A per-share value cannot match a total. Percentage points and
-percentages have different units. Bounds, negations, conditional claims
-and competing values cannot pass as an exact amount. Each judgment records
-the scorer version and source digest. Historical verdicts remain unchanged.
+`typed-answer` 1.7 uses the frozen question to check the metric, direction,
+sign, currency and denominator. Before registration, freeze the canonical
+value, unit, accepted alternatives, and any nonzero absolute tolerance.
+For the same currency and denominator the scorer converts supported
+magnitudes to the Gold unit before applying the inclusive absolute tolerance
+(default zero). Equivalent scales need no aliases. For a Gold value of
+`17 million USD` and tolerance `0.1`, `17100000 USD` is on the boundary
+and `17100001 USD` is outside it.
+
+From the repository root, the following check prints four passes followed
+by two failures, with no aliases or tolerance.
+
+```bash
+PYTHONPATH=platform:platform/src .venv/bin/python -B - <<'PY'
+from rag_eval.contracts.benchmark import BenchmarkAnswerV2
+from rag_eval.evaluation.answers import score_answer
+
+gold = BenchmarkAnswerV2(kind="numeric", canonical="17", unit="million USD")
+for text in ("17 million USD", "17000000 USD", "17000 thousand USD",
+             "0.017 billion USD", "17 billion USD", "17 million EUR"):
+    print(text, score_answer(text, gold).verdict.value)
+PY
+```
+
+There is no foreign exchange conversion. A per-share value cannot match a
+total. One percentage point equals 100 basis points. Neither is a percentage.
+For example, a change from 80% to 97% is 17 percentage points or 1700 basis
+points. The relative increase is 21.25%. Counts always require an exact match.
+Bounds, negations, conditional claims and competing values cannot pass as an
+exact amount. Failed or truncated executions cannot be repaired by changing
+a verdict. Interpret historical Artifacts using their recorded version and
+source digest. Their original verdicts remain unchanged.
 
 ### Resolve late family conflicts
 
@@ -339,7 +370,11 @@ been frozen. The registry rejects the entire attempted publication and
 records the specific evidence in a separate transaction scope. Neither
 the original memberships nor any access pool changes. Verified inputs
 without usable questions, including damaged records with recoverable
-identifiers, can also supply a link.
+identifiers, can also supply a link. Each verified observation retains a
+reference to its import ledger. Titles, matching content, paragraph IDs and
+aliases can connect later revisions even if an unrelated record caused the
+batch to fail. Evidence alone never records a development contact or grants
+access to a suite.
 
 Reopen the same home to inspect and adjudicate a link. Use `--managed`
 on each command for a controlled home. Keep the optional audit export
@@ -442,7 +477,7 @@ as `MANIFEST`, the operator's `deployment_digest` as `DEPLOYMENT` and the
 researcher's subject as `OWNER`.
 
 ```bash
-.venv/bin/rag-eval --home "$MANAGED_HOME" create-suite-plans quick-demo-qasper 3 \
+.venv/bin/rag-eval --home "$MANAGED_HOME" create-suite-plans quick-demo-qasper 4 \
   --digest "$MANIFEST" --deployment "$DEPLOYMENT" --owner "$OWNER" \
   --seed 17 --repetitions 1
 ```

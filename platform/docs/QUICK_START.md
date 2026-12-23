@@ -14,7 +14,7 @@
 | `resolved-run-plans/` | 运行计划与身份摘要 |
 | `runs/<run_id>/artifact-v2/` | 可校验的案例、指标与观测结果 |
 
-升级前让已有任务结束，保存原目录及控制面的授权、额度和审计记录。公开数据使用 `public-docx-projection/3`，导入时必须以布尔值 `synthetic` 明确标记材料是否为合成数据。套件清单使用 `benchmark-suite/2`。旧投影即使已复制到开发目录，也不能再启动新评测。旧版或不完整的套件库会拒绝打开。由保管员核对来源和历次接触记录，重新审核、导入并冻结新版本。不得删除旧库或另开空库来重置家族归属和已用额度。历史运行保留原始判分。
+升级前让已有任务结束，保存原目录及控制面的授权、额度和审计记录。公开数据使用 `public-docx-projection/4`，导入时必须以布尔值 `synthetic` 明确标记材料是否为合成数据。套件清单使用 `benchmark-suite/2`。旧投影即使已复制到开发目录，也不能再启动新评测。旧版或不完整的套件库会拒绝打开。由保管员核对来源和历次接触记录，重新审核、导入并冻结新版本。不得删除旧库或另开空库来重置家族归属和已用额度。历史运行保留原始判分。
 
 ## 先跑十道开发演示题
 
@@ -25,15 +25,15 @@ DEMO_HOME="$HOME/.rag_eval_quick_demo_3"
 uv run --project platform --frozen --python 3.12.12 rag-eval --home "$DEMO_HOME" quick-demo
 ```
 
-命令从随包分发的合成论文和财报各构建 5 题，冻结两个修订号为 3 的 `dev` 套件，使用内置 FakeAdapter 各执行一次，再读回并校验两个 Artifact 2.0。`verified_cases` 应为 10，表示完成核验的题数，不代表回答准确率。保留输出的清单摘要和 Run ID，便于独立复验。
+命令从随包分发的合成论文和财报各构建 5 题，冻结两个修订号为 4 的 `dev` 套件，使用内置 FakeAdapter 各执行一次，再读回并校验两个 Artifact 2.0。`verified_cases` 应为 10，表示完成核验的题数，不代表回答准确率。保留输出的清单摘要和 Run ID，便于独立复验。
 
 ```bash
-.venv/bin/rag-eval --home "$DEMO_HOME" verify-suite quick-demo-qasper 3
-.venv/bin/rag-eval --home "$DEMO_HOME" verify-suite quick-demo-tatqa 3
+.venv/bin/rag-eval --home "$DEMO_HOME" verify-suite quick-demo-qasper 4
+.venv/bin/rag-eval --home "$DEMO_HOME" verify-suite quick-demo-tatqa 4
 .venv/bin/rag-eval --home "$DEMO_HOME" verify-run RUN_ID
 ```
 
-将 `RUN_ID` 分别替换为输出中两条 `runs[].run_id` 的值。`quick-demo` 每次创建新运行，在同一套件和评分器源码摘要下复用计划。当前数值评分器为 `typed-answer` 1.6，评分器摘要变化会产生新实验 ID。跨版本比较时先核对摘要。仅构建套件可用 `quick-demo --build-only`。同名 `fake-rag` 连接配置冲突时，演示停止并保留原配置。
+将 `RUN_ID` 分别替换为输出中两条 `runs[].run_id` 的值。`quick-demo` 每次创建新运行，在同一套件和评分器源码摘要下复用计划。当前数值评分器为 `typed-answer` 1.7，评分器摘要变化会产生新实验 ID。按题预先登记单位、可接受答案和非零绝对容差。同币种、同分母的相容量级自动换算至标准单位，再按容差比较，默认为零。不同币种、每股与总额、百分比与百分点分别判断。旧 Artifact 保留原评分版本与裁决。参见[数值复核示例](BENCHMARK_AUTHORING.md#score-numeric-answers)。仅构建套件可用 `quick-demo --build-only`。同名 `fake-rag` 连接配置冲突时，演示停止并保留原配置。
 
 ### 托管开发演示
 
