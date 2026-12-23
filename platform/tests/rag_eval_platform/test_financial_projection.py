@@ -51,7 +51,10 @@ def _publish(formal, report, *, rejected=False):
         ("unit", "EUR"),
         ("unit", "USD billions"),
         ("unit", "USD 000s"),
+        ("unit", "USD K"),
         ("scale", "billion"),
+        ("scale", "k"),
+        ("scale", "1,000"),
         ("title", "All amounts in billions of US dollars"),
         ("title", "Operating expenses (in millions of EUR)"),
     ],
@@ -77,6 +80,12 @@ def test_title_is_not_itself_a_currency_or_ratio_declaration(formal):
     [
         "97 (in billions)",
         "97 (in bn)",
+        "97 (in USD K)",
+        "97 (in B)",
+        "97 (in 1,000)",
+        "97 (in USD 1,000)",
+        "97 (in 1,000 USD)",
+        "97 (in Canadian dollars)",
         "97K",
         "97 K",
         "97 B",
@@ -142,12 +151,73 @@ def test_a_ratio_question_cannot_publish_an_absolute_amount(formal, quantity):
     assert "/table/table/3/1" in loss.evidence_paths
 
 
-@pytest.mark.parametrize("amount", ["97 百万美元", "97 (in $000000s)"])
+@pytest.mark.parametrize(
+    "amount",
+    ["97 百万美元", "97 (in $000000s)", "97 (in M)", "97 (in USD 1,000,000)"],
+)
 def test_equivalent_local_scale_remains_eligible(formal, amount):
     report, table, _ = _report()
     table[2][2] = amount
     gold = _publish(formal, report)
     assert gold.unit == "million USD" and score_answer("17 million USD", gold).passed
+
+
+@pytest.mark.parametrize(
+    "scale,short,factor,reply",
+    [
+        ("thousand", "K", "1,000", "17,000 USD"),
+        ("million", "M", "1,000,000", "17,000,000 USD"),
+    ],
+)
+def test_consistent_scale_declarations_preserve_the_amount(
+    formal, scale, short, factor, reply
+):
+    report, table, question = _report()
+    report.update(unit=f"USD {short}", scale=short.lower())
+    report["table"]["scale"] = factor
+    table[0][0] = f"Evergrove (USD {scale}s)"
+    table[2][2] = f"97 (in USD {short})"
+    question.update(
+        scale=scale,
+        question=f"How much did operating expenses rise in {scale}s of USD?",
+    )
+    gold = _publish(formal, report)
+    assert (gold.canonical, gold.unit) == ("17", f"{scale} USD")
+    assert score_answer(reply, gold).passed
+    assert not score_answer("17 B USD", gold).passed
+
+
+@pytest.mark.parametrize(
+    "code,name,other_code,other_name",
+    [
+        ("CAD", "Canadian dollars", "USD", "US dollars"),
+        ("USD", "US dollars", "CAD", "Canadian dollars"),
+    ],
+)
+def test_named_dollars_match_only_their_own_currency(
+    formal, code, name, other_code, other_name
+):
+    report, table, question = _report()
+    table[0][0] = f"Evergrove ({code} millions)"
+    table[2][2] = f"97 (in {name})"
+    question.update(
+        unit=code,
+        question=f"How much did operating expenses rise in millions of {code}?",
+    )
+    gold = _publish(formal, report)
+    assert (gold.canonical, gold.unit) == ("17", f"million {code}")
+    for currency in (code, name, other_code, other_name):
+        for reply in (f"{currency} 17 million", f"17 million {currency}"):
+            assert score_answer(reply, gold).passed == (currency in (code, name)), reply
+
+
+def test_a_grouped_operand_is_not_a_scale_declaration(formal):
+    report, table, question = _report()
+    table[2][2] = "1,000"
+    question.update(answer=920, derivation="1,000 - 80")
+    gold = _publish(formal, report)
+    assert (gold.canonical, gold.unit) == ("920", "million USD")
+    assert score_answer("920 million USD", gold).passed
 
 
 @pytest.mark.parametrize(

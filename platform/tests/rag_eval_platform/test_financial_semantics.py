@@ -6,7 +6,9 @@ from pathlib import Path
 
 import pytest
 
+from rag_eval.contracts import currency
 from rag_eval.contracts.benchmark import BenchmarkAnswerV2
+from rag_eval.datasets._derivation import currency_markers
 from rag_eval.evaluation import answers
 from rag_eval.evaluation.answers import score_answer
 from rag_eval.runs.models import ArtifactAnswerJudgment
@@ -128,10 +130,36 @@ def test_previous_judgment_remains_bound_to_the_old_scorer(version, digest):
     assert answers.ANSWER_SCORER_DIGEST != record.scorer_digest
 
 
-def test_scorer_digest_includes_question_and_abstention_rules():
+def test_named_dollar_units_keep_their_currency_from_evidence_to_score():
+    names = {
+        "US dollars": "usd",
+        "Canadian dollars": "cad",
+        "Australian dollars": "aud",
+        "Hong Kong dollars": "hkd",
+        "New Zealand dollars": "nzd",
+        "Singapore dollars": "sgd",
+        "New Taiwan dollars": "twd",
+    }
+    for name, code in names.items():
+        assert currency_markers(f"amounts in {name}") == (code,)
+        gold = _total().model_copy(update={"unit": f"million {name}"})
+        assert score_answer(f"17 million {code}", gold).passed
+        for candidate in names:
+            reply = f"17 million {candidate}"
+            assert score_answer(reply, gold).passed == (candidate == name), (
+                name,
+                reply,
+            )
+
+
+def test_scorer_digest_includes_currency_question_and_abstention_rules():
     source = Path(answers.__file__)
     digest = hashlib.sha256()
-    for path in (source, source.with_name("_answer_semantics.py")):
+    for path in (
+        source,
+        source.with_name("_answer_semantics.py"),
+        Path(currency.__file__),
+    ):
         digest.update(path.name.encode("utf-8") + b"\0")
         digest.update(path.read_bytes() + b"\0")
     assert answers.ANSWER_SCORER_DIGEST == "sha256:" + digest.hexdigest()

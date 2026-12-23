@@ -339,6 +339,11 @@ magnitudes to the Gold unit before applying the inclusive absolute tolerance
 `17 million USD` and tolerance `0.1`, `17100000 USD` is on the boundary
 and `17100001 USD` is outside it.
 
+Keep the currency name intact. For example, `17 million Canadian dollars`
+matches `17 million CAD` and fails against `17 million USD`. During import,
+a table that declares `USD K` or a scale of `1,000` conflicts with a
+millions heading. A bare `1,000` in a data cell remains a value.
+
 From the repository root, the following check prints four passes followed
 by two failures, with no aliases or tolerance.
 

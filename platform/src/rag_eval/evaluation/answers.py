@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from decimal import Decimal, localcontext
 from pathlib import Path
 
+from rag_eval.contracts import currency
 from rag_eval.contracts.benchmark import BenchmarkAnswerKindV2, BenchmarkAnswerV2
 from rag_eval.evaluation._answer_semantics import (
     AnswerScore,
@@ -34,7 +35,11 @@ def scorer_source_digest() -> str:
     """Digest the actual scorer source instead of a manually maintained label."""
 
     digest = hashlib.sha256()
-    for path in (Path(__file__), Path(__file__).with_name("_answer_semantics.py")):
+    for path in (
+        Path(__file__),
+        Path(__file__).with_name("_answer_semantics.py"),
+        Path(currency.__file__),
+    ):
         digest.update(path.name.encode("utf-8") + b"\0")
         digest.update(path.read_bytes() + b"\0")
     return "sha256:" + digest.hexdigest()
@@ -223,8 +228,7 @@ _VALUE_INTRO = re.compile(rf"(?:{_EQUALITY}|{_MOVEMENT})(?:\s*exactly)?$")
 _CURRENCIES = {
     "$": "usd",
     "us$": "usd",
-    "us dollar": "usd",
-    "us dollars": "usd",
+    **currency.DOLLAR_CODES,
     "a$": "aud",
     "au$": "aud",
     "c$": "cad",
@@ -247,8 +251,9 @@ _CURRENCIES = {
     "inr": "inr",
     "chf": "chf",
     "usdt": "usdt",
-    "dollars": "usd",
-    "dollar": "usd",
+    "nzd": "nzd",
+    "sgd": "sgd",
+    "twd": "twd",
     "美元": "usd",
     "欧元": "eur",
     "英镑": "gbp",
@@ -275,8 +280,8 @@ _SCALES = {
 # A code-shaped continuation must be consumed as a whole. A $ prefix does
 # not make "$17 USDC" or "$17 USD_extra" evidence for USD.
 _CURRENCY = (
-    r"(?:(?:us|a|au|c|ca|hk)?\$|[€£¥]|(?:us )?dollars?(?![a-z0-9_])|"
-    r"usd[a-z0-9_]*|(?:euros?|eur|gbp|cny|jpy|cad|aud|hkd|inr|chf)(?![a-z_]))"
+    rf"(?:(?:us|a|au|c|ca|hk)?\$|[€£¥]|{currency.DOLLAR_PATTERN}(?![a-z0-9_])|"
+    r"usd[a-z0-9_]*|(?:euros?|eur|gbp|cny|jpy|cad|aud|hkd|inr|chf|nzd|sgd|twd)(?![a-z_]))"
 )
 _PREFIX = re.compile(rf"(?:(?<![a-z_])({_CURRENCY})|([+-]))\s*$")
 _SUFFIX = re.compile(
@@ -437,7 +442,7 @@ def _amount(
     ):
         return None
     suffix = _CJK_MONEY.match(right) or _SUFFIX.match(right)
-    scale, currency = suffix.groups()
+    scale, currency_token = suffix.groups()
     per_share = _PER_SHARE.search(unit)
     declared = (
         unit[: per_share.start()].split()
@@ -452,8 +457,8 @@ def _amount(
         len(declared) == 1
         or (len(declared) == 2 and declared[0].removesuffix("s") in _SCALES)
     ):
-        if currency:
-            markers.append(currency)
+        if currency_token:
+            markers.append(currency_token)
         if not markers or any(_CURRENCIES.get(code) != base for code in markers):
             return None
         tail = right[suffix.end() :].lstrip()
@@ -533,7 +538,11 @@ def _score_numeric(
         return AnswerScore(
             AnswerVerdict.NEEDS_REVIEW, "numeric expression exceeds supported precision"
         )
-    normalized_unit = normalize_text(unit or "")
+    normalized_unit = re.sub(
+        rf"\b{currency.DOLLAR_PATTERN}\b",
+        lambda token: currency.DOLLAR_CODES[token[0]],
+        normalize_text(unit or ""),
+    )
     allowed = Decimal(0) if normalized_unit == "count" else tolerance or Decimal(0)
     with localcontext() as context:
         context.prec = 160

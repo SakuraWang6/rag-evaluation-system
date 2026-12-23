@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from fractions import Fraction
 
+from rag_eval.contracts.currency import DOLLAR_CODES, DOLLAR_PATTERN
 from rag_eval.datasets._public_docx import ImportIssue
 
 _LITERAL = r"(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?"
@@ -48,7 +49,7 @@ _DENOMINATOR_LABEL = re.compile(
     re.IGNORECASE,
 )
 _CURRENCY_CODE = (
-    r"USD[A-Za-z_]*|EUR|GBP|JPY|CNY|CAD|AUD|HKD|INR|CHF|NZD|SGD|KRW|ZAR|SEK|MXN|BRL"
+    r"USD[A-Za-z_]*|EUR|GBP|JPY|CNY|CAD|AUD|HKD|INR|CHF|NZD|SGD|TWD|KRW|ZAR|SEK|MXN|BRL"
 )
 # A quoted unit such as 万元 already includes its magnitude. Keep it
 # intact, as the scorer does, without inferring an exchange currency.
@@ -63,6 +64,15 @@ _SCALE = (
     r"(?<![\d,.])(?:000){1,4}(?=s?\b)|万亿|十亿|千万|百万|千|万|亿)s?"
 )
 _SCALE_WORD = re.compile(_SCALE, re.IGNORECASE)
+_SHORT_SCALES = {"k": "thousand", "m": "million", "b": "billion"}
+_SHORT_SCALE = re.compile(r"\b[kmb]\b", re.IGNORECASE)
+_SCALE_FACTORS = {
+    spelling: scale
+    for power, scale in enumerate(
+        ("ones", "thousand", "million", "billion", "trillion")
+    )
+    for spelling in (str(1000**power), f"{1000**power:,}")
+}
 _ABBREVIATIONS = {
     "mn": "million",
     "bn": "billion",
@@ -81,14 +91,27 @@ _COMPACT_SUFFIX = re.compile(
     rf"(?<=\d)\s*(thousands?|millions?|billions?|trillions?|mn|bn|tn|[kmb]|bps?|pp|pct|{_CURRENCY_CODE})(?![A-Za-z0-9_])",
     re.IGNORECASE,
 )
-_MONEY = rf"{_CURRENCY}|\b(?:US )?dollars?\b|\beuros?\b|\bpounds?(?: sterling)?\b"
+_MONEY = rf"{_CURRENCY}|\b{DOLLAR_PATTERN}\b|\beuros?\b|\bpounds?(?: sterling)?\b"
 _MONEY_WORD = re.compile(_MONEY, re.IGNORECASE)
+_QUALIFIED_FACTOR = re.compile(
+    rf"(?P<intro>(?:[(（\[]\s*|\b(?:amounts?|units?|expressed|denominated)\s+)in\s+"
+    rf"(?:(?:{_MONEY})\s*)?)"
+    r"(?P<factor>1(?:(?:000){1,4}|(?:,000){1,4}))"
+    rf"(?=\s*(?:(?:{_MONEY})\s*)?(?:[)）\]]|$))",
+    re.IGNORECASE,
+)
+_SHORT_SCALE_LEFT = re.compile(
+    rf"(?:(?:{_MONEY})\s*[(（\[]?|(?:[(（\[]|\b(?:units?|amounts?|expressed|denominated)|\d)\s*in)\s*$",
+    re.IGNORECASE,
+)
+_SHORT_SCALE_RIGHT = re.compile(rf"\s*(?:of\s+)?(?:{_MONEY})", re.IGNORECASE)
 _UNIT = rf"(?P<unit>{_MONEY}|{_SCALE}|{_POINTS.pattern}|{_PERCENT.pattern})"
 _UNIT_BEFORE = re.compile(rf"{_UNIT}\s*$", re.IGNORECASE)
 _UNIT_AFTER = re.compile(rf"^\s*{_UNIT}", re.IGNORECASE)
 _UNIT_WRAPPER = re.compile(r"[(（\[]([^()（）\[\]]+)[)）\]]")
 _UNIT_JOIN = re.compile(r"[-‐‑–](?=\s*[a-z%％$€£¥￥])", re.IGNORECASE)
 _CURRENCY_NAMES = {
+    **DOLLAR_CODES,
     "$": "usd",
     "us$": "usd",
     "c$": "cad",
@@ -113,7 +136,7 @@ _CURRENCY_NAMES = {
 
 
 def currency_name(name: str) -> str:
-    value = name.strip().casefold()
+    value = " ".join(name.casefold().split())
     return _CURRENCY_NAMES.get(value, value)
 
 
@@ -131,10 +154,7 @@ def compatible_currencies(codes: set[str]) -> bool:
 
 
 def _observed_currency(value: str) -> str:
-    # Currency words in prose can contradict the annotated dimension.
-    # They do not establish new accepted unit names for source metadata.
-    if value.casefold() in {"dollar", "dollars", "us dollar", "us dollars"}:
-        return "usd"
+    # These additional prose forms can contradict the annotated currency.
     if value.casefold() in {"euro", "euros"}:
         return "eur"
     if value.casefold().startswith("pound"):
@@ -163,8 +183,28 @@ def normalize_witness_signs(text: str) -> str:
 def normalize_quantity(text: str) -> str:
     """Separate only recognized attached markers, without splitting FY2024 or IDs."""
     text = _COMPACT_PREFIX.sub(r"\g<0> ", normalize_witness_signs(text))
-    short = {"k": "thousand", "m": "million", "b": "billion"}
-    return _COMPACT_SUFFIX.sub(lambda m: " " + short.get(m[1].casefold(), m[1]), text)
+    text = _COMPACT_SUFFIX.sub(
+        lambda m: " " + _SHORT_SCALES.get(m[1].casefold(), m[1]), text
+    )
+    return _expand_scale_markers(text)
+
+
+def _expand_scale_markers(text: str, *, declared: bool = False) -> str:
+    """Parse explicit scale markers without turning Class B or 1,000 into units."""
+    text = _QUALIFIED_FACTOR.sub(
+        lambda m: m["intro"] + _SCALE_FACTORS[m["factor"]], text
+    )
+
+    def expand(match: re.Match[str]) -> str:
+        if (
+            declared
+            or _SHORT_SCALE_LEFT.search(text, max(0, match.start() - 64), match.start())
+            or _SHORT_SCALE_RIGHT.match(text, match.end())
+        ):
+            return _SHORT_SCALES[match[0].casefold()]
+        return match[0]
+
+    return _SHORT_SCALE.sub(expand, text)
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,6 +232,8 @@ def _units(path: str, label: str, *, rate: bool = False) -> _Units:
     text = _UNIT_JOIN.sub(
         " ", re.split(r"\bexcept\b", label, maxsplit=1, flags=re.IGNORECASE)[0]
     )
+    declared = path.endswith(("/scale", "/unit", "/currency"))
+    text = _expand_scale_markers(text, declared=declared)
     if path.endswith("/title"):
         # Company names and report topics are not unit declarations. Read
         # only self-contained qualified phrases such as "(USD millions)"
@@ -208,8 +250,14 @@ def _units(path: str, label: str, *, rate: bool = False) -> _Units:
         _ABBREVIATIONS.get(token, token)
         for token in _SCALE_WORD.findall(_YUAN_UNIT.sub(" ", text.casefold()))
     )
-    if path.endswith(("/scale", "/unit")) and text.strip().casefold() == "ones":
-        scales = ("ones",)
+    if declared:
+        # A bare factor is a scale only in metadata. A bare 1,000 in a cell
+        # remains an operand, including under a millions heading.
+        value = _MONEY_WORD.sub(" ", text).strip().casefold()
+        if value == "ones":
+            scales = ("ones",)
+        elif value in _SCALE_FACTORS:
+            scales = (_SCALE_FACTORS[value],)
     currencies = currency_markers(text)
     percent = bool(_PERCENT.search(_POINTS.sub(" ", text)))
     points = frozenset(
@@ -372,6 +420,14 @@ def _check_units(
         }
 
     expected = currency_name(unit)
+    unknown_scales = locations(
+        lambda _, label: (
+            label.path.endswith("/scale")
+            and not (label.scales or label.percent or label.points)
+        )
+    )
+    if unknown_scales:
+        raise DimensionConflict("invalid_scale", unknown_scales)
     if _YUAN_UNIT.fullmatch(unit) and scale != "ones":
         raise DimensionConflict("conflicting_annotations", (o.path for o in used))
     requested = _units("", question)
