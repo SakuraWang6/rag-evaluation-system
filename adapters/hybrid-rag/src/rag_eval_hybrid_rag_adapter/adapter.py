@@ -146,6 +146,8 @@ class HybridRAGAdapter:
         if self._session is not None:
             raise RuntimeError("adapter is already prepared")
         config = HybridConfig.model_validate(resolved_config.adapter_config)
+        if not self._routes and config.embedding_dimension is not None:
+            raise ValueError("embedding_dimension requires a managed route")
         observed = self._routes.observe(config) if self._routes else {}
         corpus = ingest(
             original_docx,

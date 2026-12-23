@@ -48,7 +48,7 @@ lightrag_native_pytest:
     - adapters/lightrag/tests/test_direct_service_worker.py
     - adapters/lightrag/tests/test_lightrag_modes.py
     - adapters/lightrag/tests/test_gateway_bridge.py
-  expected_passed: 112
+  expected_passed: 113
   exact_failed_node_ids: []
   required_passed_node_ids:
     - adapters/lightrag/tests/test_native_unified_trace.py::test_native_snapshot_projects_one_chunk_to_paragraph_and_text_span
@@ -75,6 +75,7 @@ lightrag_native_pytest:
     - adapters/lightrag/tests/test_lightrag_modes.py::test_adapter_reopens_staged_index_without_native_upload[none]
     - adapters/lightrag/tests/test_lightrag_modes.py::test_unknown_graph_or_source_coverage_never_scores_as_a_miss[graph-only]
     - adapters/lightrag/tests/test_lightrag_modes.py::test_unknown_graph_or_source_coverage_never_scores_as_a_miss[no-recall]
+    - adapters/lightrag/tests/test_gateway_bridge.py::test_pinned_native_vectors_bind_the_index_and_reject_drift
     - adapters/lightrag/tests/test_gateway_bridge.py::test_concurrent_operations_forward_only_the_current_permit
     - adapters/lightrag/tests/test_gateway_bridge.py::test_idle_missing_authority_and_snapshot_mount_cannot_call_models
     - adapters/lightrag/tests/test_gateway_bridge.py::test_failure_stops_forwarding_and_prevents_retry[uncertain]
@@ -160,7 +161,7 @@ platform_pytest:
   pytest: "9.1.1"
   test_paths:
     - platform/tests
-  expected_collected: 713
+  expected_collected: 715
   required_passed_node_ids:
     - platform/tests/rag_eval_platform/test_public_dev_preview.py::test_private_review_links_do_not_assign_report_ids
     - platform/tests/rag_eval_platform/test_public_dev_preview.py::test_partial_and_non_unique_matches_cannot_produce_suggestions
@@ -174,6 +175,8 @@ platform_pytest:
     - platform/tests/rag_eval_platform/test_managed_planning.py::test_controlled_cli_binds_complete_sealed_matrix_and_keeps_public_catalog_clean
     - platform/tests/rag_eval_platform/test_managed_planning.py::test_plan_batch_rolls_back_and_rejects_member_or_installation_drift
     - platform/tests/rag_eval_platform/test_managed_planning.py::test_managed_dev_cli_binds_owner_and_never_promotes_development
+    - platform/tests/rag_eval_platform/test_managed_planning.py::test_pinned_vector_size_survives_deployment_planning_and_admission
+    - platform/tests/rag_eval_platform/test_managed_qualification.py::test_hybrid_gateway_rejects_embedding_resize_and_observed_drift
     - platform/tests/rag_eval_platform/test_managed_qualification.py::test_frozen_protocol_cannot_be_relaxed_or_reassigned
     - platform/tests/rag_eval_platform/test_native_formal_cutover.py::test_named_connections_survive_restart_and_bind_historical_experiments
     - platform/tests/rag_eval_platform/test_system_routing_and_readiness.py::test_mix_preflight_verifies_installed_source_and_capabilities[protected_text_modes]

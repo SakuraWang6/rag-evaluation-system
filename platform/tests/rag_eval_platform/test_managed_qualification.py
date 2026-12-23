@@ -645,3 +645,45 @@ def test_frozen_protocol_cannot_be_relaxed_or_reassigned(make_arm):
         )
         with pytest.raises(ValueError, match="unexpected index sharing"):
             reference.validate(job.model_copy(update={"execution_policy": policy}))
+
+
+@pytest.mark.asyncio
+async def test_hybrid_gateway_rejects_embedding_resize_and_observed_drift(
+    make_arm, monkeypatch
+):
+    experiment = make_arm("C").experiment.model_copy(deep=True)
+    experiment.adapter_config["embedding_dimension"] = 1024
+    bindings = managed_models(experiment)
+    monkeypatch.setenv("RAG_EVAL_MANAGED_WORKER", "1")
+    monkeypatch.setenv("RAG_EVAL_MANAGED_MODELS", json.dumps(bindings))
+    calls = []
+
+    async def provider(_client, url, *, headers, json):
+        calls.append(url)
+        return httpx.Response(
+            200,
+            json={
+                "model": json["model"],
+                "data": [
+                    {
+                        "index": 0,
+                        "embedding": [0.1] * (1536 if len(calls) == 1 else 1024),
+                    }
+                ],
+            },
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", provider)
+    payload = {"model": bindings["embedding"]["model"], "input": ["synthetic"]}
+    with gateway_scope(
+        {"x-gateway-url": "http://localhost", "x-gateway-token": "permit"}
+    ):
+        with pytest.raises(GatewayFailure, match="gateway_rejected"):
+            await post_model("", "/embeddings", dict(payload, dimensions=1536), None)
+        assert not calls
+        with pytest.raises(GatewayFailure, match="gateway_indeterminate"):
+            await post_model("", "/embeddings", payload, None)
+        assert len(calls) == 1
+        reply = await post_model("", "/embeddings", payload, None)
+        assert len(reply["data"][0]["embedding"]) == 1024
+    assert calls == ["http://localhost/v1/embeddings"] * 2

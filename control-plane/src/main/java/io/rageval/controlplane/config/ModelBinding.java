@@ -1,5 +1,6 @@
 package io.rageval.controlplane.config;
 
+import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotEmpty;
 import jakarta.validation.constraints.Pattern;
@@ -14,5 +15,6 @@ public record ModelBinding(
         @Positive int tpm,
         @Positive int concurrency,
         @Positive int minimumTokens,
+        @Positive @Max(65536) Integer dimensions,
         @NotEmpty Set<@Pattern(regexp = "/v1/(chat/completions|embeddings|rerank)") String> routes) {
 }

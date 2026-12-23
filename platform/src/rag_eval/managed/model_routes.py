@@ -6,13 +6,16 @@ import json
 import os
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Any
+from typing import Annotated, Any
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
 from rag_eval.contracts.research import ModelArtifactIdentity
 from rag_eval.managed.gateway import GatewayFailure, gateway_call
 from rag_eval.runs.plans import digest_json
+
+EmbeddingDimension = Annotated[int, Field(strict=True, gt=0, le=65536)]
+validate_dimension = TypeAdapter(EmbeddingDimension).validate_python
 
 
 class Binding(BaseModel):
@@ -22,6 +25,7 @@ class Binding(BaseModel):
     model: str = Field(min_length=1)
     revision: str = Field(min_length=1)
     artifact: ModelArtifactIdentity
+    dimensions: EmbeddingDimension | None = None
 
     @model_validator(mode="after")
     def verified(self):
@@ -61,6 +65,11 @@ class GatewayRoutes:
         values = config.model_dump()
         if values.get("enable_rerank") or values.get("rerank_model") is not None:
             raise ValueError("no registered reranker")
+        embedding = self.bindings.get("embedding")
+        if values.get("embedding_dimension") != (
+            embedding.dimensions if embedding else None
+        ):
+            raise ValueError("embedding dimension differs from the managed route")
         model = values["model"]
         for role, binding in {
             **self.bindings,
@@ -89,10 +98,10 @@ def _parse(serialized: str) -> GatewayRoutes:
             {"llm", "embedding"},
         ):
             raise ValueError
-        return GatewayRoutes(
-            {role: Binding.model_validate(row) for role, row in raw.items()},
-            digest_json(raw),
-        )
+        bindings = {role: Binding.model_validate(row) for role, row in raw.items()}
+        if bindings["llm"].dimensions is not None:
+            raise ValueError
+        return GatewayRoutes(bindings, digest_json(raw))
     except (ValueError, TypeError):
         raise ValueError("verified managed model bindings required") from None
 
@@ -109,6 +118,32 @@ async def dispatch(route: str, payload: dict[str, Any]) -> dict[str, Any]:
         raise GatewayFailure(indeterminate=False) from None
     if payload.get("model") != binding.model:
         raise GatewayFailure(indeterminate=False)
+    if binding.dimensions is not None:
+        # The Hybrid Worker sends batches of text. Never ask the upstream
+        # to truncate a model's native vectors to fit another plan.
+        size = payload.get("dimensions", binding.dimensions)
+        texts = payload.get("input")
+        if (
+            type(size) is not int
+            or size != binding.dimensions
+            or not isinstance(texts, list)
+            or not texts
+            or not all(isinstance(item, str) for item in texts)
+        ):
+            raise GatewayFailure(indeterminate=False)
     result = await gateway_call(route, payload, provider=binding.provider)
     binding.check_response(result)
+    if binding.dimensions is not None:
+        rows = result.get("data")
+        if (
+            not isinstance(rows, list)
+            or len(rows) != len(payload["input"])
+            or any(
+                not isinstance(row, dict)
+                or not isinstance(row.get("embedding"), list)
+                or len(row["embedding"]) != binding.dimensions
+                for row in rows
+            )
+        ):
+            raise GatewayFailure(indeterminate=True)
     return result

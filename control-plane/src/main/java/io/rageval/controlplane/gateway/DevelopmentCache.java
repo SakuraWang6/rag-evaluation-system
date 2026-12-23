@@ -34,6 +34,9 @@ final class DevelopmentCache {
         var scope = mapper.createArrayNode()
                 .add(binding.provider()).add(binding.model()).add(binding.revision())
                 .add(permit.purpose()).add(permit.authScope()).add(call.route());
+        if (binding.dimensions() != null) {
+            scope.add(binding.dimensions().intValue());
+        }
         try {
             var digest = MessageDigest.getInstance("SHA-256");
             digest.update(CanonicalJson.bytes(scope));

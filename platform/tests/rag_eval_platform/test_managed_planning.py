@@ -11,6 +11,7 @@ from rag_eval.contracts.wire import WorkerHealthV2, WorkerIdentityV2
 from rag_eval.datasets.curation import curation_store
 from rag_eval.managed import deployment, engine
 from rag_eval.managed.admission import resolve
+from rag_eval.managed.research import managed_models, measured_fields
 from rag_eval.runs.plans import digest_json
 from rag_eval.service import PlatformService
 from rag_eval.storage.layout import PlatformPaths
@@ -230,3 +231,38 @@ def test_managed_dev_cli_binds_owner_and_never_promotes_development(
             "mock/test-chat@r1",
             "mock/test-embed@r1",
         )
+
+
+def test_pinned_vector_size_survives_deployment_planning_and_admission(
+    custodian, tmp_path
+):
+    cli, service = custodian
+    file = config(tmp_path)
+    data = json.loads(file.read_text())
+    for role, value in (
+        ("llm", 1024),
+        ("embedding", "1024"),
+        ("embedding", True),
+        ("embedding", 0),
+        ("embedding", 65537),
+    ):
+        data["models"][role]["dimensions"] = value
+        cli("managed-deploy", write_config(tmp_path, data), status=2)
+        del data["models"][role]["dimensions"]
+    data["models"]["embedding"]["dimensions"] = 1024
+    deployed = cli("managed-deploy", write_config(tmp_path, data))
+    suite = cli("quick-demo", "--managed", "--build-only")[0]
+    (row,) = cli(*plans(suite, deployed), "--owner", "owner")["plans"]
+    admitted = resolve(service, row["experiment_id"])
+    experiment = admitted.experiment
+    assert experiment.adapter_config["embedding_dimension"] == 1024
+    assert admitted.research.metadata(experiment)["embedding_dimension"] == 1024
+    routes = managed_models(experiment)
+    assert (
+        routes["embedding"]["dimensions"] == 1024 and "dimensions" not in routes["llm"]
+    )
+    assert measured_fields(experiment)["managed_models_digest"] == digest_json(routes)
+    assert measured_fields(experiment)["embedding_dimension"] == 1024
+    changed = experiment.model_copy(deep=True)
+    changed.adapter_config["embedding_dimension"] = 1536
+    assert digest_json(managed_models(changed)) != digest_json(routes)

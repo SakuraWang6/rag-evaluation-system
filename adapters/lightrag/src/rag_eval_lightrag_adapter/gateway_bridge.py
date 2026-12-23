@@ -33,9 +33,8 @@ if TYPE_CHECKING:
 _CHAT = "/v1/chat/completions"
 _EMBED = "/v1/embeddings"
 _ROLES = ("extract", "keyword", "query", "vlm")
-# Match the native OpenAI binding. Reject a malformed batch before LightRAG
-# can retry it under a new logical call ID.
-_EMBEDDING_DIM = 1536
+# Legacy deployments without an explicit dimension used the native OpenAI default.
+_DEFAULT_EMBEDDING_DIM = 1536
 
 
 @dataclass
@@ -65,6 +64,8 @@ class NativeGateway:
     def validate_config(self, config: LightRAGAdapterConfig) -> None:
         if config.connection_mode != "managed_worker" or config.enable_rerank:
             raise ValueError("unsupported managed LightRAG transport")
+        if config.embedding_dimension != self.bindings["embedding"].dimensions:
+            raise ValueError("embedding dimension differs from the managed route")
         for role in ("llm", "query_llm", "embedding"):
             model = self.bindings["embedding" if role == "embedding" else "llm"]
             if (
@@ -83,7 +84,8 @@ class NativeGateway:
                 del env[key]
         env.update(
             LIGHTRAG_API_KEY=self.server_key,
-            EMBEDDING_DIM=str(_EMBEDDING_DIM),
+            EMBEDDING_DIM=str(config.embedding_dimension or _DEFAULT_EMBEDDING_DIM),
+            EMBEDDING_SEND_DIM="false",
             EMBEDDING_USE_BASE64="false",
             RERANK_BINDING="null",
             NO_PROXY="127.0.0.1,localhost",
@@ -280,7 +282,8 @@ def _validate_response(
                 or type(row.get("index")) is not int
                 or row["index"] != index
                 or not isinstance(row.get("embedding"), list)
-                or len(row["embedding"]) != _EMBEDDING_DIM
+                or len(row["embedding"])
+                != (binding.dimensions or _DEFAULT_EMBEDDING_DIM)
                 or any(
                     type(value) not in (int, float) or not math.isfinite(value)
                     for value in row["embedding"]

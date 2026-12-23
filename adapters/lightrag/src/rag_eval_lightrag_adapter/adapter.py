@@ -33,6 +33,7 @@ from rag_eval.contracts.native import (
 from rag_eval.contracts.observation import AdapterRunResultV2, ObservationStatus
 from rag_eval.contracts.wire import WorkerIdentityV2
 from rag_eval.managed.gateway import managed_call
+from rag_eval.managed.model_routes import EmbeddingDimension
 from rag_eval.runs.plans import digest_json
 from rag_eval.worker.app import WorkerDefinition
 
@@ -152,6 +153,7 @@ class LightRAGAdapterConfig(BaseModel):
     profile: Literal["legacy", "structured"] = "legacy"
     connection_mode: Literal["managed_worker", "direct_service"] = "managed_worker"
     service_url: str | None = None
+    embedding_dimension: EmbeddingDimension | None = None
     expected_target_source_digest: str | None = Field(
         default=None, pattern=r"^sha256:[0-9a-f]{64}$"
     )
@@ -345,7 +347,10 @@ class LightRAGAdapter:
                 mount=mount, require_chat=config.uses_kg and not mount
             ):
                 return await self._prepare(original_docx, resolved_config)
-        if managed_call():
+        if (
+            managed_call()
+            or resolved_config.adapter_config.get("embedding_dimension") is not None
+        ):
             raise ValueError("managed LightRAG transport was not initialized")
         return await self._prepare(original_docx, resolved_config)
 
@@ -457,7 +462,8 @@ class LightRAGAdapter:
             return _RuntimePreparation(
                 effective_config={
                     **effective.model_dump(
-                        mode="json", exclude={"model", "service_url"}
+                        mode="json",
+                        exclude={"model", "service_url", "embedding_dimension"},
                     ),
                     "ingestion_policy": {
                         "ingestion_performed": False,
@@ -550,7 +556,12 @@ class LightRAGAdapter:
                     )
         return _RuntimePreparation(
             effective_config={
-                **effective.model_dump(mode="json"),
+                **effective.model_dump(
+                    mode="json",
+                    exclude={"embedding_dimension"}
+                    if effective.embedding_dimension is None
+                    else None,
+                ),
                 **(self._gateway.details if self._gateway else {}),
                 "ingestion_policy": {
                     "parser": "native",
@@ -1460,6 +1471,11 @@ def redact_runtime_endpoints_in_logs(directory: Path, values: Iterable[str]) -> 
 def ingestion_identity(config: LightRAGAdapterConfig) -> dict[str, Any]:
     return {
         "process_options": config.process_options,
+        **(
+            {"embedding_dimension": config.embedding_dimension}
+            if config.embedding_dimension is not None
+            else {}
+        ),
         "chunking": config.chunking.model_dump(mode="json"),
         "table_preceding_context": config.table_preceding_context,
         "table_structured_envelope": config.table_structured_envelope,

@@ -2,6 +2,7 @@ package io.rageval.controlplane;
 
 import java.io.IOException;
 import java.net.InetAddress;
+import java.util.Optional;
 import okhttp3.mockwebserver.MockWebServer;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
@@ -41,7 +42,8 @@ class GatewayTestInfrastructure {
     }
 
     @Bean
-    DynamicPropertyRegistrar testSettings(MockWebServer server) {
+    DynamicPropertyRegistrar testSettings(MockWebServer server, Optional<NativeEmbedding> embedding) {
+        boolean localBge = embedding.filter(NativeEmbedding::local).isPresent();
         return properties -> {
             String baseUrl = "http://127.0.0.1:" + server.getPort() + "/v1";
             properties.add("gateway.providers.mock.base-url", () -> baseUrl);
@@ -52,9 +54,9 @@ class GatewayTestInfrastructure {
             properties.add("gateway.max-attempts", () -> 3);
             properties.add("gateway.initial-backoff", () -> "40ms");
             properties.add("gateway.max-backoff", () -> "100ms");
-            properties.add("gateway.call-timeout", () -> "3500ms");
+            properties.add("gateway.call-timeout", () -> localBge ? "30s" : "3500ms");
             properties.add("gateway.connect-timeout", () -> "500ms");
-            properties.add("gateway.read-timeout", () -> "900ms");
+            properties.add("gateway.read-timeout", () -> localBge ? "20s" : "900ms");
             properties.add("gateway.cache-ttl", () -> "1m");
             model(properties, 0, "mock", "test-chat", 100, 600_000);
             model(properties, 1, "mock", "rps", 1, 600_000);
@@ -64,6 +66,8 @@ class GatewayTestInfrastructure {
             model(properties, 5, "another", "shared", 100, 100);
             model(properties, 6, "mock", "test-embed", 100, 600_000);
             model(properties, 7, "another", "test-embed", 100, 600_000);
+            model(properties, 8, "mock", "test-embed-1024", 100, 600_000);
+            embedding.ifPresent(route -> route.register(properties, 9));
             String breaker = "resilience4j.circuitbreaker.configs.default.";
             properties.add(breaker + "minimum-number-of-calls", () -> 3);
             properties.add(breaker + "sliding-window-size", () -> 3);
@@ -80,9 +84,14 @@ class GatewayTestInfrastructure {
         properties.add(prefix + "provider", () -> provider);
         properties.add(prefix + "model", () -> name);
         properties.add(prefix + "revision", () -> "r1");
-        properties.add(prefix + "routes[0]", () -> GatewayTestSupport.CHAT);
-        properties.add(prefix + "routes[1]", () -> GatewayTestSupport.EMBEDDINGS);
-        properties.add(prefix + "routes[2]", () -> GatewayTestSupport.RERANK);
+        if ("test-embed-1024".equals(name)) {
+            properties.add(prefix + "routes[0]", () -> GatewayTestSupport.EMBEDDINGS);
+            properties.add(prefix + "dimensions", () -> 1024);
+        } else {
+            properties.add(prefix + "routes[0]", () -> GatewayTestSupport.CHAT);
+            properties.add(prefix + "routes[1]", () -> GatewayTestSupport.EMBEDDINGS);
+            properties.add(prefix + "routes[2]", () -> GatewayTestSupport.RERANK);
+        }
         properties.add(prefix + "rps", () -> rps);
         properties.add(prefix + "tpm", () -> tpm);
         properties.add(prefix + "minimum-tokens", () -> 100);

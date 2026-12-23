@@ -127,15 +127,23 @@ class StudyQualification {
         for (var id : research.required("required_models")) {
             String model = id.asText();
             boolean chat = model.equals(field(research, "generation_model"));
-            if (!checked.add(model + ":" + chat)) {
+            var dimension = research.path("embedding_dimension");
+            String key = model + ":" + (chat ? "chat" : "embed:" + dimension);
+            if (checked.contains(key)) {
                 continue;
             }
             var binding = gateway.models().stream().filter(m -> model.equals(
                     m.provider() + "/" + m.model() + "@" + m.revision())).findFirst();
             require(binding.isPresent(), 409, "MODEL_NOT_CONFIGURED");
             var target = binding.get();
+            if (!chat) {
+                require(target.dimensions() == null ? dimension.isMissingNode()
+                        : dimension.isInt() && target.dimensions() == dimension.intValue(),
+                        409, "EMBEDDING_DIMENSION_DRIFT");
+            }
             gateway.resolve(target.provider(), target.model(),
                     chat ? "/v1/chat/completions" : "/v1/embeddings");
+            checked.add(key);
         }
     }
 }

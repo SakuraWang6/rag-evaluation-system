@@ -12,6 +12,7 @@ from rag_eval.adapters.target import check_lightrag_target
 from rag_eval.contracts.run import ExperimentSpec
 from rag_eval.contracts.wire import WorkerIdentityV2
 from rag_eval.managed.inference import InferencePlan
+from rag_eval.managed.model_routes import validate_dimension
 from rag_eval.managed.protocols import VERSION_TREATMENT, protocol_for
 from rag_eval.runs.plans import ResolvedRunPlanV2, digest_json
 
@@ -31,6 +32,18 @@ GATEWAY_FACTORIES = {
 }
 
 
+def _dimension(experiment: ExperimentSpec) -> dict[str, int]:
+    if "embedding_dimension" not in experiment.adapter_config:
+        return {}
+    if experiment.adapter_id == "closed-book":
+        raise ValueError("closed-book has no embedding route")
+    return {
+        "embedding_dimension": validate_dimension(
+            experiment.adapter_config["embedding_dimension"]
+        )
+    }
+
+
 def managed_models(experiment: ExperimentSpec) -> dict[str, dict[str, object]]:
     """Routes for the managed Worker. Never include launch endpoints or secrets."""
     selection = experiment.runtime_model_selection
@@ -40,8 +53,12 @@ def managed_models(experiment: ExperimentSpec) -> dict[str, dict[str, object]]:
         or not _models(experiment)
     ):
         raise ValueError("missing or inconsistent model locks")
+    dimensions = _dimension(experiment).get("embedding_dimension")
     return {
         role: {
+            **(
+                {"dimensions": dimensions} if role == "embedding" and dimensions else {}
+            ),
             "provider": binding.provider_id,
             "model": binding.model,
             "revision": experiment.model_artifacts[role].identity,
@@ -193,6 +210,7 @@ def measured_fields(experiment: ExperimentSpec) -> dict[str, object]:
         for role, artifact in experiment.model_artifacts.items()
     }
     transport = {
+        **_dimension(experiment),
         "model_artifacts": models,
         "model_transport": "gateway",
         "managed_models_digest": digest_json(managed_models(experiment)),
@@ -379,6 +397,7 @@ class Research:
             }
         return {
             **version,
+            **(_dimension(experiment) if self.pin else {}),
             "synthetic": self.synthetic,
             "formal": experiment.formal,
             "identity_pinned": self.pin is not None,

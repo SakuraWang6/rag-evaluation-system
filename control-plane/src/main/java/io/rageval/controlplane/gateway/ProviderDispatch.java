@@ -113,6 +113,12 @@ final class ProviderDispatch {
             if (body.has("model_revision") && !binding.revision().equals(body.get("model_revision").textValue())) {
                 throw indeterminate(502);
             }
+            if (binding.dimensions() != null) {
+                if (!body.hasNonNull("model")) {
+                    throw indeterminate(502);
+                }
+                validateEmbeddings(call.body().path("input"), body.path("data"), binding.dimensions());
+            }
             return body;
         }
         if (response.rejectedBeforeExecution()) {
@@ -124,6 +130,28 @@ final class ProviderDispatch {
         }
         // A status by itself cannot prove whether inference ran.
         throw indeterminate(status == 504 ? 504 : 502);
+    }
+
+    // A malformed response may still have consumed a model call. Fail before
+    // writing SUCCESS or caching any bytes. Never retry a dispatched batch.
+    private static void validateEmbeddings(JsonNode input, JsonNode rows, int size) {
+        int expected = input.isArray() && !input.path(0).isIntegralNumber() ? input.size() : 1;
+        if (!rows.isArray() || rows.isEmpty() || rows.size() != expected) {
+            throw indeterminate(502);
+        }
+        int index = 0;
+        for (var row : rows) {
+            var vector = row.path("embedding");
+            if (!row.path("index").isInt() || row.get("index").intValue() != index++
+                    || !vector.isArray() || vector.size() != size) {
+                throw indeterminate(502);
+            }
+            for (var value : vector) {
+                if (!value.isNumber() || !Double.isFinite(value.doubleValue())) {
+                    throw indeterminate(502);
+                }
+            }
+        }
     }
 
     private static GatewayException indeterminate(int status) {

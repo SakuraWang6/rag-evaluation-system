@@ -10,22 +10,49 @@ import java.time.Duration;
 import java.util.HashSet;
 import java.util.List;
 import java.util.UUID;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Import;
 
-/** Run explicitly with the isolated native Python runtime. Only the upstream models are simulated. */
+/** Synthetic documents, an isolated native Python runtime and a simulated generator. */
+@Import(NativeLightRagGatewayIT.EmbeddingConfiguration.class)
 class NativeLightRagGatewayIT extends MeteredStudySupport {
     @TempDir static Path inputs;
+    private static final NativeEmbedding EMBED = NativeEmbedding.configured();
+
+    @TestConfiguration(proxyBeanMethods = false)
+    static class EmbeddingConfiguration {
+        @Bean
+        NativeEmbedding embeddingRoute() {
+            return EMBED;
+        }
+    }
+
+    @AfterEach
+    void verifyEmbeddingInstallation() throws Exception {
+        EMBED.verifyInstallation(mapper);
+    }
 
     @Override
     void setupEngine() throws Exception {
+        EMBED.verifyInstallation(mapper);
         expectedTemperature = 0;
         if (!Files.exists(inputs.resolve("suite.json"))) {
             ENGINE.cli(home, "init", "--managed");
             ENGINE.planningInputs(inputs, "native");
-            var deployment = mapper.readTree(ENGINE.cli(home, "managed-deploy", inputs.resolve("native-context.json").toString()));
+            var configuration = inputs.resolve("native-context.json");
+            if (EMBED.local() || Boolean.getBoolean("rageval.it.embedding1024")) {
+                var config = (ObjectNode) mapper.readTree(configuration.toFile());
+                config.withObject("/models/embedding").put("model", EMBED.name()).put("provider", EMBED.provider())
+                        .put("revision", EMBED.revision()).put("dimensions", 1024);
+                mapper.writeValue(configuration.toFile(), config);
+            }
+            var deployment = mapper.readTree(ENGINE.cli(home, "managed-deploy", configuration.toString()));
             var suite = mapper.readTree(ENGINE.cli(home, "import-public", "--managed", inputs.resolve("source.json").toString(),
                     "--metadata", inputs.resolve("metadata.json").toString(), "--split", "sealed_test")).at("/suites/0");
             String plans = ENGINE.cli(home, "create-suite-plans", suite.required("suite_key").asText(), "1",
@@ -50,7 +77,7 @@ class NativeLightRagGatewayIT extends MeteredStudySupport {
         var codes = study.putArray("arm_codes");
         arms.chars().forEach(code -> codes.add(Character.toString(code)));
         study.withObject("/execution_policy").putArray("allowed_models").add("mock/test-chat@r1")
-                .add("mock/test-embed@r1");
+                .add(EMBED.identity());
         return approveAndStart(study);
     }
 
@@ -81,7 +108,10 @@ class NativeLightRagGatewayIT extends MeteredStudySupport {
         var registered = startStudy(arms);
         await().atMost(Duration.ofSeconds(90)).pollInterval(Duration.ofMillis(80)).until(() -> {
             dispatcher.tick();
-            return count("SELECT count(*) FROM eval_jobs WHERE status NOT IN ('COMPLETED','FAILED','NEEDS_REVIEW','CANCELLED')") == 0;
+            assertThat(jdbc.queryForList("""
+                    SELECT status, reason_code FROM eval_jobs WHERE status IN ('FAILED','NEEDS_REVIEW','CANCELLED')
+                    """)).as("unexpected terminal state in the synthetic batch").isEmpty();
+            return count("SELECT count(*) FROM eval_jobs WHERE status <> 'COMPLETED'") == 0;
         });
         int builds = 0;
         for (String arm : List.of("A", "B")) {
@@ -136,8 +166,25 @@ class NativeLightRagGatewayIT extends MeteredStudySupport {
         assertThat(traces).hasSize(1);
         var usage = rows();
         var successes = usage.stream().filter(r -> "SUCCESS".equals(r.get("outcome"))).toList();
-        assertThat(successes).hasSize(requests.size());
         var seen = new HashSet<UUID>();
+        if (EMBED.local()) {
+            // Ollama receives requests directly from Java. Only the synthetic
+            // generation service exposes per-request headers to this test.
+            assertThat(requests).extracting(r -> r.getPath()).containsOnly(CHAT);
+            var vectors = successes.stream().filter(r -> EMBEDDINGS.equals(r.get("route"))).toList();
+            assertThat(vectors).isNotEmpty();
+            for (var row : vectors) {
+                assertThat(seen.add((UUID) row.get("call_id"))).isTrue();
+                assertThat(row).containsEntry("provider", EMBED.provider())
+                        .containsEntry("model", EMBED.name()).containsEntry("model_revision", EMBED.revision())
+                        .containsEntry("registration_id", UUID.fromString(registered.required("registration_id").asText()))
+                        .containsEntry("cache_hit", false);
+                assertThat((Long) row.get("input_tokens")).isPositive();
+            }
+            System.out.printf("Local BGE-M3 %s: %d batches, %d input tokens%n", arms, vectors.size(),
+                    vectors.stream().mapToLong(row -> (Long) row.get("input_tokens")).sum());
+        }
+        assertThat(successes).hasSize(requests.size() + seen.size());
         for (var request : requests) {
             UUID id = UUID.fromString(request.getHeader("X-Call-Id"));
             assertThat(seen.add(id)).isTrue();
@@ -147,7 +194,7 @@ class NativeLightRagGatewayIT extends MeteredStudySupport {
             var row = successes.stream().filter(r -> id.equals(r.get("call_id"))).findFirst().orElseThrow();
             assertThat(row).containsEntry("outcome", "SUCCESS")
                     .containsEntry("route", request.getPath()).containsEntry("provider", "mock")
-                    .containsEntry("model", CHAT.equals(request.getPath()) ? "test-chat" : "test-embed")
+                    .containsEntry("model", CHAT.equals(request.getPath()) ? "test-chat" : EMBED.name())
                     .containsEntry("model_revision", "r1").containsEntry("cache_hit", false)
                     .containsEntry("registration_id", UUID.fromString(registered.required("registration_id").asText()));
         }
@@ -163,6 +210,6 @@ class NativeLightRagGatewayIT extends MeteredStudySupport {
         assertThat(frozen.required("classification").asText()).isEqualTo("CONFIRMATORY");
         verifySyntheticResults(frozen);
         System.out.printf("Managed %s: %d upstream calls, %d ledger rows, %d extraction, %d keywords, %d answers%n",
-                arms, requests.size(), usage.size(), builds, keywords.get(), answers.get());
+                arms, successes.size(), usage.size(), builds, keywords.get(), answers.get());
     }
 }

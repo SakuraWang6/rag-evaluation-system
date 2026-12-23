@@ -8,6 +8,7 @@ import java.time.Duration;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.validation.annotation.Validated;
 
@@ -37,6 +38,9 @@ public record GatewayProperties(
         }
         var identities = new HashSet<String>();
         for (ModelBinding binding : models) {
+            if (binding.dimensions() != null && !Set.of("/v1/embeddings").equals(binding.routes())) {
+                throw new IllegalArgumentException("Dimensions require a dedicated embedding route");
+            }
             if (!providers.containsKey(binding.provider())
                     || !identities.add(binding.provider() + "/" + binding.model())) {
                 throw new IllegalArgumentException("Each frozen model must have one configured provider binding");

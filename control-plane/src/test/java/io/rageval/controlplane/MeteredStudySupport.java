@@ -29,10 +29,11 @@ abstract class MeteredStudySupport extends GovernanceSupport {
                     .put("completion_tokens", 5);
             if (EMBEDDINGS.equals(request.getPath())) {
                 result.put("model", "r1");
+                int dimensions = model.equals("test-embed-1024") ? 1024 : 1536;
                 var data = result.putArray("data");
                 for (int i = 0; i < body.required("input").size(); ++i) {
                     var values = data.addObject().put("object", "embedding").put("index", i).putArray("embedding");
-                    for (int j = 0; j < 1536; ++j) {
+                    for (int j = 0; j < dimensions; ++j) {
                         values.add(0.125);
                     }
                 }

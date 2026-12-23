@@ -4,16 +4,16 @@
 
 ## 本地验证
 
-准备 JDK 21、可访问的 Docker Engine 和已安装平台及测试依赖的 Python 环境。跨语言测试优先选用仓库的 `.venv/bin/python`，找不到时使用 `python3`。在仓库根目录运行下列命令。
+准备 JDK 21、可访问的 Docker Engine 和已安装平台及测试依赖的 Python 环境。将 `JAVA_HOME` 指向本机 JDK 21 的根目录。跨语言测试优先选用仓库的 `.venv/bin/python`，找不到时使用 `python3`。在仓库根目录运行下列命令。
 
 ```sh
-export JAVA_HOME=/Users/sakura/.local/share/mise/installs/java/zulu-21.54.201.0
+"$JAVA_HOME/bin/java" -version
 ./mvnw -f control-plane/pom.xml clean test
 .venv/bin/python -m pytest -q platform/tests/rag_eval_platform/test_documentation_authority.py ci/tests
 .venv/bin/python ci/check_ruff_differential.py --ruff "$PWD/.venv/bin/ruff"
 ```
 
-其他机器将 `JAVA_HOME` 指向自己的 JDK 21。在本目录可直接运行 `./mvnw test`。Wrapper 固定 Maven 3.9.9。JUnit 5 使用 Testcontainers 启动隔离的 PostgreSQL 18 和 Redis 8，MockWebServer 在回环地址模拟上游。测试不读取真实模型凭据。仅演练一条从 Worker 到用量记录的路径时，在本目录运行以下命令。
+在本目录可直接运行 `./mvnw test`。Wrapper 固定 Maven 3.9.9。JUnit 5 使用 Testcontainers 启动隔离的 PostgreSQL 18 和 Redis 8，MockWebServer 在回环地址模拟上游。测试不读取真实模型凭据。仅演练一条从 Worker 到用量记录的路径时，在本目录运行以下命令。
 
 ```sh
 ./mvnw -Dtest=GatewayRoutingTest#tracesWorkerToProviderAndLedgerWithoutPersistingPayloads test
@@ -25,9 +25,25 @@ export JAVA_HOME=/Users/sakura/.local/share/mise/installs/java/zulu-21.54.201.0
 export RAG_EVAL_LIGHTRAG_WORKER_PYTHON="$PWD/.workspace/workers/lightrag/bin/python"
 export TIKTOKEN_CACHE_DIR="$PWD/.workspace/tiktoken"
 ./mvnw -f control-plane/pom.xml -Dtest=NativeLightRagGatewayIT test
+# 同一组合成文档与模拟服务，改为显式登记的 1024 维向量
+./mvnw -f control-plane/pom.xml -Dtest=NativeLightRagGatewayIT -Drageval.it.embedding1024=true test
 ```
 
 [原生集成测试](src/test/java/io/rageval/controlplane/NativeLightRagGatewayIT.java) 使用合成文档、实际 LightRAG 服务和回环模拟模型。每组重复两轮。A 建库，B 挂载同轮快照，C 重新构建 BM25 和向量索引，D 只向模型发送指令和问题。测试按 `X-Call-Id` 核对上游请求、提供方、路由、冻结版本和报告资格。另一用例让回答请求返回无拒绝执行证据的 502，核对只发一次、检查点转为 `UNKNOWN` 且任务不能直接续跑。该演练不评估真实模型效果。
+
+### 本机 BGE-M3 集成验收
+
+可选验收使用与上面相同的 Worker 和合成文档，生成继续使用模拟服务。Java 直接将嵌入发往本机 Ollama 的 OpenAI 兼容端点。准备运行中的独立实例，预置 `bge-m3:latest`，事先从可信清单核对版本。测试只连接 `127.0.0.1`，不会拉取模型或修改服务设置。沿用上面的两个环境变量，按实际端口与已核准的摘要执行。
+
+```bash
+./mvnw -f control-plane/pom.xml -Dtest=NativeLightRagGatewayIT \
+  -Drageval.it.ollamaPort=11434 \
+  -Drageval.it.ollamaDigest=sha256:7907646426070047a77226ac3e684fbbe8410524f7b4a74d02837e43f2146bab test
+```
+
+[验收配置](src/test/java/io/rageval/controlplane/NativeEmbedding.java)在每个用例前后从 `/api/tags` 校验完整清单摘要。只为本机模型测试将网关读超时调整到 20 秒，调用上限为 30 秒，以涵盖模型冷启动。上例摘要来自本次验收，标签将来可能指向其他版本。若不符，停止并独立核实来源。标签检查无法替代受控环境的模型存储权限。
+
+2026-12-23 在独立的 Ollama 0.32.5 实例上实测上述版本，使用合成材料、同轮已核验快照、真实 1024 维嵌入和模拟生成。A/B/C、A/B/C/D 各执行两轮，分别有 38、40 次成功调用和同数账本行。两批均包含 20 个嵌入请求，共 496 个嵌入输入 Token（每批）。加 D 只增加 2 次生成。独立故障用例检查回答结果不明时禁止重发。数值只描述此测试输入，不能据此比较真实生成质量或成本。
 
 ## 启动与配置
 
@@ -78,6 +94,14 @@ JOBS_GOVERNANCE_ENABLED=true JOBS_DISPATCH_ENABLED=true ./mvnw -f control-plane/
 | `JOBS_GOVERNANCE_ENABLED` | 默认关闭。设为 `true` 开放套件、登记、审批、研究级启动、披露和审计接口。调度另由 `JOBS_DISPATCH_ENABLED` 控制 |
 | `JOBS_MAX_ACTIVE`、`JOBS_MAX_CASES` | 默认最多 2 个活动任务，每个计划的题目并发上限为 16。正式时延任务独占执行时段，每轮遵守冻结的预热及串行协议 |
 | `JOBS_POLL_MS`、`JOBS_LEASE_SECONDS` | 默认每 1000 毫秒扫描队列，租约为 90 秒。接管提升代次，原执行者的写入失效 |
+
+### 固定嵌入维度
+
+保管员先核验模型的不可变版本和原生向量长度。若显式指定维度，Java 的 `gateway.models` 条目只允许一条 `/v1/embeddings` 路由，且须与 `managed-deploy` 的 `models.embedding` 同时填写相同的 `dimensions` 正整数（1 至 65536）。例如 1024 维模型在两处都填 `1024`。生成模型不接受该字段，Closed-Book 不取得嵌入许可。
+
+- 维度进入连接配置、计划、Worker 探测摘要及缓存范围。LightRAG 还将维度写入索引身份，向原生进程传入 `EMBEDDING_DIM` 并关闭请求端缩维。未声明维度的现有部署继续使用原有协议，原生 LightRAG 默认 1536 维。
+- 重新部署后须重新冻结计划。准入发现不匹配时返回 409，显式请求其他维度时网关在派发前返回 422。对已登记维度的路由，网关在记成功和缓存之前检查返回的模型、批大小、索引顺序、向量长度和有限数值。派发后发现异常按 `INDETERMINATE` 处理，保留账本，禁止自动重试。
+- 同一台主机的开发环境可以为嵌入单独配置 `http://127.0.0.1:11434/v1` 和独立占位凭据。模型标签只表示请求名称，需另取经核验的完整清单摘要作为 `revision`。在隔离部署中固定模型文件，避免运行期间标签漂移。演示容器的回环地址指向容器自身。
 
 ### 从空目录准入
 

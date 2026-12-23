@@ -17,9 +17,10 @@ from rag_eval.runs.plans import digest_json
 from rag_eval_lightrag_adapter.adapter import (
     LightRAGAdapter,
     build_server_environment,
+    ingestion_identity,
     resolve_config,
 )
-from rag_eval_lightrag_adapter.gateway_bridge import NativeGateway
+from rag_eval_lightrag_adapter.gateway_bridge import NativeGateway, _validate_response
 
 CHAT = {"model": "chat", "messages": [{"role": "user", "content": "question"}]}
 EMBED = {"model": "embed", "input": ["passage"], "encoding_format": "float"}
@@ -456,6 +457,7 @@ async def test_managed_environment_and_health_pin_all_native_roles(
     assert "private-input" not in repr(env)
     assert "RAG_EVAL_MANAGED_MODELS" not in env
     assert env["EMBEDDING_USE_BASE64"] == "false" and env["RERANK_BINDING"] == "null"
+    assert env["EMBEDDING_DIM"] == "1536" and env["EMBEDDING_SEND_DIM"] == "false"
     assert env["LIGHTRAG_API_KEY"] == gateway.server_key != env["LLM_BINDING_API_KEY"]
     assert env["QUERY_LLM_BINDING_API_KEY"] not in (
         gateway.server_key,
@@ -541,3 +543,26 @@ def test_missing_or_mismatched_model_artifacts_block_initialization(
         monkeypatch.setenv("RAG_EVAL_MANAGED_MODELS", json.dumps(invalid))
         with pytest.raises(ValueError):
             NativeGateway()
+
+
+def test_pinned_native_vectors_bind_the_index_and_reject_drift(bindings, monkeypatch):
+    bindings["embedding"]["dimensions"] = 1024
+    monkeypatch.setenv("RAG_EVAL_MANAGED_MODELS", json.dumps(bindings))
+    gateway = NativeGateway()
+    gateway.endpoint = "http://127.0.0.1:9000/v1"
+    env = {}
+    config = resolve_config({"model": MODELS, "embedding_dimension": 1024})
+    gateway.configure(env, config)
+    assert env["EMBEDDING_DIM"] == "1024" and env["EMBEDDING_SEND_DIM"] == "false"
+    assert ingestion_identity(config)["embedding_dimension"] == 1024
+    for extra in ({}, {"embedding_dimension": 1536}):
+        drifted = resolve_config({"model": MODELS, **extra})
+        assert ingestion_identity(config) != ingestion_identity(drifted)
+        with pytest.raises(ValueError, match="embedding dimension"):
+            gateway.validate_config(drifted)
+    binding = gateway.bindings["embedding"]
+    data = {"model": "embed", "data": [{"index": 0, "embedding": VECTOR[:1024]}]}
+    _validate_response("/v1/embeddings", EMBED, data, binding)
+    data["data"][0]["embedding"] = VECTOR
+    with pytest.raises(GatewayFailure, match="indeterminate"):
+        _validate_response("/v1/embeddings", EMBED, data, binding)

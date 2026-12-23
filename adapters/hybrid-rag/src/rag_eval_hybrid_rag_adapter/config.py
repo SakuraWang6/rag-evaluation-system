@@ -6,6 +6,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from rag_eval.adapters.generation import GenerationModel, GenerationOptions
+from rag_eval.managed.model_routes import EmbeddingDimension
 
 
 class HybridModels(GenerationModel):
@@ -18,6 +19,7 @@ class HybridConfig(BaseModel):
 
     query_mode: Literal["hybrid"] = "hybrid"
     connection_mode: Literal["managed_worker"] = "managed_worker"
+    embedding_dimension: EmbeddingDimension | None = None
     chunk_size: int = Field(default=512, ge=1)
     chunk_overlap: int = Field(default=32, ge=0)
     rrf_k: int = Field(default=60, ge=0)

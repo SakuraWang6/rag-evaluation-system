@@ -18,6 +18,7 @@ from rag_eval.llm import (
     runtime_provider_config_digest,
 )
 from rag_eval.managed.engine import gateway_command, probe_worker
+from rag_eval.managed.model_routes import EmbeddingDimension
 from rag_eval.managed.protocols import VERSION_TREATMENT, protocol_by_version
 from rag_eval.managed.research import WorkerPin, _versioned
 from rag_eval.products import SystemConnection
@@ -35,6 +36,7 @@ class Route(_Record):
     provider: str = Field(pattern=r"^[a-z][a-z0-9_-]{1,63}$")
     model: str = Field(pattern=r"^[^\s@]+$", max_length=200)
     revision: str = Field(pattern=r"^[^\s@]+$", max_length=200)
+    dimensions: EmbeddingDimension | None = None
 
 
 class Installation(_Record):
@@ -68,6 +70,8 @@ class Configuration(_Record):
             not _versioned(route.revision) for route in self.models.values()
         ):
             raise ValueError("both immutable model revisions are required")
+        if self.models["llm"].dimensions is not None:
+            raise ValueError("only the embedding route can pin vector dimensions")
         if len({w.connection_id for w in self.workers.values()}) != len(self.workers):
             raise ValueError("each arm needs its own connection")
         for code, worker in self.workers.items():
@@ -153,6 +157,9 @@ def _install(
     profile = service.products.profiles.latest(adapter)
     worker = config.workers[code]
     overrides = {"query_mode": role["mode"]}
+    dimensions = config.models["embedding"].dimensions
+    if profile.retrieval_supported and dimensions is not None:
+        overrides["embedding_dimension"] = dimensions
     if adapter == "lightrag":
         overrides.update(
             context_policy=role["context"],
@@ -185,7 +192,7 @@ def _install(
     )
     routes = {
         name: {
-            **config.models[name].model_dump(),
+            **config.models[name].model_dump(exclude_none=True),
             "artifact": deployment.models[name].model_dump(mode="json"),
         }
         for name in ("llm", "embedding")
