@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from fastapi import HTTPException
 
 _METADATA = {"resolve", "resolve-suite", "freeze-report", "read-report"}
-_ENGINE = _METADATA | {"dispatch", "status", "publication-receipt", "stop"}
+_ENGINE = _METADATA | {"dispatch", "status", "publication-receipt", "stop", "review"}
 _CALLBACKS = {"admit", "heartbeat", "attempts", "receipt", "publish", "artifact"}
 
 

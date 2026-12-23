@@ -157,13 +157,18 @@ class GrantService {
 
     ObjectNode status(UUID id) {
         var matches = jdbc.query("""
-                SELECT j.registration_id,j.expires_at,j.revoked_at,study_classification(j.registration_id) FROM job_grants j
+                SELECT j.registration_id,j.expires_at,j.revoked_at,study_classification(j.registration_id),
+                       NOT EXISTS (SELECT FROM job_grants g WHERE g.registration_id=j.registration_id
+                         AND (g.revoked_at IS NOT NULL OR g.expires_at<=clock_timestamp())) AS batch_active,
+                       j.suite_id
+                FROM job_grants j
                 JOIN sealed_test_grants s USING(grant_id) WHERE j.grant_id=?
                 """, (rs, n) -> {
             var revoked = rs.getObject(3, OffsetDateTime.class);
             return store.mapper.createObjectNode().put("grant_id", id.toString())
                     .put("registration_id", rs.getString(1))
-                    .put("classification", rs.getString(4))
+                    .put("classification", rs.getString(4)).put("batch_active", rs.getBoolean(5))
+                    .put("suite_id", rs.getString(6))
                     .put("expires_at", rs.getObject(2, OffsetDateTime.class).toInstant().toString())
                     .put("revoked_at", revoked == null ? null : revoked.toInstant().toString());
         }, id);
@@ -171,9 +176,25 @@ class GrantService {
         return matches.getFirst();
     }
 
+    ObjectNode revocation(UUID id, String actor) {
+        var rows = jdbc.query("""
+                SELECT g.registration_id,g.suite_id,g.revoked_at,v.revoked_by,v.reason,r.study_id
+                FROM job_grants g JOIN execution_revocations v USING(grant_id,revoked_at)
+                JOIN experiment_registrations r USING(registration_id)
+                WHERE g.grant_id=? AND r.registered_by<>?
+                """, (rs, n) -> store.mapper.createObjectNode()
+                .put("grant_id", id.toString()).put("registration_id", rs.getString(1))
+                .put("suite_id", rs.getString(2)).put("scope", "REGISTRATION")
+                .put("revoked_at", rs.getObject(3, OffsetDateTime.class).toInstant().toString())
+                .put("revoked_by", rs.getString(4)).put("reason", rs.getString(5))
+                .put("study_id", rs.getString(6)), id, actor);
+        require(rows.size() == 1, 404, "REVOCATION_NOT_FOUND");
+        return rows.getFirst();
+    }
+
     ObjectNode revoke(UUID grantId, String actor, JsonNode body, boolean replay) {
         require(body.size() == 1, 422, "INVALID_REQUEST");
-        field(body, "reason");
+        String reason = field(body, "reason");
         var grants = jdbc.query("""
                 SELECT j.revoked_at, r.registered_by FROM job_grants j
                 JOIN sealed_test_grants s USING (grant_id, registration_id, suite_id)
@@ -189,8 +210,13 @@ class GrantService {
         OffsetDateTime at = replay ? grant.at() : jdbc.queryForObject("""
                 UPDATE job_grants SET revoked_at = clock_timestamp() WHERE grant_id = ? RETURNING revoked_at
                 """, OffsetDateTime.class, grantId);
+        if (!replay) {
+            jdbc.update("""
+                    INSERT INTO execution_revocations(grant_id, revoked_by, revoked_at, reason) VALUES (?,?,?,?)
+                    """, grantId, actor, at, reason);
+        }
         return store.mapper.createObjectNode().put("grant_id", grantId.toString())
-                .put("revoked_at", at.toInstant().toString());
+                .put("revoked_at", at.toInstant().toString()).put("scope", "REGISTRATION");
     }
 
     private record Revocation(OffsetDateTime at, String owner) {}

@@ -5,6 +5,7 @@ import static io.rageval.controlplane.jobs.Job.require;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import io.rageval.controlplane.api.GatewayException;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -84,6 +85,30 @@ class JobStore {
 
     void checkGrant(Job job) {
         require(authorized(job.registrationId(), job.grantId()), 403, "GRANT_REVOKED");
+    }
+
+    ArrayNode checkpoints(Job job) {
+        var recovery = mapper.createArrayNode();
+        jdbc.query("""
+                SELECT jsonb_strip_nulls(jsonb_build_object(
+                    'attempt_id', c.attempt_id, 'case_id', c.case_id, 'repetition', c.repetition, 'seed', c.seed,
+                    'binding_digest', c.binding_digest, 'status', c.status, 'receipt_ref', c.receipt_ref,
+                    'receipt_digest', c.receipt_digest, 'evidence_digest', c.evidence_digest))
+                FROM eval_case_checkpoints c JOIN eval_runs r USING (run_pk)
+                WHERE r.job_id = ? AND c.status <> 'FAILED' ORDER BY c.repetition, c.case_id
+                """, rs -> { recovery.add(json(rs.getString(1))); }, job.id());
+        return recovery;
+    }
+
+    boolean cancelled(Job job) {
+        return job.grantId() != null && jdbc.queryForObject(
+                "SELECT EXISTS(SELECT FROM study_cancellations WHERE study_id=?)", Boolean.class, job.studyId());
+    }
+
+    boolean publicationStarted(Job job) {
+        return jdbc.queryForObject("""
+                SELECT EXISTS (SELECT FROM run_events WHERE job_id = ? AND event_type = 'PUBLISHING')
+                """, Boolean.class, job.id());
     }
 
     void bind(Job job, String runId) {

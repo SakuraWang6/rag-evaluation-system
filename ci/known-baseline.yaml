@@ -160,10 +160,13 @@ platform_pytest:
   pytest: "9.1.1"
   test_paths:
     - platform/tests
-  expected_collected: 688
+  expected_collected: 691
   required_passed_node_ids:
     - platform/tests/rag_eval_platform/test_managed_qualification.py::test_reference_routes_are_pinned_and_fail_closed[C]
     - platform/tests/rag_eval_platform/test_managed_qualification.py::test_reference_routes_are_pinned_and_fail_closed[D]
+    - platform/tests/rag_eval_platform/test_managed_planning.py::test_controlled_cli_binds_complete_sealed_matrix_and_keeps_public_catalog_clean
+    - platform/tests/rag_eval_platform/test_managed_planning.py::test_plan_batch_rolls_back_and_rejects_member_or_installation_drift
+    - platform/tests/rag_eval_platform/test_managed_planning.py::test_managed_dev_cli_binds_owner_and_never_promotes_development
     - platform/tests/rag_eval_platform/test_managed_qualification.py::test_frozen_protocol_cannot_be_relaxed_or_reassigned
     - platform/tests/rag_eval_platform/test_native_formal_cutover.py::test_named_connections_survive_restart_and_bind_historical_experiments
     - platform/tests/rag_eval_platform/test_system_routing_and_readiness.py::test_mix_preflight_verifies_installed_source_and_capabilities[protected_text_modes]

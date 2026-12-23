@@ -40,6 +40,15 @@ class StudyProtocol:
             raise ValueError("unverified treatment")
 
 
+def protocol_by_version(version: str) -> StudyProtocol:
+    definition = _CATALOG.get(version)
+    if definition is None:
+        raise ValueError("unknown study protocol")
+    return protocol_for(
+        {"protocol": definition, "paired_comparison": ":".join(definition["pair"])}
+    )
+
+
 def protocol_for(analysis: dict[str, Any]) -> StudyProtocol:
     # Original immutable registrations predate an explicit protocol.
     raw = analysis.get("protocol", _CATALOG[ORIGINAL])

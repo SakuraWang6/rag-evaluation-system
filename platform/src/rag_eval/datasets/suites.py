@@ -586,7 +586,8 @@ class BenchmarkSuiteStore:
                 raise ValueError("suite member family registration mismatch")
 
     def release_split(
-        self, release_id: str, release_digest: str, source_digest: str
+        self, release_id: str, release_digest: str, source_digest: str,
+        *, expected_suite: tuple[str, int, str] | None = None,
     ) -> Split | None:
         """Check frozen membership without opening a document, question or Gold."""
         with closing(self._connect()) as db, db:
@@ -600,6 +601,7 @@ class BenchmarkSuiteStore:
                 (release_id,),
             ).fetchall()
             scope = None
+            matched = expected_suite is None
             for payload, split, pool in rows:
                 if payload is None:
                     raise ValueError("missing suite registration")
@@ -614,6 +616,10 @@ class BenchmarkSuiteStore:
                 ):
                     raise ValueError("release membership drift")
                 scope = manifest.split, manifest.pool_key
+                if expected_suite == (manifest.suite_key, manifest.revision, manifest.manifest_digest):
+                    matched = True
+            if not matched:
+                raise ValueError("plan no longer belongs to the registered suite revision")
             return scope[0] if scope is not None else None
 
     def verify(

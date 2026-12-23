@@ -37,7 +37,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--home", type=Path)
     subparsers = parser.add_subparsers(dest="command", required=True)
-    subparsers.add_parser("init")
+    init = subparsers.add_parser("init")
+    deployment = subparsers.add_parser("managed-deploy", help="pin an operator-reviewed gateway deployment")
+    deployment.add_argument("config", type=Path)
+    planning = subparsers.add_parser("create-suite-plans", help="freeze all controlled member plans")
+    planning.add_argument("suite_key")
+    planning.add_argument("revision", type=int)
+    planning.add_argument("--digest", required=True)
+    planning.add_argument("--deployment", required=True, help="managed-deploy digest")
+    planning.add_argument("--owner", help="required researcher subject for development only")
+    planning.add_argument("--seed", type=int, required=True)
+    planning.add_argument("--repetitions", type=int, default=1)
 
     public = subparsers.add_parser(
         "import-public", help="project a reviewed QASPER or TAT-QA JSON file and freeze suites"
@@ -60,6 +70,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     demo = subparsers.add_parser("quick-demo", help="build and verify ten synthetic development cases")
     demo.add_argument("--build-only", action="store_true", help="freeze suites without running the fake worker")
+
+    for command in (init, public, suite, demo):
+        command.add_argument("--managed", action="store_true", help="use a dedicated controlled home")
 
     system = subparsers.add_parser("register-system")
     system.add_argument("system_id")
@@ -126,8 +139,54 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
 
+def _controlled(paths: PlatformPaths, args: argparse.Namespace) -> object:
+    from rag_eval.datasets.curation import run_dataset_command
+    from rag_eval.managed.bindings import Batch
+    from rag_eval.managed.deployment import Configuration, provision
+    from rag_eval.managed.engine import _exclusive
+    from rag_eval.managed.planning import create_plans
+
+    secret = os.environ.get("RAG_EVAL_SERVICE_SECRET")
+    if not secret or len(secret.encode()) < 32 or not secret.strip():
+        raise ManagedHomeError
+    if (
+        args.command == "init" and paths.home.exists() and any(paths.home.iterdir())
+        and not (paths.home / ".rag-eval-managed-v1").is_file()
+    ):
+        raise ManagedHomeError
+    service = PlatformService(paths, managed_secret=secret, automatic_semantic_reviews=False)
+    if args.command == "init":
+        service.home_access.protect(secret)
+        return {"managed": True}
+    service.home_access.require_managed()
+    with _exclusive(paths.home / "managed" / "custodian.lock"):
+        if args.command == "managed-deploy":
+            return provision(service, Configuration.model_validate_json(args.config.read_bytes()))
+        if args.command == "create-suite-plans":
+            return create_plans(service, Batch(
+                suite_key=args.suite_key, revision=args.revision,
+                manifest_digest=args.digest.removeprefix("sha256:"),
+                deployment_digest=args.deployment, owner_id=args.owner,
+                seed=args.seed, repetitions=args.repetitions,
+            ))
+        if args.command == "quick-demo" and not args.build_only:
+            raise ValueError("controlled quick-demo only supports --build-only")
+        return run_dataset_command(service, args)
+
+
 def _run(args: argparse.Namespace) -> int:
     paths = PlatformPaths(args.home.expanduser() if args.home else PlatformPaths.from_environment().home)
+    if getattr(args, "managed", False) or args.command in {"managed-deploy", "create-suite-plans"}:
+        try:
+            result = _controlled(paths, args)
+        except ManagedHomeError:
+            raise
+        except (ValueError, OSError, RuntimeError, KeyError, sqlite3.Error) as exc:
+            # Controlled errors may otherwise print source values, paths or credentials.
+            print(f"{args.command}: controlled operation rejected ({type(exc).__name__})", file=sys.stderr)
+            return 2
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
     if args.command in {"import-public", "verify-suite", "quick-demo"}:
         from rag_eval.datasets.curation import run_dataset_command
 

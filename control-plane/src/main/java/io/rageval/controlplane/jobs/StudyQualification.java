@@ -9,6 +9,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.rageval.controlplane.config.GatewayProperties;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import org.springframework.stereotype.Component;
 
 /** Formal status is derived from the trusted plan identities, never a request flag. */
@@ -104,20 +105,23 @@ class StudyQualification {
         }
         var checked = new HashSet<String>();
         for (var plan : manifest.required("plans")) {
-            var research = plan.required("expected").required("research");
-            for (var id : research.required("required_models")) {
-                String model = id.asText();
-                boolean chat = model.equals(field(research, "generation_model"));
-                if (!checked.add(model + ":" + chat)) {
-                    continue;
-                }
-                var binding = gateway.models().stream().filter(m -> model.equals(
-                        m.provider() + "/" + m.model() + "@" + m.revision())).findFirst();
-                require(binding.isPresent(), 409, "MODEL_NOT_CONFIGURED");
-                var target = binding.get();
-                gateway.resolve(target.provider(), target.model(),
-                        chat ? "/v1/chat/completions" : "/v1/embeddings");
+            verifyModels(plan.required("expected").required("research"), checked);
+        }
+    }
+
+    void verifyModels(JsonNode research, Set<String> checked) {
+        for (var id : research.required("required_models")) {
+            String model = id.asText();
+            boolean chat = model.equals(field(research, "generation_model"));
+            if (!checked.add(model + ":" + chat)) {
+                continue;
             }
+            var binding = gateway.models().stream().filter(m -> model.equals(
+                    m.provider() + "/" + m.model() + "@" + m.revision())).findFirst();
+            require(binding.isPresent(), 409, "MODEL_NOT_CONFIGURED");
+            var target = binding.get();
+            gateway.resolve(target.provider(), target.model(),
+                    chat ? "/v1/chat/completions" : "/v1/embeddings");
         }
     }
 }

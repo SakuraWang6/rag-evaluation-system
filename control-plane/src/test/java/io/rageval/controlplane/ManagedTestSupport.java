@@ -28,8 +28,10 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.TestPropertySource;
 
 /** Real TCP handoffs on both sides, with a manual clock boundary for job scheduling. */
+@TestPropertySource(properties = "jobs.dispatch-enabled=false")
 abstract class ManagedTestSupport extends GatewayTestSupport {
     static final ManagedEngine ENGINE = new ManagedEngine();
     static final String PROXY = "integration-only-proxy-" + "z".repeat(32);
@@ -54,7 +56,6 @@ abstract class ManagedTestSupport extends GatewayTestSupport {
         settings.add("jobs.python-url", ENGINE::url);
         settings.add("jobs.hmac-secret", () -> ManagedEngine.SECRET);
         settings.add("jobs.proxy-secret", () -> PROXY);
-        settings.add("jobs.dispatch-enabled", () -> false);
         settings.add("jobs.max-active", () -> 1);
         settings.add("jobs.poll-ms", () -> 30);
     }
@@ -67,6 +68,10 @@ abstract class ManagedTestSupport extends GatewayTestSupport {
         for (String name : List.of("lost", "lose-receipt", "lose-attempt", "lose-artifact")) {
             Files.deleteIfExists(home.resolve(name));
         }
+        setupEngine();
+    }
+
+    void setupEngine() throws Exception {
         ENGINE.start(home, port);
     }
 

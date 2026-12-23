@@ -61,14 +61,14 @@ SPRING_PROFILES_ACTIVE=isrc ./mvnw spring-boot:run
 
 ## 托管任务
 
-调度默认关闭。在独立的受控目录中准备已核验的 Release、System 和通过 `create-experiment` 固定的运行计划。该目录须支持文件锁、硬链接和原子重命名，不能由单机实例同时挂载。用部署系统为两端注入同一份至少 32 字节的随机密钥，Java 读取 `JOBS_HMAC_SECRET`，Python 读取 `RAG_EVAL_SERVICE_SECRET`。它也保护待对账的磁盘回执，保留期内须能验证原密钥。网关使用另一份独立密钥。
+调度默认关闭。保管员在独立的受控目录中用 `managed-deploy` 固定安装及路由，再用 `create-suite-plans` 生成套件计划。普通单机 `create-experiment` 只能访问公开目录。该目录须支持文件锁、硬链接和原子重命名，不能由单机实例同时挂载。用部署系统为两端注入同一份至少 32 字节的随机密钥，Java 读取 `JOBS_HMAC_SECRET`，Python 读取 `RAG_EVAL_SERVICE_SECRET`。它也保护待对账的磁盘回执，保留期内须能验证原密钥。网关使用另一份独立密钥。
 
 在仓库根目录启动仅提供内部接口的 Python 实例，再在另一个终端启动控制面。
 
 ```sh
 RAG_EVAL_CONTROL_URL=http://127.0.0.1:8080 \
   .venv/bin/rag-eval --home "$MANAGED_HOME" serve --managed-worker --port 8765
-JOBS_DISPATCH_ENABLED=true ./mvnw -f control-plane/pom.xml spring-boot:run
+JOBS_GOVERNANCE_ENABLED=true JOBS_DISPATCH_ENABLED=true ./mvnw -f control-plane/pom.xml spring-boot:run
 ```
 
 | 设置 | 用途 |
@@ -78,6 +78,61 @@ JOBS_DISPATCH_ENABLED=true ./mvnw -f control-plane/pom.xml spring-boot:run
 | `JOBS_GOVERNANCE_ENABLED` | 默认关闭。设为 `true` 开放套件、登记、审批、研究级启动、披露和审计接口。调度另由 `JOBS_DISPATCH_ENABLED` 控制 |
 | `JOBS_MAX_ACTIVE`、`JOBS_MAX_CASES` | 默认最多 2 个活动任务，每个计划的题目并发上限为 16。正式时延任务独占执行时段，每轮遵守冻结的预热及串行协议 |
 | `JOBS_POLL_MS`、`JOBS_LEASE_SECONDS` | 默认每 1000 毫秒扫描队列，租约为 90 秒。接管提升代次，原执行者的写入失效 |
+
+### 从空目录准入
+
+先用临时 PostgreSQL、Redis、隔离的 Python 进程及模拟模型复现完整路径。仓库根目录的 `.venv` 需安装平台、测试依赖和 Hybrid 适配器。测试仅用 SQL 清理测试库和核对结果。
+
+```sh
+./mvnw -f control-plane/pom.xml -Dtest=ControlledWorkflowTest test
+```
+
+[ControlledWorkflowTest](src/test/java/io/rageval/controlplane/ControlledWorkflowTest.java) 从两篇合成论文生成开发和封存套件，分别验证开发调度与封存预览。模拟上游的路由只在集成测试中生效。实际部署须先核验模型不可变版本，确保 Java 的路由、模型能力与以下配置一致。Python 不接收真实提供方地址和凭据。部署配置和解释器由受控服务账号维护，请勿接收研究者上传的可执行文件。
+
+```sh
+# 在仓库根目录运行，MANAGED_HOME 指向空目录，服务密钥由部署系统注入
+managed_eval() { .venv/bin/rag-eval --home "$MANAGED_HOME" "$@"; }
+managed_eval init --managed
+managed_eval quick-demo --managed --build-only > demo.json
+cat > development.json <<EOF
+{
+  "protocol_version": "development/1",
+  "workers": {"dev": {"connection_id": "demo-hybrid", "python_executable": "$PWD/.venv/bin/python"}},
+  "verified_at": "2026-09-01T00:00:00Z",
+  "models": {
+    "llm": {"provider": "mock", "model": "test-chat", "revision": "r1"},
+    "embedding": {"provider": "mock", "model": "test-embed", "revision": "r1"}
+  }
+}
+EOF
+deployment=$(managed_eval managed-deploy development.json | jq -er .deployment_digest)
+jq -c '.[]' demo.json | while read -r suite; do
+  managed_eval create-suite-plans "$(echo "$suite" | jq -r .suite_key)" \
+    "$(echo "$suite" | jq -r .revision)" --digest "$(echo "$suite" | jq -r .manifest_digest)" \
+    --owner owner --seed 17 --deployment "$deployment" | jq -ec '.plans[]'
+done
+```
+
+开发套件必须指明研究者主体。将输出的每条 `{"experiment_id":"…","plan_digest":"sha256:…"}` 交给对应的研究者。本人经可信入口依次向 `POST /api/v1/development-admissions` 提交这条引用，再向 `POST /api/v1/jobs` 提交上一步返回的 `{"admission_id":"…"}`。两个请求各带独立的 `Idempotency-Key`。同键重放返回原资源。提交前会再次验证版本和主体。开发路径不申请封存授权，也不占额度。
+
+**生成封存计划**时，保管员在同一受控目录对审核过的来源及元数据执行以下命令。示例中的 `SOURCE`、`METADATA` 由保管员提供，`REVIEW_DIGEST` 来自 `import-public --managed --review-output` 的私有预览。已分配的冻结版本无需重新导入。
+
+```sh
+managed_eval import-public "$SOURCE" --managed --metadata "$METADATA" \
+  --review-digest "$REVIEW_DIGEST" --suite-key papers --holdout-families 1 > imported.json
+digest=$(jq -er '.suites[] | select(.split == "sealed_test") | .manifest_digest' imported.json)
+managed_eval verify-suite papers-internal-holdout 1 --managed --digest "$digest"
+deployment=$(managed_eval managed-deploy study.json | jq -er .deployment_digest)
+managed_eval create-suite-plans papers-internal-holdout 1 --digest "$digest" \
+  --deployment "$deployment" --seed 17 --repetitions 2 > registration-input.json
+```
+
+`study.json` 沿用上述配置格式，将 `protocol_version` 和 `workers` 一起替换。每组均须有独立 `connection_id` 和绝对解释器路径。
+
+- `native-context/1` 必选 A、B，二者使用同一 LightRAG 安装并在各自的 Worker 条目填写相同的 `expected_target_source_digest`。可选 C 为 Hybrid，D 为 Closed-Book。默认只给 D 分配生成模型。原生四组的可执行示例见 [NativeLightRagGatewayIT](src/test/java/io/rageval/controlplane/NativeLightRagGatewayIT.java) 和[合成输入](../platform/tests/rag_eval_platform/planning_inputs.py)。
+- `hybrid-version/1` 的 `baseline`、`candidate` 分别指向两个实际版本不同的 Hybrid 安装。保留相同模型、配置与计量规则。
+
+部署时仅在无文档的工作目录探测 Worker 健康状态。用返回的部署摘要一次冻结全部成员，复核套件、分区、Release、系统和 Worker 版本后才发布整批引用。重复执行相同命令得到同一批计划。封存命令不带 `--owner`，输出可直接作为 `POST /api/v1/suites` 的请求体，研究者随后通过 `POST /api/v1/studies` 和 `GET /api/v1/studies/{id}/preview` 查看规模与摘要。至此没有模型推理，也没有额度占位。
 
 ### 封存研究演练
 
@@ -115,7 +170,7 @@ JOBS_DISPATCH_ENABLED=true ./mvnw -f control-plane/pom.xml spring-boot:run
 
 #### 披露边界和正式资格
 
-[V4 迁移](src/main/resources/db/migration/V4__study_disclosures.sql) 将报告摘要与接收人、登记和有效期绑定。Python 在受控目录 `managed/reports/<study_id>/` 冻结版本，包含当次执行、裁决与案例视图的摘要。每次读取均先由 Java 签发一次性请求，Python 回调兑换后复验整批 Artifact 和版本，Java 在返回前复查授权。缺少版本返回 422，越权或失效返回 403，受控内容失配返回 409。撤销任一执行授权也会停止整批披露。响应禁止缓存，事件订阅和导出暂不开放。
+[V4 迁移](src/main/resources/db/migration/V4__study_disclosures.sql) 将报告摘要与接收人、登记和有效期绑定。Python 在受控目录 `managed/reports/<study_id>/` 冻结版本，包含当次执行、裁决与案例视图的摘要。每次读取均先由 Java 签发一次性请求，Python 回调兑换后复验整批 Artifact 和版本，Java 在返回前复查授权。缺少版本返回 422，越权或失效返回 403，受控内容失配返回 409。任一执行授权撤销或过期，整批已有披露也随即失效。独立撤销某一披露仅阻止该授权继续访问，不影响其余披露或已批准的执行。响应禁止缓存，事件订阅和导出暂不开放。
 
 合成演练、额外批次和获批例外只可用于探索。原文保护对照的正式预览要求 A/B 的 `ComparisonSpec`、分析契约、模型锁、实测版本和时延协议匹配，处理因素仅为上下文策略。登记采用 `answer_pass_rate`、A/B 配对、`v1` 评分、文档重采样、Holm 校正、无事后排除。报告按题、文档、领域分层汇总，缺判时不填通过率。确认性资格还要求真实执行记录满足注册方案、计量完整且证据覆盖达到阈值。资格本身不代表效果显著。盲评事件发生前不生成已完成的 `BlindProtocol`。
 
@@ -148,7 +203,14 @@ Worker 按操作接收许可。长时间建库可跨多次心跳，正式研究�
 - 同索引对照预先登记相同的 `index_snapshot`，含 `group_id` 和有序 `experiment_ids` 数组。先提交 A · Native Mix，再提交 B · Protected Text + KG。Java 绑定同登记、同授权、同成员的来源任务，B 等待 A 完成。Python 重新计算快照内容摘要，按轮次核对构建输入、来源回执和版本，再复制到隔离目录。
 - `POST /api/v1/jobs` 只接受 `{"admission_id":"<uuid>"}`。写入带 `Idempotency-Key`。同主体同操作的同键异文返回 `409 IDEMPOTENCY_CONFLICT`。通过 `GET /api/v1/jobs` 或 `GET /api/v1/jobs/{id}` 查看授权范围内的任务。研究者只可操作自己的开发任务。
 - `POST /api/v1/jobs/{id}/cancel` 和 `/resume` 带 `reason`，并将查询返回的 ETag 放入 `If-Match`。已进入发布阶段禁止取消。过期租约由调度器接管，在途结果未明时进入 `NEEDS_REVIEW`。
-- 审批者向 `POST /api/v1/jobs/{id}/resolve` 提交相同的版本头和 `attempt_id`、`evidence_digest`、`reason`、`disposition`。选择 `RECEIPT` 时 Python 须验明原尝试的受控回执与依据摘要相同。仅在核查证实未发出时才能选择 `NOT_DISPATCHED`，留存旧尝试审计并允许签发新 ID。以上两种决定后显式调用 `/resume`。选择 `TERMINATE` 则终止该任务。
+- 审批者向 `POST /api/v1/jobs/{id}/resolve` 提交相同的版本头和 `attempt_id`、`evidence_digest`、`reason`、`disposition`。选择 `RECEIPT` 时 Python 须验明原尝试的受控回执与依据摘要相同。仅在核查证实未发出时才能选择 `NOT_DISPATCHED`，留存旧尝试审计并允许签发新 ID。正常恢复时，在全部待查尝试处理完后显式调用 `/resume`。已取消研究只保全结果并停止。选择 `TERMINATE` 则终止该任务。
+
+[V7 迁移](src/main/resources/db/migration/V7__controlled_reviews.sql) 持久化研究取消和执行授权撤销决定。以下写操作也需要幂等键。
+
+- 研究发起人向 `POST /api/v1/studies/{id}/cancel` 提交 `{"reason":"…"}`。在同一事务锁定整批并停止分派。已核验结果保留，在途结果不明或已进入发布的任务隔离待查。`GET /api/v1/studies/{id}` 的 `cancellation` 为 `STOPPED_PENDING_REVIEW` 或 `STOPPED`。取消不会恢复额度，审批者核查后也不能续跑已取消的研究。
+- 独立审批者通过 `GET /api/v1/jobs/{id}/review` 获得 ETag、待查的 `attempt_id`、发送证据状态和原回执核验结果。只有验明的回执返回 `evidence_digest`。服务端在 `/resolve` 决定及真正恢复时复验原件。缺失或无效回执不能作为 `RECEIPT`，已有发送记录或本地回执时也不能声明未发送。
+- 发布复验异常时，核查结果单独返回 `publication`。原件恢复后，以当前 ETag 作 `If-Match`，向 `POST /api/v1/jobs/{id}/publication` 提交 `{"disposition":"RECONCILE","artifact_digest":"sha256:…","reason":"…"}`。Python 重验原 Run、Artifact 与全部逐题回执，Java 只补原记录和指标索引。失配时保留隔离。审批者可改用 `{"disposition":"TERMINATE","reason":"…"}` 终止，数据库将原运行标为 `quarantined`，保留磁盘原件。
+- `GET /api/v1/grants/{id}` 的 `batch_active` 反映整批执行授权是否有效。非登记人的审批者可通过 `GET /api/v1/grants/{id}/revocation` 核实撤销操作者、时间、范围和原始理由。进度和审计摘要不含该自由文本。升级前未采集的理由不作补写。
 
 ### 恢复与验证
 

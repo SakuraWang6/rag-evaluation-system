@@ -2,7 +2,6 @@ package io.rageval.controlplane.jobs;
 
 import static io.rageval.controlplane.jobs.Job.require;
 
-import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.rageval.controlplane.recovery.QueryRecovery.ReviewRequired;
 import io.rageval.controlplane.security.ExecutionPermit;
@@ -51,6 +50,7 @@ public class JobService {
         var candidates = store.find("""
                 WHERE j.status IN ('QUEUED','INTERRUPTED')
                   AND j.reason_code IS DISTINCT FROM 'RESOLVED'
+                  AND NOT EXISTS (SELECT FROM study_cancellations WHERE study_id=j.study_id)
                   AND NOT EXISTS (SELECT 1 FROM eval_jobs paused
                       WHERE paused.registration_id = j.registration_id
                         AND (paused.status = 'NEEDS_REVIEW' OR paused.reason_code = 'RESOLVED'))
@@ -95,15 +95,7 @@ public class JobService {
         payload.put("lease_epoch", epoch);
         payload.set("expected", job.plan());
         payload.set("execution_policy", job.policy());
-        ArrayNode recovery = payload.putArray("recovery");
-        jdbc.query("""
-                SELECT jsonb_strip_nulls(jsonb_build_object(
-                    'attempt_id', c.attempt_id, 'case_id', c.case_id, 'repetition', c.repetition, 'seed', c.seed,
-                    'binding_digest', c.binding_digest, 'status', c.status, 'receipt_ref', c.receipt_ref,
-                    'receipt_digest', c.receipt_digest, 'evidence_digest', c.evidence_digest))
-                FROM eval_case_checkpoints c JOIN eval_runs r USING (run_pk)
-                WHERE r.job_id = ? AND c.status <> 'FAILED' ORDER BY c.repetition, c.case_id
-                """, rs -> { recovery.add(store.json(rs.getString(1))); }, job.id());
+        payload.set("recovery", store.checkpoints(job));
         return new Lease(job.id(), job.planDigest(), epoch, payload);
     }
 

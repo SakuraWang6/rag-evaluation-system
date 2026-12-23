@@ -13,7 +13,6 @@ import io.rageval.controlplane.api.RequestDigest;
 import io.rageval.controlplane.gateway.CanonicalJson;
 import jakarta.servlet.http.HttpServletRequest;
 import java.net.URI;
-import java.util.Set;
 import java.util.UUID;
 import java.util.function.Function;
 import org.springframework.http.ResponseEntity;
@@ -32,8 +31,10 @@ class JobsController {
     private final JdbcTemplate jdbc;
     private final JobAdmission admission;
     private final TrustedIdentity identity;
+    private final JobReview review;
 
-    JobsController(JobStore store, JobAdmission admission, TrustedIdentity identity) {
+    JobsController(JobStore store, JobAdmission admission, TrustedIdentity identity, JobReview review) {
+        this.review = review;
         this.store = store;
         this.jdbc = store.jdbc;
         this.admission = admission;
@@ -77,7 +78,18 @@ class JobsController {
         });
     }
 
-    @PostMapping("/{id}/{action:cancel|resume|resolve}")
+    @GetMapping("/{id}/review")
+    ResponseEntity<ObjectNode> review(HttpServletRequest request, @PathVariable UUID id) {
+        return authenticated(request, id, "review", actor -> {
+            Job job = store.lock(id);
+            review.authorize(job, actor);
+            var result = review.view(job);
+            store.audit(actor.id(), id, "review", "ALLOW", null, null, null);
+            return ResponseEntity.ok().eTag(tag(job)).body(result);
+        });
+    }
+
+    @PostMapping("/{id}/{action:cancel|resume|resolve|publication}")
     ResponseEntity<ObjectNode> change(HttpServletRequest request, @PathVariable UUID id,
                                       @PathVariable String action, @RequestBody JsonNode body) {
         return write(request, id, action, body);
@@ -97,7 +109,8 @@ class JobsController {
         return authenticated(request, id, action, actor -> {
             boolean submit = id == null;
             boolean resolve = action.equals("resolve");
-            require(!resolve || actor.approver(), 403, "APPROVER_REQUIRED");
+            boolean publication = action.equals("publication");
+            require(!(publication || resolve) || actor.approver(), 403, "APPROVER_REQUIRED");
             String key = request.getHeader("Idempotency-Key");
             require(key != null && !key.isBlank() && key.length() <= 256, 400, "IDEMPOTENCY_KEY_REQUIRED");
             String keyDigest = ServiceTokens.digest(key.getBytes(UTF_8));
@@ -119,6 +132,9 @@ class JobsController {
                 job = store.lock(UUID.fromString((String) prior.get("result_ref")));
                 actor.authorize(job.owner(), job.grantId());
                 store.checkGrant(job);
+                if (publication || resolve) {
+                    review.authorize(job, actor);
+                }
                 store.audit(actor.id(), job.id(), "replay", "ALLOW", null, null, null);
                 return reply(job, submit);
             }
@@ -138,63 +154,34 @@ class JobsController {
                 String etag = request.getHeader("If-Match");
                 require(etag != null, 428, "PRECONDITION_REQUIRED");
                 require(etag.equals(tag(job)), 412, "PRECONDITION_FAILED");
-                require(body.size() == (resolve ? 4 : 1), 422, "INVALID_REQUEST");
+                if (publication || resolve) {
+                    review.authorize(job, actor);
+                }
+                require(publication || body.size() == (resolve ? 4 : 1), 422, "INVALID_REQUEST");
                 field(body, "reason");
                 switch (action) {
                     case "cancel" -> {
-                        require(!JobStore.TERMINAL.contains(job.status()) && !jdbc.queryForObject("""
-                                SELECT EXISTS (SELECT FROM run_events WHERE job_id = ? AND event_type = 'PUBLISHING')
-                                """, Boolean.class, id), 409, "CANNOT_CANCEL");
+                        require(!JobStore.TERMINAL.contains(job.status()) && !store.publicationStarted(job)
+                                && !store.cancelled(job), 409, "CANNOT_CANCEL");
                         store.stop(job, "CANCELLED", "OPERATOR_CANCELLED");
                     }
                     case "resume" -> {
-                        require(job.status().equals("INTERRUPTED"), 409, "CANNOT_RESUME");
+                        require(job.status().equals("INTERRUPTED") && !store.cancelled(job), 409, "CANNOT_RESUME");
                         store.stop(job, "QUEUED", "RESUME_REQUESTED");
                     }
-                    case "resolve" -> resolve(job, body);
+                    case "resolve" -> review.resolve(job, body);
+                    case "publication" -> review.publication(job, body);
                     default -> throw new GatewayException(404, "UNSUPPORTED_ROUTE");
                 }
                 job = store.lock(id);
             }
-            store.audit(actor.id(), job.id(), resolve ? field(body, "disposition") : action, "ALLOW",
+            String auditAction = publication ? "PUBLICATION_" + field(body, "disposition")
+                    : resolve ? field(body, "disposition") : action;
+            store.audit(actor.id(), job.id(), auditAction, "ALLOW",
                     submit ? null : field(body, "reason"), resolve ? uuid(body, "attempt_id") : null,
-                    resolve ? digest(body, "evidence_digest") : null);
+                    resolve ? digest(body, "evidence_digest") : body.path("artifact_digest").textValue());
             return reply(job, submit);
         });
-    }
-
-    private void resolve(Job job, JsonNode body) {
-        UUID attempt = uuid(body, "attempt_id");
-        String evidence = digest(body, "evidence_digest");
-        String disposition = field(body, "disposition");
-        require(job.status().equals("NEEDS_REVIEW") && jdbc.queryForObject("""
-                SELECT EXISTS (SELECT FROM eval_case_checkpoints JOIN eval_runs USING (run_pk)
-                    WHERE job_id = ? AND attempt_id = ? AND status = 'UNKNOWN')
-                """, Boolean.class, job.id(), attempt), 409, "UNKNOWN_ATTEMPT_REQUIRED");
-        if (disposition.equals("TERMINATE")) {
-            store.stop(job, "FAILED", "OPERATOR_TERMINATED");
-            return;
-        }
-        require(Set.of("RECEIPT", "NOT_DISPATCHED").contains(disposition), 422, "INVALID_DISPOSITION");
-        if (disposition.equals("NOT_DISPATCHED")) {
-            // Operator attestation cannot override contradictory dispatch evidence.
-            require(!jdbc.queryForObject("""
-                    SELECT EXISTS (SELECT FROM llm_usage_ledger WHERE attempt_id = ?
-                        AND outcome NOT IN ('LOCAL_CONCURRENCY','LOCAL_THROTTLE','CONNECT_FAILED',
-                            'UPSTREAM_429','UPSTREAM_502','UPSTREAM_503','UPSTREAM_REJECTED',
-                            'CIRCUIT_OPEN','DISPATCH_CANCELLED','QUOTA_UNAVAILABLE','INVALID_TOKEN_OPTIONS'))
-                    """, Boolean.class, attempt), 409, "NON_DISPATCH_UNPROVEN");
-        }
-        // RECEIPT remains UNKNOWN until Python re-reads the exact attested object on recovery.
-        jdbc.update("""
-                UPDATE eval_case_checkpoints SET evidence_digest = ?, reason_code = ?,
-                    status = ?, version = version + 1, updated_at = now() WHERE attempt_id = ?
-                """, evidence, disposition, disposition.equals("RECEIPT") ? "UNKNOWN" : "FAILED", attempt);
-        boolean unresolved = jdbc.queryForObject("""
-                SELECT EXISTS (SELECT FROM eval_case_checkpoints JOIN eval_runs USING (run_pk)
-                    WHERE job_id = ? AND status = 'UNKNOWN' AND evidence_digest IS NULL)
-                """, Boolean.class, job.id());
-        store.stop(job, unresolved ? "NEEDS_REVIEW" : "INTERRUPTED", unresolved ? "UNKNOWN_ATTEMPT" : "RESOLVED");
     }
 
     private static String tag(Job job) {

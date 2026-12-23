@@ -15,7 +15,7 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from rag_eval.datasets.curation import curation_store
-from rag_eval.managed.admission import Dispatch, resolve
+from rag_eval.managed.admission import Attempt, Dispatch, resolve
 from rag_eval.managed.engine import ManagedEngine, preflight
 from rag_eval.managed.receipts import publication
 from rag_eval.managed.reports import (
@@ -211,6 +211,24 @@ def create_managed_app(
                 raise HTTPException(422, "INVALID_STOP")
         await run_in_threadpool(engine.stop, job_id, scope, target)
         return Response(status_code=204)
+
+    @app.post(route + "/review")
+    async def review(job_id: UUID, request: Request):
+        body = await request.body()
+        scope = engine.tokens.verify(
+            request.headers.get("Authorization"), "review", str(job_id), body
+        )
+        data = json.loads(body)
+        if (
+            not isinstance(data, dict)
+            or not isinstance(data.get("publication"), bool)
+            or not isinstance(data.get("attempts"), list)
+        ):
+            raise HTTPException(422, "INVALID_REVIEW")
+        attempts = [Attempt.model_validate(row) for row in data["attempts"]]
+        return await run_in_threadpool(
+            engine.review, job_id, scope, attempts, data["publication"]
+        )
 
     @app.get(route + "/publication-receipt")
     def publication_receipt(job_id: UUID, request: Request):

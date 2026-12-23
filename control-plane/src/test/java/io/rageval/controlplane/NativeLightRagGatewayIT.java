@@ -5,22 +5,47 @@ import static org.awaitility.Awaitility.await;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.HashSet;
 import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /** Run explicitly with the isolated native Python runtime. Only the upstream models are simulated. */
 class NativeLightRagGatewayIT extends MeteredStudySupport {
+    @TempDir static Path inputs;
+
+    @Override
+    void setupEngine() throws Exception {
+        expectedTemperature = 0;
+        if (!Files.exists(inputs.resolve("suite.json"))) {
+            ENGINE.cli(home, "init", "--managed");
+            ENGINE.planningInputs(inputs, "native");
+            var deployment = mapper.readTree(ENGINE.cli(home, "managed-deploy", inputs.resolve("native-context.json").toString()));
+            var suite = mapper.readTree(ENGINE.cli(home, "import-public", "--managed", inputs.resolve("source.json").toString(),
+                    "--metadata", inputs.resolve("metadata.json").toString(), "--split", "sealed_test")).at("/suites/0");
+            String plans = ENGINE.cli(home, "create-suite-plans", suite.required("suite_key").asText(), "1",
+                    "--digest", suite.required("manifest_digest").asText(),
+                    "--deployment", deployment.required("deployment_digest").asText(), "--seed", "17", "--repetitions", "2");
+            Files.writeString(inputs.resolve("suite.json"), plans);
+            assertThat(requests).isEmpty();
+        }
+        ENGINE.start(home, port, true);
+    }
+
+    private UUID byArm(String code) {
+        return jdbc.queryForObject("""
+                SELECT job_id FROM eval_jobs JOIN study_arms USING(arm_id) WHERE arm_code=?
+                """, UUID.class, code);
+    }
+
     private ObjectNode startStudy(String arms) throws Exception {
-        ENGINE.stop();
-        Files.writeString(home.resolve("prepare-native"), "");
-        ENGINE.start(home, port);
         var catalog = postAs("curator", "custodian", "suites",
-                (ObjectNode) mapper.readTree(home.resolve("native-suite.json").toFile()), 201);
+                (ObjectNode) mapper.readTree(inputs.resolve("suite.json").toFile()), 201);
         var study = studyBody(List.of(UUID.fromString(catalog.required("suite_id").asText())));
         var codes = study.putArray("arm_codes");
         arms.chars().forEach(code -> codes.add(Character.toString(code)));
@@ -34,7 +59,7 @@ class NativeLightRagGatewayIT extends MeteredStudySupport {
         failAnswer = true;
         respondToRequest(this::upstream);
         startStudy("AB");
-        UUID job = jdbc.queryForObject("SELECT job_id FROM eval_jobs WHERE experiment_id='native-A'", UUID.class);
+        UUID job = byArm("A");
         dispatch(job);
         expect(job, "NEEDS_REVIEW");
         assertThat(count("""
@@ -59,11 +84,11 @@ class NativeLightRagGatewayIT extends MeteredStudySupport {
             return count("SELECT count(*) FROM eval_jobs WHERE status NOT IN ('COMPLETED','FAILED','NEEDS_REVIEW','CANCELLED')") == 0;
         });
         int builds = 0;
-        for (String arm : List.of("native-A", "native-B")) {
-            UUID job = jdbc.queryForObject("SELECT job_id FROM eval_jobs WHERE experiment_id=?", UUID.class, arm);
+        for (String arm : List.of("A", "B")) {
+            UUID job = byArm(arm);
             expect(job, "COMPLETED");
             ENGINE.verify(home, runId(job));
-            if (arm.equals("native-A")) {
+            if (arm.equals("A")) {
                 builds = extractions.get();
                 assertThat(builds).isPositive();
             } else {
@@ -72,7 +97,7 @@ class NativeLightRagGatewayIT extends MeteredStudySupport {
                         .isZero();
             }
             for (int round = 1; round <= 2; ++round) {
-                if (arm.equals("native-A")) {
+                if (arm.equals("A")) {
                     assertThat(count("""
                             SELECT count(DISTINCT route) FROM llm_usage_ledger
                             WHERE job_id=? AND phase='ingestion' AND repetition=? AND outcome='SUCCESS'
@@ -93,7 +118,7 @@ class NativeLightRagGatewayIT extends MeteredStudySupport {
         assertThat(closedAnswers.get()).isEqualTo(arms.contains("D") ? 2 : 0);
         assertThat(contextualAnswers.get()).isEqualTo(2);
         for (String arm : arms.substring(2).split("")) {
-            UUID job = jdbc.queryForObject("SELECT job_id FROM eval_jobs WHERE experiment_id=?", UUID.class, "native-" + arm);
+            UUID job = byArm(arm);
             expect(job, "COMPLETED");
             ENGINE.verify(home, runId(job));
             for (int round = 1; round <= 2; round++) {

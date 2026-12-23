@@ -27,12 +27,21 @@ class GovernanceController {
     private final SuiteCatalog catalog;
     private final StudyService studies;
     private final GrantService grants;
+    private final JobAdmission admission;
 
-    GovernanceController(GovernanceRequests requests, SuiteCatalog catalog, StudyService studies, GrantService grants) {
+    GovernanceController(GovernanceRequests requests, SuiteCatalog catalog, StudyService studies, GrantService grants,
+                         JobAdmission admission) {
+        this.admission = admission;
         this.requests = requests;
         this.catalog = catalog;
         this.studies = studies;
         this.grants = grants;
+    }
+
+    @PostMapping("/development-admissions")
+    ResponseEntity<ObjectNode> development(HttpServletRequest request, @RequestBody JsonNode body) {
+        return created("development-admissions", "admission_id", requests.run(request, "researcher",
+                "development.admit", null, body, (actor, id, replay) -> admission.development(id, actor, body, replay)));
     }
 
     @PostMapping("/suites")
@@ -69,6 +78,12 @@ class GovernanceController {
     ObjectNode progress(HttpServletRequest request, @PathVariable UUID id) {
         return requests.run(request, "researcher", "study.progress", id, null,
                 (actor, target, replay) -> studies.progress(target, actor));
+    }
+
+    @PostMapping("/studies/{id}/cancel")
+    ObjectNode cancel(HttpServletRequest request, @PathVariable UUID id, @RequestBody JsonNode body) {
+        return requests.run(request, "researcher", "study.cancel", id, body,
+                (actor, target, replay) -> studies.cancel(target, actor, body));
     }
 
     @GetMapping("/studies/{id}/events")
@@ -138,6 +153,12 @@ class GovernanceController {
         var result = requests.run(request, "approver", "grant.status", id, null,
                 (actor, target, replay) -> grants.status(target));
         return ResponseEntity.ok().eTag(result.hasNonNull("revoked_at") ? "\"grant-v2\"" : "\"grant-v1\"").body(result);
+    }
+
+    @GetMapping("/grants/{id}/revocation")
+    ObjectNode revocation(HttpServletRequest request, @PathVariable UUID id) {
+        return requests.run(request, "approver", "grant.revocation.read", id, null,
+                (actor, target, replay) -> grants.revocation(target, actor));
     }
 
     @PostMapping("/grants/{id}/revoke")

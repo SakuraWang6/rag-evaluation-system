@@ -129,8 +129,15 @@ class Checkpoints {
         if (job.status().equals("PUBLISHING")) {
             return;
         }
-        // Do not infer equality from a counter. Compare each frozen case,
-        // repetition and seed with the unique checkpoint at that coordinate.
+        complete(job);
+        jdbc.update("""
+                UPDATE eval_jobs SET status = 'PUBLISHING', version = version + 1, updated_at = now() WHERE job_id = ?
+                """, job.id());
+        store.event(job, "PUBLISHING");
+    }
+
+    private void complete(Job job) {
+        // Compare each frozen case, repetition and seed, including for an out-of-lease review.
         require(job.total() == job.completed() && jdbc.queryForObject("""
                 SELECT count(*) = ? FROM eval_runs r JOIN eval_case_checkpoints c USING (run_pk)
                 JOIN eval_jobs j USING (job_id) JOIN job_admissions a USING (admission_id)
@@ -139,14 +146,21 @@ class Checkpoints {
                     AND c.seed = (a.expected->>'seed')::bigint + (c.repetition - 1)
                     AND jsonb_exists(a.expected->'case_ids', c.case_id)
                 """, Boolean.class, job.total(), job.id()), 409, "CHECKPOINTS_INCOMPLETE");
-        jdbc.update("""
-                UPDATE eval_jobs SET status = 'PUBLISHING', version = version + 1, updated_at = now() WHERE job_id = ?
-                """, job.id());
-        store.event(job, "PUBLISHING");
+    }
+
+    void reconcile(Job job, JsonNode body) {
+        require("NEEDS_REVIEW".equals(job.status()) && !job.leased() && store.publicationStarted(job),
+                409, "PUBLICATION_REVIEW_REQUIRED");
+        complete(job);
+        project(job, body);
     }
 
     void artifact(Job job, JsonNode body) {
         require(job.status().equals("PUBLISHING"), 409, "PUBLISH_REQUIRED");
+        project(job, body);
+    }
+
+    private void project(Job job, JsonNode body) {
         String artifact = digest(body, "artifact_digest");
         String reference = field(body, "artifact_ref");
         String prefix = "runs/" + job.runId() + "/";

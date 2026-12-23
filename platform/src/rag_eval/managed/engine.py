@@ -18,9 +18,10 @@ from uuid import UUID, uuid4
 import httpx
 from fastapi import HTTPException
 
+from rag_eval.contracts.wire import WorkerHealthV2
 from rag_eval.execution import RunExecutor
 from rag_eval.execution_provider import ExecutionRequest
-from rag_eval.managed.admission import Admission, Dispatch, resolve
+from rag_eval.managed.admission import Admission, Attempt, Dispatch, resolve
 from rag_eval.managed.coordination import Execution, Rejected, Stopped
 from rag_eval.managed.receipts import ReceiptStore, publication
 from rag_eval.managed.research import GATEWAY_FACTORIES, managed_models, native_bindings
@@ -34,6 +35,30 @@ from rag_eval.worker.client import WorkerRemoteError
 from rag_eval.worker.process import WorkerCommand
 
 _LOG = logging.getLogger(__name__)
+
+
+def gateway_command(
+    command: WorkerCommand, models: dict[str, dict[str, object]]
+) -> WorkerCommand:
+    """Allow only logical routes. Even a health probe must not see provider secrets."""
+    if (
+        command.adapter_factory != GATEWAY_FACTORIES.get(command.adapter_id)
+        or command.environment.get("RAG_EVAL_CONNECTION_MODE") != "managed_worker"
+        or "RAG_EVAL_SERVICE_URL" in command.environment
+    ):
+        raise ValueError("expected a managed gateway Worker")
+    environment = {
+        "RAG_EVAL_CONNECTION_MODE": "managed_worker",
+        "RAG_EVAL_MANAGED_WORKER": "1",
+        "RAG_EVAL_MANAGED_MODELS": json.dumps(models),
+    }
+    for role in [*models, "query_llm"]:
+        model = models["llm" if role == "query_llm" else role]
+        environment[role.upper() + "_BINDING"] = "openai"
+        environment[role.upper() + "_MODEL"] = str(model["model"])
+    if cache := os.environ.get("TIKTOKEN_CACHE_DIR"):
+        environment["TIKTOKEN_CACHE_DIR"] = cache
+    return replace(command, environment=environment)
 
 
 def _managed_command(command: WorkerCommand, admitted: Admission) -> WorkerCommand:
@@ -57,17 +82,7 @@ def _managed_command(command: WorkerCommand, admitted: Admission) -> WorkerComma
         routes = {k.upper(): v for k, v in native_bindings(experiment).items()}
         if any(command.environment.get(k) != v for k, v in routes.items()):
             raise ValueError("resolved model routes differ from admission")
-        # Rebuild the launch environment. The target process must never see
-        # direct provider URLs, proxy settings, API keys, or import overrides.
-        environment = {
-            **routes,
-            "RAG_EVAL_CONNECTION_MODE": "managed_worker",
-            "RAG_EVAL_MANAGED_WORKER": "1",
-            "RAG_EVAL_MANAGED_MODELS": json.dumps(managed_models(experiment)),
-        }
-        if cache := os.environ.get("TIKTOKEN_CACHE_DIR"):
-            environment["TIKTOKEN_CACHE_DIR"] = cache
-        return replace(command, environment=environment)
+        return gateway_command(command, managed_models(experiment))
     environment = {
         key: value
         for key, value in command.environment.items()
@@ -93,16 +108,22 @@ def preflight(service: PlatformService, admitted: Admission) -> None:
         runtime_model_selection=experiment.runtime_model_selection,
     )
     command = _managed_command(resolved.command, admitted)
+    pin.check_health(probe_worker(service, resolved.provider, command), experiment)
+
+
+def probe_worker(
+    service: PlatformService, provider: str, command: WorkerCommand
+) -> WorkerHealthV2:
     with TemporaryDirectory(dir=service.paths.home) as temp:
         root = Path(temp)
         source, work = root / "source", root / "work"
         source.mkdir()
         work.mkdir()
-        handle = service.providers.get(resolved.provider).start(
+        handle = service.providers.get(provider).start(
             ExecutionRequest(command, uuid4().hex, root / "worker.log", source, work)
         )
         try:
-            pin.check_health(handle.client.health(), experiment)
+            return handle.client.health()
         finally:
             handle.stop()
 
@@ -114,6 +135,27 @@ def _exclusive(path: Path) -> Iterator[None]:
     with path.open("a") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
         yield
+
+
+def _verify_cases(
+    reader: ArtifactV2Reader,
+    receipts: ReceiptStore,
+    attempts: tuple[Attempt, ...] | list[Attempt],
+) -> None:
+    expected = {
+        (row.repetition, row.case_id): receipts.load(row)[0].case_digest
+        for row in attempts
+        if row.status == "VERIFIED"
+    }
+    if (
+        not expected
+        or not reader.verify().valid
+        or expected
+        != {
+            (case.repetition, case.case_id): case.case_digest for case in reader.cases()
+        }
+    ):
+        raise ValueError("publication differs from acknowledged cases")
 
 
 class ManagedEngine:
@@ -261,6 +303,34 @@ class ManagedEngine:
             raise HTTPException(409, "PLAN_DRIFT")
         return record
 
+    def review(
+        self, job_id: UUID, scope: Scope, attempts: list[Attempt], published: bool
+    ) -> dict:
+        """Read-only evidence for the current execution. Never accept a lease or launch a Worker."""
+        record = self.current(job_id, scope)
+        receipts = ReceiptStore(self.service.paths.home, record.run_id, self._secret)
+        result = {
+            "attempts": {
+                str(row.attempt_id): receipts.inspect(row)
+                for row in attempts
+                if row.status == "UNKNOWN"
+            }
+        }
+        if published:
+            try:
+                if record.state != RunRecordStateV2.COMPLETED:
+                    raise ValueError("no original completed record")
+                history = self.service.run_history
+                reader = history.artifact_reader(record.run_id)
+                _verify_cases(reader, receipts, attempts)
+                result["publication"] = {
+                    "state": "VERIFIED",
+                    **publication(history, record),
+                }
+            except (ValueError, OSError, KeyError, RuntimeError, TypeError):
+                result["publication"] = {"state": "INVALID"}
+        return result
+
     def stop(self, job_id: UUID, scope: Scope, target: RunRecordStateV2 | None) -> None:
         root = self.directory(job_id.hex)
         with _exclusive(root / "accept.lock"):
@@ -342,19 +412,11 @@ class ManagedEngine:
         if artifact.exists() or record.state == RunRecordStateV2.COMPLETED:
             # Includes a crash between the atomic rename and mark_completed.
             # Never start a Worker or overwrite an existing destination here.
-            expected = {
-                (row.repetition, row.case_id): execution.receipts.load(row)[
-                    0
-                ].case_digest
-                for row in execution.dispatch.recovery
-                if row.status == "VERIFIED"
-            }
-            reader = ArtifactV2Reader(artifact)
-            if not reader.verify().valid or expected != {
-                (case.repetition, case.case_id): case.case_digest
-                for case in reader.cases()
-            }:
-                raise ValueError("publication differs from acknowledged cases")
+            _verify_cases(
+                ArtifactV2Reader(artifact),
+                execution.receipts,
+                execution.dispatch.recovery,
+            )
             execution.publish()
             if record.state == RunRecordStateV2.RUNNING:
                 return service.run_records.mark_completed(run_id)

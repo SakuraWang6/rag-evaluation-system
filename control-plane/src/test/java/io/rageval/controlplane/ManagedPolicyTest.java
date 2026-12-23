@@ -79,36 +79,119 @@ class ManagedPolicyTest extends ManagedTestSupport {
     @Test
     void operatorReceiptRequiresTheExactOriginalPersistedCase() throws Exception {
         seal();
-        UUID job = submit(admit("one"));
+        UUID job = submit(admit("model"));
         interrupt(job, "receipt", 1);
-        var proof = mapper.readTree(home.resolve("lost").toFile());
-        var path = home.resolve(proof.required("receipt_ref").asText());
-        var offline = Files.move(path, path.resolveSibling("offline"));
+        // Simulate a storage outage. No attempt ID or digest is read from the fixture.
+        var directory = home.resolve("managed").resolve(runId(job)).resolve("receipts");
+        var offline = Files.move(directory, directory.resolveSibling("offline"));
         expire(job);
         ENGINE.start(home, port);
         dispatch(job);
         expect(job, "NEEDS_REVIEW");
-        UUID original = jdbc.queryForObject(
-                "SELECT attempt_id FROM eval_case_checkpoints WHERE status='UNKNOWN'", UUID.class);
-        Files.move(offline, path);
-        // An operator may request re-verification. The decision alone never verifies a case.
-        assertThat(resolve(job, original, "RECEIPT").status()).isEqualTo(200);
+        String url = JOBS + "/" + job + "/review";
+        for (String role : new String[]{"researcher", "approver"}) {
+            var owner = Map.of("X-Principal-Id", "researcher-1", "X-Role", role, "X-Proxy-Secret", PROXY);
+            assertThat(exchange("GET", url, null, owner).status()).isEqualTo(403);
+        }
+        var missing = exchange("GET", url, null, operator());
+        assertThat(missing.status()).as(missing.body().toString()).isEqualTo(200);
+        var row = missing.body().at("/attempts/0");
+        assertThat(row.required("receipt_state").asText()).isEqualTo("MISSING");
+        assertThat(row.required("dispatch_evidence").asBoolean()).isTrue();
+        UUID original = UUID.fromString(row.required("attempt_id").asText());
+        assertThat(resolve(job, original, "RECEIPT").status()).isEqualTo(409);
+        assertThat(resolve(job, original, "NOT_DISPATCHED").status()).isEqualTo(409);
+        Files.move(offline, directory);
+        var found = exchange("GET", url, null, operator());
+        assertThat(found.body().toString()).doesNotContain("case_id", "receipt_ref", "private-answer",
+                "gold", "token", "private-prompt", "managed/", "path", "binding_digest");
+        assertThat(found.body().at("/attempts/0/receipt_state").asText()).isEqualTo("VERIFIED");
+        assertThat(resolve(job, original, "RECEIPT").status()).isEqualTo(409);
+        assertThat(change(job, "resume", mapper.createObjectNode()).status()).isEqualTo(409);
+        assertThat(count("SELECT completed FROM eval_jobs")).isZero();
+        var decision = mapper.createObjectNode().put("disposition", "RECEIPT")
+                .put("attempt_id", original.toString()).put("evidence_digest", found.body().at("/attempts/0/evidence_digest").asText());
+        assertThat(change(job, "resolve", decision).status()).isEqualTo(200);
+        // Even after an approval, loss before resume must not start a replacement query.
+        Files.move(directory, offline);
         assertThat(change(job, "resume", mapper.createObjectNode()).status()).isEqualTo(200);
         dispatch(job);
         expect(job, "NEEDS_REVIEW");
-        assertThat(count("SELECT completed FROM eval_jobs")).isZero();
-        assertThat(queries(job)).hasSize(1);
-        var decision = mapper.createObjectNode().put("disposition", "RECEIPT")
-                .put("attempt_id", original.toString()).put("evidence_digest", proof.required("receipt_digest").asText());
+        assertThat(exchange("GET", url, null, operator()).body().at("/attempts/0/previously_attested").asBoolean()).isTrue();
+        assertThat(resolve(job, original, "NOT_DISPATCHED").status()).isEqualTo(409);
+        Files.move(offline, directory);
         assertThat(change(job, "resolve", decision).status()).isEqualTo(200);
         assertThat(change(job, "resume", mapper.createObjectNode()).status()).isEqualTo(200);
         dispatch(job);
         expect(job, "COMPLETED");
         assertThat(queries(job)).hasSize(1);
+        assertThat(requests).hasSize(1);
         assertThat(count("SELECT count(*) FROM eval_case_checkpoints WHERE attempt_id=? AND status='VERIFIED'",
                 original)).isOne();
         assertThat(count("SELECT count(*) FROM job_grants WHERE grant_id=?", grant)).isOne();
+        assertThat(count("SELECT count(*) FROM job_audit WHERE job_id=? AND decision='DENY' AND action='review'", job))
+                .isEqualTo(2);
+        assertThat(count("SELECT count(*) FROM job_audit WHERE job_id=? AND decision='ALLOW' AND action='RECEIPT'", job))
+                .isEqualTo(2);
         ENGINE.verify(home, runId(job));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void publicationReviewNeverStartsAWorkerOrMutatesTheOriginal(boolean restore) throws Exception {
+        seal();
+        UUID job = submit(admit("model"));
+        interrupt(job, "artifact", 1);
+        var manifest = run(job).resolve("artifact-v2/artifact.json");
+        byte[] published = Files.readAllBytes(manifest);
+        var modified = Files.getLastModifiedTime(manifest);
+        var offline = Files.move(manifest, manifest.resolveSibling("offline"));
+        expire(job);
+        ENGINE.start(home, port);
+        dispatch(job);
+        expect(job, "NEEDS_REVIEW");
+        assertThat(count("SELECT count(*) FROM eval_case_checkpoints WHERE status='UNKNOWN'")).isZero();
+        var url = JOBS + "/" + job + "/review";
+        var blocked = exchange("GET", url, null, operator());
+        assertThat(blocked.body().at("/publication/state").asText()).as(blocked.body().toString()).isEqualTo("INVALID");
+        assertThat(blocked.body().required("attempts")).isEmpty();
+        var invalid = mapper.createObjectNode().put("disposition", "RECONCILE").put("artifact_digest", EVIDENCE);
+        assertThat(change(job, "publication", invalid).status()).isEqualTo(409);
+        assertThat(callback(job, "PUT", "artifact", mapper.createObjectNode()).status()).isEqualTo(409);
+        assertThat(count("SELECT count(*) FROM eval_run_metrics_index")).isZero();
+        if (restore) {
+            Files.move(offline, manifest);
+            assertThat(change(job, "publication", invalid).status()).isEqualTo(409);
+            var review = exchange("GET", url, null, operator());
+            assertThat(review.body().at("/publication/state").asText()).as(review.body().toString()).isEqualTo("VERIFIED");
+            assertThat(review.body().toString()).doesNotContain("metrics", "artifact_ref", "receipt_ref", "case_id");
+            String pin = review.body().at("/publication/artifact_digest").asText();
+            var headers = new HashMap<>(operator());
+            headers.put("If-Match", review.header("ETag"));
+            headers.put("Idempotency-Key", randomUUID().toString());
+            var decision = invalid.deepCopy().put("artifact_digest", pin);
+            for (int i = 0; i < 2; i++) {
+                var result = exchange("POST", JOBS + "/" + job + "/publication", decision, headers);
+                assertThat(result.status()).as(result.body().toString()).isEqualTo(200);
+                assertThat(result.body().path("status").asText()).isEqualTo("COMPLETED");
+            }
+            assertThat(count("SELECT count(*) FROM eval_run_metrics_index WHERE artifact_digest=?", pin)).isGreaterThanOrEqualTo(7);
+            assertThat(count("SELECT count(*) FROM run_events WHERE event_type='COMPLETED'")).isOne();
+            assertThat(Files.readAllBytes(manifest)).isEqualTo(published);
+            assertThat(Files.getLastModifiedTime(manifest)).isEqualTo(modified);
+            ENGINE.verify(home, runId(job));
+        } else {
+            assertThat(change(job, "publication", mapper.createObjectNode().put("disposition", "TERMINATE")).status())
+                    .isEqualTo(200);
+            assertThat(status(job)).isEqualTo("FAILED");
+            assertThat(count("SELECT count(*) FROM eval_runs WHERE record_state='quarantined'")).isOne();
+            assertThat(count("SELECT count(*) FROM job_audit WHERE action='PUBLICATION_TERMINATE' AND decision='ALLOW'")).isOne();
+            assertThat(Files.readAllBytes(offline)).isEqualTo(published);
+        }
+        assertThat(count("SELECT lease_epoch FROM eval_jobs")).isEqualTo(2);
+        assertThat(count("SELECT count(*) FROM job_grants")).isOne();
+        assertThat(requests).hasSize(1);
+        assertThat(queries(job)).hasSize(1);
     }
 
     @Test

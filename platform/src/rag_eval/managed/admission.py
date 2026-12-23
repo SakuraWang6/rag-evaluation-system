@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from rag_eval.contracts.run import ExperimentSpec
 from rag_eval.datasets.curation import curation_store
+from rag_eval.managed.bindings import binding
 from rag_eval.managed.protocols import VERSION_TREATMENT
 from rag_eval.managed.research import GATEWAY_FACTORIES, Research
 from rag_eval.runs.index_snapshots import IndexRegistration
@@ -82,6 +83,7 @@ class Admission:
     catalog: FormalDatasetReleaseService
     split: Split
     research: Research
+    suite_binding: dict | None = None
 
     def metadata(self) -> dict[str, object]:
         protocol = self.experiment.latency_protocol
@@ -130,6 +132,7 @@ class Admission:
             )
             compared["adapter"] = adapter
         return {
+            **({"suite_binding": self.suite_binding} if self.suite_binding else {}),
             "experiment_id": self.plan.experiment_id,
             "plan_ref": self.reference.path,
             "plan_digest": self.reference.digest,
@@ -214,12 +217,12 @@ class Admission:
 
 
 def _catalog(
-    service: PlatformService, plan: ResolvedRunPlanV2
+    service: PlatformService, plan: ResolvedRunPlanV2, suite_binding: dict | None = None
 ) -> tuple[FormalDatasetReleaseService, Split]:
     public = service.formal_datasets
     if public is None:
         raise ValueError("release service unavailable")
-    if not (service.paths.product / "curation").exists():
+    if not suite_binding and not (service.paths.product / "curation").exists():
         return public, "dev"
 
     # The curator retains both partitions. Only a published development
@@ -228,13 +231,24 @@ def _catalog(
     store = curation_store(service)
     pin = plan.benchmark_release
     split = store.release_split(
-        pin.release_id, pin.release_digest, plan.original_document.source_sha256
+        pin.release_id,
+        pin.release_digest,
+        plan.original_document.source_sha256,
+        expected_suite=(
+            (
+                suite_binding["suite_key"],
+                suite_binding["revision"],
+                suite_binding["manifest_digest"],
+            )
+            if suite_binding
+            else None
+        ),
     )
     try:
         private = store.formal.releases.get(pin.release_id)
     except FileNotFoundError:
-        if split == "sealed_test":
-            raise ValueError("missing sealed release") from None
+        if split == "sealed_test" or suite_binding:
+            raise ValueError("missing controlled release") from None
         return public, "dev"
     if split is None or private.release_digest != pin.release_digest:
         raise ValueError("unregistered or conflicting release")
@@ -257,7 +271,8 @@ def resolve(service: PlatformService, experiment_id: str) -> Admission:
         digest="sha256:" + hashlib.sha256(path.read_bytes()).hexdigest(),
     )
     plan = store.get(reference)
-    catalog, split = _catalog(service, plan)
+    bound = binding(service.paths.home, experiment_id, reference.digest)
+    catalog, split = _catalog(service, plan, bound)
     releases = catalog.releases
     release = releases.get(plan.benchmark_release.release_id)
     report = releases.reports.get(release.validation_report_digest)
@@ -298,4 +313,17 @@ def resolve(service: PlatformService, experiment_id: str) -> Admission:
             or experiment.adapter_config["query_mode"] not in profile.query_modes
         ):
             raise ValueError("worker profile does not support the registered mode")
-    return Admission(experiment, plan, reference, catalog, split, research)
+    if bound:
+        from rag_eval.managed.deployment import Deployment
+
+        deployment = Deployment.load(service, bound["deployment_digest"])
+        arm = deployment.arms[bound["arm_code"]]
+        if (
+            arm.pin != research.pin
+            or arm.system != plan.system
+            or arm.connection_id != experiment.connection_id
+            or arm.connection_digest != experiment.connection_digest
+            or (split == "dev") != bool(bound["owner_id"])
+        ):
+            raise ValueError("managed deployment or partition drift")
+    return Admission(experiment, plan, reference, catalog, split, research, bound)

@@ -48,13 +48,45 @@ final class ManagedEngine {
         return builder;
     }
 
+    String cli(Path home, String... args) throws Exception {
+        var command = new ArrayList<>(List.of("--home", home.toString()));
+        command.addAll(List.of(args));
+        return execute(python("rag_eval.cli", command.toArray(String[]::new)));
+    }
+
+    void planningInputs(Path inputs, String mode) throws Exception {
+        execute(python("tests.rag_eval_platform.planning_inputs", inputs.toString(), mode));
+    }
+
+    private String execute(ProcessBuilder builder) throws Exception {
+        builder.environment().put("RAG_EVAL_SERVICE_SECRET", SECRET);
+        var output = Files.createTempFile("custodian", ".log");
+        var task = builder.redirectOutput(output.toFile()).start();
+        try {
+            assertThat(task.waitFor(60, TimeUnit.SECONDS)).isTrue();
+            String value = Files.readString(output);
+            assertThat(task.exitValue()).as(value).isZero();
+            return value;
+        } finally {
+            task.destroyForcibly();
+            Files.deleteIfExists(output);
+        }
+    }
+
     void start(Path home, int controlPort) throws Exception {
+        start(home, controlPort, false);
+    }
+
+    void start(Path home, int controlPort, boolean production) throws Exception {
         if (process != null && process.isAlive()) {
             return;
         }
         var log = home.resolve("engine.log");
-        var builder = python("tests.rag_eval_platform.managed_fixture", home.toString(), Integer.toString(port),
-                "http://127.0.0.1:" + controlPort);
+        String url = "http://127.0.0.1:" + controlPort;
+        var builder = production
+                ? python("rag_eval.cli", "--home", home.toString(), "serve", "--managed-worker", "--port", Integer.toString(port))
+                : python("tests.rag_eval_platform.managed_fixture", home.toString(), Integer.toString(port), url);
+        builder.environment().put("RAG_EVAL_CONTROL_URL", url);
         builder.environment().put("RAG_EVAL_SERVICE_SECRET", SECRET);
         process = builder.redirectOutput(ProcessBuilder.Redirect.appendTo(log.toFile())).start();
         await().atMost(Duration.ofSeconds(20)).until(() -> {

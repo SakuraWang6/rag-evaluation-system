@@ -10,6 +10,8 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.Executors;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class StudyLifecycleTest extends GovernanceSupport {
     private static final String OWNER = "researcher-1";
@@ -60,8 +62,9 @@ class StudyLifecycleTest extends GovernanceSupport {
         return registration.put("study_id", id);
     }
 
-    @Test
-    void authenticatedPythonCatalogAndWorkerCompleteARealSyntheticPair() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void authenticatedPythonCatalogAndWorkerCompleteARealSyntheticPair(boolean expiry) throws Exception {
         var registered = startPair();
         String id = registered.remove("study_id").asText();
         for (String name : List.of("sealed-A", "sealed-B")) {
@@ -86,13 +89,138 @@ class StudyLifecycleTest extends GovernanceSupport {
                 + "&report_digest=" + frozen.get("report_digest").asText();
         assertThat(read(path).status()).isEqualTo(403);
         var recipient = headers("recipient", ROLE);
-        assertThat(exchange("GET", path, null, recipient).status()).isEqualTo(200);
+        var report = exchange("GET", path, null, recipient);
+        assertThat(report.status()).isEqualTo(200);
+        var row = report.body().required("case_index").get(0);
+        String detail = API + "runs/" + row.required("run_id").asText() + "/cases/" + row.required("case_id").asText()
+                + "?repetition=1&disclosure_id=" + access + "&report_digest=" + frozen.required("report_digest").asText();
+        assertThat(exchange("GET", detail, null, recipient).status()).isEqualTo(200);
         UUID grant = jdbc.queryForObject("SELECT grant_id FROM sealed_test_grants", UUID.class);
-        assertThat(write("reviewer", "approver", API + "grants/" + grant + "/revoke",
-                mapper.createObjectNode().put("reason", "end access"), "end-access").status()).isEqualTo(200);
+        String resource = API + "grants/" + grant;
+        var auditor = headers("auditor", "approver");
+        if (expiry) {
+            jdbc.update("UPDATE job_grants SET expires_at=now() WHERE grant_id=?", grant);
+        } else {
+            String reason = "stop access after controlled inspection";
+            var command = mapper.createObjectNode().put("reason", reason);
+            var decision = write("reviewer", "approver", resource + "/revoke", command, "end-access");
+            assertThat(decision.status()).isEqualTo(200);
+            assertThat(write("reviewer", "approver", resource + "/revoke", command, "end-access").body())
+                    .isEqualTo(decision.body());
+            assertThat(write("reviewer", "approver", resource + "/revoke",
+                    command.deepCopy().put("reason", "rewrite"), "end-access").status()).isEqualTo(409);
+            ENGINE.stop();
+            ENGINE.start(home, port);
+            String decisionUrl = resource + "/revocation";
+            var record = exchange("GET", decisionUrl, null, auditor);
+            assertThat(record.status()).as(record.body().toString()).isEqualTo(200);
+            assertThat(record.header("Cache-Control")).isEqualTo("no-store");
+            assertThat(record.body().required("reason").asText()).isEqualTo(reason);
+            assertThat(record.body().required("revoked_at")).isEqualTo(decision.body().required("revoked_at"));
+            assertThat(record.body().required("revoked_by").asText()).isEqualTo("reviewer");
+            assertThat(record.body().required("study_id").asText()).isEqualTo(id);
+            assertThat(record.body().required("registration_id")).isEqualTo(registered.required("registration_id"));
+            assertThat(record.body().required("scope").asText()).isEqualTo("REGISTRATION");
+            assertThat(read(decisionUrl).status()).isEqualTo(403);
+            assertThat(exchange("GET", decisionUrl, null, headers(OWNER, "approver")).status()).isEqualTo(404);
+            assertThat(count("SELECT count(*) FROM execution_revocations")).isOne();
+            var audit = exchange("GET", API + "audit-logs?registration_id=" + registered.required("registration_id").asText(),
+                    null, auditor);
+            assertThat(audit.body().toString()).contains("grant.revoke").doesNotContain(reason);
+            assertThat(read(API + "studies/" + id).body().toString()).doesNotContain(reason);
+        }
+        var status = exchange("GET", resource, null, auditor);
+        assertThat(status.body().required("batch_active").asBoolean()).isFalse();
+        assertThat(exchange("GET", API + "disclosures/" + access, null, auditor).body().required("active").asBoolean()).isFalse();
+        assertThat(count("SELECT count(*) FROM grant_arms")).isEqualTo(2);
         assertThat(exchange("GET", path, null, recipient).status()).isEqualTo(403);
+        assertThat(exchange("GET", detail, null, recipient).status()).isEqualTo(403);
+        assertThat(write("reviewer", "approver", API + "disclosures", permission, "independent").status()).isEqualTo(403);
         assertThat(write("curator", "custodian", API + "reports", registered, "published").status()).isEqualTo(403);
         assertThat(write("reviewer", "approver", API + "disclosures", permission, "new").status()).isEqualTo(403);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"receipt", "artifact"})
+    void cancellationFencesAllJobsButRetainsEvidenceForReview(String failure) throws Exception {
+        var registered = startPair();
+        String path = API + "studies/" + registered.remove("study_id").asText();
+        UUID job = jdbc.queryForObject("SELECT job_id FROM eval_jobs WHERE experiment_id='sealed-A'", UUID.class);
+        interrupt(job, failure, 1);
+        boolean publication = failure.equals("artifact");
+        var original = publication ? artifact(job) : null;
+        var body = mapper.createObjectNode().put("reason", "sensitive cancellation");
+        String url = path + "/cancel";
+        assertThat(write("another", ROLE, url, body, "stop").status()).isEqualTo(404);
+        assertThat(write("reviewer", "approver", url, body, "stop").status()).isEqualTo(403);
+        assertThat(count("SELECT count(*) FROM study_cancellations")).isZero();
+        var response = write(OWNER, ROLE, url, body, "stop");
+        assertThat(response.status()).as(response.body().toString()).isEqualTo(200);
+        assertThat(response.body().required("cancellation").asText()).isEqualTo("STOPPED_PENDING_REVIEW");
+        assertThat(response.body().toString()).doesNotContain("job_id", "case", "score", "sensitive", "sealed-A", "run_id");
+        int events = count("SELECT count(*) FROM run_events");
+        for (var key : List.of("stop", "retry")) {
+            assertThat(write(OWNER, ROLE, url, body, key).body()).isEqualTo(response.body());
+        }
+        assertThat(count("SELECT count(*) FROM run_events")).isEqualTo(events);
+        assertThat(count("SELECT count(*) FROM eval_jobs WHERE status='CANCELLED'")).isOne();
+        assertThat(count("SELECT count(*) FROM eval_jobs WHERE status='NEEDS_REVIEW'")).isOne();
+        assertThat(count("SELECT count(*) FROM study_cancellations")).isOne();
+        assertThat(count("SELECT count(*) FROM audit_logs WHERE action='study.cancel' AND decision='DENY'")).isEqualTo(2);
+        assertThat(count("SELECT count(*) FROM audit_logs WHERE action='study.cancel' AND decision='ALLOW'")).isPositive();
+        assertThat(write(OWNER, ROLE, path + "/start", registered, "retry-start").status()).isEqualTo(409);
+        assertThat(jobs.claim("new-lease", 2)).isEmpty();
+        ENGINE.start(home, port);
+        var review = exchange("GET", JOBS + "/" + job + "/review", null, operator());
+        assertThat(review.status()).as(review.body().toString()).isEqualTo(200);
+        if (publication) {
+            assertThat(artifact(job)).isEqualTo(original);
+            assertThat(count("SELECT count(*) FROM eval_case_checkpoints WHERE status='VERIFIED'")).isOne();
+            var command = mapper.createObjectNode().put("disposition", "RECONCILE")
+                    .put("artifact_digest", review.body().at("/publication/artifact_digest").asText());
+            assertThat(change(job, "publication", command).status()).isEqualTo(200);
+            assertThat(status(job)).isEqualTo("COMPLETED");
+            assertThat(artifact(job)).isEqualTo(original);
+        } else {
+            assertThat(count("SELECT count(*) FROM eval_case_checkpoints WHERE status='UNKNOWN'")).isOne();
+            var row = review.body().at("/attempts/0");
+            assertThat(change(job, "resolve", mapper.createObjectNode().put("disposition", "RECEIPT")
+                    .put("attempt_id", row.required("attempt_id").asText())
+                    .put("evidence_digest", row.required("evidence_digest").asText())).status()).isEqualTo(200);
+            assertThat(status(job)).isEqualTo("CANCELLED");
+            assertThat(count("SELECT count(*) FROM eval_case_checkpoints WHERE status='VERIFIED'")).isOne();
+        }
+        assertThat(change(job, "resume", mapper.createObjectNode()).status()).isEqualTo(409);
+        assertThat(queries(job)).hasSize(1);
+        assertThat(read(path).body().required("cancellation").asText()).isEqualTo("STOPPED");
+        assertThat(read(path).body().required("completed").intValue()).isOne();
+        assertThat(count("SELECT count(*) FROM grant_arms")).isEqualTo(2);
+        assertThat(count("SELECT count(*) FROM job_grants")).isOne();
+        assertThat(jobs.claim("no-restart", 1)).isEmpty();
+    }
+
+    @Test
+    void ownerCanCancelThirtyQueuedJobsByStudyIdOnce() throws Exception {
+        var registration = registerStudy(OWNER, List.of(createSuite("papers", 5), createSuite("finance", 5)));
+        approve(registration);
+        String path = API + "studies/" + registration.remove("study_id").asText();
+        assertThat(write(OWNER, ROLE, path + "/start", registration, "start").status()).isEqualTo(202);
+        var body = mapper.createObjectNode().put("reason", "stop synthetic rehearsal");
+        try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            var decisions = List.of("same", "same", "other").stream()
+                    .map(key -> pool.submit(() -> write(OWNER, ROLE, path + "/cancel", body, key))).toList();
+            for (var decision : decisions) {
+                var result = decision.get();
+                assertThat(result.status()).as(result.body().toString()).isEqualTo(200);
+                assertThat(result.body().required("cancellation").asText()).isEqualTo("STOPPED");
+            }
+        }
+        assertThat(count("SELECT count(*) FROM eval_jobs WHERE status='CANCELLED'")).isEqualTo(30);
+        assertThat(count("SELECT count(*) FROM run_events WHERE event_type='CANCELLED'")).isEqualTo(30);
+        assertThat(count("SELECT count(*) FROM sealed_test_grants")).isEqualTo(2);
+        assertThat(count("SELECT count(*) FROM grant_arms")).isEqualTo(6);
+        assertThat(count("SELECT count(*) FROM eval_runs")).isZero();
+        assertThat(jobs.claim("other", 1)).isEmpty();
     }
 
     private Exchange read(String path) throws Exception {

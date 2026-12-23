@@ -9,7 +9,6 @@ import subprocess
 import sys
 import venv
 from datetime import UTC, datetime
-from importlib import import_module
 from pathlib import Path
 
 from rag_eval.adapters.model_binding import bind_adapter_models
@@ -90,155 +89,7 @@ def _routes(llm):
     )
 
 
-def prepare_native_pair(service, home: Path) -> None:
-    python = os.environ["RAG_EVAL_LIGHTRAG_WORKER_PYTHON"]
-    worker, target = _probe_worker(python)
-    profile = service.products.profiles.get("lightrag", "1.1.0")
-    for code, policy in (("A", "native"), ("B", "protected_text_kg")):
-        service.products.save_connection(
-            SystemConnection(
-                connection_id=f"mix-{code}",
-                system_id=profile.system_id,
-                display_name=f"Native {code}",
-                profile_id=profile.profile_id,
-                profile_version=profile.profile_version,
-                python_executable=python,
-                adapter_overrides={
-                    "query_mode": "mix",
-                    "context_policy": policy,
-                    "expected_target_source_digest": target,
-                },
-            )
-        )
-    routes = _routes(service.llm)
-    system = service.system_resolver.plan_identity(
-        "mix-A", expected_adapter_id="lightrag", runtime_model_selection=routes
-    )
-    pin = WorkerPin(
-        system_digest=digest_json(system.model_dump(mode="json")),
-        worker=worker,
-        model_transport="gateway",
-        required_models=tuple(f"mock/{name}@r1" for name in _MODELS.values()),
-    )
-    root = service.paths.product / "managed-pins"
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    atomic_write_json(
-        root / f"{pin.system_digest[7:]}.json", pin.model_dump(mode="json")
-    )
-
-    benchmark, suite = _benchmark(service)
-    artifacts, latency, analysis, locks = _locks()
-    spec = ComparisonSpec(
-        comparison_id="native-policy",
-        tier="strict_controlled",
-        experiment_ids=["native-A", "native-B"],
-        primary_metrics=["answer_pass_rate"],
-        controlled_factors=["query", "system", "seed", "repetitions"],
-        treatment_factors=["adapter.context_policy"],
-        **locks,
-    )
-    plans = []
-    for code, policy in (("A", "native"), ("B", "protected_text_kg")):
-        config = {
-            **profile.defaults["adapter_config"],
-            "query_mode": "mix",
-            "context_policy": policy,
-            "generation": {"seed": 17, "temperature": 0.25},
-            "expected_target_source_digest": target,
-        }
-        bind_adapter_models(config, profile, "managed_worker", routes)
-        connection = service.products.get_connection(f"mix-{code}")
-        experiment = ExperimentSpec(
-            connection_id=connection.key,
-            connection_digest=connection.configuration_digest(),
-            experiment_id=f"native-{code}",
-            dataset_release_id=benchmark.release_id,
-            system_id="lightrag",
-            adapter_id="lightrag",
-            adapter_config=config,
-            query_config=profile.defaults["query_config"],
-            metric_config=profile.defaults["metric_config"],
-            case_selection_id=benchmark.case_selection_id,
-            seed=17,
-            repetitions=2,
-            formal=True,
-            model_artifacts=artifacts,
-            runtime_model_selection=routes,
-            analysis_contract=analysis,
-            latency_protocol=latency,
-            comparison_spec=spec,
-            comparison_spec_digest=artifact_digest(spec),
-            **locks,
-        )
-        plan = admit_new_public_experiment(
-            experiment, benchmark, system_identity=system
-        )
-        service.resolved_run_plans.create(plan)
-        service.experiments.create(experiment)
-        plans.append({"experiment_id": experiment.experiment_id, "arm_code": code})
-    for code, adapter in (("C", "hybrid-rag"), ("D", "closed-book")):
-        reference = service.products.profiles.latest(adapter)
-        service.products.save_connection(
-            SystemConnection(
-                system_id=adapter,
-                display_name=adapter,
-                profile_id=reference.profile_id,
-                profile_version=reference.profile_version,
-                python_executable=sys.executable,
-            )
-        )
-        system = service.system_resolver.plan_identity(
-            adapter, expected_adapter_id=adapter, runtime_model_selection=routes
-        )
-        module, factory = system.adapter_factory.split(":")
-        identity = getattr(import_module(module), factory)().identity
-        models = artifacts if code == "C" else {"llm": artifacts["llm"]}
-        pin = WorkerPin(
-            system_digest=digest_json(system.model_dump(mode="json")),
-            worker=identity,
-            model_transport="gateway",
-            required_models=tuple(
-                f"mock/{model.requested_ref}@r1" for model in models.values()
-            ),
-        )
-        atomic_write_json(
-            root / f"{pin.system_digest[7:]}.json", pin.model_dump(mode="json")
-        )
-        config = {
-            **reference.defaults["adapter_config"],
-            "generation": {"seed": 17, "temperature": 0.25},
-        }
-        bind_adapter_models(config, reference, "managed_worker", routes)
-        experiment = ExperimentSpec.model_validate(
-            {
-                **experiment.model_dump(),
-                "experiment_id": f"native-{code}",
-                "system_id": adapter,
-                "connection_id": None,
-                "connection_digest": None,
-                "adapter_id": adapter,
-                "adapter_config": config,
-                "model_artifacts": models,
-                "model_lock_digest": artifact_digest(ModelLock(models=models)),
-            }
-        )
-        service.resolved_run_plans.create(
-            admit_new_public_experiment(experiment, benchmark, system_identity=system)
-        )
-        service.experiments.create(experiment)
-        plans.append({"experiment_id": experiment.experiment_id, "arm_code": code})
-    atomic_write_json(
-        home / "native-suite.json",
-        {
-            "suite_key": suite.suite_key,
-            "revision": suite.revision,
-            "manifest_digest": suite.manifest_digest,
-            "plans": plans,
-        },
-    )
-
-
-def _benchmark(service):
+def paper_input():
     paper = _paper("native", "Water filtration in Reedbank Basin.", title="Field study")
     paper["full_text"] = [
         {
@@ -251,8 +102,12 @@ def _benchmark(service):
             ],
         }
     ]
+    return paper
+
+
+def _benchmark(service):
     store = curation_store(service)
-    (suite,) = store.freeze(_request(_import(store, paper), "native-paper"))
+    (suite,) = store.freeze(_request(_import(store, paper_input()), "native-paper"))
     benchmark = store.formal.resolve_native_benchmark(
         suite.members[0].release_id, seed=17
     )

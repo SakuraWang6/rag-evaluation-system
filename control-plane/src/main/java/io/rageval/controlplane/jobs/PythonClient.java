@@ -94,6 +94,15 @@ public class PythonClient {
         return runId;
     }
 
+    ObjectNode review(Job job, ObjectNode request) {
+        try {
+            return exchange("POST", "/executions/" + job.id() + "/review", "review", job.id(),
+                    job.planDigest(), job.epoch(), mapper.writeValueAsBytes(request));
+        } catch (IOException unavailable) {
+            throw new GatewayException(503, "ENGINE_UNAVAILABLE");
+        }
+    }
+
     void stop(Lease lease, String decision) throws IOException {
         byte[] body = decision == null ? EMPTY : mapper.writeValueAsBytes(Map.of(decision, true));
         exchange("POST", "/executions/" + lease.jobId() + "/stop", "stop", lease, body);

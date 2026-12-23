@@ -33,7 +33,7 @@ record ModelStages(String profile, String adapter, String mode, int preparationC
 
     Set<String> scope(String phase, UUID job, JsonNode policy, Set<String> allowed, String chat) {
         if (!"query".equals(phase)) {
-            if (shared && "ingestion".equals(phase)
+            if (shared && policy.hasNonNull("index_snapshot") && "ingestion".equals(phase)
                     && !job.toString().equals(policy.path("index_snapshot").path("source_job_id").asText())) {
                 return Set.of();
             }

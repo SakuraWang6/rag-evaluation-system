@@ -1,6 +1,7 @@
 package io.rageval.controlplane.jobs;
 
 import static io.rageval.controlplane.jobs.Job.digest;
+import static io.rageval.controlplane.jobs.Job.field;
 import static io.rageval.controlplane.jobs.Job.require;
 import static io.rageval.controlplane.jobs.Job.uuid;
 
@@ -150,11 +151,14 @@ class StudyService {
                 SELECT EXISTS (SELECT FROM experiment_registrations r JOIN registration_decisions d USING(registration_id)
                   WHERE registration_id=? AND r.study_id=? AND r.registration_digest=? AND d.decision='APPROVED')
                 """, Boolean.class, id, study, digest)), 403, "APPROVAL_REQUIRED");
+        // Fail locally even during an engine outage. Recheck under the row lock after I/O.
+        require(!cancelled(study), 409, "STUDY_CANCELLED");
         if (!replay) {
             manifests.revalidate(manifest);
         }
         jdbc.queryForObject("SELECT registration_id FROM experiment_registrations WHERE registration_id=? FOR UPDATE",
                 UUID.class, id);
+        require(!cancelled(study), 409, "STUDY_CANCELLED");
         var grants = jdbc.queryForList("""
                 SELECT grant_id FROM sealed_test_grants WHERE registration_id=? ORDER BY grant_id
                 """, UUID.class, id);
@@ -193,6 +197,46 @@ class StudyService {
         admission.startStudyMember(admissionId, study, owner);
     }
 
+    private boolean cancelled(UUID study) {
+        return jdbc.queryForObject("SELECT EXISTS(SELECT FROM study_cancellations WHERE study_id=?)",
+                Boolean.class, study);
+    }
+
+    ObjectNode cancel(UUID study, String owner, JsonNode body) {
+        require(body.size() == 1, 422, "INVALID_REQUEST");
+        String reason = field(body, "reason");
+        // Serialize with start. Lock every job before appending events that take the study cursor.
+        var registration = jdbc.queryForList("""
+                SELECT registration_id FROM experiment_registrations WHERE study_id=? AND registered_by=? FOR UPDATE
+                """, UUID.class, study, owner);
+        require(registration.size() == 1, 404, "STUDY_NOT_FOUND");
+        if (cancelled(study)) {
+            return progress(study, owner);
+        }
+        var jobs = store.find("WHERE j.study_id=? ORDER BY j.job_id FOR UPDATE OF j", study);
+        require(!jobs.isEmpty() && jobs.stream().anyMatch(job -> !JobStore.TERMINAL.contains(job.status())),
+                409, "NO_ACTIVE_BATCH");
+        jdbc.update("INSERT INTO study_cancellations(study_id,requested_by,reason) VALUES (?,?,?)",
+                study, owner, reason);
+        for (var job : jobs) {
+            if (JobStore.TERMINAL.contains(job.status())) {
+                continue;
+            }
+            if (store.publicationStarted(job)) {
+                // Fence the old lease. Only reconciliation of the original artifact is allowed.
+                store.stop(job, "NEEDS_REVIEW", "PUBLICATION_REVIEW");
+            } else if (jdbc.queryForObject("""
+                    SELECT EXISTS (SELECT FROM eval_case_checkpoints JOIN eval_runs USING (run_pk)
+                        WHERE job_id=? AND status IN ('IN_FLIGHT','UNKNOWN'))
+                    """, Boolean.class, job.id())) {
+                store.stop(job, "NEEDS_REVIEW", "UNKNOWN_ATTEMPT");
+            } else {
+                store.stop(job, "CANCELLED", "STUDY_CANCELLED");
+            }
+        }
+        return progress(study, owner);
+    }
+
     ObjectNode progress(UUID study, String owner) {
         var manifest = study(study, owner);
         long completed = jdbc.queryForObject("SELECT coalesce(sum(completed),0) FROM eval_jobs WHERE study_id=?",
@@ -200,8 +244,15 @@ class StudyService {
         boolean disclosed = jdbc.queryForObject("""
                 SELECT EXISTS(SELECT FROM active_disclosures WHERE study_id=? AND subject_id=?)
                 """, Boolean.class, study, owner);
-        return store.mapper.createObjectNode().put("study_id", study.toString())
+        var result = store.mapper.createObjectNode().put("study_id", study.toString())
                 .put("visibility", disclosed ? "DISCLOSED" : "SEALED_PROGRESS_ONLY").put("completed", completed)
                 .put("total", manifest.required("queries").longValue());
+        if (cancelled(study)) {
+            boolean pending = jdbc.queryForObject("""
+                    SELECT EXISTS(SELECT FROM eval_jobs WHERE study_id=? AND status='NEEDS_REVIEW')
+                    """, Boolean.class, study);
+            result.put("cancellation", pending ? "STOPPED_PENDING_REVIEW" : "STOPPED");
+        }
+        return result;
     }
 }

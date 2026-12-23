@@ -18,6 +18,7 @@ abstract class MeteredStudySupport extends GovernanceSupport {
     final AtomicInteger closedAnswers = new AtomicInteger();
     final AtomicInteger contextualAnswers = new AtomicInteger();
     boolean failAnswer;
+    double expectedTemperature = 0.25;
 
     MockResponse upstream(int index, RecordedRequest request) {
         try {
@@ -66,7 +67,7 @@ abstract class MeteredStudySupport extends GovernanceSupport {
                     if (failAnswer) {
                         return new MockResponse().setResponseCode(502);
                     }
-                    if (body.path("seed").asInt() != 17 || body.path("temperature").asDouble() != 0.25) {
+                    if (body.path("seed").asInt() != 17 || body.path("temperature").asDouble(-1) != expectedTemperature) {
                         return new MockResponse().setResponseCode(400);
                     }
                     content = "Water filtration in Reedbank Basin.";

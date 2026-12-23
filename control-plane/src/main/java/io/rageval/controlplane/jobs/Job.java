@@ -36,8 +36,9 @@ record Job(UUID id, UUID studyId, UUID registrationId, UUID grantId, String owne
     }
 
     boolean pinnedModels() {
-        return plan.path("research").path("formal").asBoolean()
-                && (grantId != null || policy.hasNonNull("model_profile"));
+        var research = plan.path("research");
+        return grantId != null ? research.path("formal").asBoolean()
+                : policy.hasNonNull("model_profile") && research.path("identity_pinned").asBoolean();
     }
 
     Set<String> models(String phase) {

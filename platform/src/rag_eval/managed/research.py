@@ -252,14 +252,10 @@ def _eligible(experiment: ExperimentSpec, plan: ResolvedRunPlanV2) -> bool:
     config = experiment.adapter_config
     spec = experiment.comparison_spec
     if (
-        not experiment.formal
-        or spec is None
-        or system.worker_profile_kind != "product_profile"
+        system.worker_profile_kind != "product_profile"
         or not _versioned(system.worker_profile_version)
         or not plan.query_config.generate_answer
         or config.get("connection_mode", "managed_worker") != "managed_worker"
-        or spec.analysis_contract_digest != experiment.analysis_contract_digest
-        or spec.latency_protocol_digest != experiment.latency_protocol_digest
     ):
         return False
     if (
@@ -267,6 +263,19 @@ def _eligible(experiment: ExperimentSpec, plan: ResolvedRunPlanV2) -> bool:
         or system.system_id != experiment.adapter_id
         or system.adapter_id != experiment.adapter_id
         or not _native_routes_match(experiment)
+    ):
+        return False
+    if not experiment.formal:
+        return (
+            spec is None
+            and experiment.adapter_id == "hybrid-rag"
+            and experiment.connection_id is not None
+            and config.get("query_mode") == "hybrid"
+        )
+    if (
+        spec is None
+        or spec.analysis_contract_digest != experiment.analysis_contract_digest
+        or spec.latency_protocol_digest != experiment.latency_protocol_digest
     ):
         return False
     if experiment.adapter_id != "lightrag":
@@ -389,7 +398,11 @@ class Research:
         _StudyAnalysis.model_validate(analysis)
         protocol = protocol_for(analysis)
         spec = experiment.comparison_spec
-        if not spec or spec.treatment_factors != [protocol.treatment]:
+        if (
+            not experiment.formal
+            or not spec
+            or spec.treatment_factors != [protocol.treatment]
+        ):
             raise ValueError("comparison differs from frozen version")
         if len(spec.experiment_ids) != len(protocol.pair):
             raise ValueError("unexpected comparison size")

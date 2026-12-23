@@ -288,6 +288,9 @@ class ManagedJobsTest extends ManagedTestSupport {
         var stale = callback(job, "PUT", "artifact", body);
         assertThat(stale.status()).as(stale.body().toString()).isEqualTo(403);
         assertThat(stale.body().required("code").asText()).isEqualTo("GRANT_REVOKED");
+        assertThat(exchange("GET", JOBS + "/" + job + "/review", null, operator()).status()).isEqualTo(403);
+        assertThat(change(job, "publication", mapper.createObjectNode().put("disposition", "RECONCILE")
+                .put("artifact_digest", original.required("artifact_digest").asText())).status()).isEqualTo(403);
         jobs.sweep();
         assertThat(jobs.claim("new-owner", 1)).isEmpty();
         assertThat(status(job)).isEqualTo("NEEDS_REVIEW");

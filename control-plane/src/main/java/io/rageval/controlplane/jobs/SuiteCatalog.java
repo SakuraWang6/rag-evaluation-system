@@ -48,7 +48,7 @@ class SuiteCatalog {
             suite = python.resolveSuite(key, revision.intValue(), digest.substring("sha256:".length()));
             require(key.equals(field(suite, "suite_key")) && revision.equals(suite.path("revision"))
                     && digest.equals(pin(suite, "manifest_digest")), 409, "SUITE_DRIFT");
-            byRelease = resolvePlans(suite.path("members"), plans, field(suite, "split"));
+            byRelease = resolvePlans(suite, plans);
         } catch (IOException unavailable) {
             throw new GatewayException(503, "ENGINE_UNAVAILABLE");
         }
@@ -72,8 +72,11 @@ class SuiteCatalog {
         return summary(suiteId);
     }
 
-    private Map<String, Map<String, ObjectNode>> resolvePlans(JsonNode members, JsonNode plans, String split)
+    private Map<String, Map<String, ObjectNode>> resolvePlans(JsonNode suite, JsonNode plans)
             throws IOException {
+        var members = suite.path("members");
+        String split = field(suite, "split");
+        var batches = new HashSet<String>();
         require(members.isArray() && !members.isEmpty() && plans.size() >= 2L * members.size()
                 && plans.size() <= (long) ARM_CODES.size() * members.size(), 422, "INVALID_ARM_COVERAGE");
         var byRelease = new LinkedHashMap<String, Map<String, ObjectNode>>();
@@ -86,6 +89,17 @@ class SuiteCatalog {
             ObjectNode plan = python.resolve(experiment);
             require(experiment.equals(field(plan, "experiment_id")) && split.equals(field(plan, "split")),
                     409, "PLAN_DRIFT");
+            if (plan.has("suite_binding")) {
+                var binding = plan.path("suite_binding");
+                require(field(suite, "suite_key").equals(field(binding, "suite_key"))
+                        && suite.path("revision").equals(binding.path("revision"))
+                        && pin(suite, "manifest_digest").equals(pin(binding, "manifest_digest"))
+                        && arm.equals(field(binding, "arm_code")), 409, "SUITE_BINDING_DRIFT");
+                batches.add(Job.digest(binding, "batch_digest"));
+            } else {
+                batches.add("legacy");
+            }
+            require(batches.size() == 1, 409, "MIXED_PLAN_BATCH");
             Job.digest(plan, "plan_digest");
             Job.digest(plan, "system_digest");
             Job.digest(plan, "config_digest");

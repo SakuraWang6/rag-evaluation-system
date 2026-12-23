@@ -78,7 +78,28 @@ class ReceiptStore:
         receipt = Receipt(result=result, tag=self._tag(result))
         atomic_write_bytes(target, canonical_artifact_bytes(receipt))
 
+    def inspect(self, attempt: Attempt) -> dict[str, str]:
+        """Attest an unacknowledged file without recording or accepting a decision."""
+        if attempt.status != "UNKNOWN":
+            raise ValueError("review requires an unknown attempt")
+        try:
+            _, proof = self._read(attempt)
+        except FileNotFoundError:
+            return {"state": "MISSING"}
+        except (OSError, ValueError):
+            return {"state": "INVALID"}
+        return {"state": "VERIFIED", "evidence_digest": proof["receipt_digest"]}
+
     def load(self, attempt: Attempt) -> tuple[RunArtifactCaseV2, dict[str, str]]:
+        case, proof = self._read(attempt)
+        if (
+            attempt.status == "UNKNOWN"
+            and attempt.evidence_digest != proof["receipt_digest"]
+        ):
+            raise ValueError("unconfirmed checkpoint receipt")
+        return case, proof
+
+    def _read(self, attempt: Attempt) -> tuple[RunArtifactCaseV2, dict[str, str]]:
         path = self.path(attempt)
         if path.is_symlink():
             raise ValueError("unsafe receipt")
@@ -101,7 +122,6 @@ class ReceiptStore:
                 attempt.status == "VERIFIED"
                 and (attempt.receipt_digest != digest or attempt.receipt_ref != ref)
             )
-            or (attempt.status == "UNKNOWN" and attempt.evidence_digest != digest)
         ):
             raise ValueError("invalid checkpoint receipt")
         return case, {"receipt_ref": ref, "receipt_digest": digest}
