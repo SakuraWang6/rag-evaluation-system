@@ -60,7 +60,8 @@ class St024Test extends GovernanceSupport {
         assertThat(individual.status()).isEqualTo(200);
         assertThat(individual.body().required("visibility").asText()).isEqualTo("DISCLOSED");
         assertThat(individual.body().required("status").asText()).isEqualTo("COMPLETED");
-        assertThat(individual.body().toString()).doesNotContain("F03-Q02", "case_id", "营业收入");
+        assertThat(individual.body().toString()).doesNotContain("F03-Q02", "case_id", "营业收入",
+                "approval_status", "can_start", "start_before");
         assertThat(read("another", runProgress + scope).status()).isEqualTo(403);
         assertThat(read(OWNER, runProgress + pin(id, EVIDENCE)).status()).isEqualTo(403);
         var summary = disclosed(report + scope, digest);
@@ -91,6 +92,8 @@ class St024Test extends GovernanceSupport {
         assertThat(references.get(0).required("owned").asBoolean()).isFalse();
         assertThat(references.get(0).size()).isEqualTo(2);
         assertThat(read("another", studyPath).status()).isEqualTo(404);
+        assertThat(read("another", studyPath + "/preview").status()).isEqualTo(404);
+        assertThat(read("another", studyPath + "/events").status()).isEqualTo(403);
         String grant = shared.body().required("disclosure_id").asText();
         assertThat(read("another", report + pin(grant, digest)).status()).isEqualTo(200);
         String paired = diagnostics.verify(OWNER, pin(grant, digest), summary, revenue);
@@ -210,7 +213,9 @@ class St024Test extends GovernanceSupport {
         var progress = read(OWNER, path).body();
         assertThat(progress.required("visibility").asText()).isEqualTo(visibility);
         assertThat(progress.required("completed").asInt()).isEqualTo(300);
-        assertThat(progress.size()).isEqualTo(8);
+        assertThat(progress.size()).isEqualTo(10);
+        assertThat(progress.required("approval_status").asText()).isEqualTo("APPROVED");
+        assertThat(progress.required("can_start").booleanValue()).isFalse();
         assertThat(progress.required("subscription_allowed").isBoolean()).isTrue();
     }
 

@@ -59,12 +59,13 @@ class StudyService {
         var result = store.mapper.createObjectNode().put("study_id", id.toString())
                 .put("preview_digest", StudyManifest.fingerprint(manifest));
         describe(result, manifest);
-        var current = jdbc.queryForList("""
-                SELECT study_classification(registration_id) FROM experiment_registrations WHERE study_id=?
-                """, String.class, id);
-        result.put("classification", current.isEmpty()
-                ? manifest.required("classification").textValue() : current.getFirst());
-        return result;
+        return jdbc.queryForObject(StudyApproval.OWNER_PROGRESS + """
+                SELECT p.*,study_classification(p.registration_id) AS classification FROM owner_progress p
+                """, (rs, n) -> {
+            String current = rs.getString("classification");
+            result.put("classification", current == null ? manifest.required("classification").textValue() : current);
+            return StudyApproval.read(rs).describe(result);
+        }, id, owner);
     }
 
     private void describe(ObjectNode result, JsonNode manifest) {

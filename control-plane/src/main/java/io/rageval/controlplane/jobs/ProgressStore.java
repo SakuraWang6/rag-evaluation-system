@@ -37,7 +37,8 @@ class ProgressStore {
         }
 
         boolean terminal() {
-            return Set.of("COMPLETED", "CANCELLED", "FAILED", "STOPPED", "STOPPED_PENDING_REVIEW")
+            return "REJECTED".equals(body.path("approval_status").asText())
+                    || Set.of("COMPLETED", "CANCELLED", "FAILED", "STOPPED", "STOPPED_PENDING_REVIEW")
                     .contains(body.path("status").asText());
         }
     }
@@ -67,20 +68,17 @@ class ProgressStore {
                 return snapshot(scope, dev ? rs.getLong("seq") : 1, body);
             }, id, actor, target.disclosure(), target.report(), actor, target.disclosure(), target.report());
         } else {
-            rows = store.jdbc.query("""
+            rows = store.jdbc.query(StudyApproval.OWNER_PROGRESS + """
                     SELECT p.*, COALESCE(c.progress_seq,0) AS seq,
                        (SELECT d.disclosure_id FROM active_disclosures d
                         WHERE d.study_id=p.study_id AND d.subject_id=p.owner_id
-                        ORDER BY d.approved_at DESC, d.disclosure_id LIMIT 1) AS disclosure,
-                       NOT EXISTS(SELECT FROM experiment_registrations r JOIN job_grants g USING(registration_id)
-                          WHERE r.study_id=p.study_id AND (g.revoked_at IS NOT NULL OR g.expires_at<=clock_timestamp()))
-                          AS subscription_allowed
-                    FROM study_progress p LEFT JOIN study_event_cursors c USING(study_id)
-                    WHERE p.study_id=? AND p.owner_id=?
+                        ORDER BY d.approved_at DESC, d.disclosure_id LIMIT 1) AS disclosure
+                    FROM owner_progress p LEFT JOIN study_event_cursors c USING(study_id)
                     """, (rs, n) -> {
                 // Owners retain aggregate reads even when a stream can no longer
                 // open. A pending study without any grants can still be watched.
-                boolean allowed = rs.getBoolean("subscription_allowed");
+                var approval = StudyApproval.read(rs);
+                boolean allowed = approval.subscriptionAllowed();
                 require(!subscription || allowed, 403, "GRANT_REVOKED");
                 String disclosure = rs.getString("disclosure");
                 var body = fields(rs, disclosure == null ? "SEALED_PROGRESS_ONLY" : "DISCLOSED")
@@ -88,7 +86,8 @@ class ProgressStore {
                 if (rs.getString("status").startsWith("STOPPED")) {
                     body.put("cancellation", rs.getString("status"));
                 }
-                return snapshot(scope(actor, id.toString(), target, disclosure), rs.getLong("seq"), body);
+                return snapshot(scope(actor, id.toString(), target, disclosure),
+                        rs.getLong("seq") + approval.revision(), approval.describe(body));
             }, id, actor);
         }
         require(!rows.isEmpty(), 403, "PROGRESS_FORBIDDEN");

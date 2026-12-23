@@ -159,6 +159,7 @@ class StudyLifecycleTest extends GovernanceSupport {
         var response = write(OWNER, ROLE, url, body, "stop");
         assertThat(response.status()).as(response.body().toString()).isEqualTo(200);
         assertThat(response.body().required("cancellation").asText()).isEqualTo("STOPPED_PENDING_REVIEW");
+        assertThat(response.body().required("can_start").booleanValue()).isFalse();
         assertThat(response.body().toString()).doesNotContain("job_id", "case", "score", "sensitive", "mp-", "run_id");
         int events = count("SELECT count(*) FROM run_events");
         for (var key : List.of("stop", "retry")) {
@@ -387,7 +388,9 @@ class StudyLifecycleTest extends GovernanceSupport {
                 """)).isEqualTo(10);
         var progress = exchange("GET", path, null, headers(OWNER, ROLE));
         assertThat(progress.header("Cache-Control")).isEqualTo("no-store");
-        assertThat(progress.body().size()).isEqualTo(8);
+        assertThat(progress.body().size()).isEqualTo(10);
+        assertThat(progress.body().required("approval_status").asText()).isEqualTo("APPROVED");
+        assertThat(progress.body().required("can_start").booleanValue()).isFalse();
         assertThat(progress.body().required("subscription_allowed").booleanValue()).isTrue();
         assertThat(progress.body().required("visibility").asText()).isEqualTo("SEALED_PROGRESS_ONLY");
         assertThat(progress.body().required("total").intValue()).isEqualTo(300);

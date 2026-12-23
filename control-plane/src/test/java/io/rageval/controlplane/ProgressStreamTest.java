@@ -103,6 +103,8 @@ class ProgressStreamTest extends GovernanceSupport {
             var frame = next(first);
             assertThat(frame.payload()).isEqualTo(snapshot(path(job) + "/progress"));
             assertThat(frame.payload().has("subscription_allowed")).isFalse();
+            assertThat(frame.payload().has("approval_status")).isFalse();
+            assertThat(frame.payload().has("can_start")).isFalse();
             cursor = frame.id();
             assertThat(first.body().source().readUtf8Line()).isEqualTo(":heartbeat");
         }
@@ -202,6 +204,8 @@ class ProgressStreamTest extends GovernanceSupport {
         String path = API + "studies/" + registration.remove("study_id").asText();
         var pending = snapshot(path);
         assertThat(pending.required("status").asText()).isEqualTo("PENDING");
+        assertThat(pending.required("approval_status").asText()).isEqualTo("PENDING");
+        assertThat(pending.required("can_start")).isEqualTo(BooleanNode.FALSE);
         assertThat(pending.required("subscription_allowed")).isEqualTo(BooleanNode.TRUE);
         try (var stream = open(path + "/events", headers(OWNER, ROLE))) {
             assertThat(stream.code()).isEqualTo(200);
@@ -210,7 +214,14 @@ class ProgressStreamTest extends GovernanceSupport {
                     .put("expires_at", Instant.now().plusSeconds(600).toString());
             var grant = write("reviewer", "approver", API + "grants", permission, "approve");
             assertThat(grant.status()).isEqualTo(200);
-            assertThat(snapshot(path).required("subscription_allowed")).isEqualTo(BooleanNode.TRUE);
+            var ready = next(stream);
+            assertThat(ready.event()).isEqualTo("progress");
+            assertThat(ready.payload()).isEqualTo(snapshot(path));
+            assertThat(ready.id()).isGreaterThan(pending.required("cursor").asText());
+            assertThat(ready.payload().required("subscription_allowed")).isEqualTo(BooleanNode.TRUE);
+            assertThat(ready.payload().required("approval_status").asText()).isEqualTo("APPROVED");
+            assertThat(ready.payload().required("can_start")).isEqualTo(BooleanNode.TRUE);
+            assertThat(ready.payload().required("start_before").asText()).isNotBlank();
             UUID id = UUID.fromString(grant.body().at("/grant_ids/0").asText());
             if (expire) {
                 assertThat(jdbc.update("UPDATE job_grants SET expires_at=now() WHERE grant_id=?", id)).isOne();
@@ -223,6 +234,9 @@ class ProgressStreamTest extends GovernanceSupport {
         }
         var stopped = snapshot(path);
         assertThat(stopped.required("status").asText()).isEqualTo("PENDING");
+        assertThat(stopped.required("approval_status").asText()).isEqualTo(expire ? "EXPIRED" : "REVOKED");
+        assertThat(stopped.required("can_start")).isEqualTo(BooleanNode.FALSE);
+        assertThat(stopped.has("start_before")).isFalse();
         assertThat(stopped.required("subscription_allowed")).isEqualTo(BooleanNode.FALSE);
         assertThat(stopped.required("completed").intValue()).isZero();
         try (var refused = open(path + "/events?after=" + pending.required("cursor").asText(), headers(OWNER, ROLE))) {
@@ -230,6 +244,49 @@ class ProgressStreamTest extends GovernanceSupport {
         }
         assertThat(count("SELECT count(*) FROM eval_jobs")).isZero();
         assertThat(count("SELECT count(*) FROM sealed_test_grants")).isOne();
+    }
+
+    @Test
+    void registrationAndRejectionAdvanceOnlyTheOwnersAggregateAndEndItsStream() throws Exception {
+        var study = write(OWNER, ROLE, API + "studies", studyBody(List.of(createSuite("papers", 1))), "create");
+        assertThat(study.status()).isEqualTo(201);
+        String id = study.body().required("study_id").asText();
+        String path = API + "studies/" + id;
+        var initial = snapshot(path);
+        assertThat(initial.required("approval_status").asText()).isEqualTo("UNREGISTERED");
+        assertThat(initial.required("can_start")).isEqualTo(BooleanNode.FALSE);
+        String cursor = initial.required("cursor").asText();
+        String rejected;
+        try (var stream = open(path + "/events?after=" + cursor, headers(OWNER, ROLE))) {
+            assertThat(stream.code()).isEqualTo(200);
+            var pins = mapper.createObjectNode().put("study_id", id)
+                    .put("preview_digest", study.body().required("preview_digest").asText());
+            var reg = write(OWNER, ROLE, API + "registrations", pins, "register");
+            assertThat(reg.status()).isEqualTo(201);
+            var pending = next(stream);
+            assertThat(pending.id()).isGreaterThan(cursor);
+            assertThat(pending.payload()).isEqualTo(snapshot(path));
+            assertThat(pending.payload().required("approval_status").asText()).isEqualTo("PENDING");
+            var reason = mapper.createObjectNode().put("reason", "internal-rejection")
+                    .put("registration_digest", reg.body().required("registration_digest").asText());
+            String details = API + "registrations/" + reg.body().required("registration_id").asText();
+            assertThat(write("reviewer", "approver", details + "/reject", reason, "reject").status()).isEqualTo(200);
+            var decision = next(stream);
+            rejected = decision.id();
+            assertThat(rejected).isGreaterThan(pending.id());
+            assertThat(decision.event()).isEqualTo("terminal");
+            assertThat(decision.payload()).isEqualTo(snapshot(path));
+            assertThat(decision.payload().required("approval_status").asText()).isEqualTo("REJECTED");
+            assertThat(decision.payload().required("can_start")).isEqualTo(BooleanNode.FALSE);
+            assertThat(decision.payload().toString()).doesNotContain("reviewer", "internal-rejection", "registration");
+            assertThat(next(stream)).isNull();
+        }
+        try (var ended = open(path + "/events?after=" + rejected, headers(OWNER, ROLE));
+             var other = open(path + "/events?after=" + rejected, headers("other", ROLE))) {
+            assertThat(ended.code()).isEqualTo(204);
+            assertThat(other.code()).isEqualTo(403);
+        }
+        assertThat(count("SELECT count(*) FROM eval_jobs")).isZero();
     }
 
     @Test
@@ -250,7 +307,9 @@ class ProgressStreamTest extends GovernanceSupport {
             assertThat(jobs.claim("worker", 1)).isPresent();
             var frame = next(stream);
             assertThat(frame.payload()).isEqualTo(snapshot(path));
-            assertThat(frame.payload().size()).isEqualTo(8);
+            assertThat(frame.payload().size()).isEqualTo(10);
+            assertThat(frame.payload().required("approval_status").asText()).isEqualTo("APPROVED");
+            assertThat(frame.payload().required("can_start")).isEqualTo(BooleanNode.FALSE);
             assertThat(frame.payload().required("subscription_allowed")).isEqualTo(BooleanNode.TRUE);
             assertThat(frame.payload().required("visibility").asText()).isEqualTo("SEALED_PROGRESS_ONLY");
             assertThat(frame.payload().toString()).doesNotContain(job.toString(), "arm", "case", "reason",
