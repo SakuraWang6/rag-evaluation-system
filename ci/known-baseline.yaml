@@ -160,8 +160,10 @@ platform_pytest:
   pytest: "9.1.1"
   test_paths:
     - platform/tests
-  expected_collected: 710
+  expected_collected: 713
   required_passed_node_ids:
+    - platform/tests/rag_eval_platform/test_public_dev_preview.py::test_private_review_links_do_not_assign_report_ids
+    - platform/tests/rag_eval_platform/test_public_dev_preview.py::test_partial_and_non_unique_matches_cannot_produce_suggestions
     - platform/tests/rag_eval_platform/test_managed_attribution.py::test_same_observed_upstream_can_localize_context_loss_only_with_proof
     - platform/tests/rag_eval_platform/test_managed_attribution.py::test_noncritical_rank_change_candidate_change_and_missing_rank_restrict_attribution
     - platform/tests/rag_eval_platform/test_managed_inference.py::test_document_draws_are_reproducible_and_reversing_a_domain_limits_the_claim

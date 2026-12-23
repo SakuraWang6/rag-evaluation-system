@@ -197,7 +197,12 @@ cover the original development JSON bytes. Neither corpus is bundled.
 | Dataset and upstream revision | File and SHA-256 | Review boundary |
 | --- | --- | --- |
 | [QASPER v0.3](https://huggingface.co/datasets/allenai/qasper/raw/main/qasper.py) | `qasper-dev-v0.3.json` from the [train/dev archive](https://qasper-dataset.s3.us-west-2.amazonaws.com/qasper-train-dev-v0.3.tgz) · `2ae7ee62a65b1c4225791c70de80c2aad4e8998cf1fd4f09a53103db4f21af93` | The [dataset card](https://huggingface.co/datasets/allenai/qasper) lists CC BY 4.0. Review attribution, article rights and annotation disagreements. |
-| [TAT-QA](https://nextplusplus.github.io/TAT-QA/) · [870accc4](https://github.com/NExTplusplus/TAT-QA/tree/870accc41953dcde885aabeb963d94aabdc0fbc3) | [tatqa_dataset_dev.json](https://raw.githubusercontent.com/NExTplusplus/TAT-QA/870accc41953dcde885aabeb963d94aabdc0fbc3/dataset_raw/tatqa_dataset_dev.json) · `8da095a819af6db3c14877c6df2d4d29960e41d1a63dd1fa853507bd2a616af5` | Verify rights for the underlying reports separately. Context identifiers alone do not establish report independence. |
+| [TAT-QA](https://nextplusplus.github.io/TAT-QA/) · [870accc4](https://github.com/NExTplusplus/TAT-QA/tree/870accc41953dcde885aabeb963d94aabdc0fbc3) | [tatqa_dataset_dev.json](https://raw.githubusercontent.com/NExTplusplus/TAT-QA/870accc41953dcde885aabeb963d94aabdc0fbc3/dataset_raw/tatqa_dataset_dev.json) · `8da095a819af6db3c14877c6df2d4d29960e41d1a63dd1fa853507bd2a616af5` | The [project](https://github.com/NExTplusplus/TAT-QA/blob/870accc41953dcde885aabeb963d94aabdc0fbc3/README.md#license) lists CC BY 4.0. Verify rights for the underlying reports separately. Context identifiers alone do not establish report independence. |
+
+The [development import audit](../../docs/research/PUBLIC_DEV.md) reproduces
+the pinned projections, exclusions, coverage and candidate report links in
+a temporary catalog. Candidate file names require independent review before
+they can identify a financial report.
 
 Both development sources contain annotations. Treat any development material
 already seen as exposed. Record the license and distribution decision for the
