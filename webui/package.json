@@ -5,6 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "dev:managed": "vite --mode managed",
+    "build:managed": "tsc -b && vite build --mode managed",
     "build": "tsc -b && vite build",
     "test": "vitest run",
     "preview": "vite preview"

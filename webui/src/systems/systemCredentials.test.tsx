@@ -8,6 +8,8 @@ import { translate } from '../i18n'
 import { LocaleProvider } from '../i18n/LocaleProvider'
 import {
   connectionCredentialKeys,
+  connectionKey,
+  newConnectionAllowed,
   defaultSystemProfileKey,
   productSystemCheckMessageKey,
   productSystemCredentialPurpose,
@@ -92,6 +94,17 @@ describe('adapter profile discovery', () => {
     expect(html).toContain('Sample RAG · 1.0.2')
     expect(html).toContain('Sample RAG · 1.0.0 · older configured version')
     expect(html).not.toContain('1.0.1')
+  })
+
+  it('keeps connection identities disjoint on a shared target', () => {
+    const named = { ...system, connection_id: 'trial-A' }
+    const known = [system, named]
+    expect(connectionKey(system)).toBe(system.system_id)
+    expect(connectionKey(named)).toBe('trial-A')
+    expect(newConnectionAllowed('trial-B', known, [profile])).toBe(true)
+    for (const id of ['trial-a', '', 'bad/slug', 'a'.repeat(129), 'target']) {
+      expect(newConnectionAllowed(id, known, [{ ...profile, system_id: 'target' }])).toBe(false)
+    }
   })
 
   it('offers only credentials declared by the chosen adapter and connection mode', () => {

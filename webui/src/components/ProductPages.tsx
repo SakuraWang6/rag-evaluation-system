@@ -43,7 +43,7 @@ import type { MessageKey } from '../i18n'
 import { ErrorBanner } from './feedback'
 import { Button, DisclosureSection, Modal, SegmentedControl, StatusBadge, Surface } from './primitives'
 import { PageHeader } from './AppShell'
-import { configuredProfile, runtimeModelOwner } from '../systems/profiles'
+import { configuredProfile, connectionKey, runtimeModelOwner } from '../systems/profiles'
 import { RuntimeModelFields } from '../systems/RuntimeModelFields'
 
 export function OverviewPage({ formalDatasets, systems, runs, onNewEvaluation, onAddDataset, onAddSystem }: { formalDatasets: FormalDatasetsResponse; systems: ProductSystemSummary[]; runs: number; onNewEvaluation: () => void; onAddDataset: () => void; onAddSystem: () => void }) {
@@ -468,7 +468,7 @@ export function NewEvaluationPage({ formalDatasets, onQueued }: { formalDatasets
         const retrieval = draftRetrievalSettings(restorableDraft)
         setDatasetValue(`release:${restorableDraft.dataset_release_id}`)
         setRunName(restorableDraft.display_name)
-        setSystemId(restorableDraft.system_id)
+        setSystemId(connectionKey(restorableDraft))
         if (restorableDraft.runtime_model_selection) {
           const generation = restorableDraft.runtime_model_selection.generation
           const embeddingSelection = restorableDraft.runtime_model_selection.embedding
@@ -491,7 +491,7 @@ export function NewEvaluationPage({ formalDatasets, onQueued }: { formalDatasets
         setMessage(t('product.wizard.draftRestored'))
       } else {
         const firstReadySystem = nextSystems.find((item) => !productSystemUnavailabilityMessageKey(item))
-        if (firstReadySystem) setSystemId(firstReadySystem.system_id)
+        if (firstReadySystem) setSystemId(connectionKey(firstReadySystem))
         const choices = compatibleModelChoices(configuredProfile(nextProfiles, firstReadySystem), nextModels, nextEmbeddings)
         setModel(choices.models[0]?.value ?? '')
         setEmbedding(choices.embeddings[0]?.value ?? '')
@@ -503,7 +503,7 @@ export function NewEvaluationPage({ formalDatasets, onQueued }: { formalDatasets
 
   const selectedReleaseId = datasetValue.startsWith('release:') ? datasetValue.slice('release:'.length) : null
   const selectedRelease = formalDatasets.releases.find((item) => item.release_id === selectedReleaseId)
-  const system = systems.find((item) => item.system_id === systemId && !productSystemUnavailabilityMessageKey(item))
+  const system = systems.find((item) => connectionKey(item) === systemId && !productSystemUnavailabilityMessageKey(item))
   const profile = configuredProfile(profiles, system)
   const { models: modelChoices, embeddings: embeddingChoices } = compatibleModelChoices(profile, allModels, allEmbeddings, model)
   const queryModes = profile?.query_modes ?? []
@@ -525,7 +525,7 @@ export function NewEvaluationPage({ formalDatasets, onQueued }: { formalDatasets
     setError('')
   }
   const selectSystem = (id: string) => {
-    const nextProfile = configuredProfile(profiles, systems.find((item) => item.system_id === id))
+    const nextProfile = configuredProfile(profiles, systems.find((item) => connectionKey(item) === id))
     const choices = compatibleModelChoices(nextProfile, allModels, allEmbeddings, model)
     if (!choices.models.some((item) => item.value === model)) setModel('')
     if (!choices.embeddings.some((item) => item.value === embedding)) setEmbedding('')
@@ -573,6 +573,7 @@ export function NewEvaluationPage({ formalDatasets, onQueued }: { formalDatasets
       mode,
       dataset_release_id: selectedRelease!.release_id,
       system_id: system.system_id,
+      ...(system.connection_id && { connection_id: system.connection_id }),
       profile_id: profile.profile_id,
       profile_version: profile.profile_version,
       // Empty intentionally delegates to the API's frozen, readable default
@@ -647,7 +648,7 @@ export function NewEvaluationPage({ formalDatasets, onQueued }: { formalDatasets
       <div className="authoring-grid">
         <label><span>{t('product.wizard.runName')}</span><input value={runName} maxLength={160} placeholder={t('product.wizard.runNamePlaceholder')} onChange={(event) => { setRunName(event.target.value); clearPreview() }} /><small className="field-note">{t('product.wizard.runNameHint')}</small></label>
         <label><span>{t('product.wizard.dataset')}</span><select value={datasetValue} onChange={(event) => { setDatasetValue(event.target.value); clearPreview() }}><option value="">{t('product.wizard.selectDataset')}</option>{formalDatasets.releases.map((item) => <option value={`release:${item.release_id}`} disabled={!item.runnable} key={item.release_id}>{item.name}{item.name === item.version ? '' : ` · ${item.version}`} · {t('product.datasets.caseCount', { count: item.case_count })}{item.runnable ? '' : ` · ${t('product.wizard.datasetUnavailable')}`}</option>)}</select>{selectedRelease && !selectedRelease.runnable && <small className="field-note">{t('product.wizard.datasetUnavailableReason', { reason: selectedRelease.runtime_reason || t('product.wizard.datasetUnavailable') })}</small>}{selectedRelease?.runnable && <small className="field-note">{t('product.wizard.formalDatasetNote')}</small>}</label>
-        <label><span>{t('product.wizard.system')}</span><select value={systemId} onChange={(event) => selectSystem(event.target.value)}><option value="">{t('product.wizard.selectSystem')}</option>{systems.map((item) => { const unavailableKey = productSystemUnavailabilityMessageKey(item); return <option value={item.system_id} key={item.system_id} disabled={unavailableKey !== null}>{item.display_name}{unavailableKey ? ` · ${t(unavailableKey)}` : ''}</option> })}</select></label>
+        <label><span>{t('product.wizard.system')}</span><select value={systemId} onChange={(event) => selectSystem(event.target.value)}><option value="">{t('product.wizard.selectSystem')}</option>{systems.map((item) => { const unavailableKey = productSystemUnavailabilityMessageKey(item); return <option value={connectionKey(item)} key={connectionKey(item)} disabled={unavailableKey !== null}>{item.display_name}{item.connection_id && ' · ' + item.connection_id}{unavailableKey ? ` · ${t(unavailableKey)}` : ''}</option> })}</select></label>
         {profile && modelOwner && <RuntimeModelFields
           owner={modelOwner}
           binding={profile.model_binding}

@@ -1,6 +1,16 @@
 import type { MessageKey } from '../i18n'
 import type { ProductSystemSummary, SystemProfile } from '../types'
 
+export function connectionKey(system: Pick<ProductSystemSummary, 'system_id' | 'connection_id'>): string {
+  return system.connection_id ?? system.system_id
+}
+
+export function newConnectionAllowed(id: string, systems: ProductSystemSummary[], profiles: SystemProfile[]): boolean {
+  return /^[A-Za-z0-9_-]{1,128}$/.test(id)
+    && !systems.some(system => connectionKey(system).toLowerCase() === id.toLowerCase())
+    && !profiles.some(profile => profile.system_id.toLowerCase() === id.toLowerCase())
+}
+
 export function profileKey(profile: Pick<SystemProfile, 'profile_id' | 'profile_version'>): string {
   return `${profile.profile_id}@${profile.profile_version}`
 }

@@ -310,3 +310,10 @@ Worker 按操作接收许可。长时间建库可跨多次心跳，正式研究�
 - [托管模型传输](../platform/src/rag_eval/managed/gateway.py) 支持 OpenAI 格式聊天、嵌入和重排。原生 LightRAG 通过 [Worker 回环服务](../adapters/lightrag/src/rag_eval_lightrag_adapter/gateway_bridge.py) 接入聊天与嵌入。独立运行的 Ollama、外部直连服务和未经接入的目标进程不在计量范围内。部署方须另行限制 Worker 的出站网络。缺少可验证的版本或无法证明完整计量时，不应据此宣称正式对照成立或承诺硬性费用上限。
 
 边界依据见[架构](../docs/design/03-architecture.md)、[数据模型](../docs/design/04-data.md)、[接口与故障处理](../docs/design/05-interfaces.md)及[验收矩阵](../docs/design/07-acceptance.md)。
+
+
+## WebUI 托管入口
+
+[审查台部署说明](../webui/README.md)与[关键 API 契约](../contracts/webui-critical-api.json)中的 `managed_operations` 共同约束浏览器边界。启用 `jobs.governance-enabled` 后，`GET /api/v1/session` 仅读取可信代理确认的主体和单一角色。`GET /api/v1/studies` 向研究者返回本人研究及有效分享的编号和归属标志。被分享的非所有者只能按版本读取获批内容，不能订阅所有者进度。`GET /api/v1/registration-history` 仅供审批者发现待审和已决登记。列表授权不替代单项授权。
+
+运行 `./mvnw -Dtest=WorkspaceTest,St024Test,ProgressStreamTest,GrantServiceTest test` 可检查 Spring 路由、身份伪造、跨用户披露、撤权和进度恢复。

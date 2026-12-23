@@ -158,5 +158,26 @@
       "response_type": "object",
       "client": {"method": "verify", "args": ["run-1"], "path": "/runs/run-1/artifacts/verify"}
     }
+  ],
+  "managed_operations": [
+    {"id": "session", "method": "GET", "server_path": "/api/v1/session", "success_status": "200", "response_type": "application/json"},
+    {"id": "jobs", "method": "GET", "server_path": "/api/v1/jobs", "query": ["cursor"],"success_status": "200", "response_type": "application/json"},
+    {"id": "studies", "method": "GET", "server_path": "/api/v1/studies", "success_status": "200", "response_type": "application/json"},
+    {"id": "run", "method": "GET", "server_path": "/api/v1/runs/{runId}/progress", "success_status": "200", "response_type": "application/json"},
+    {"id": "runEvents", "method": "GET", "server_path": "/api/v1/runs/{runId}/events", "query": ["after"],"success_status": "200", "response_type": "text/event-stream"},
+    {"id": "study", "method": "GET", "server_path": "/api/v1/studies/{id}", "success_status": "200", "response_type": "application/json"},
+    {"id": "studyEvents", "method": "GET", "server_path": "/api/v1/studies/{id}/events", "query": ["after"],"success_status": "200", "response_type": "text/event-stream"},
+    {"id": "disclosures", "method": "GET", "server_path": "/api/v1/disclosures", "query": ["study_id"],"success_status": "200", "response_type": "application/json"},
+    {"id": "report", "method": "GET", "server_path": "/api/v1/studies/{id}/report", "query": ["disclosure_id", "report_digest"],"success_status": "200", "response_type": "application/json"},
+    {"id": "inspect", "method": "GET", "server_path": "/api/v1/runs/{run}/cases/{caseId}", "query": ["disclosure_id", "report_digest", "repetition"],"success_status": "200", "response_type": "application/json"},
+    {"id": "history", "method": "GET", "server_path": "/api/v1/registration-history", "success_status": "200", "response_type": "application/json"},
+    {"id": "registration", "method": "GET", "server_path": "/api/v1/registrations/{id}", "success_status": "200", "response_type": "application/json"},
+    {"id": "audit", "method": "GET", "server_path": "/api/v1/audit-logs", "query": ["registration_id", "after"],"success_status": "200", "response_type": "application/json"},
+    {"id": "versions", "method": "GET", "server_path": "/api/v1/registrations/{id}/reports", "success_status": "200", "response_type": "application/json"},
+    {"id": "approve", "method": "POST", "server_path": "/api/v1/grants", "success_status": "200", "response_type": "application/json"},
+    {"id": "reject", "method": "POST", "server_path": "/api/v1/registrations/{id}/reject", "success_status": "200", "response_type": "application/json"},
+    {"id": "freeze", "method": "POST", "server_path": "/api/v1/reports", "success_status": "201", "response_type": "application/json"},
+    {"id": "disclose", "method": "POST", "server_path": "/api/v1/disclosures", "success_status": "201", "response_type": "application/json"},
+    {"id": "revoke", "method": "POST", "server_path": "/api/v1/disclosures/{id}/revoke", "success_status": "200", "response_type": "application/json"}
   ]
 }

@@ -44,6 +44,9 @@ class St024Test extends GovernanceSupport {
         var issued = write("reviewer", "approver", API + "disclosures", approval, "disclose");
         assertThat(issued.status()).as(issued.body().toString()).isEqualTo(201);
         String id = issued.body().required("disclosure_id").asText();
+        var history = exchange("GET", API + "registration-history", null, headers("reviewer", "approver"));
+        assertThat(history.body().required("items").get(0).required("reports_available").asBoolean()).isTrue();
+        assertThat(read("other-researcher", API + "studies").body().required("items").size()).isZero();
         String scope = pin(id, digest);
         denied("other-researcher", report, detail, scope);
         denied(OWNER, report, detail, pin(id, EVIDENCE));
@@ -72,6 +75,22 @@ class St024Test extends GovernanceSupport {
                 + individual.body().required("cursor").asText()).status()).isEqualTo(403);
         progress(studyPath, "SEALED_PROGRESS_ONLY");
         assertThat(count("SELECT count(*) FROM disclosure_redemptions")).isEqualTo(2);
+
+        approval.put("subject_id", "another");
+        var shared = write("reviewer", "approver", API + "disclosures", approval, "share");
+        assertThat(shared.status()).isEqualTo(201);
+        var references = read("another", API + "studies").body().required("items");
+        assertThat(references.size()).isOne();
+        assertThat(references.get(0).required("owned").asBoolean()).isFalse();
+        assertThat(references.get(0).size()).isEqualTo(2);
+        assertThat(read("another", studyPath).status()).isEqualTo(404);
+        String grant = shared.body().required("disclosure_id").asText();
+        assertThat(read("another", report + pin(grant, digest)).status()).isEqualTo(200);
+        headers.put("Idempotency-Key", "stop-sharing");
+        assertThat(exchange("POST", API + "disclosures/" + grant + "/revoke",
+                mapper.createObjectNode().put("reason", "shared review ended"), headers).status()).isEqualTo(200);
+        assertThat(read("another", API + "studies").body().required("items").size()).isZero();
+        assertThat(read("another", report + pin(grant, digest)).status()).isEqualTo(403);
     }
 
     private ObjectNode startStudy() throws Exception {

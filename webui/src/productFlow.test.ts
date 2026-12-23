@@ -156,6 +156,14 @@ describe('system and runtime model selection', () => {
     const generationChoices = evaluationModelChoices([provider({})], 'chat')
     const embeddingChoices = evaluationModelChoices([provider({})], 'embedding')
     expect(isEvaluationDraftRestorable(draft, [release], [readySystem], generationChoices, embeddingChoices, [profile])).toBe(true)
+    const named = { ...draft, connection_id: 'trial-A' }
+    const readyA = { ...readySystem, connection_id: 'trial-A' }
+    const readyB = { ...readySystem, connection_id: 'trial-B' }
+    const restores = (value: EvaluationDraft, systems: ProductSystemSummary[]) =>
+      isEvaluationDraftRestorable(value, [release], systems, generationChoices, embeddingChoices, [profile])
+    expect(restores(named, [readySystem, readyB])).toBe(false)
+    expect(restores(named, [readyB, readyA])).toBe(true)
+    expect(restores(draft, [readyB, readyA])).toBe(false)
     expect(isEvaluationDraftRestorable(draft, [release], [productSystem({ profile_available: false, readiness_current: false })], generationChoices, embeddingChoices, [profile])).toBe(false)
     expect(isEvaluationDraftRestorable(draft, [{ ...release, runnable: false }], [readySystem], generationChoices, embeddingChoices, [profile])).toBe(false)
     expect(isEvaluationDraftRestorable(draft, [release], [readySystem], [], embeddingChoices, [profile])).toBe(false)

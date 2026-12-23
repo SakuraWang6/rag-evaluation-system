@@ -1,0 +1,51 @@
+import { useEffect, useState } from 'react'
+import { AlertTriangle, LoaderCircle, ShieldCheck } from 'lucide-react'
+import { useLocale } from '../i18n/context'
+import type { MessageKey } from '../i18n'
+
+type ReviewKey = MessageKey extends infer K ? K extends `review.${infer S}` ? S : never : never
+
+export function useCopy() {
+  const locale = useLocale()
+  const m = (name: ReviewKey) => locale.t(`review.${name}`)
+  const code = (value: string) => {
+    const key = ('review.code.' + value) as MessageKey
+    const label = locale.t(key)
+    return label === key ? value : label
+  }
+  const numeric = (v?: number | null) => typeof v === 'number' && Number.isFinite(v)
+  const percent = (v?: number | null) => numeric(v) ? locale.formatPercent(v!, 2) : locale.t('common.unknown')
+  const points = (v?: number | null) => numeric(v) ? locale.formatNumber(v! * 100, {
+    maximumFractionDigits: 2, signDisplay: 'exceptZero',
+  }) + ' pp' : locale.t('common.unavailable')
+  return { ...locale, m, code, percent, points }
+}
+
+export function useRead<T>(load: (signal: AbortSignal) => Promise<T>) {
+  const [state, set] = useState<{ source?: typeof load; data?: T; failed?: boolean }>({})
+  useEffect(() => {
+    const controller = new AbortController()
+    const { signal } = controller
+    load(signal).then(data => { if (!signal.aborted) set({ data, source: load }) })
+      .catch(() => { if (!signal.aborted) set({ failed: true, source: load }) })
+    return () => controller.abort()
+  }, [load])
+  return state.source === load ? state : { data: undefined, failed: false }
+}
+
+export function Notice({ failed, text }: { failed?: boolean; text?: string }) {
+  const { m } = useCopy()
+  const Icon = failed ? AlertTriangle : text ? ShieldCheck : LoaderCircle
+  return <p role={failed ? 'alert' : 'status'} className={failed ? 'notice warning' : 'notice'}>
+    <Icon size={19} className={!failed && !text ? 'spin' : ''} />{text || m(failed ? 'failed' : 'waiting')}
+  </p>
+}
+
+export function Reference({ value }: { value?: string | null }) {
+  const { t } = useCopy()
+  return <code className="ref" title={value || undefined}>{value || t('common.unknown')}</code>
+}
+
+export function shortId(value: string) {
+  return value.length > 16 ? value.slice(0, 8) + '…' + value.slice(-5) : value
+}

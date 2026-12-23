@@ -107,6 +107,7 @@ export function isEvaluationDraftRestorable(
   const release = releases.find((candidate) => candidate.release_id === draft.dataset_release_id)
   const readySystem = systems.find((candidate) => (
     candidate.system_id === draft.system_id
+    && (candidate.connection_id ?? null) === (draft.connection_id ?? null)
     && candidate.profile_id === draft.profile_id
     && candidate.profile_version === draft.profile_version
     && !productSystemUnavailabilityMessageKey(candidate)

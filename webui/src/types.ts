@@ -541,6 +541,7 @@ export interface ArtifactCaseViewV2 {
 }
 
 export interface ProductSystemSummary {
+  connection_id?: string | null
   system_id: string
   display_name: string
   profile_id: string
@@ -612,6 +613,7 @@ export interface LLMConfigRevision {
 }
 
 export interface SystemConnectionPayload {
+  connection_id?: string | null
   system_id: string
   display_name: string
   profile_id: string
@@ -926,6 +928,7 @@ export interface AuthoringDiscoveryJob {
 }
 
 export interface EvaluationDraft {
+  connection_id?: string | null
   draft_id?: string
   created_at?: string
   updated_at?: string
@@ -979,6 +982,7 @@ export interface SystemSummary {
 }
 
 export interface ExperimentSpec {
+  connection_id?: string | null
   experiment_id: string
   display_name?: string | null
   dataset_release_id: string

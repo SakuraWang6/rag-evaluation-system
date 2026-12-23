@@ -11,6 +11,8 @@ import type { ProductSystemDraftTestResult, ProductSystemSummary, SystemConnecti
 import {
   configuredProfile,
   connectionCredentialKeys,
+  connectionKey,
+  newConnectionAllowed,
   defaultSystemProfileKey,
   productSystemCheckMessageKey,
   productSystemCredentialPurpose,
@@ -38,7 +40,7 @@ function productSystemSecretOperationKey(systemId: string, environmentKey: strin
 }
 
 export function SavedSystemCredentials({ system, busyKey, disabled, onRevoke }: {
-  system: Pick<ProductSystemSummary, 'system_id' | 'display_name' | 'secret_keys'>
+  system: Pick<ProductSystemSummary, 'system_id' | 'connection_id' | 'display_name' | 'secret_keys'>
   busyKey: string
   disabled: boolean
   onRevoke: (environmentKey: string) => void
@@ -54,7 +56,7 @@ export function SavedSystemCredentials({ system, busyKey, disabled, onRevoke }: 
       ? <p className="system-saved-credentials__empty">{t('product.systems.noSavedCredentials')}</p>
       : <ul>{secretKeys.map((environmentKey) => {
         const purpose = t(productSystemCredentialPurposeMessageKey(environmentKey))
-        const operationKey = productSystemSecretOperationKey(system.system_id, environmentKey)
+        const operationKey = productSystemSecretOperationKey(connectionKey(system), environmentKey)
         const isRevoking = busyKey === operationKey
         return <li key={environmentKey}>
           <div><span>{purpose}</span><small>{t('product.systems.savedCredentialHidden')}</small></div>
@@ -129,6 +131,8 @@ export function ProductSystemsPage({ onChanged }: { onChanged?: () => Promise<vo
   const [profiles, setProfiles] = useState<SystemProfile[]>([])
   const [systems, setSystems] = useState<ProductSystemSummary[]>([])
   const [selected, setSelected] = useState('')
+  const [binding, setBinding] = useState('')
+  const [newId, setNewId] = useState('')
   const [displayName, setDisplayName] = useState('')
   const [provider, setProvider] = useState<'local' | 'docker'>('local')
   const [connectionMode, setConnectionMode] = useState<'managed_worker' | 'direct_service'>('managed_worker')
@@ -160,14 +164,17 @@ export function ProductSystemsPage({ onChanged }: { onChanged?: () => Promise<vo
   }
   useEffect(() => { void refresh() }, [])
   const profile = profiles.find((item) => profileKey(item) === selected)
-  const savedSystem = systems.find((item) => item.system_id === profile?.system_id)
+  const creating = binding === ':new'
+  const choices = systems.filter(item => item.system_id === profile?.system_id)
+  const savedSystem = choices.find(item => (item.connection_id ?? '') === binding)
+  const connectionId = creating ? newId.trim() : binding
   const configured = savedSystem && profileKey(savedSystem) === selected ? savedSystem : undefined
   const baselineDisplayName = configured?.display_name ?? profile?.display_name ?? ''
   const baselineProvider = configured?.execution_provider ?? 'local'
   const baselineConnectionMode = configured?.connection_mode ?? 'managed_worker'
   const baselineServiceUrl = configured?.service_url ?? ''
   const systemDraftDirty = Boolean(
-    secretKey || secretValue ||
+    newId || secretKey || secretValue ||
     displayName !== baselineDisplayName ||
     provider !== baselineProvider ||
     connectionMode !== baselineConnectionMode ||
@@ -193,11 +200,15 @@ export function ProductSystemsPage({ onChanged }: { onChanged?: () => Promise<vo
     setServiceUrl(baselineServiceUrl)
     setSecretKey('')
     setSecretValue('')
-  }, [selected, baselineDisplayName, baselineProvider, baselineConnectionMode, baselineServiceUrl])
-  useEffect(() => { setDraftTestResult(null) }, [selected, displayName, provider, connectionMode, serviceUrl, secretKey, secretValue])
-  const selectProfile = (value: string) => {
+  }, [selected, binding, baselineDisplayName, baselineProvider, baselineConnectionMode, baselineServiceUrl])
+  useEffect(() => { setDraftTestResult(null) }, [selected, binding, newId, displayName, provider, connectionMode, serviceUrl, secretKey, secretValue])
+  const selectProfile = (value: string, connection = '') => {
     if (systemDraftDirty && !window.confirm(t('product.systems.unsavedLeaveConfirm'))) return
     setSelected(value)
+    setBinding(connection)
+    setNewId('')
+    setSecretKey('')
+    setSecretValue('')
     setDraftTestResult(null)
     setMessage('')
     setError('')
@@ -213,7 +224,8 @@ export function ProductSystemsPage({ onChanged }: { onChanged?: () => Promise<vo
   const owner = runtimeModelOwner(profile, connectionMode)
   const direct = owner === 'service'
   const credentialKeys = connectionCredentialKeys(profile, connectionMode)
-  const canSubmit = !systemFormBusy && profile && (
+  const validId = creating ? newConnectionAllowed(connectionId, systems, profiles) : !binding || !!savedSystem
+  const canSubmit = !systemFormBusy && profile && validId && (
     direct ? profile.direct_service_supported && serviceUrl.trim().length > 0 : provider === 'local' || profile.docker_available
   )
   const connectionPayload = (): SystemConnectionPayload | null => {
@@ -224,6 +236,7 @@ export function ProductSystemsPage({ onChanged }: { onChanged?: () => Promise<vo
     }
     return {
       system_id: profile.system_id,
+      ...(connectionId && { connection_id: connectionId }),
       display_name: displayName.trim() || profile.display_name,
       profile_id: profile.profile_id,
       profile_version: profile.profile_version,
@@ -247,6 +260,8 @@ export function ProductSystemsPage({ onChanged }: { onChanged?: () => Promise<vo
       await api.saveProductSystem(connection, secretKey ? { [secretKey]: secretValue } : {}, savedSystem?.updated_at ?? null)
       setSecretKey('')
       setSecretValue('')
+      setBinding(connection.connection_id ?? '')
+      setNewId('')
       setDisplayName(connection.display_name)
       setServiceUrl(connection.service_url ?? '')
       setDraftTestResult(null)
@@ -287,9 +302,9 @@ export function ProductSystemsPage({ onChanged }: { onChanged?: () => Promise<vo
     }
     const savedOwner = runtimeModelOwner(configuredProfile(profiles, item), item.connection_mode)
     if (!savedOwner || !window.confirm(t(testConfirmation(savedOwner)))) return
-    setTestingId(item.system_id)
+    setTestingId(connectionKey(item))
     try {
-      const value = await api.testProductSystem(item.system_id)
+      const value = await api.testProductSystem(connectionKey(item))
       setMessageTone(value.status === 'passed' ? 'success' : 'error')
       setMessage(t(value.status === 'passed' ? 'product.systems.savedTestPassed' : 'product.systems.savedTestFailed'))
       setError('')
@@ -305,7 +320,8 @@ export function ProductSystemsPage({ onChanged }: { onChanged?: () => Promise<vo
     if (!window.confirm(t('product.systems.deleteConfirm', { name: item.display_name }))) return
     setSaving(true)
     try {
-      await api.deleteProductSystem(item.system_id, item.updated_at)
+      await api.deleteProductSystem(connectionKey(item), item.updated_at)
+      if (item.connection_id && binding === item.connection_id) setBinding('')
       setMessageTone('success')
       setMessage(t('product.systems.deleted'))
       setError('')
@@ -322,13 +338,13 @@ export function ProductSystemsPage({ onChanged }: { onChanged?: () => Promise<vo
     if (systemFormBusy) return
     const purpose = credentialPurposeLabel(environmentKey)
     if (!window.confirm(t('product.systems.revokeSecretConfirm', { name: item.display_name, purpose }))) return
-    const operationKey = productSystemSecretOperationKey(item.system_id, environmentKey)
+    const operationKey = productSystemSecretOperationKey(connectionKey(item), environmentKey)
     setRevokingSecret(operationKey)
     setMessage('')
     setError('')
     try {
-      const updated = await api.removeProductSystemSecret(item.system_id, environmentKey, item.updated_at)
-      setSystems((current) => current.map((system) => system.system_id === updated.system_id ? updated : system))
+      const updated = await api.removeProductSystemSecret(connectionKey(item), environmentKey, item.updated_at)
+      setSystems((current) => current.map((system) => connectionKey(system) === connectionKey(updated) ? updated : system))
       setMessageTone('success')
       setMessage(t('product.systems.secretRevoked', { name: item.display_name, purpose }))
       if (onChanged) {
@@ -352,6 +368,19 @@ export function ProductSystemsPage({ onChanged }: { onChanged?: () => Promise<vo
         <div className="authoring-grid">
           <SystemProfilePicker profiles={profiles} value={selected} disabled={!loaded || systemFormBusy} onChange={selectProfile} />
           {profile && <>
+            <label><span>{t('product.systems.binding')}</span>
+              <select value={binding} disabled={systemFormBusy} onChange={e => selectProfile(selected, e.target.value)}>
+                <option value="">{t('product.systems.defaultBinding')}</option>
+                {choices.filter(item => item.connection_id).map(item =>
+                  <option key={item.connection_id} value={item.connection_id!}>{item.display_name} · {item.connection_id}</option>)}
+                <option value=":new">{t('product.systems.createBinding')}</option>
+              </select>
+            </label>
+            {creating && <label><span>{t('product.systems.bindingId')}</span>
+              <input maxLength={128} value={newId} disabled={systemFormBusy} onChange={e => setNewId(e.target.value)}
+                aria-invalid={Boolean(newId && !validId)} autoComplete="off" />
+              <small>{t('product.systems.bindingHint')}</small>
+            </label>}
             <label><span>{t('product.systems.name')}</span><input value={displayName} disabled={systemFormBusy} onChange={(event) => setDisplayName(event.target.value)} /></label>
             {profile.direct_service_supported && <label>
               <span>{t('product.systems.connectionMode')}</span>
@@ -402,8 +431,8 @@ export function ProductSystemsPage({ onChanged }: { onChanged?: () => Promise<vo
             const messages = item.connection_test_messages ?? {}
             const direct = item.connection_mode === 'direct_service'
             const savedOwner = runtimeModelOwner(configuredProfile(profiles, item), item.connection_mode)
-            return <article key={item.system_id}>
-              <header><div><b>{item.display_name}</b><small>{item.profile_id}@{item.profile_version} · {direct ? t('product.systems.directServiceMode') : t('product.systems.managedWorkerMode')} · {item.execution_provider}</small></div><StatusBadge state={!item.profile_available ? 'unavailable' : item.readiness_current ? 'passed' : item.connection_test_status} /></header>
+            return <article key={connectionKey(item)}>
+              <header><div><b>{item.display_name}{item.connection_id && ' · ' + item.connection_id}</b><small>{item.profile_id}@{item.profile_version} · {direct ? t('product.systems.directServiceMode') : t('product.systems.managedWorkerMode')} · {item.execution_provider}</small></div><StatusBadge state={!item.profile_available ? 'unavailable' : item.readiness_current ? 'passed' : item.connection_test_status} /></header>
               {direct && <p className="field-note">{t('product.systems.savedDirectBoundary', { url: item.service_url ?? '' })}</p>}
               {!item.profile_available && <p className="system-profile-unavailable" role="status">{t('product.systems.profileUnavailable')}</p>}
               <ReadinessChecks
@@ -415,7 +444,7 @@ export function ProductSystemsPage({ onChanged }: { onChanged?: () => Promise<vo
               <SavedSystemCredentials system={item} busyKey={revokingSecret} disabled={systemFormBusy} onRevoke={(environmentKey) => void revokeSecret(item, environmentKey)} />
               <div className="system-row-actions">
                 <small>{!item.profile_available ? t('product.systems.profileUnavailableAction') : item.readiness_current ? t('product.systems.readinessCurrent') : t('product.systems.readinessStale')}</small>
-                <Button variant="quiet" disabled={systemFormBusy || !item.profile_available || !savedOwner} onClick={() => void testSaved(item)}>{testingId === item.system_id ? t('product.systems.testing') : t('product.systems.testSaved')}</Button>
+                <Button variant="quiet" disabled={systemFormBusy || !item.profile_available || !savedOwner} onClick={() => void testSaved(item)}>{testingId === connectionKey(item) ? t('product.systems.testing') : t('product.systems.testSaved')}</Button>
                 <Button variant="quiet" disabled={systemFormBusy} onClick={() => void remove(item)}>{t('product.systems.delete')}</Button>
               </div>
             </article>
