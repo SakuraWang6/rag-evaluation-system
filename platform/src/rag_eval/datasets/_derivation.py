@@ -50,7 +50,11 @@ _DENOMINATOR_LABEL = re.compile(
 _CURRENCY_CODE = (
     r"USD[A-Za-z_]*|EUR|GBP|JPY|CNY|CAD|AUD|HKD|INR|CHF|NZD|SGD|KRW|ZAR|SEK|MXN|BRL"
 )
+# A quoted unit such as 万元 already includes its magnitude. Keep it
+# intact, as the scorer does, without inferring an exchange currency.
+_YUAN_UNIT = re.compile(r"(?:万亿|十亿|千万|百万|千|万|亿)元")
 _CURRENCY = (
+    rf"{_YUAN_UNIT.pattern}|"
     rf"(?<![A-Za-z])(?:{_CURRENCY_CODE})(?![A-Za-z])|"
     r"(?<![A-Za-z])(?:[a-z]{1,3})?\$|[€£¥￥]|美元|欧元|人民币|日元|英镑|港元|澳元|加元"
 )
@@ -202,7 +206,7 @@ def _units(path: str, label: str, *, rate: bool = False) -> _Units:
         text = " ".join(markers)
     scales = tuple(
         _ABBREVIATIONS.get(token, token)
-        for token in _SCALE_WORD.findall(text.casefold())
+        for token in _SCALE_WORD.findall(_YUAN_UNIT.sub(" ", text.casefold()))
     )
     if path.endswith(("/scale", "/unit")) and text.strip().casefold() == "ones":
         scales = ("ones",)
@@ -368,6 +372,8 @@ def _check_units(
         }
 
     expected = currency_name(unit)
+    if _YUAN_UNIT.fullmatch(unit) and scale != "ones":
+        raise DimensionConflict("conflicting_annotations", (o.path for o in used))
     requested = _units("", question)
     # The verified arithmetic subset cannot establish a per-share or other
     # denominator from a total, even if the final result is a growth rate.

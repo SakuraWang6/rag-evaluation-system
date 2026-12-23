@@ -548,6 +548,31 @@ def test_question_must_not_disclose_an_accepted_alias(formal, alias):
     ]
 
 
+@pytest.mark.parametrize(
+    ("heading", "scale", "excluded"),
+    [
+        ("指标（万元）", "ones", 0),
+        ("指标（亿元）", "ones", 4),
+        ("指标（美元）", "ones", 4),
+        ("指标（万元）", "million", 4),
+    ],
+)
+def test_tatqa_complete_yuan_unit_binds_once(formal, heading, scale, excluded):
+    from tests.rag_eval_platform.st024_fixture import _reports
+
+    report = next(_reports())
+    report["table"]["table"][0][0] = heading
+    for question in report["questions"]:
+        if question["unit"] == "万元":
+            question["scale"] = scale
+    report["table"]["table"][3][2] += "万元"
+    report["questions"][-1]["answer"][0] += "万元"
+    result = _import(formal, "tatqa", [report])
+    assert len(result.exclusions) == excluded
+    assert result.documents[0].case_count == 5 - excluded
+    assert all(e.reason == "conflicting_annotations" for e in result.exclusions)
+
+
 def test_exact_arithmetic_supports_grouping_and_compatible_symbols(formal):
     data = _fixture("tatqa")
     q = data[0]["questions"][1]
