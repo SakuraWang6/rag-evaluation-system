@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import sys
 from dataclasses import asdict
 from pathlib import Path
@@ -35,6 +36,28 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--home", type=Path)
     subparsers = parser.add_subparsers(dest="command", required=True)
     subparsers.add_parser("init")
+
+    public = subparsers.add_parser(
+        "import-public", help="project a reviewed QASPER or TAT-QA JSON file and freeze suites"
+    )
+    public.add_argument("source", type=Path)
+    public.add_argument("--metadata", type=Path, required=True, help="pinned source and custodian review JSON")
+    public.add_argument("--suite-key", help="defaults to the dataset name")
+    public.add_argument("--revision", type=int, default=1, help="immutable suite revision")
+    public.add_argument("--review-digest", help="require this exact preview import digest before freezing")
+    mode = public.add_mutually_exclusive_group()
+    mode.add_argument("--split", choices=["dev", "sealed_test"], default="dev")
+    mode.add_argument("--holdout-families", type=int, help="reserve N untouched families before development")
+    mode.add_argument("--record-development-contact", action="store_true", help="record prior use without a suite")
+    mode.add_argument("--review-output", type=Path, help="write a private preview of Gold, coordinates and exclusions only")
+
+    suite = subparsers.add_parser("verify-suite", help="verify a frozen suite and its family isolation")
+    suite.add_argument("suite_key")
+    suite.add_argument("revision", type=int)
+    suite.add_argument("--digest", help="expected manifest SHA-256")
+
+    demo = subparsers.add_parser("quick-demo", help="build and verify ten synthetic development cases")
+    demo.add_argument("--build-only", action="store_true", help="freeze suites without running the fake worker")
 
     system = subparsers.add_parser("register-system")
     system.add_argument("system_id")
@@ -94,6 +117,18 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     paths = PlatformPaths(args.home.expanduser() if args.home else PlatformPaths.from_environment().home)
+    if args.command in {"import-public", "verify-suite", "quick-demo"}:
+        from rag_eval.datasets.curation import run_dataset_command
+
+        try:
+            result = run_dataset_command(
+                PlatformService(paths, automatic_semantic_reviews=False), args
+            )
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            print(f"{args.command}: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return 0
     service = PlatformService(paths)
     if args.command == "init":
         print(paths.home)

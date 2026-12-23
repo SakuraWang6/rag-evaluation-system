@@ -1,0 +1,484 @@
+"""Import reviewed QASPER and TAT-QA JSON into immutable one-DOCX Releases.
+
+These are platform projections. The source bytes, conversion policy, coordinates,
+custodian and losses remain auditable independently of any suite partition.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from collections import Counter
+from decimal import Decimal
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Annotated, Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints
+
+from rag_eval.authoring.canonical import DocxCanonicalizer
+from rag_eval.canonical.conformance import CanonicalConformanceSuite
+from rag_eval.contracts.canonical import CanonicalObject, canonical_json
+from rag_eval.datasets._public_docx import (
+    DocxProjection,
+    ImportIssue,
+    SourceMapping,
+    project,
+)
+from rag_eval.datasets._public_gold import project_gold
+from rag_eval.datasets.families import has_document_family
+from rag_eval.datasets.formal import FormalDatasetReleaseService
+from rag_eval.datasets.public_release import PublicCase, publish_public_release
+from rag_eval.storage.atomic import atomic_write_bytes
+
+_CONVERTER = "public-docx-projection/1"
+_Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+_RequiredText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
+class _ImportModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class PublicSourceMetadata(_ImportModel):
+    dataset: Literal["qasper", "tatqa"]
+    revision: _RequiredText
+    source_sha256: _Digest
+    license: _RequiredText
+    distribution_terms: _RequiredText
+    source_split: _RequiredText
+    annotations_available: StrictBool
+    reviewer: _RequiredText
+
+
+class ImportExclusionRecord(_ImportModel):
+    source_id: str
+    question_id: str | None
+    reason: str
+
+
+class ProjectedSource(_ImportModel):
+    """Grouping evidence survives the exclusion of every question in a source."""
+
+    source_id: str
+    family_id: str | None
+    aliases: tuple[str, ...]
+    title: str
+    content: str
+    paragraph_uids: tuple[str, ...]
+
+
+class ImportedDocument(ProjectedSource):
+    document_id: str
+    release_id: str
+    release_digest: _Digest
+    source_digest: _Digest
+    canonical_digest: _Digest
+    conformance_digest: _Digest
+    conversion_digest: _Digest
+    mapping: tuple[SourceMapping, ...]
+    mapping_digest: _Digest
+    question_ids: dict[str, str]
+    case_count: int = Field(gt=0)
+
+
+class PublicImportResult(_ImportModel):
+    converter: Literal["public-docx-projection/1"] = _CONVERTER
+    metadata: PublicSourceMetadata
+    documents: tuple[ImportedDocument, ...]
+    excluded_sources: tuple[ProjectedSource, ...]
+    exclusions: tuple[ImportExclusionRecord, ...]
+    exclusion_counts: dict[str, int]
+    needs_review: tuple[ImportExclusionRecord, ...]
+    document_count: int
+    case_count: int
+    digest: _Digest
+
+
+def _digest(payload: object) -> str:
+    return hashlib.sha256(canonical_json(payload).encode()).hexdigest()
+
+
+def _conversion_digest(metadata: PublicSourceMetadata, source_id: str) -> str:
+    return _digest([_CONVERTER, metadata.model_dump(mode="json"), source_id])
+
+
+def _unique_keys(items: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(items)
+    if len(result) != len(items):
+        raise ValueError("duplicate source JSON key")
+    return result
+
+
+def _records(
+    source: bytes, metadata: PublicSourceMetadata
+) -> dict[str, dict[str, Any]]:
+    if hashlib.sha256(source).hexdigest() != metadata.source_sha256:
+        raise ValueError("public dataset source checksum mismatch")
+    data = json.loads(source, parse_float=Decimal, object_pairs_hook=_unique_keys)
+    if metadata.dataset == "qasper" and isinstance(data, dict):
+        if "qas" in data and "id" in data:
+            data = [data]
+        else:
+            if any(
+                not isinstance(record, dict) or record.get("id", key) != key
+                for key, record in data.items()
+            ):
+                raise ValueError("invalid or conflicting QASPER paper identity")
+            data = [dict(record, id=key) for key, record in data.items()]
+    if (
+        not isinstance(data, list)
+        or not data
+        or any(not isinstance(item, dict) for item in data)
+    ):
+        raise ValueError("expected non-empty public dataset records")
+    records = {}
+    for record in data:
+        if metadata.dataset == "qasper":
+            source_id = record.get("id")
+        else:
+            table = record.get("table")
+            source_id = table.get("uid") if isinstance(table, dict) else None
+        if (
+            not isinstance(source_id, str)
+            or not source_id.strip()
+            or source_id in records
+        ):
+            raise ValueError("missing or duplicate source document ID")
+        records[source_id] = record
+    return records
+
+
+def _questions(record: dict[str, Any], dataset: str) -> list[dict[str, Any]]:
+    items = record.get("qas" if dataset == "qasper" else "questions", [])
+    if dataset == "qasper" and isinstance(items, dict):
+        # Hugging Face's columnar variant has one list per field.
+        if not isinstance(items.get("question"), list):
+            raise ValueError("missing QASPER question column")
+        size = len(items["question"])
+        if any(not isinstance(col, list) or len(col) != size for col in items.values()):
+            raise ValueError("misaligned QASPER question fields")
+        items = [{k: v[i] for k, v in items.items()} for i in range(size)]
+    if not isinstance(items, list) or any(not isinstance(q, dict) for q in items):
+        raise ValueError("invalid question list")
+    return items
+
+
+def _normalized(text: str) -> str:
+    return re.sub(r"\s+", "", text).casefold()
+
+
+def _source_record(
+    record: dict[str, Any], source_id: str, dataset: str, projection: DocxProjection
+) -> ProjectedSource:
+    family_id = source_id if dataset == "qasper" else record.get("report_id")
+    aliases = record.get("family_aliases", [])
+    if not isinstance(aliases, list) or any(not isinstance(a, str) for a in aliases):
+        raise ImportIssue("invalid_family_aliases")
+    if family_id is not None and not isinstance(family_id, str):
+        raise ImportIssue("invalid_family_id")
+    return ProjectedSource(
+        source_id=source_id,
+        family_id=family_id,
+        aliases=tuple(sorted(set(aliases))),
+        title=record.get("title") or "",
+        content=projection.content,
+        paragraph_uids=tuple(
+            p["uid"] for p in record.get("paragraphs", []) if p.get("uid")
+        )
+        if dataset == "tatqa"
+        else (),
+    )
+
+
+def _case_id(qid: str) -> str:
+    return qid if re.fullmatch(r"[A-Za-z0-9_-]{1,100}", qid) else "q-" + _digest(qid)
+
+
+def _cases(
+    metadata: PublicSourceMetadata,
+    source_id: str,
+    record: dict[str, Any],
+    questions: list[dict[str, Any]],
+    projection: DocxProjection,
+    objects: dict[str, CanonicalObject],
+    exclusions: list[ImportExclusionRecord],
+) -> tuple[tuple[PublicCase, ...], dict[str, str]]:
+    cases = []
+    question_ids = {}
+    id_field = "question_id" if metadata.dataset == "qasper" else "uid"
+    ids = [str(q.get(id_field) or "") for q in questions]
+    id_counts = Counter(map(_case_id, ids))
+    texts = [_normalized(str(q.get("question") or "")) for q in questions]
+    text_counts = Counter(texts)
+    for index, (q, qid, text) in enumerate(zip(questions, ids, texts, strict=True)):
+        try:
+            if not metadata.annotations_available:
+                raise ImportIssue("missing_gold")
+            if (
+                not isinstance(q.get(id_field), str)
+                or not qid.strip()
+                or not text
+                or not isinstance(q["question"], str)
+            ):
+                raise ImportIssue("invalid_question")
+            case_id = _case_id(qid)
+            if id_counts[case_id] > 1 or text_counts[text] > 1:
+                raise ImportIssue("duplicate_question")
+            gold = project_gold(
+                metadata.dataset, q, record, projection.paragraphs, objects
+            )
+            value = gold.answer.canonical
+            values = value if isinstance(value, tuple) else (value,)
+            if any(
+                v and len(_normalized(v)) >= 3 and _normalized(v) in text
+                for v in values
+            ):
+                raise ImportIssue("answer_leakage")
+            cases.append(PublicCase(case_id=case_id, question=q["question"], gold=gold))
+            question_ids[case_id] = qid
+        except ImportIssue as exc:
+            exclusions.append(
+                ImportExclusionRecord(
+                    source_id=source_id,
+                    question_id=qid or f"index:{index}",
+                    reason=str(exc),
+                )
+            )
+    return tuple(cases), question_ids
+
+
+def _convert(
+    service: FormalDatasetReleaseService,
+    metadata: PublicSourceMetadata,
+    source_id: str,
+    record: dict[str, Any],
+    questions: list[dict[str, Any]],
+    exclusions: list[ImportExclusionRecord],
+) -> ImportedDocument | None:
+    projection = project(record, metadata.dataset)
+    source = projection.package()
+    docx_digest = hashlib.sha256(source).hexdigest()
+    conversion_digest = _conversion_digest(metadata, source_id)
+    identity = _source_record(record, source_id, metadata.dataset, projection)
+    with TemporaryDirectory() as temp:
+        path = Path(temp) / "source.docx"
+        path.write_bytes(source)
+        canonical = DocxCanonicalizer().canonicalize(
+            source_path=path,
+            output_root=path.parent,
+            source_sha256=docx_digest,
+            configuration_digest=conversion_digest,
+        )
+        with canonical.contract_objects_path.open("rb") as stream:
+            mapping, objects = projection.crosswalk(
+                CanonicalObject.model_validate_json(line) for line in stream
+            )
+        cases, question_ids = _cases(
+            metadata, source_id, record, questions, projection, objects, exclusions
+        )
+        if not cases:
+            return None
+        release = publish_public_release(
+            service,
+            source=source,
+            canonical=canonical,
+            cases=cases,
+            dataset_id=f"{metadata.dataset}-{conversion_digest[:24]}",
+            dataset_name=metadata.dataset,
+            source_id=source_id,
+            display_name=identity.title or source_id,
+            release_version=metadata.revision,
+            reviewer=metadata.reviewer,
+        )
+    return ImportedDocument(
+        **identity.model_dump(),
+        document_id=canonical.document_id,
+        release_id=release.release_id,
+        release_digest=release.release_digest,
+        source_digest=docx_digest,
+        canonical_digest=canonical.canonical_contract_digest,
+        conformance_digest=canonical.conformance_digest,
+        conversion_digest=conversion_digest,
+        mapping=mapping,
+        mapping_digest=_digest([item.model_dump(mode="json") for item in mapping]),
+        question_ids=question_ids,
+        case_count=len(cases),
+    )
+
+
+def _pin(path: Path, data: bytes) -> None:
+    if path.exists():
+        if path.read_bytes() != data:
+            raise ValueError(
+                "immutable public import file differs from its pinned bytes"
+            )
+    else:
+        atomic_write_bytes(path, data)
+
+
+def _excluded_sources(
+    records: dict[str, dict[str, Any]],
+    dataset: str,
+    admitted: tuple[ImportedDocument, ...],
+) -> tuple[ProjectedSource, ...]:
+    # Missing Gold does not erase an excerpt, alias or development exposure.
+    excluded = []
+    for source_id in sorted(records.keys() - {doc.source_id for doc in admitted}):
+        record = records[source_id]
+        try:
+            excluded.append(
+                _source_record(record, source_id, dataset, project(record, dataset))
+            )
+        except ImportIssue:
+            # The structural loss is already in the case exclusion ledger.
+            # Contact registration rejects incomplete source coverage.
+            continue
+    return tuple(excluded)
+
+
+def _family_review(
+    dataset: str, documents: tuple[ProjectedSource, ...]
+) -> tuple[ImportExclusionRecord, ...]:
+    return tuple(
+        ImportExclusionRecord(
+            source_id=doc.source_id, question_id=None, reason="unknown_document_family"
+        )
+        for doc in documents
+        if not has_document_family(dataset, doc)
+    )
+
+
+def import_public_dataset(
+    service: FormalDatasetReleaseService,
+    *,
+    source: bytes,
+    metadata: PublicSourceMetadata,
+) -> PublicImportResult:
+    """Publish only admitted cases. Even a wholly excluded input leaves a ledger."""
+    metadata = PublicSourceMetadata.model_validate(metadata.model_dump())
+    records = _records(source, metadata)
+    root = service.releases.root / "public-imports"
+    _pin(root / "sources" / f"{metadata.source_sha256}.json", source)
+    documents = []
+    exclusions: list[ImportExclusionRecord] = []
+    case_count = 0
+    for source_id, record in sorted(records.items()):
+        questions = _questions(record, metadata.dataset)
+        case_count += len(questions)
+        if not questions:
+            exclusions.append(
+                ImportExclusionRecord(
+                    source_id=source_id, question_id=None, reason="missing_questions"
+                )
+            )
+            continue
+        try:
+            doc = _convert(service, metadata, source_id, record, questions, exclusions)
+        except ImportIssue as exc:
+            for i, q in enumerate(questions):
+                exclusions.append(
+                    ImportExclusionRecord(
+                        source_id=source_id,
+                        question_id=str(
+                            q.get("question_id") or q.get("uid") or f"index:{i}"
+                        ),
+                        reason=str(exc),
+                    )
+                )
+        else:
+            if doc:
+                documents.append(doc)
+    excluded_sources = _excluded_sources(records, metadata.dataset, tuple(documents))
+    result = PublicImportResult(
+        metadata=metadata,
+        excluded_sources=excluded_sources,
+        documents=tuple(documents),
+        exclusions=tuple(exclusions),
+        exclusion_counts=dict(Counter(item.reason for item in exclusions)),
+        needs_review=_family_review(metadata.dataset, (*documents, *excluded_sources)),
+        document_count=len(records),
+        case_count=case_count,
+        digest="0" * 64,
+    )
+    digest = _digest(result.model_dump(mode="json", exclude={"digest"}))
+    result = result.model_copy(update={"digest": digest})
+    _pin(root / f"{digest}.json", result.model_dump_json().encode())
+    return result
+
+
+def verify_public_import(
+    service: FormalDatasetReleaseService, digest: str
+) -> PublicImportResult:
+    """Re-open the ledger, raw source and every formal Release before partitioning."""
+    if not re.fullmatch(r"[a-f0-9]{64}", digest):
+        raise ValueError("invalid public import digest")
+    root = service.releases.root / "public-imports"
+    result = PublicImportResult.model_validate_json(
+        (root / f"{digest}.json").read_bytes()
+    )
+    if (
+        result.digest != digest
+        or _digest(result.model_dump(mode="json", exclude={"digest"})) != digest
+    ):
+        raise ValueError("public import digest mismatch")
+    source = (root / "sources" / f"{result.metadata.source_sha256}.json").read_bytes()
+    records = _records(source, result.metadata)
+    dataset = result.metadata.dataset
+    if (
+        result.document_count != len(records)
+        or result.excluded_sources
+        != _excluded_sources(records, dataset, result.documents)
+        or result.needs_review
+        != _family_review(dataset, (*result.documents, *result.excluded_sources))
+        or result.case_count
+        != sum(len(_questions(record, dataset)) for record in records.values())
+        or result.case_count
+        != sum(d.case_count for d in result.documents)
+        + sum(e.question_id is not None for e in result.exclusions)
+        or result.exclusion_counts != Counter(e.reason for e in result.exclusions)
+        or len({d.source_id for d in result.documents}) != len(result.documents)
+        or {d.source_id for d in result.documents}
+        | {e.source_id for e in result.exclusions}
+        != records.keys()
+    ):
+        raise ValueError("inconsistent public import counts or source identities")
+    for doc in result.documents:
+        benchmark = service.resolve_native_benchmark(doc.release_id)
+        canonical = benchmark.canonical_snapshot
+        record = records[doc.source_id]
+        projection = project(record, dataset)
+        mapping, _ = projection.crosswalk(canonical.objects)
+        id_field = "question_id" if dataset == "qasper" else "uid"
+        questions = {
+            str(q.get(id_field)): q.get("question") for q in _questions(record, dataset)
+        }
+        if (
+            ProjectedSource.model_validate(
+                doc.model_dump(include=set(ProjectedSource.model_fields))
+            )
+            != _source_record(record, doc.source_id, dataset, projection)
+            or doc.release_digest != benchmark.release_digest
+            or set(doc.question_ids) != set(benchmark.case_ids)
+            or any(_case_id(qid) != key for key, qid in doc.question_ids.items())
+            or any(
+                questions.get(doc.question_ids[c.case_id]) != c.question
+                for c in benchmark.cases
+            )
+            or doc.case_count != len(benchmark.cases)
+            or doc.document_id != canonical.manifest.document_id
+            or doc.source_digest != canonical.manifest.source_sha256
+            or doc.source_digest != hashlib.sha256(projection.package()).hexdigest()
+            or doc.canonical_digest != canonical.manifest.canonical_digest
+            or doc.conformance_digest
+            != CanonicalConformanceSuite().evaluate(canonical).report_digest
+            or doc.conversion_digest != canonical.manifest.configuration_digest
+            or doc.conversion_digest
+            != _conversion_digest(result.metadata, doc.source_id)
+            or doc.mapping != mapping
+            or doc.mapping_digest
+            != _digest([item.model_dump(mode="json") for item in mapping])
+        ):
+            raise ValueError("public import and formal Release bindings differ")
+    return result

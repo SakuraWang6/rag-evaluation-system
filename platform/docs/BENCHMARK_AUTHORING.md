@@ -179,3 +179,142 @@ Run admission consumes that Release without regenerating or filtering Gold.
 Each RAG receives the same Original DOCX and decides its own parse, chunk and
 index behavior. See [Canonical Conformance](../../docs/architecture/CANONICAL_CONFORMANCE.md)
 and the [Current Architecture](../../docs/architecture/CURRENT_ARCHITECTURE.md).
+
+## 7. Import public annotations and freeze suites
+
+Use the same custodian-controlled `--home` for every revision, source split
+and alias of a study. The local implementation supports development and
+simulated sealing. Keep real held-out material in managed storage with
+independent access controls. The local reviewer field records an attestation,
+with no authentication or access grants. A second home has no knowledge of
+the first home's exposure history.
+
+### Review and pin the source
+
+Use JSON files you are permitted to process. The following reference checksums
+cover the original development JSON bytes. Neither corpus is bundled.
+
+| Dataset and upstream revision | File and SHA-256 | Review boundary |
+| --- | --- | --- |
+| [QASPER v0.3](https://huggingface.co/datasets/allenai/qasper/raw/main/qasper.py) | `qasper-dev-v0.3.json` from the [train/dev archive](https://qasper-dataset.s3.us-west-2.amazonaws.com/qasper-train-dev-v0.3.tgz) · `2ae7ee62a65b1c4225791c70de80c2aad4e8998cf1fd4f09a53103db4f21af93` | The [dataset card](https://huggingface.co/datasets/allenai/qasper) lists CC BY 4.0. Review attribution, article rights and annotation disagreements. |
+| [TAT-QA](https://nextplusplus.github.io/TAT-QA/) · [870accc4](https://github.com/NExTplusplus/TAT-QA/tree/870accc41953dcde885aabeb963d94aabdc0fbc3) | [tatqa_dataset_dev.json](https://raw.githubusercontent.com/NExTplusplus/TAT-QA/870accc41953dcde885aabeb963d94aabdc0fbc3/dataset_raw/tatqa_dataset_dev.json) · `8da095a819af6db3c14877c6df2d4d29960e41d1a63dd1fa853507bd2a616af5` | Verify rights for the underlying reports separately. Context identifiers alone do not establish report independence. |
+
+Both development sources contain annotations. Treat any development material
+already seen as exposed. Record the license and distribution decision for the
+specific input. When adding reviewed coordinates, aliases or report IDs, keep
+the upstream pin, identify the edited revision and checksum its exact bytes.
+Do not use an unlabeled official test split for scoring.
+
+For an offline example, save the following as `metadata.json` in a private
+working directory. These values describe the bundled synthetic paper only.
+
+```json
+{
+  "dataset": "qasper",
+  "revision": "synthetic-1",
+  "source_sha256": "4c8dd276a9cab8d92829fbd662152b8efa1c37ec1f69a1fe85779418e466f118",
+  "license": "Original synthetic example",
+  "distribution_terms": "May be redistributed with this development demo.",
+  "source_split": "dev",
+  "annotations_available": true,
+  "reviewer": "quick-demo-fixture"
+}
+```
+
+From the repository root, preview the proposed cases, answers, evidence
+paths, source mapping and losses. Supply a new output path for each preview.
+The preview file contains Gold and must stay with the custodian.
+
+```bash
+SOURCE=platform/src/rag_eval/resources/quick-demo/qasper.json
+.venv/bin/rag-eval import-public "$SOURCE" --metadata metadata.json --review-output review.json
+```
+
+Check every admitted case and exclusion before running a system. For your
+own sources, supply the reviewing custodian's identity and actual terms. The
+`public_projection` profile binds that attestation to the exact Case and Gold,
+including source, conversion and Canonical identities. It keeps the existing
+generated-candidate quality gate separate. Imported ledger actions use a
+fixed replay epoch. The release and suite record their real publication
+times outside the reproducible digest.
+
+```bash
+REVIEW=$(.venv/bin/python -c 'import json; print(json.load(open("review.json"))["import"]["digest"])')
+.venv/bin/rag-eval import-public "$SOURCE" --metadata metadata.json --review-digest "$REVIEW" \
+  --suite-key papers --revision 1 --split dev
+.venv/bin/rag-eval verify-suite papers 1
+```
+
+Pass `--digest SHA256` to verify a suite against a previously recorded
+`manifest_digest`. A conflicting publication under the same key and revision
+fails. Use a new revision for changes. Repeating an identical import is safe.
+
+### Supported projections
+
+- **QASPER** accepts a paper-ID map, individual record or list with `id`,
+  including columnar sections and questions. Supply `question_id`, `question`
+  and `answers[].answer`. Each annotation has one of `extractive_spans`,
+  `free_form_answer`, `yes_no` or `unanswerable`. For distinct synonymous texts,
+  record the complete reviewed equivalence class in the question's
+  `accepted_answers`. Alternatives are scored separately. An answerable
+  annotation needs exact, unique paragraph text in `evidence` or a zero-based
+  pointer such as `{"section":0,"paragraph":1}`. An optional `text` must match.
+  Unanswerable cases use the projected paper as their negative scope.
+- **TAT-QA** accepts a list of contexts with `table.uid`, rectangular
+  `table.table`, `paragraphs` and `questions`. Supply a verified `report_id`
+  for document-level suites. Without one, restrict the material to context
+  exploration through the private preview. The first table row is a header
+  unless `table.header_rows` specifies more. Use paragraph `order` in
+  `rel_paragraphs` and zero-based `table_cells` such as `[[1,1],[1,2]]`.
+  A declared table reference without cell coordinates retains table-level
+  evidence. Blank cells remain mapped and cannot serve as evidence.
+  Numeric answers require a unit or currency and a scale (`ones` for unscaled
+  values). Percent and count carry their own units. Numeric multi-span sets
+  are held for review. Arithmetic requires a derivation and checks amounts
+  against the cited witnesses without executing expressions. Custodians
+  review the calculation. The derivation stays on the scoring side.
+- See the synthetic [paper](../src/rag_eval/resources/quick-demo/qasper.json)
+  and [financial report](../src/rag_eval/resources/quick-demo/tatqa.json).
+  Both formats support document-level `family_aliases`. These are platform
+  projections. They measure one DOCX per run and have no official leaderboard
+  interpretation.
+
+### Reserve families before development
+
+Register previously exposed sources even if their questions lack Gold. Use
+`import-public FILE --metadata META --record-development-contact`. For a new
+labeled file with enough independent families, reserve an internal holdout
+before anyone uses the remaining development cases.
+
+```bash
+.venv/bin/rag-eval import-public labeled.json --metadata labeled-metadata.json \
+  --suite-key study --revision 1 --holdout-families 2
+.venv/bin/rag-eval verify-suite study-dev 1
+.venv/bin/rag-eval verify-suite study-internal-holdout 1
+```
+
+The registry groups normalized source IDs, revisions, aliases, paper titles,
+content, shared financial paragraph UIDs and shared prose excerpts of at least
+ten words. With at least six distinct word trigrams, 75% overlap of the larger
+set also joins sources. Review uncertain matches and supply known aliases.
+The registry preserves previous assignments and reserves unseen families in
+stable family-key order. Each suite takes the release with the most admitted
+cases per family, breaking ties by release ID. Other releases are counted as
+`duplicate_family`. Pre-partition counts and import exclusions cover the
+whole input. Post-partition counts and evidence coverage describe the selected
+members. Coverage categories can overlap.
+
+Use `--split sealed_test` for an entire reviewed, untouched labeled set. The
+manifest distinguishes `official_test` from `internal_holdout`. Never carve a
+demo or a load test from a holdout. If either domain lacks independent
+families, verified Gold or rights, keep the study closed.
+
+The private `product/curation/` directory contains workspaces, the immutable
+`releases/public-imports/<digest>.json` ledger and the transactional
+`benchmark-suites.sqlite3` registry. Preserve these together. A failed suite
+freeze leaves no new family, pool, membership or suite rows. Private input
+ledgers remain available for review. Only selected development documents
+reach the standalone catalog. Renaming, splitting or revising a sealed suite
+retains its existing pool. The opaque pool key and policy digest identify
+the future grant ledger with default batch and per-configuration limits of
+one each. Suite publication itself grants no execution access.

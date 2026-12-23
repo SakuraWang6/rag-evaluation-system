@@ -15,6 +15,24 @@
 
 已有连接继续使用保存的解释器和配置版本。若原先通过源码目录运行，请先按适配器指南安装独立 Worker，设置解释器变量，重启后重新保存并测试连接。旧的源码路径变量、父目录推断和自动创建连接选项已停用。更新代码前让已有任务结束，升级后对新评测创建新草稿，保留已完成的运行记录。
 
+## 先跑十道开发演示题
+
+在仓库根目录运行下面的命令。该演示只需要 uv 和 Python 环境，无需私有文档、模型服务或 API 密钥。
+
+```bash
+uv run --project platform --frozen --python 3.12.12 rag-eval quick-demo
+```
+
+命令从随包分发的合成论文和财报各构建 5 题，冻结两个 `dev` 套件，使用内置 FakeAdapter 各执行一次，再读回并校验两个 Artifact 2.0。`verified_cases` 应为 10，表示完成核验的题数，不代表回答准确率。保留输出的清单摘要和 Run ID，便于独立复验。
+
+```bash
+.venv/bin/rag-eval verify-suite quick-demo-qasper 1
+.venv/bin/rag-eval verify-suite quick-demo-tatqa 1
+.venv/bin/rag-eval verify-run RUN_ID
+```
+
+只构建套件可用 `quick-demo --build-only`。如果已有同名 `fake-rag` 连接且配置不同，演示会停止并保留原配置。用独立的演示目录时，在所有子命令前加上同一个 `--home PATH`。演示与正式验证分开，不从封存材料抽题。外部数据导入和按文档分区见[编制规范](BENCHMARK_AUTHORING.md#7-import-public-annotations-and-freeze-suites)。
+
 ## 单独启动平台
 
 ```bash

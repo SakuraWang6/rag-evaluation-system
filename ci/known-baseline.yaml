@@ -91,8 +91,19 @@ platform_pytest:
   pytest: "9.1.1"
   test_paths:
     - platform/tests
-  expected_collected: 499
+  expected_collected: 546
   required_passed_node_ids:
+    - platform/tests/rag_eval_platform/test_curation_cli.py::test_partition_cli_keeps_holdout_out_of_development_catalog
+    - platform/tests/rag_eval_platform/test_public_import.py::test_qasper_excludes_conflicts_missing_gold_and_inexact_evidence
+    - platform/tests/rag_eval_platform/test_public_import.py::test_tatqa_excludes_losses_without_dropping_clean_siblings
+    - platform/tests/rag_eval_platform/test_public_release.py::test_projection_profile_cannot_approve_an_authoring_dataset
+    - platform/tests/rag_eval_platform/test_quick_demo.py::test_clean_demo_rebuild_reproduces_native_releases_and_manifests
+    - platform/tests/rag_eval_platform/test_quick_demo.py::test_quick_demo_runs_and_verifies_ten_dev_cases
+    - platform/tests/rag_eval_platform/test_quick_demo.py::test_quick_demo_cannot_run_a_previously_sealed_family
+    - platform/tests/rag_eval_platform/test_suites.py::test_family_overlap_aborts_entire_batch[same-report]
+    - platform/tests/rag_eval_platform/test_suites.py::test_excluded_source_still_links_its_family_aliases
+    - platform/tests/rag_eval_platform/test_suites.py::test_partition_respects_development_history_and_counts_losses
+    - platform/tests/rag_eval_platform/test_suites.py::test_sealed_family_cannot_reset_pool_by_rename_split_or_revision
     - platform/tests/rag_eval_platform/test_adapter_manifests.py::test_only_declared_profiles_supply_images_and_capabilities
     - platform/tests/rag_eval_platform/test_adapter_manifests.py::test_profile_and_mode_gate_credential_forwarding
     - platform/tests/rag_eval_platform/test_adapter_observation_tck.py::test_shared_tck_accepts_verified_derivation_and_truncated_prefix

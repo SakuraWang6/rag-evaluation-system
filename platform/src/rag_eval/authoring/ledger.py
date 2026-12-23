@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
@@ -380,8 +381,18 @@ class LedgerEvent(LedgerModel):
 class AuthoringLedger:
     """Filesystem-backed append-only ledger for one Authoring workspace."""
 
-    def __init__(self, store: AuthoringWorkspaceStore) -> None:
+    def __init__(
+        self,
+        store: AuthoringWorkspaceStore,
+        *,
+        clock: Callable[[], datetime] = _now,
+        new_id: Callable[[], str] = lambda: uuid.uuid4().hex,
+    ) -> None:
+        # Replaying a reviewed, external annotation snapshot uses stable event
+        # identities. Interactive authoring always uses wall time and UUIDs.
         self.store = store
+        self._clock = clock
+        self._new_id = new_id
 
     def ensure_dataset(self, dataset: AuthoringDataset, *, actor: str = "authoring-system") -> None:
         root = self._root(dataset.authoring_dataset_id)
@@ -390,7 +401,7 @@ class AuthoringLedger:
             value = DatasetLedgerRecord(
                 dataset_id=dataset.authoring_dataset_id,
                 source_digest=dataset.source.sha256,
-                created_at=_now(),
+                created_at=self._clock(),
                 created_by=actor,
                 reason="initialize Authoring Ledger for private DOCX dataset",
             )
@@ -412,7 +423,7 @@ class AuthoringLedger:
             canonicalizer_identity=dataset.source.canonicalizer_identity,
             configuration_digest=dataset.source.configuration_digest,
             actor=actor,
-            created_at=_now(),
+            created_at=self._clock(),
             reason="record analyzed document revision and canonical contract digest",
         )
         self._append(self._document_path(dataset.authoring_dataset_id, revision), value)
@@ -436,7 +447,7 @@ class AuthoringLedger:
             lifecycle=LifecycleState.DRAFT,
             draft=draft,
             actor=actor,
-            created_at=_now(),
+            created_at=self._clock(),
             reason=reason,
         )
         self._append(self._case_path(dataset.authoring_dataset_id, draft.case_id, 1), result)
@@ -487,7 +498,7 @@ class AuthoringLedger:
             payload=payload,
             origin=origin,
             actor=actor,
-            created_at=_now(),
+            created_at=self._clock(),
             reason=reason,
         )
         self._append(self._gold_path(dataset.authoring_dataset_id, gold_id, 1), result)
@@ -549,7 +560,7 @@ class AuthoringLedger:
         if reviewer == target.actor:
             raise LedgerError("an author cannot review their own revision")
         result = Review(
-            review_id=f"review-{uuid.uuid4().hex}",
+            review_id=f"review-{self._new_id()}",
             target_kind=target_kind,
             reviewed_revision_id=reviewed_revision_id,
             reviewer_identity=reviewer,
@@ -557,7 +568,7 @@ class AuthoringLedger:
             checklist=checklist or {},
             quality_decision=quality_decision,
             comments=comments,
-            created_at=_now(),
+            created_at=self._clock(),
         )
         self._append(self._root(dataset_id) / "reviews" / f"{result.review_id}.json", result)
         self._event("review_recorded", target_kind, self._entity_id(target), reviewer, decision.value, reviewed_revision_id)
@@ -603,13 +614,13 @@ class AuthoringLedger:
         if approver == target.actor:
             raise LedgerError("an author cannot approve their own revision")
         approval = Approval(
-            approval_id=f"approval-{uuid.uuid4().hex}",
+            approval_id=f"approval-{self._new_id()}",
             target_kind=target_kind,
             approved_revision_id=revision_id,
             approver_identity=approver,
             approver_role=role,
             reason=reason,
-            created_at=_now(),
+            created_at=self._clock(),
         )
         self._append(self._root(dataset.authoring_dataset_id) / "approvals" / f"{approval.approval_id}.json", approval)
         if target_kind == TargetKind.CASE:
@@ -661,14 +672,14 @@ class AuthoringLedger:
         if adjudicator == target.actor or adjudicator in {item.reviewer_identity for item in cited}:
             raise LedgerError("adjudicator must be independent of author and reviewers")
         result = Adjudication(
-            adjudication_id=f"adjudication-{uuid.uuid4().hex}",
+            adjudication_id=f"adjudication-{self._new_id()}",
             target_kind=target_kind,
             target_revision_id=revision_id,
             review_ids=review_ids,
             adjudicator_identity=adjudicator,
             decision=decision,
             comments=comments,
-            created_at=_now(),
+            created_at=self._clock(),
         )
         self._append(self._root(dataset.authoring_dataset_id) / "adjudications" / f"{result.adjudication_id}.json", result)
         self._event("adjudicated", target_kind, self._entity_id(target), adjudicator, comments, revision_id)
@@ -712,13 +723,13 @@ class AuthoringLedger:
             result = self._append_gold_revision(dataset, target, payload=target.payload, actor=actor, reason=reason, lifecycle=LifecycleState.INVALIDATED)
             resulting_id = result.gold_revision_id
         invalidation = Invalidation(
-            invalidation_id=f"invalidation-{uuid.uuid4().hex}",
+            invalidation_id=f"invalidation-{self._new_id()}",
             target_kind=target_kind,
             invalidated_revision_id=revision_id,
             resulting_revision_id=resulting_id,
             actor=actor,
             reason=reason,
-            created_at=_now(),
+            created_at=self._clock(),
         )
         self._append(self._root(dataset.authoring_dataset_id) / "invalidations" / f"{invalidation.invalidation_id}.json", invalidation)
         self._event("invalidated", target_kind, self._entity_id(target), actor, reason, resulting_id)
@@ -741,13 +752,13 @@ class AuthoringLedger:
             raise LedgerError("only approved, frozen, or invalidated Gold can be superseded")
         successor = self.create_gold(dataset, gold_id=successor_gold_id, case_revision=case_revision, payload=payload, origin=origin, actor=actor, reason=reason)
         record = Supersession(
-            supersession_id=f"supersession-{uuid.uuid4().hex}",
+            supersession_id=f"supersession-{self._new_id()}",
             target_kind=TargetKind.GOLD,
             superseded_revision_id=current.gold_revision_id,
             successor_revision_id=successor.gold_revision_id,
             actor=actor,
             reason=reason,
-            created_at=_now(),
+            created_at=self._clock(),
         )
         self._append(self._root(dataset.authoring_dataset_id) / "supersessions" / f"{record.supersession_id}.json", record)
         self._event("superseded", TargetKind.GOLD, gold_id, actor, reason, successor.gold_revision_id)
@@ -807,7 +818,7 @@ class AuthoringLedger:
             gold_revision_ids=tuple(item.gold_revision_id for item in frozen_gold),
             actor=actor,
             reason=reason,
-            created_at=_now(),
+            created_at=self._clock(),
         )
         self._append(path, result)
         self._event("release_frozen", "release", result.ledger_release_id, actor, reason)
@@ -1069,7 +1080,7 @@ class AuthoringLedger:
             lifecycle=lifecycle,
             draft=draft,
             actor=actor,
-            created_at=_now(),
+            created_at=self._clock(),
             reason=reason,
         )
         self._append(self._case_path(dataset.authoring_dataset_id, current.case_id, revision), result)
@@ -1090,7 +1101,7 @@ class AuthoringLedger:
             payload=payload,
             origin=current.origin,
             actor=actor,
-            created_at=_now(),
+            created_at=self._clock(),
             reason=reason,
         )
         self._append(self._gold_path(dataset.authoring_dataset_id, current.gold_id, revision), result)
@@ -1137,14 +1148,14 @@ class AuthoringLedger:
 
     def _event(self, event_type: str, target_kind: TargetKind | Literal["dataset", "document", "release"], entity_id: str, actor: str, reason: str, revision_id: str | None = None) -> LedgerEvent:
         value = LedgerEvent(
-            event_id=f"event-{uuid.uuid4().hex}",
+            event_id=f"event-{self._new_id()}",
             event_type=event_type,
             target_kind=target_kind,
             entity_id=entity_id,
             revision_id=revision_id,
             actor=actor,
             reason=reason,
-            created_at=_now(),
+            created_at=self._clock(),
         )
         self._append(self._root_from_entity(entity_id) / "events" / f"{value.event_id}.json", value)
         return value

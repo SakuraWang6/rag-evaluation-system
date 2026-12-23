@@ -1,0 +1,342 @@
+"""T01. Reviewed public source projections and fail-closed exclusion accounting."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import zipfile
+from importlib.resources import files
+from pathlib import Path
+
+import pytest
+
+from rag_eval.contracts.canonical import CanonicalObjectType, canonical_json
+from rag_eval.datasets.formal import FormalDatasetReleaseService
+from rag_eval.datasets.public_import import (
+    PublicSourceMetadata,
+    import_public_dataset,
+    verify_public_import,
+)
+from rag_eval.evaluation.answers import score_answer
+from rag_eval.service import PlatformService
+from rag_eval.storage.layout import PlatformPaths
+
+
+@pytest.fixture
+def formal(tmp_path: Path) -> FormalDatasetReleaseService:
+    service = PlatformService(PlatformPaths(tmp_path))
+    assert service.formal_datasets is not None
+    return service.formal_datasets
+
+
+def _fixture(dataset: str):
+    return json.loads(
+        files("rag_eval")
+        .joinpath("resources", "quick-demo", f"{dataset}.json")
+        .read_bytes()
+    )
+
+
+def _metadata(
+    source: bytes, dataset: str = "qasper", **overrides
+) -> PublicSourceMetadata:
+    defaults = {
+        "dataset": dataset,
+        "source_sha256": hashlib.sha256(source).hexdigest(),
+        "revision": "test-projection-1",
+        "license": "original synthetic example",
+        "distribution_terms": "redistributable",
+        "source_split": "train",
+        "annotations_available": True,
+        "reviewer": "fixture-custodian",
+    }
+    return PublicSourceMetadata(**(defaults | overrides))
+
+
+def _import(formal: FormalDatasetReleaseService, dataset: str, records, **metadata):
+    source = json.dumps(records, ensure_ascii=False).encode()
+    result = import_public_dataset(
+        formal, source=source, metadata=_metadata(source, dataset, **metadata)
+    )
+    assert verify_public_import(formal, result.digest) == result
+    assert result.case_count == sum(d.case_count for d in result.documents) + sum(
+        entry.question_id is not None for entry in result.exclusions
+    )
+    return result
+
+
+def test_qasper_reviewed_variants_and_alternative_paths(formal):
+    paper = _fixture("qasper")
+    doc = next(iter(paper.values()))
+    variants = doc["qas"][1]
+    second = "Human review of the photographs established labels for alerts."
+    doc["full_text"][0]["paragraphs"].append(second)
+    variants["answers"][1]["answer"]["evidence"] = [second]
+    variants["question_id"] = "欄/label"
+    doc["qas"] = [variants]
+    result = _import(formal, "qasper", paper)
+    assert not result.exclusions
+    (document,) = result.documents
+    benchmark = formal.resolve_native_benchmark(document.release_id)
+    (case,) = benchmark.cases
+    assert document.question_ids == {case.case_id: "欄/label"}
+    assert case.gold.answer.kind == "text"
+    for variant in variants["accepted_answers"]:
+        assert score_answer(variant, case.gold.answer).passed
+    assert len(case.gold.mses_paths) == 2
+    assert all(len(path.clauses) == 1 for path in case.gold.mses_paths)
+    assert len(case.gold.evidence) == 2
+    assert {e.canonical_value for e in case.gold.evidence} == {
+        doc["full_text"][0]["paragraphs"][0],
+        second,
+    }
+
+
+def test_qasper_excludes_conflicts_missing_gold_and_inexact_evidence(formal):
+    paper = _fixture("qasper")
+    doc = next(iter(paper.values()))
+    spans, variants, binary, free, negative = doc["qas"]
+    spans["answers"][0]["answer"]["evidence"] = [doc["abstract"][:-1]]
+    variants.pop("accepted_answers")
+    binary["answers"].append({"answer": {"yes_no": True}})
+    free["answers"] = []
+    negative["answers"].append({"answer": {"free_form_answer": "fabricated"}})
+    result = _import(formal, "qasper", paper)
+    assert result.documents == ()
+    assert result.exclusion_counts == {
+        "unmappable_evidence": 1,
+        "missing_gold": 1,
+        "conflicting_annotations": 3,
+    }
+    assert [e.question_id for e in result.exclusions] == [
+        q["question_id"] for q in doc["qas"]
+    ]
+    assert formal.releases.list() == []
+    assert formal.authoring_store.list() == []
+
+
+def test_qasper_ambiguous_text_requires_exact_source_coordinates(formal):
+    paragraph = "Ágata & Niko built two gauges."
+    doc = {
+        "id": "unicode-paper",
+        "title": "The <gauge> & its makers",
+        "full_text": {
+            "section_name": ["Methods"],
+            "paragraphs": [[paragraph, paragraph]],
+        },
+        "qas": {
+            "question_id": ["exact", "ambiguous", "wrong", "absent"],
+            "question": [
+                "Who made the gauges?",
+                "Who worked?",
+                "Who designed them?",
+                "Who built them?",
+            ],
+            "answers": [
+                {
+                    "answer": [
+                        {"extractive_spans": ["Ágata", "Niko"], "evidence": pointers}
+                    ]
+                }
+                for pointers in (
+                    [{"section": 0, "paragraph": 1, "text": paragraph}],
+                    [paragraph],
+                    [{"section": 0, "paragraph": 1, "text": "elsewhere"}],
+                    [],
+                )
+            ],
+        },
+    }
+    result = _import(formal, "qasper", doc)
+    assert {e.question_id: e.reason for e in result.exclusions} == {
+        "ambiguous": "ambiguous_evidence",
+        "wrong": "unmappable_evidence",
+        "absent": "missing_evidence",
+    }
+    (document,) = result.documents
+    benchmark = formal.resolve_native_benchmark(document.release_id)
+    assert benchmark.case_ids == ("exact",)
+    gold = benchmark.cases[0].gold
+    assert gold.answer.kind == "set"
+    assert gold.answer.canonical == ("Ágata", "Niko")
+    assert gold.evidence[0].source_spans[0].coordinates["body_ordinal"] == 3
+    assert gold.evidence[0].canonical_value == paragraph
+    with zipfile.ZipFile(benchmark.original_docx_path) as archive:
+        assert archive.namelist() == sorted(archive.namelist())
+        assert all(
+            i.external_attr == (0o100644 << 16) and i.date_time == (1980, 1, 1, 0, 0, 0)
+            for i in archive.infolist()
+        )
+        assert b"&lt;gauge&gt; &amp;" in archive.read("word/document.xml")
+
+
+def test_tatqa_exact_table_text_and_cell_crosswalk_includes_empty_cells(formal):
+    data = _fixture("tatqa")
+    report = data[0]
+    report["table"].update(header_rows=2, currency="USD", period="FY2023–FY2024")
+    report["table"]["table"].insert(0, ["", "Year ended December 31", ""])
+    table, _, cell, paragraph, _ = report["questions"]
+    table.pop("table_cells")
+    paragraph["rel_paragraphs"] = ["1"]
+    blank = dict(
+        cell,
+        uid="blank",
+        question="Was the corner cell populated?",
+        table_cells=[[0, 0]],
+    )
+    cell["table_cells"] = [[4, 1]]
+    report["questions"] = [table, cell, paragraph, blank]
+    result = _import(formal, "tatqa", data)
+    assert result.exclusion_counts == {"unmappable_evidence": 1}
+    (document,) = result.documents
+    assert document.case_count == 3
+    assert document.family_id == report["report_id"]
+    benchmark = formal.resolve_native_benchmark(document.release_id)
+    by_id = {case.case_id: case.gold for case in benchmark.cases}
+    assert set(by_id) == {"growth-rate", "reserves", "revenue-driver"}
+    (whole,) = by_id["growth-rate"].evidence
+    assert whole.canonical_object_type == CanonicalObjectType.TABLE
+    assert "Year ended December 31" in whole.canonical_value
+    assert "FY2023–FY2024" in document.content
+    (amount,) = by_id["reserves"].evidence
+    assert amount.canonical_object_type == CanonicalObjectType.LOGICAL_CELL
+    assert amount.canonical_value == "14"
+    assert score_answer("14 million USD", by_id["reserves"].answer).passed
+    assert not score_answer("14 USD", by_id["reserves"].answer).passed
+    (text,) = by_id["revenue-driver"].evidence
+    assert text.canonical_object_type == CanonicalObjectType.PARAGRAPH
+    mappings = {m.source_path: m for m in document.mapping}
+    assert mappings["/paragraphs/0/text"].object_id == text.canonical_object_id
+    assert (
+        mappings["/table/table/0/0"].witness_sha256 == hashlib.sha256(b"").hexdigest()
+    )
+    assert mappings["/table/table/4/1"].object_id == amount.canonical_object_id
+
+
+def test_tatqa_excludes_losses_without_dropping_clean_siblings(formal):
+    data = _fixture("tatqa")
+    report = data[0]
+    _, template, good, para, _ = report["questions"]
+    broken = [
+        ("missing_unit", {"unit": ""}),
+        ("missing_scale", {"scale": None}),
+        ("missing_gold", {"answer": None}),
+        ("missing_derivation", {"derivation": ""}),
+        ("unmappable_evidence", {"table_cells": [[1, 1], [1, 2]]}),
+        ("unmappable_evidence", {"table_cells": [[2, 99]]}),
+        ("unmappable_evidence", {"table_uid": "another-report"}),
+        ("unmappable_evidence", {"table_cells": [[1, True]]}),
+        (
+            "unmappable_evidence",
+            {"table_cells": [[1, 1]], "answer_type": "span", "answer": ["12"]},
+        ),
+        (
+            "unmappable_evidence",
+            {"table_cells": [[0, 1]], "answer_type": "span", "answer": ["2023"]},
+        ),
+        ("conflicting_annotations", {"answer": "25%"}),
+        ("conflicting_annotations", {"scale": "percent"}),
+        ("conflicting_annotations", {"currency": "EUR"}),
+        (
+            "conflicting_evidence",
+            {
+                "answer_from": "text",
+                "table_cells": [],
+                "table_uid": report["table"]["uid"],
+                "rel_paragraphs": [1],
+            },
+        ),
+    ]
+    report["questions"] = [
+        template
+        | {"uid": str(i), "question": f"What was amount number {i}?"}
+        | mutation
+        for i, (_, mutation) in enumerate(broken)
+    ] + [good, para]
+    para["rel_paragraphs"] = [3]
+    result = _import(formal, "tatqa", data)
+    assert [(e.question_id, e.reason) for e in result.exclusions] == [
+        (str(i), reason) for i, (reason, _) in enumerate(broken)
+    ] + [(para["uid"], "unmappable_evidence")]
+    assert formal.resolve_native_benchmark(result.documents[0].release_id).case_ids == (
+        "reserves",
+    )
+    assert result == _import(formal, "tatqa", data)
+    assert len(formal.releases.list()) == 1
+
+
+@pytest.mark.parametrize("dataset", ["qasper", "tatqa"])
+def test_unlabelled_official_test_split_never_publishes(formal, dataset):
+    result = _import(
+        formal,
+        dataset,
+        _fixture(dataset),
+        annotations_available=False,
+        source_split="test",
+    )
+    assert result.exclusion_counts == {"missing_gold": 5}
+    assert not result.documents
+    assert not formal.releases.list()
+
+
+def test_invalid_document_and_no_question_are_both_accounted_for(formal):
+    report = _fixture("tatqa")[0]
+    report["table"]["table"][0].pop()
+    empty = {"table": {"uid": "empty"}, "questions": []}
+    result = _import(formal, "tatqa", [report, empty])
+    assert result.document_count == 2 and result.case_count == 5
+    assert result.exclusion_counts == {"irregular_table": 5, "missing_questions": 1}
+    assert not result.documents
+    assert not formal.releases.list()
+
+
+def test_source_metadata_and_checksum_are_mandatory_before_writes(formal):
+    original = json.dumps(_fixture("qasper")).encode()
+    for key in (
+        "revision",
+        "license",
+        "distribution_terms",
+        "source_split",
+        "reviewer",
+    ):
+        with pytest.raises(ValueError):
+            _metadata(original, **{key: " "})
+    with pytest.raises(ValueError, match="checksum"):
+        import_public_dataset(
+            formal, source=original + b" ", metadata=_metadata(original)
+        )
+    duplicate = b'{"paper": {}, "paper": {}}'
+    with pytest.raises(ValueError, match="duplicate source JSON key"):
+        import_public_dataset(formal, source=duplicate, metadata=_metadata(duplicate))
+    assert not (formal.releases.root / "public-imports").exists()
+    assert formal.releases.list() == []
+
+
+def test_rehashed_ledger_cannot_reassign_a_report_or_rewrite_raw_input(formal):
+    result = _import(formal, "tatqa", _fixture("tatqa"))
+    root = formal.releases.root / "public-imports"
+    payload = result.model_dump(mode="json", exclude={"digest"})
+    payload["documents"][0]["family_id"] = "another-report"
+    forged = hashlib.sha256(canonical_json(payload).encode()).hexdigest()
+    (root / f"{forged}.json").write_text(json.dumps(payload | {"digest": forged}))
+    with pytest.raises(ValueError, match="bindings"):
+        verify_public_import(formal, forged)
+    source = root / "sources" / f"{result.metadata.source_sha256}.json"
+    source.write_bytes(source.read_bytes() + b" ")
+    with pytest.raises(ValueError, match="checksum"):
+        verify_public_import(formal, result.digest)
+    with pytest.raises(ValueError, match="immutable"):
+        _import(formal, "tatqa", _fixture("tatqa"))
+
+
+def test_malformed_source_structure_cannot_change_coordinate_meaning(formal):
+    paper = _fixture("qasper")
+    document = next(iter(paper.values()))
+    document["full_text"] = {"section_name": ["Methods"], "paragraphs": []}
+    assert _import(formal, "qasper", paper).exclusion_counts == {"invalid_sections": 5}
+    report = _fixture("tatqa")
+    report[0]["paragraphs"][0].pop("text")
+    assert _import(formal, "tatqa", report).exclusion_counts == {"invalid_paragraph": 5}
+    with pytest.raises(ValueError, match="identity"):
+        _import(formal, "qasper", {"other-paper": {"id": "original-paper"}})
+    assert not formal.releases.list()

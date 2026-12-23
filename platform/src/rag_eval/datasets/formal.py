@@ -70,6 +70,7 @@ from rag_eval.storage.atomic import atomic_write_bytes, atomic_write_json
 from rag_eval.storage.ids import safe_id
 
 
+QualityProfile = Literal["standard", "successor_pilot", "public_projection"]
 FORMAL_VALIDATOR_VERSION = "formal-dataset-validator/2.0"
 FORMAL_REPORT_SCHEMA_VERSION = "formal-validation-report/1.0"
 FORMAL_RELEASE_SCHEMA_VERSION = "formal-dataset-release/2.0"
@@ -289,7 +290,7 @@ class DatasetRelease(FormalModel):
     # leaves their immutable identities readable and unchanged.
     display_name: str | None = Field(default=None, min_length=1, max_length=200)
     release_version: str = Field(min_length=1)
-    quality_profile: Literal["standard", "successor_pilot"] = "standard"
+    quality_profile: QualityProfile = "standard"
     parent_release_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]+$")
     document: ReleaseDocumentPin
     cases: tuple[ReleaseCasePin, ...] = Field(min_length=1)
@@ -831,7 +832,7 @@ class FormalDatasetValidator:
         canonical_snapshot: CanonicalDocument | None = None,
         source_snapshot: Path | None = None,
         require_quality_admission: bool = False,
-        quality_profile: Literal["standard", "successor_pilot"] = "standard",
+        quality_profile: QualityProfile = "standard",
         known_p0_regressions: tuple[str, ...] = (),
     ) -> ValidationReport:
         findings: list[ValidationFinding] = []
@@ -912,20 +913,27 @@ class FormalDatasetValidator:
         findings.append(self._leakage(cases, gold))
         findings.append(self._ambiguity(gold))
         findings.append(self._review_approval(ledger, dataset.authoring_dataset_id, cases, gold))
-        findings.append(
-            self._quality_admission(
-                dataset,
-                ledger,
-                cases,
-                gold,
-            )
-            if require_quality_admission
-            else self._na(
+        if not require_quality_admission:
+            admission = self._na(
                 "case_gold.semantic_admission",
                 RuleSeverity.ERROR,
                 "quality admission is enforced for new freeze operations only",
             )
-        )
+        elif quality_profile == "public_projection":
+            # Imported annotations use the custodian's exact-payload
+            # attestation. Never fabricate a generated-candidate HUMAN_VERIFIED
+            # assessment for a public dataset or a synthetic development fixture.
+            from rag_eval.datasets.public_release import projection_review_errors
+
+            admission = self._fail_or_pass(
+                "case_gold.semantic_admission",
+                RuleSeverity.ERROR,
+                projection_review_errors(dataset, ledger, cases, gold),
+                "Custodian review matches the pinned external annotations",
+            )
+        else:
+            admission = self._quality_admission(dataset, ledger, cases, gold)
+        findings.append(admission)
         digests = self._input_digests(dataset, ledger, document_revision, cases, gold, canonical)
         return ValidationReport.build(
             dataset_id=dataset.authoring_dataset_id,
@@ -1572,7 +1580,7 @@ class FormalDatasetReleaseService:
         canonical_snapshot: CanonicalDocument | None = None,
         source_snapshot: Path | None = None,
         require_quality_admission: bool = False,
-        quality_profile: Literal["standard", "successor_pilot"] = "standard",
+        quality_profile: QualityProfile = "standard",
         known_p0_regressions: tuple[str, ...] = (),
     ) -> ValidationReport:
         dataset = self.authoring_store.get(dataset_id)
@@ -1600,7 +1608,7 @@ class FormalDatasetReleaseService:
         actor: str,
         display_name: str | None = None,
         parent_release_id: str | None = None,
-        quality_profile: Literal["standard", "successor_pilot"] = "standard",
+        quality_profile: QualityProfile = "standard",
         known_p0_regressions: tuple[str, ...] = (),
     ) -> DatasetRelease:
         if not release_version.strip() or not actor.strip() or not case_ids:
@@ -2831,7 +2839,7 @@ class FormalDatasetReleaseService:
             reason=None if reproducible else "pinned input checksum, revision, or validation state changed",
         )
 
-    def _build_release(self, dataset: AuthoringDataset, marker: AuthoringRelease, report: ValidationReport, *, display_name: str, release_version: str, actor: str, parent_release_id: str | None, payload_snapshot_digest: str, quality_profile: Literal["standard", "successor_pilot"] = "standard") -> DatasetRelease:
+    def _build_release(self, dataset: AuthoringDataset, marker: AuthoringRelease, report: ValidationReport, *, display_name: str, release_version: str, actor: str, parent_release_id: str | None, payload_snapshot_digest: str, quality_profile: QualityProfile = "standard") -> DatasetRelease:
         document = self.ledger.document_history(dataset.authoring_dataset_id)[-1]
         cases = tuple(self.ledger.get_case_revision(dataset.authoring_dataset_id, item) for item in marker.case_revision_ids)
         gold = tuple(self.ledger.get_gold_revision(dataset.authoring_dataset_id, item) for item in marker.gold_revision_ids)
