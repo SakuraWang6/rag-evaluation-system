@@ -34,6 +34,7 @@ from rag_eval.datasets._public_docx import (
     ImportIssue,
     SourceMapping,
     project,
+    recovered_text,
 )
 from rag_eval.datasets._public_gold import project_gold
 from rag_eval.datasets.families import has_document_family
@@ -83,6 +84,21 @@ class ProjectedSource(_ImportModel):
     content: str
     paragraph_uids: tuple[str, ...]
 
+    @property
+    def observed_content(self) -> str:
+        return self.content
+
+
+class IncompleteSource(ProjectedSource):
+    """Recoverable links cannot stand in for a complete document projection."""
+
+    content: Literal[""] = ""
+    recovered_text: str
+
+    @property
+    def observed_content(self) -> str:
+        return self.recovered_text
+
 
 class ImportedDocument(ProjectedSource):
     document_id: str
@@ -102,7 +118,7 @@ class PublicImportResult(_ImportModel):
     converter: Literal[PUBLIC_PROJECTION_VERSION]
     metadata: PublicSourceMetadata
     documents: tuple[ImportedDocument, ...]
-    excluded_sources: tuple[ProjectedSource, ...]
+    excluded_sources: tuple[IncompleteSource | ProjectedSource, ...]
     exclusions: tuple[ImportExclusionRecord, ...]
     exclusion_counts: dict[str, int]
     needs_review: tuple[ImportExclusionRecord, ...]
@@ -209,6 +225,17 @@ def _disclosed(question: str, value: str) -> bool:
     )
 
 
+def _paragraph_uids(record: dict[str, Any], dataset: str) -> tuple[str, ...]:
+    paragraphs = record.get("paragraphs")
+    if dataset != "tatqa" or not isinstance(paragraphs, list):
+        return ()
+    return tuple(
+        p["uid"]
+        for p in paragraphs
+        if isinstance(p, dict) and isinstance(p.get("uid"), str) and p["uid"].strip()
+    )
+
+
 def _source_record(
     record: dict[str, Any], source_id: str, dataset: str, projection: DocxProjection
 ) -> ProjectedSource:
@@ -226,11 +253,7 @@ def _source_record(
         aliases=tuple(sorted(set(aliases))),
         title=record.get("title") or "",
         content=projection.content,
-        paragraph_uids=tuple(
-            p["uid"] for p in record.get("paragraphs", []) if p.get("uid")
-        )
-        if dataset == "tatqa"
-        else (),
+        paragraph_uids=_paragraph_uids(record, dataset),
     )
 
 
@@ -381,7 +404,7 @@ def _excluded_sources(
             family = source_id if dataset == "qasper" else record.get("report_id")
             aliases = record.get("family_aliases")
             excluded.append(
-                ProjectedSource(
+                IncompleteSource(
                     source_id=source_id,
                     family_id=family if isinstance(family, str) else None,
                     aliases=tuple(
@@ -392,8 +415,8 @@ def _excluded_sources(
                     title=record["title"]
                     if isinstance(record.get("title"), str)
                     else "",
-                    content="",
-                    paragraph_uids=(),
+                    recovered_text=recovered_text(record, dataset),
+                    paragraph_uids=_paragraph_uids(record, dataset),
                 )
             )
     return tuple(excluded)
@@ -584,7 +607,8 @@ def verify_public_import(
                 by_id[c.case_id].question != c.question
                 or benchmark_answer(
                     by_id[c.case_id].gold.answer, by_id[c.case_id].question
-                ) != c.gold.answer
+                )
+                != c.gold.answer
                 for c in benchmark.cases
             )
             or doc.case_count != len(benchmark.cases)

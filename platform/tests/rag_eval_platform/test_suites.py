@@ -462,7 +462,8 @@ def test_broken_source_cannot_hide_a_family_link_or_leave_pool_state(
     # Omitting a known alias cannot turn the linked pair into two families.
     with pytest.raises(ValueError, match="independent"):
         store.partition(_import(store, one, two), **options)
-    _assert_empty(store, observed_links=4)
+    # Repairing just the container does not change the surviving text or aliases.
+    _assert_empty(store, observed_links=3)
     clean = _import(store, one, _paper("three", "Wetlands."))
     dev, sealed = store.freeze(*store.partition(clean, **options))
     for suite in (dev, sealed):

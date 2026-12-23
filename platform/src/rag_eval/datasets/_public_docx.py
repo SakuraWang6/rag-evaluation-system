@@ -9,6 +9,7 @@ import zipfile
 from collections.abc import Iterable
 from dataclasses import dataclass
 from decimal import Decimal
+from itertools import zip_longest
 from typing import Any
 
 from lxml import etree
@@ -196,6 +197,53 @@ class DocxProjection:
         if len(self.origins) != len(by_path):
             raise ImportIssue("crosswalk_mismatch")
         return tuple(mappings), by_path
+
+
+def _items(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else []
+
+
+def _surviving_text(record: dict[str, Any], dataset: str) -> Iterable[Any]:
+    """Read known source fields independently. Never traverse questions or Gold."""
+    yield record.get("title")
+    if dataset == "qasper":
+        yield record.get("abstract")
+        sections = record.get("full_text")
+        if isinstance(sections, dict):
+            for name, texts in zip_longest(
+                _items(sections.get("section_name")), _items(sections.get("paragraphs"))
+            ):
+                yield name
+                yield from _items(texts)
+        else:
+            for section in _items(sections):
+                if isinstance(section, dict):
+                    yield section.get("section_name")
+                    yield from _items(section.get("paragraphs"))
+        return
+
+    table = record["table"]
+    for obj in (record, table):
+        for field in ("title", "unit", "scale", "currency", "period"):
+            if obj is record and field == "title":
+                continue
+            value = obj.get(field)
+            if value and type(value) in (str, int, Decimal):
+                yield str(value)
+    for row in _items(table.get("table")):
+        if isinstance(row, list) and all(type(v) in (str, int, Decimal) for v in row):
+            yield " | ".join(_compact(str(v)) for v in row)
+    for paragraph in _items(record.get("paragraphs")):
+        if isinstance(paragraph, dict):
+            yield paragraph.get("text")
+
+
+def recovered_text(record: dict[str, Any], dataset: str) -> str:
+    return "\n".join(
+        _compact(text)
+        for text in _surviving_text(record, dataset)
+        if isinstance(text, str) and text.strip()
+    )
 
 
 def project(record: dict[str, Any], dataset: str) -> DocxProjection:

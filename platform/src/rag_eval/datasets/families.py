@@ -96,7 +96,7 @@ class FamilyEvidence(BaseModel):
                 for uid in doc.paragraph_uids
                 if uid.strip()
             )
-        lines = doc.content.splitlines()
+        lines = (doc.observed_content if observation_only else doc.content).splitlines()
         if (
             dataset == "qasper"
             and len(lines) > 1

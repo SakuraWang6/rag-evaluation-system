@@ -3,7 +3,7 @@
 import pytest
 
 from tests.rag_eval_platform.test_suite_history import _admissions, _bridge, _open
-from tests.rag_eval_platform.test_suites import _import, _paper, _request
+from tests.rag_eval_platform.test_suites import _import, _paper, _request, _table
 
 
 @pytest.mark.parametrize("link", ["alias", "title", "content", "damaged-title"])
@@ -76,3 +76,59 @@ def test_independent_rejection_does_not_erase_an_excluded_alias(tmp_path, reject
     clean = _import(reopened, _paper("independent", "Alpine lakes."))
     (accepted,) = reopened.freeze(_request(clean, "unrelated"))
     assert reopened.verify("unrelated", 1) == accepted
+
+
+@pytest.mark.parametrize(
+    "link", ["abstract", "paragraph", "columnar", "tatqa-uid", "tatqa-text"]
+)
+def test_damaged_source_preserves_independent_overlap_evidence(tmp_path, link):
+    excerpt = (
+        "A severe storm interrupted manufacturing in the eastern region late in March."
+    )
+    if link.startswith("tatqa"):
+        left = _table("boats", "acme", "York", excerpt)
+        right = _table("ships", "brand", "Bristol", "Wheat.")
+        bridge = _table("books", "third", "Derby", "Revision one.")
+        left["paragraphs"][0]["uid"] = "p-one"
+        right["paragraphs"][0]["uid"] = "p-two"
+        bridge.update(questions=[])
+        bridge["table"]["table"] = None
+        bridge["paragraphs"] = [
+            {"uid": "p-one", "text": "Revision one."}
+            if link == "tatqa-uid"
+            else {"uid": None, "text": excerpt},
+            None,
+            {"uid": 123, "text": []},
+            {"uid": "p-two", "text": "Revision two."},
+        ]
+    else:
+        left = _paper("one", excerpt)
+        right = _paper("two", "Dunes.")
+        bridge = dict(_paper("bridge", "New study."), qas=[], family_aliases=["two"])
+        if link == "abstract":
+            bridge.update(abstract=excerpt, full_text=None)
+        elif link == "paragraph":
+            bridge["full_text"] = [None, {"paragraphs": [excerpt, None]}]
+        else:
+            bridge["full_text"] = {"section_name": [], "paragraphs": [[None, excerpt]]}
+
+    store = _open(tmp_path)
+    original, held = _import(store, left), _import(store, right)
+    store.freeze(_request(original, "dev", split="dev"), _request(held, "held"))
+    before = _admissions(store)
+    broken = _import(store, bridge, excluded=1)
+    assert broken.needs_review[0].reason == "incomplete_source_projection"
+    assert not broken.excluded_sources[0].content
+    with pytest.raises(ValueError, match="ambiguous"):
+        store.observe_rejected(broken)
+    reopened = _open(tmp_path)
+    (incident,) = reopened.family_conflicts()
+    assert incident["status"] == "pending"
+    assert incident["family_count"] == 2 and incident["witness_count"] == 1
+    assert incident["import_digests"] == [broken.digest]
+    for key in ("dev", "held"):
+        with pytest.raises(ValueError, match="overlap pending"):
+            reopened.verify(key, 1)
+    with pytest.raises(ValueError, match="ambiguous overlap"):
+        reopened.freeze(_request(held, "renamed"))
+    assert _admissions(reopened) == before
