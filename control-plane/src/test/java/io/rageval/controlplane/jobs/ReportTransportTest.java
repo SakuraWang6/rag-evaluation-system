@@ -21,10 +21,12 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 class ReportTransportTest {
     private static final String SECRET = "test-only-capacity-" + "a".repeat(32);
@@ -32,8 +34,17 @@ class ReportTransportTest {
     private final ServiceTokens tokens = new ServiceTokens(SECRET, mapper);
     @TempDir Path home;
 
+    static Stream<Arguments> reportSizes() {
+        var cases = Stream.of(Arguments.of(5_110, 14, 2_000), Arguments.of(1_789, 10, 50_000));
+        // Opt in to both ceilings together without slowing the regular unit suite.
+        if (Boolean.getBoolean("rageval.it.maxReport")) {
+            return Stream.concat(cases, Stream.of(Arguments.of(ReportCapacity.MAX_DOCUMENTS / 2, 14, 50_000)));
+        }
+        return cases;
+    }
+
     @ParameterizedTest
-    @CsvSource({"5110,14,2000", "1789,10,50000"})
+    @MethodSource("reportSizes")
     void realFreezeAndAuthorizedReadKeepBothDomains(int n, int stride, int draws) throws Exception {
         var allowed = new AtomicBoolean(true);
         Set<String> redeemed = ConcurrentHashMap.newKeySet();
@@ -78,7 +89,7 @@ class ReportTransportTest {
                 int bytes = mapper.writeValueAsBytes(result).length;
                 System.out.printf("capacity perDomain=%d resamples=%d freezeMs=%d requestBytes=%d responseBytes=%d%n",
                         n, draws, ms, payload.length, bytes);
-                if (n == 5110) {
+                if (n >= 5_110) {
                     assertThat(bytes).isGreaterThan(4 * 1024 * 1024);
                 }
                 assertThat(result.at("/inference/effect").asText()).isEqualTo("BOTH_DOMAINS_IMPROVED");

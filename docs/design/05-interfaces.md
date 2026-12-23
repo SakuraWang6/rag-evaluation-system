@@ -42,7 +42,7 @@
 | 研究者 `GET /suites`、`GET /suites/{id}` | 可按领域、分区过滤 | 返回可选版本、领域和获准公开的规模。封存成员清单只对有权的保管员可见 |
 | 研究者 `POST /studies`、`PATCH /studies/{id}` | 名称、套件版本、各组配置与角色、重复、种子、预算和分析方案 | 返回草稿、版本与未满足的条件。开发与封存材料不可混作正式批次 |
 | 研究者 `POST /studies/{id}/arms`、`POST /studies/{id}/arms/{arm_id}/test` | 对照代号、适配器与连接版本引用、策略及模型配置 | 分别保存各组配置并核验真实身份。只返回可披露的检查结果，不触碰封存文档。草稿改配置后，原检查失效 |
-| 研究者 `GET /studies/{id}/preview` | 草稿版本 | 返回比较资格、规模估计、差异和阻塞原因。只读目录元数据，不发起原生查询、不创建 Run |
+| 研究者 `GET /studies/{id}/preview` | 草稿版本 | 返回比较资格、规模估计、差异和阻塞原因。逐套件区分总家族、主指标适用家族和仅拒答家族，不发起原生查询、不创建 Run |
 | 研究者 `POST /registrations` | `study_id`、已确认的预览摘要 | 解析全部计划，核对版本、模型、索引共享范围、判分与统计口径。与预览一致才写入不可变的 `experiment_registrations`，返回 `registration_id` 和 `registration_digest`。涉及封存时同时提出整批审批请求 |
 | 审批者 `GET /registrations`、`GET /registrations/{id}`、`POST /registrations/{id}/reject` | 范围过滤、登记 ID、登记摘要和驳回理由 | 查询待审清单、脱敏登记、决定与各套件剩余额度。人工驳回写入唯一的 `REJECTED` 决定和审计，不分配许可 |
 | 审批者 `POST /grants` | 登记 ID、摘要、审批理由、有效期 | 按 `pool_id` 顺序锁定登记涉及的 `holdout_pools` 行，同事务写入 `APPROVED`、批次占位 `sealed_test_grants` 与配置占位 `grant_arms`，每套件返回一个 `grant_id`。任一不足整批回滚，独立留存失败审计 |
@@ -51,14 +51,15 @@
 | 研究者 `POST /development-admissions`、`POST /jobs` | 本人开发计划 ID 及摘要，随后提交返回的准入 ID | 准入及入队均核对身份、版本与分区。无封存额度或授权 |
 | 研究发起人 `POST /studies/{id}/cancel` | 原因和幂等键 | 停止全批新分派，在途和已进入发布的任务仅允许核查，保留已有结果和额度占用。返回汇总停止状态 |
 | 研究者 `POST /studies/{id}/start` | 登记 ID 和摘要 | 校验版本及全部授权，单事务建立所有 Job 与初始事件，返回研究引用和计划任务数。开发批次可免封存授权 |
-| 研究者 `GET /studies`、`GET /studies/{id}`、`GET /studies/{id}/events` | 研究 ID、可选事件游标 | 研究列表、汇总快照或增量进度。未披露的封存研究不返回任务、文档、题目或各配置运行明细 |
+| 研究者 `GET /studies`、`GET /studies/{id}`、`GET /studies/{id}/events` | 研究 ID、可选事件游标 | 研究列表、汇总快照或增量进度。所有者快照分别给出 `approval_status` 和作业 `status`，仅当 `can_start` 为真时给出最早到期时间 `start_before`。批准后须手动启动。未披露的封存研究不返回任务、文档、题目或各配置运行明细 |
 | 具备任务权限者 `GET /jobs`、`GET /jobs/{id}`、`POST /jobs/{id}/cancel`、`POST /jobs/{id}/resume` | 列表过滤或任务 ID，变更另带原因 | 开发任务可按授权管理。封存运行中的研究者只能通过研究级 `POST /studies/{id}/cancel` 请求整批停止。恢复由执行服务或获授权的审批者发起 |
 | 独立审批者 `GET /jobs/{id}/review`、`POST /jobs/{id}/publication` | 查询待查尝试与发布状态，补录须携原摘要、ETag 与理由 | 逐题证明和发布证明独立。发布可选复验原件并补录或隔离终止，禁止启动新推理 |
 | 审批者 `POST /jobs/{id}/resolve` | 不确定尝试 ID、核验依据摘要、处置和理由 | 只接受已核验结果、确证未发出或终止。普通重试无法覆盖不确定调用 |
 | 审批者 `GET /grants/{id}`、`GET /disclosures/{id}` | 授权 ID | 返回范围、有效期、撤销状态和 ETag，不能凭审批身份直接查看授权内的内容 |
+| 保管员 `POST /reports`、审批者 `GET /registrations/{id}/reports` | 登记 ID，冻结另传登记摘要和幂等键 | 保管员冻结获准且已完成的整批，审批者查看版本摘要。两者都不会因此获得报告读取权 |
 | 审批者 `POST /disclosures`、`POST /disclosures/{id}/revoke` | 登记、接收主体、报告摘要、时限或撤销理由 | 签发研究级授权并返回 `disclosure_id`，或撤销该授权。内容变更需重新授权 |
 | 获授权者 `GET /disclosures?study_id=…` | 当前主体可访问的研究 | 仅列本人当前有效的授权 ID、用途、适用的报告摘要和有效期 |
-| 研究者 `GET /studies/{id}/report?disclosure_id=…&report_digest=…` | 研究、有效披露授权和指定报告摘要 | 校验主体、研究及版本，返回分域报告 |
+| 研究者 `GET /studies/{id}/report?disclosure_id=…&report_digest=…` | 研究、有效披露授权和指定报告摘要 | 校验主体、研究及版本，返回分域报告。新报告分别给出证据可观测率（分母为可答题次）和完整命中率（分母为可观测题次）。分母为零返回空值 |
 | 研究者 `GET /runs/{run_id}/cases/{case_id}?repetition=1&disclosure_id=…&report_digest=…` | 同一研究授权及版本、案例与轮次 | 核对 Run、题次与该报告的对应关系，只返回获准的案例视图和证据 |
 | 获审计权限者 `GET /audit-logs` | 登记、事件类型、时间段、游标 | 返回主体、操作、时间、结果、原因码和受限摘要。审计权限本身不授予内容访问 |
 
@@ -182,14 +183,16 @@ PostgreSQL 事务不跨越模型调用或整次评测。预算预占与任务派
 
 | 调用方 → 接收方 | 方法与资源 | 关键字段与约束 |
 | --- | --- | --- |
-| Java → Python | `POST /plans/resolve` | 传套件版本、配置引用和分析方案。返回按成员与配置分列的受控计划引用、摘要及可比性。只允许解析服务在登记阶段读取必要元数据 |
+| Java → Python | `POST /suites/resolve`、`POST /plans/resolve` | 按套件键、版本与摘要核验成员，或按实验 ID 解析单份计划元数据。省略原文、题干和 Gold |
+| Java → Python | `POST /plans/resolve-batch` | 每次签名提交有序的 `experiment_ids` 和完整的 `manifest_digests`。每批复验所有套件的资格，按请求顺序返回整批计划。单批上限和错误处理见[控制面说明](../../control-plane/README.md#报告容量与复核) |
 | Java → Python | `PUT /executions/{job_id}` | 传授权引用、计划引用与摘要、期限、代次、恢复清单。按任务持久化受理映射，首次返回 202 与 `run_id`，同代重发回读已有执行。高代次在接管确认后沿用同一 Run |
 | Java → Python | `GET /executions/{job_id}`、`POST /executions/{job_id}/stop` | 查验受理结果、执行阶段、检查点与发布摘要，或请求停止。上一次响应丢失先查询，不能据此另开 Run |
 | Python → Java | `POST /jobs/{id}/heartbeat` | 带 `run_id`、代次、执行阶段及运行时身份摘要。续租成功返回新期限，过期或被撤销时停止接收新工作 |
 | Python → Java | `POST /jobs/{id}/attempts` | 按轮次、题目、种子、索引与配置身份申请单次许可。事务写入 `IN_FLIGHT` 再返回 `attempt_id`。同次请求重放仅可查状态，不授予再次推理 |
 | Python → Java | `PUT /jobs/{id}/attempts/{attempt_id}/receipt` | 交付受控对象引用、`receipt_digest` 及校验状态。匹配当前租约和冻结身份才可确认。相同回执只记一次，冲突回执隔离核查 |
 | Python → Java | `POST /jobs/{id}/publish`、`PUT /jobs/{id}/artifact` | 先核对完整检查点集合并取得发布许可，再返回最终清单摘要、Run 绑定与回读记录。旧代次不能替换已认可的发布版本 |
-| Java → Python | `POST /studies/{id}/reports` | 校验登记、发布清单集合、复核快照和统计协议。输出受限报告引用与摘要，V0.2 另附披露候选清单。相同输入复用同一快照，变化生成新版本，须重新审批披露 |
+| Java → Python | `POST /reports/freeze` | 校验登记、发布清单集合、复核快照和统计协议。相同输入复用同一快照。输入变化生成新版本，须重新审批披露。Java 在发布前复核输入摘要和授权 |
+| Java → Python | `POST /reports/read` | 按报告摘要读取报告或指定题次。Python 回调 Java 兑换一次性读取许可，复验已冻结原件。Java 交付前再次核对披露授权 |
 | V0.2 对账服务 → Python | `GET /executions/{job_id}/publication-receipt` | 只读核验既有 RunRecord、Artifact 与计划绑定。返回已确认的发布状态、可信时间及摘要，未完成时不得触发补发布 |
 
 **执行边界。** 同一任务只有一个活跃执行者。Java 管分派上限，Python 管该任务内的轮次、题序及 Worker。[Worker 接口](../../platform/src/rag_eval/worker/app.py) 继续使用 `GET /health`、`POST /prepare`、`POST /query`、`POST /close`。Worker 只接收本轮获准的输入，查询中不含标准答案、评分政策或其他组输出。实际模型、索引、适配器或预算与冻结配置不符时暂停，不自动改用可用的另一版本。

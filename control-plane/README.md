@@ -85,11 +85,12 @@ SPRING_PROFILES_ACTIVE=isrc ./mvnw spring-boot:run
 
 ### 升级和归档
 
-**[V9 迁移](src/main/resources/db/migration/V9__suite_plan_batches.sql) 必须停机切换。** 先关闭旧入口的新提交，在原版本完成现有任务，或取消后逐项核查收尾。再停掉全部旧控制面副本、Python 服务和 Worker，执行升级。禁止新旧实例混跑。
+**升级到 [V9](src/main/resources/db/migration/V9__suite_plan_batches.sql) 和 [V10](src/main/resources/db/migration/V10__batch_admission.sql) 时须停机切换。** 先关闭旧入口的新提交，在原版本完成现有任务，或取消后逐项核查收尾。再停掉全部旧控制面副本、Python 服务和 Worker，执行升级。禁止新旧实例混跑。
 
 - 迁移在事务内以 `NOWAIT` 独占锁检查队列。并发写入造成锁冲突或仍有未收尾任务时拒绝升级并回滚。唯一例外是已无租约、所在登记授权已撤销或过期而无法恢复的封存 `NEEDS_REVIEW` 记录。它们保留原状态供核查，数据库禁止恢复执行。
 - PostgreSQL 将旧计划归档为只读的 `suite_plans_archive_v8`。新发布写入 `suite_plan_batches` 和 `suite_plans`。新登记须在 `registration_suites` 中以 `(suite_id, batch_id)` 外键绑定已发布批次。旧登记缺少可信批次证据，保留空值，仍可驳回、撤权和审计，禁止推定批次、补发授权或重新入队。套件、成员、额度池、既有占位和审计历史保留。
-- Python 只接受当前来源投影 `public-docx-projection/3`、显式布尔值 `synthetic` 及 `benchmark-suite/2`。套件登记库校验 SQLite `user_version=3`。旧材料保留原件供核查。从经复核的完整输入重新生成，补齐历史开发接触记录后再划分。用 `import-public --managed --record-development-contact` 记录既往接触，不能靠清空登记库或丢弃别名解除隔离。
+- V10 从登记快照和保管员发布的计划共同生成获批矩阵。启动时一次写入整批准入记录和作业。数据库按集合复核授权、执行策略、成员和共享索引来源。缺项、重复或坐标不符会回滚整批。每个作业保留独立的初始事件。
+- Python 只接受当前来源投影 `public-docx-projection/4`、显式布尔值 `synthetic` 及 `benchmark-suite/2`。套件登记库校验 SQLite `user_version=3`。旧材料保留原件供核查。从经复核的完整输入重新生成，补齐历史开发接触记录后再划分。用 `import-public --managed --record-development-contact` 记录既往接触，不能靠清空登记库或丢弃别名解除隔离。
 - 发现晚到的同源证据后，保管员可在原受控目录使用 `suite-conflicts --managed` 核对未决项，按[冲突裁决流程](../platform/docs/BENCHMARK_AUTHORING.md#resolve-late-family-conflicts)记录核实结论。未裁决和已确认同源都不能继续使用。`verify-suite KEY REV --managed --history-only` 只查历史摘要。
 - 系统身份覆盖完整配置，包括 `retrieval_supported` 和 `offline_bindings`。更换连接配置时用新的 `connection_id` 重新部署。评分器源码、部署摘要、种子或重复次数改变后重新生成整批计划，新实验 ID 与原记录分开。新封存研究须重新登记和独立审批，不能沿用旧授权。
 
@@ -307,11 +308,23 @@ managed_eval create-suite-plans papers-internal-holdout 1 --digest "$digest" \
 
 #### 报告容量与复核
 
-单批最多 16 个领域、12,000 篇文档、4 个实验组，所有组和重复合计最多 120,000 个执行题次。实验及题目标识限定 1 至 128 位 ASCII 字母、数字、下划线或连字符。预览、登记、授权与启动前核对同一矩阵。超限返回 `422 REPORT_CAPACITY_EXCEEDED`，标识不合格返回 `422 INVALID_REPORT_IDENTIFIER`。按真实完整矩阵另定预登记规模，避免事后截断分母。
+单批最多 16 个领域、12,000 篇文档、4 个实验组，所有组和重复合计最多 120,000 个执行题次。实验及题目标识限定 1 至 128 位 ASCII 字母、数字、下划线或连字符。规范化的登记 JSON 最多 128 MiB。预览、登记、授权与启动前核对同一矩阵。超限返回 `422 REPORT_CAPACITY_EXCEEDED`，标识不合格返回 `422 INVALID_REPORT_IDENTIFIER`。按真实完整矩阵另定预登记规模，避免事后截断分母。
 
-Java 向受控引擎提交的冻结正文上限为 48 MiB。读取完整报告和复验套件时的内部响应上限为 32 MiB，覆盖每篇 2 KiB 加每域 64 KiB 的投影预算。Java 随后用已核验检查点追加逐题索引。超出内部响应上限返回 `502 ENGINE_RESPONSE_TOO_LARGE`。单任务交接仍限制为 4 MiB、20 秒。整批复验、冻结和报告读取允许 2 小时，报告超时返回 `504 REPORT_TIMEOUT`。部署方应为这些路由配置足够的代理时限。延长计算时限不延长授权，读取仍须兑换一次性凭证并在交付前复查有效期和撤销状态。
+Java 按原顺序向 `POST /internal/v1/plans/resolve-batch` 发送每批至多 2,048 个计划 ID。每批都必须同时提交本批 `experiment_ids` 和整项研究全部套件的 `manifest_digests`。`resolve-batch` 签名绑定请求正文，正文上限 2 MiB，响应上限 32 MiB。某个套件出现晚到冲突时，即使后续批次仅包含其他领域也须拒绝，审批不扣额度。引擎在同一请求内复用已核验的材料索引并在交付前复查变化。返回次序错误、缺项或重复时，Java 拒绝整批。
+
+Java 向受控引擎提交的冻结正文上限为 48 MiB。读取完整报告和复验套件时的内部响应上限为 32 MiB，覆盖每篇 2 KiB 加每域 64 KiB 的投影预算。Java 随后用已核验检查点追加逐题索引。超出内部响应上限返回 `502 ENGINE_RESPONSE_TOO_LARGE`。单任务交接仍限制为 4 MiB、20 秒。计划批量复验、冻结和报告读取的单次内部调用允许 2 小时，[工作台](../webui/README.md#等待批量核验)对批准、冻结、报告和案例读取最多等待 125 分钟。报告超时返回 `504 REPORT_TIMEOUT`。部署方应为这些路由配置足够的代理时限。延长计算时限不延长授权，读取仍须兑换一次性凭证并在交付前复查有效期和撤销状态。
+
+冻结时先核验整批并生成输入快照。等待 Python 期间不持有 PostgreSQL 连接和事务锁。发布时再次核验授权、分类、作业及计量摘要，期间撤权或输入变化会阻止发布。相同幂等键在同一实例内排队，跨实例可能重复计算，但数据库只提交一份结果。停止浏览器等待不会取消已经提交的操作，重试前先查审批决定或已冻结版本。
 
 `./mvnw -f control-plane/pom.xml -Dtest=ReportTransportTest,St024Test test` 可从仓库根目录复核。其中前者以合成裁决代替真实作业和身份探测，通过签名 HTTP 请求执行冻结、授权回调、摘要校验、拒绝重放及撤销后读取。每域 5,110 篇、2,000 次重采样的两域结果超过 4 MiB，每域 1,789 篇另测 50,000 次重采样。后者用隔离数据库和模拟 Worker 验证实际审批、作业、披露与审计。两种测试都不访问正式封存材料。
+
+需要同时核对文档数与重采样次数的上限时，运行 `./mvnw -f control-plane/pom.xml -Drageval.it.maxReport=true -Dtest=ReportTransportTest test`。额外场景在两个领域各放入 6,000 篇单题文档，设置 50,000 次重采样。检查所有配对都能读回、重试结果不变、重复凭证和已撤销授权均被拒绝。
+
+大批量验收可单独运行 `./mvnw -f control-plane/pom.xml -Dtest=PlanBatchTransportTest,StudyBatchIntegrityTest,StudyCapacityIT,StudyMeteringCapacityIT test`。前两项检查签名分批和错误矩阵拒绝。[StudyCapacityIT](src/test/java/io/rageval/controlplane/StudyCapacityIT.java) 经 Java HTTP 完成两域登记、审批、手动启动、冻结、授权、索引与末题读取、撤销和审计。分别检查每域 5,110 篇各一题、每域 6,000 篇各五题的 A/B 对照。另测审批过程中首批出现冲突时，后批被拒绝且不扣额度。
+
+该测试关闭执行分派，使用合成计划并在临时 PostgreSQL 内填充完成记录和检查点。[Python 测试服务](../platform/tests/rag_eval_platform/report_delivery.py)提供模拟题次和裁决，仅在回环地址运行。授权兑换、摘要复验、HTTP 响应和审计走实际服务。模拟结果限于 `EXPLORATORY`，模型账本保持为空。
+
+[账本容量测试](src/test/java/io/rageval/controlplane/jobs/StudyMeteringCapacityIT.java)单独构造两组数据库记录。一组有 20,440 个单题作业，另一组把 120,000 条查询集中在同一作业、同一轮次。每组先漏记一笔，核对报告指出的唯一缺口与尝试 ID，再补齐该笔并复验。后者用于检查对账查询的极端分布，不代表允许登记单作业的正式研究。
 
 #### 判读报告
 
@@ -371,6 +384,8 @@ Worker 按操作接收许可。长时间建库可跨多次心跳，正式研究�
 ## 进度与监控
 
 开启 `JOBS_GOVERNANCE_ENABLED=true` 后，使用可信代理认证的研究者身份访问下列接口。代理应删除客户端自带的身份和代理密钥头，再按会话注入。关闭 SSE 路由的代理缓冲，禁止共享缓存，空闲超时应长于心跳间隔。
+
+研究所有者可从汇总快照分别读取作业进度 `status` 和执行审批 `approval_status`。后者区分 `UNREGISTERED`、`PENDING`、`APPROVED`、`REJECTED`、`REVOKED`、`EXPIRED` 和 `UNAVAILABLE`。仅当 `can_start=true` 时返回 `start_before`，取所有授权最早的到期时间。批准不会自动创建作业，必须由研究者显式启动，服务端届时重新核验资格。撤权、过期或授权不全时只能查看受限快照，不能继续订阅。
 
 | 视图 | 获取快照 | 订阅变化 |
 | --- | --- | --- |
