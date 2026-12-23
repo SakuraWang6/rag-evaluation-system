@@ -321,16 +321,16 @@ def test_source_metadata_and_checksum_are_mandatory_before_writes(formal):
     assert formal.releases.list() == []
 
 
-@pytest.mark.parametrize("version", [1, 2, 3, None])
+@pytest.mark.parametrize("version", [1, 2, 3, 4, None])
 def test_retired_or_incomplete_public_ledger_is_refused_without_disclosure(
     formal, version
 ):
     original = _import(formal, "qasper", _fixture("qasper"))
-    assert original.converter == "public-docx-projection/3"
+    assert original.converter == "public-docx-projection/4"
     payload = original.model_dump(mode="json", exclude={"digest"})
     if version is None:
         payload.pop("converter")
-    elif version == 3:
+    elif version == 4:
         payload["metadata"].pop("synthetic")
     else:
         payload["converter"] = f"public-docx-projection/{version}"

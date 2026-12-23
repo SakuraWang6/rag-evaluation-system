@@ -18,6 +18,7 @@ from rag_eval.contracts.benchmark import (
 from rag_eval.contracts.native import NativeQueryV2, PreparedSystemV2
 from rag_eval.contracts.observation import (
     AdapterRunResultV2,
+    ObservationCompleteness,
     ObservationStatus,
     StageName,
 )
@@ -206,15 +207,21 @@ class EvaluationEngine:
                 reason=validation.record.reason,
             )
         else:
+            scoreable = benchmark.gold.answer if status == "completed" else None
             unified = evaluate_unified_trace(
                 benchmark.gold,
                 adapter_result.trace,
                 profile=self.profile,
-                gold_answer=benchmark.gold.answer,
+                gold_answer=scoreable,
             )
             evaluation = PersistedEvaluationV2.from_unified(unified)
-            answer_judgment = self._answer_judgment(
-                benchmark.gold.answer, adapter_result
+            answer_judgment = (
+                self._answer_judgment(scoreable, adapter_result)
+                if scoreable is not None
+                else ArtifactAnswerJudgment(
+                    status=ArtifactAnswerStatus.UNAVAILABLE,
+                    reason="answer request did not complete",
+                )
             )
             evidence_judgment = self._evidence_judgment(evaluation)
         return RunArtifactCaseV2.build(
@@ -274,10 +281,13 @@ class EvaluationEngine:
         gold: BenchmarkAnswerV2, result: AdapterRunResultV2
     ) -> ArtifactAnswerJudgment:
         observation = result.trace.answer
-        if observation.observation_status != ObservationStatus.OBSERVED:
+        if (
+            observation.observation_status != ObservationStatus.OBSERVED
+            or observation.completeness != ObservationCompleteness.COMPLETE
+        ):
             return ArtifactAnswerJudgment(
                 status=ArtifactAnswerStatus.UNAVAILABLE,
-                reason=observation.reason or "answer is not observed",
+                reason=observation.reason or "answer is not completely observed",
             )
         answer = score_answer(observation.content, gold)
         scorer = {

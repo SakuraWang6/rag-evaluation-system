@@ -37,7 +37,7 @@ from rag_eval.datasets._public_docx import (
 )
 from rag_eval.datasets._public_gold import project_gold
 from rag_eval.datasets.families import has_document_family
-from rag_eval.datasets.formal import FormalDatasetReleaseService
+from rag_eval.datasets.formal import FormalDatasetReleaseService, benchmark_answer
 from rag_eval.datasets.public_release import (
     PUBLIC_PROJECTION_VERSION,
     PublicCase,
@@ -582,8 +582,9 @@ def verify_public_import(
             or any(_case_id(qid) != key for key, qid in doc.question_ids.items())
             or any(
                 by_id[c.case_id].question != c.question
-                or by_id[c.case_id].gold.answer.model_dump(mode="json")
-                != c.gold.answer.model_dump(mode="json")
+                or benchmark_answer(
+                    by_id[c.case_id].gold.answer, by_id[c.case_id].question
+                ) != c.gold.answer
                 for c in benchmark.cases
             )
             or doc.case_count != len(benchmark.cases)

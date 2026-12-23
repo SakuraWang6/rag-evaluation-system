@@ -54,6 +54,11 @@ class BenchmarkAnswerV2(BenchmarkContractModel):
     locale: str | None = None
     unit: str | None = None
     tolerance: Decimal | None = Field(default=None, ge=0)
+    # Host-side scoring context. Historical judgments keep their original
+    # serialized Gold and digest when this field was absent.
+    scoring_question: str | None = Field(
+        default=None, min_length=1, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def validate_answer(self) -> BenchmarkAnswerV2:
@@ -259,6 +264,9 @@ class BenchmarkCaseV2(BenchmarkContractModel):
             or self.gold.case_revision_id != self.case_revision_id
         ):
             raise ValueError("Benchmark Case and Gold revision identities differ")
+        scoring_question = self.gold.answer.scoring_question
+        if scoring_question is not None and scoring_question != self.question:
+            raise ValueError("Gold scoring question differs from the frozen Case")
         return self
 
 

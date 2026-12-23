@@ -106,23 +106,35 @@ def test_a_prefix_can_also_supply_the_per_share_unit():
     assert score_answer("The price of one share is 17 million USD", gold).passed
 
 
-def test_previous_judgment_remains_bound_to_the_old_scorer():
-    # Score recorded before the change, with the digest of answers.py at 49bdeba.
+@pytest.mark.parametrize(
+    "version,digest",
+    [
+        # Source digests of answers.py at 49bdeba and 39035e1.
+        ("1.5", "7c40b17a022e3fcef8754bd86636523386526a201f613da1d452e6fb17970e2a"),
+        ("1.6", "52b17838e438773095d5c4b32f0f268b989df40ee0b4e62ca47dae949def5f62"),
+    ],
+)
+def test_previous_judgment_remains_bound_to_the_old_scorer(version, digest):
     previous = {
         "status": "observed",
         "value": "correct",
         "reason": "unambiguous numeric value and unit matched",
-        "scorer_version": "1.5",
-        "scorer_digest": "sha256:7c40b17a022e3fcef8754bd86636523386526a201f613da1d452e6fb17970e2a",
+        "scorer_version": version,
+        "scorer_digest": "sha256:" + digest,
     }
     record = ArtifactAnswerJudgment.model_validate(previous)
     assert record.model_dump(mode="json") == previous
     assert answers.ANSWER_SCORER_VERSION != record.scorer_version
-    source = Path(answers.__file__).read_bytes()
-    assert (
-        answers.ANSWER_SCORER_DIGEST == "sha256:" + hashlib.sha256(source).hexdigest()
-    )
     assert answers.ANSWER_SCORER_DIGEST != record.scorer_digest
+
+
+def test_scorer_digest_includes_question_and_abstention_rules():
+    source = Path(answers.__file__)
+    digest = hashlib.sha256()
+    for path in (source, source.with_name("_answer_semantics.py")):
+        digest.update(path.name.encode("utf-8") + b"\0")
+        digest.update(path.read_bytes() + b"\0")
+    assert answers.ANSWER_SCORER_DIGEST == "sha256:" + digest.hexdigest()
 
 
 @pytest.mark.parametrize(

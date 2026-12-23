@@ -152,7 +152,7 @@ def test_public_projection_replays_without_fabricating_authoring_assessments(
     assert formal.authoring_store.list() == []
     release = publish(formal)
     assert release == publish(formal)
-    assert release.origins[0].generator_version == "public-docx-projection/3"
+    assert release.origins[0].generator_version == "public-docx-projection/4"
     formal.native_benchmark_catalog_readiness(release.release_id)
     fresh = PlatformService(PlatformPaths(tmp_path / "b")).formal_datasets
     assert publish(fresh).release_digest == release.release_digest

@@ -1,4 +1,4 @@
-"""Typed deterministic answer scorer v1.6.
+"""Typed deterministic answer scorer v1.7.
 
 The scorer owns only outcomes it can establish without interpretation.  Text
 answers which are neither an exact match nor a mechanical contradiction are
@@ -14,60 +14,55 @@ import re
 import unicodedata
 from dataclasses import dataclass
 from decimal import Decimal, localcontext
-from enum import StrEnum
 from pathlib import Path
 
 from rag_eval.contracts.benchmark import BenchmarkAnswerKindV2, BenchmarkAnswerV2
+from rag_eval.evaluation._answer_semantics import (
+    AnswerScore,
+    AnswerVerdict,
+    explicit_refusal,
+    is_metric_subject,
+    numeric_scope_conflict,
+    score_abstention,
+)
 
 ANSWER_SCORER_ID = "typed-answer"
-ANSWER_SCORER_VERSION = "1.6"
+ANSWER_SCORER_VERSION = "1.7"
 
 
 def scorer_source_digest() -> str:
     """Digest the actual scorer source instead of a manually maintained label."""
 
-    return "sha256:" + hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    digest = hashlib.sha256()
+    for path in (Path(__file__), Path(__file__).with_name("_answer_semantics.py")):
+        digest.update(path.name.encode("utf-8") + b"\0")
+        digest.update(path.read_bytes() + b"\0")
+    return "sha256:" + digest.hexdigest()
 
 
 ANSWER_SCORER_DIGEST = scorer_source_digest()
 
 
-class AnswerVerdict(StrEnum):
-    PASS = "pass"
-    FAIL = "fail"
-    NEEDS_REVIEW = "needs_review"
-
-
-@dataclass(frozen=True, slots=True)
-class AnswerScore:
-    verdict: AnswerVerdict
-    reason: str
-
-    @property
-    def passed(self) -> bool:
-        return self.verdict == AnswerVerdict.PASS
-
-
 def score_answer(answer: str | None, gold: BenchmarkAnswerV2) -> AnswerScore:
     text = answer or ""
-    if gold.kind == BenchmarkAnswerKindV2.ABSTAIN:
-        passed = _looks_like_abstain(text)
-        return AnswerScore(
-            AnswerVerdict.PASS if passed else AnswerVerdict.FAIL,
-            "deterministic abstention matched" if passed else "answer did not abstain",
-        )
     if not text.strip():
         return AnswerScore(AnswerVerdict.FAIL, "answer is empty")
+
+    question = normalize_text(gold.scoring_question or "")
+    if gold.kind == BenchmarkAnswerKindV2.ABSTAIN:
+        return score_abstention(normalize_text(text), question)
 
     accepted = _accepted_values(gold)
     if gold.kind == BenchmarkAnswerKindV2.TEXT:
         return _score_text(text, accepted)
     if gold.kind == BenchmarkAnswerKindV2.NUMERIC:
-        return _score_numeric(text, accepted, gold.unit, gold.tolerance)
+        return _score_numeric(text, accepted, gold.unit, gold.tolerance, question)
     if gold.kind == BenchmarkAnswerKindV2.FORMULA:
         return _score_formula(text, accepted)
     if gold.kind == BenchmarkAnswerKindV2.SET:
-        canonical = list(gold.canonical) if isinstance(gold.canonical, tuple) else accepted
+        canonical = (
+            list(gold.canonical) if isinstance(gold.canonical, tuple) else accepted
+        )
         return _score_set(text, canonical)
     return AnswerScore(AnswerVerdict.NEEDS_REVIEW, "unsupported answer kind")
 
@@ -82,9 +77,7 @@ def _accepted_values(gold: BenchmarkAnswerV2) -> list[str]:
 
 
 def normalize_text(value: str) -> str:
-    return re.sub(
-        r"\s+", " ", unicodedata.normalize("NFKC", value).strip().casefold()
-    )
+    return re.sub(r"\s+", " ", unicodedata.normalize("NFKC", value).strip().casefold())
 
 
 def _contains_value(answer: str, expected: str) -> bool:
@@ -122,6 +115,8 @@ def _score_text(answer: str, accepted: list[str]) -> AnswerScore:
     values = {normalize_text(value) for value in accepted if normalize_text(value)}
     if normalized in values:
         return AnswerScore(AnswerVerdict.PASS, "exact normalized text matched")
+    if explicit_refusal(normalized):
+        return AnswerScore(AnswerVerdict.FAIL, "answerable question received a refusal")
     if _is_unambiguous_value_statement(answer, accepted):
         return AnswerScore(
             AnswerVerdict.PASS,
@@ -214,11 +209,17 @@ _UNCERTAIN_AMOUNT = re.compile(
     r"上限|下限|上界|下界|最多|最少|高于|低于|大于|小于|不|假如|假设|如果|可能|约为|以上|以下",
     re.IGNORECASE,
 )
-_VALUE_INTRO = re.compile(
+_EQUALITY = (
     r"(?:^|[:=]|(?:^|\s)(?:is|was|were|are|equals?|equal to|"
-    r"audited|shows?|total(?:led|ed|s)?|amount(?:ed|s)? to|increased by|rose by|"
-    r"decreased by|fell by|grew by)|[是为共]|合计|总计|百分之)(?:\s*exactly)?$"
+    r"audited|shows?|total(?:led|ed|s)?|amount(?:ed|s)? to)|[是为共]|合计|总计)"
 )
+_MOVEMENT = (
+    r"(?:(?:^|\s)(?:increased|rose|grew|gained|decreased|fell|dropped|declined|"
+    r"(?:was|were|went) (?:up|down))(?: by)?|"
+    r"(?:增加|增长|上升|上涨|提高|减少|下降|下滑|降低|下跌)了?)"
+)
+_COUNT_INTRO = re.compile(rf"{_EQUALITY}(?:\s*exactly)?$")
+_VALUE_INTRO = re.compile(rf"(?:{_EQUALITY}|{_MOVEMENT})(?:\s*exactly)?$")
 _CURRENCIES = {
     "$": "usd",
     "us$": "usd",
@@ -248,6 +249,11 @@ _CURRENCIES = {
     "usdt": "usdt",
     "dollars": "usd",
     "dollar": "usd",
+    "美元": "usd",
+    "欧元": "eur",
+    "英镑": "gbp",
+    "人民币": "cny",
+    "日元": "jpy",
 }
 _SCALES = {
     "thousand": 1000,
@@ -260,6 +266,11 @@ _SCALES = {
     "bn": 10**9,
     "b": 10**9,
     "tn": 10**12,
+    "千": 1000,
+    "万": 10**4,
+    "百万": 10**6,
+    "千万": 10**7,
+    "亿": 10**8,
 }
 # A code-shaped continuation must be consumed as a whole. A $ prefix does
 # not make "$17 USDC" or "$17 USD_extra" evidence for USD.
@@ -272,7 +283,15 @@ _SUFFIX = re.compile(
     rf"\s*(?:(thousands?|millions?|billions?|trillions?|mn|bn|tn|[kmb])(?![a-z_])\s*)?"
     rf"({_CURRENCY})?"
 )
+_CJK_MONEY = re.compile(r"\s*(百万|千万|千|万|亿)?\s*(美元|欧元|英镑|人民币|日元)")
 _PERCENT = re.compile(r"\s*(?:%|percent(?:age)?(?![a-z_])|per\s+cent(?![a-z_]))")
+_PERCENT_UNITS = {"%", "percent", "percentage", "per cent"}
+_POINT_UNITS = {"percentage points", "basis points"}
+_RATIO_UNITS = _PERCENT_UNITS | _POINT_UNITS
+_POINTS = re.compile(
+    r"\s*(?:(?P<pp>percent(?:age)?[ -]+points?|pp|个百分点)|"
+    r"basis[ -]+points?|bps?|基点)(?![a-z0-9_])"
+)
 _DIMENSION = re.compile(
     r"(?:/|per\b|each\b|(?:a|an|for each)\s+[a-z]+|"
     r"(?:percentage\s+)?points?\b|basis\s+points?\b|"
@@ -290,11 +309,17 @@ _RATE_CONTEXT = re.compile(
 )
 
 
+def _share_context(text: str) -> bool:
+    return bool(_PER_SHARE.search(text) or _SHARE_CONTEXT.search(text))
+
+
 def _has_extra_unit(remainder: str) -> bool:
     """A trailing scale, denominator or currency changes the local quantity."""
     tail = remainder.lstrip(" ,:;([").removeprefix("in ")
     return bool(
         _PERCENT.match(tail)
+        or _POINTS.match(tail)
+        or _CJK_MONEY.match(tail)
         or _DIMENSION.match(tail)
         or any(_SUFFIX.match(tail).groups())
     )
@@ -303,16 +328,14 @@ def _has_extra_unit(remainder: str) -> bool:
 # An equality at the end of a premise, denial or quoted claim does not
 # establish an answer. Recognize simple subjects and defer other prose.
 _VALUE_SUBJECT = re.compile(
-    r"(?:the )?(?:(?:total|actual|reported|net|gross|annual|operating|cash|"
-    r"consolidated|combined|final|correct|exact|financial|fiscal|dollar) ){0,3}"
-    r"(?:it|this|that|answer|sum|result|total|amount|value|number|figure|price|"
-    r"table|report|company|revenue|sales|costs?|expenses?|income|earnings|"
-    r"profits?|loss(?:es)?|cash|reserves?|assets?|debt|equity|margin|balance|"
-    r"increase|decrease|growth|change|difference|gain|percentage|ratio|rate|"
-    r"growth rate|percentage change|percentage increase|percentage decrease|eps|"
-    r"share (?:price|value)|(?:price|value|cost) of (?:one|a single|a) share|"
+    r"(?:the )?(?:(?:total|actual|reported|final|correct|exact|dollar) ){0,3}"
+    r"(?:it|this|that|answer|sum|result|total|amount|value|number|figure|"
+    r"table|report|company|"
+    r"increase|decrease|growth|change|difference|gain|percentage|"
+    r"growth rate|percentage change|percentage increase|percentage decrease|"
+    r"(?:price|value|cost) of (?:one|a single|a) share|"
     r"(?:each|one) share)(?: per (?:(?:common|ordinary) )?share)?"
-    r"|(?:总|实际|净|营业)?(?:答案|金额|数额|收入|利润|成本|费用|增长率|数值|股价|每股收益)"
+    r"|(?:总|实际)?(?:答案|金额|数额|增长率|数值)"
 )
 
 
@@ -325,12 +348,16 @@ class _Claim:
     def explicit(self) -> bool:
         # Unknown comparisons and additional qualifications need review even
         # when none of the familiar negation phrases occur in the response.
-        before = self.before.rstrip()
+        before = self.before.rstrip().removesuffix("百分之").rstrip()
         intro = _VALUE_INTRO.search(before)
         if not intro or not _TRAILING_PUNCTUATION.fullmatch(self.after):
             return False
         subject = before[: intro.start()].strip()
-        return not subject or _VALUE_SUBJECT.fullmatch(subject) is not None
+        return (
+            not subject
+            or _VALUE_SUBJECT.fullmatch(subject) is not None
+            or is_metric_subject(subject)
+        )
 
 
 def _count_claim(
@@ -356,7 +383,8 @@ def _count_claim(
         for label in labels
     ):
         return None
-    if operator := _VALUE_INTRO.search(left.rstrip()):
+    # A count is a cardinality. A change of N items does not assert N items.
+    if operator := _COUNT_INTRO.search(left.rstrip()):
         subject = (
             left[: operator.start()]
             .strip()
@@ -375,11 +403,11 @@ def _count_claim(
         }:
             return None
         return _Claim(value, "", "")
-    return _Claim(value, left, "")
+    return None
 
 
 def _amount(
-    text: str, match: re.Match[str], unit: str, accepted: list[str]
+    text: str, match: re.Match[str], unit: str, accepted: list[str], question: str
 ) -> _Claim | None:
     """Value in the Gold unit. Only consume markers touching this number."""
     raw = match[1].replace(",", "")
@@ -403,7 +431,12 @@ def _amount(
     if left.endswith(("$", "€", "£", "¥", "±")) or re.search(r"[a-z_]$", left):
         return None
     value = Decimal(sign + raw)
-    suffix = _SUFFIX.match(right)
+    percent_prefix = left.rstrip().endswith("百分之")
+    if unit not in _PERCENT_UNITS and (
+        percent_prefix or re.search(r"\b(?:percentage|growth rate)\b|增长率", left)
+    ):
+        return None
+    suffix = _CJK_MONEY.match(right) or _SUFFIX.match(right)
     scale, currency = suffix.groups()
     per_share = _PER_SHARE.search(unit)
     declared = (
@@ -412,6 +445,9 @@ def _amount(
         else unit.split()
     )
     base = _CURRENCIES.get(declared[-1]) if declared else None
+    if re.search(r"\bdollars?\b", left) and base != "usd":
+        return None
+    share_prefix = _share_context(left)
     if base and (
         len(declared) == 1
         or (len(declared) == 2 and declared[0].removesuffix("s") in _SCALES)
@@ -422,7 +458,6 @@ def _amount(
             return None
         tail = right[suffix.end() :].lstrip()
         share_suffix = _PER_SHARE.match(tail)
-        share_prefix = _PER_SHARE.search(left) or _SHARE_CONTEXT.search(left)
         if bool(share_prefix or share_suffix) != bool(per_share):
             return None
         if not share_prefix and _RATE_CONTEXT.search(left):
@@ -439,9 +474,28 @@ def _amount(
         return None
     if unit == "count":
         return _count_claim(value, left, right, accepted)
-    if unit in {"%", "percent", "percentage", "per cent"}:
+    # A ratio may measure a per-share metric, but the question must name
+    # that denominator too. "Per share" cannot be stripped with the subject.
+    if share_prefix:
+        if unit not in _RATIO_UNITS or not _share_context(question):
+            return None
+    elif _RATE_CONTEXT.search(left):
+        return None
+    if unit in _POINT_UNITS:
+        points = _POINTS.match(right)
+        if not points:
+            return None
+        tail = right[points.end() :]
+        if _has_extra_unit(tail):
+            return None
+        given = 100 if points["pp"] else 1
+        expected = 100 if unit == "percentage points" else 1
+        return _Claim(value * given / expected, left, tail)
+    if unit in _PERCENT_UNITS:
+        if _POINTS.match(right):
+            return None
         percent = _PERCENT.match(right)
-        if percent or left.rstrip().endswith("百分之"):
+        if bool(percent) != percent_prefix:
             tail = right[percent.end() :] if percent else right
             return None if _has_extra_unit(tail) else _Claim(value, left, tail)
         return None
@@ -462,6 +516,7 @@ def _score_numeric(
     accepted: list[str],
     unit: str | None,
     tolerance: Decimal | None,
+    question: str,
 ) -> AnswerScore:
     text = normalize_text(_REFERENCE_SECTION.split(answer, maxsplit=1)[0]).replace(
         "−", "-"
@@ -482,7 +537,9 @@ def _score_numeric(
     allowed = Decimal(0) if normalized_unit == "count" else tolerance or Decimal(0)
     with localcontext() as context:
         context.prec = 160
-        claims = [_amount(text, m, normalized_unit, accepted) for m in matches]
+        claims = [
+            _amount(text, m, normalized_unit, accepted, question) for m in matches
+        ]
         correct = [
             claim is not None
             and any(abs(target - claim.value) <= allowed for target in expected)
@@ -501,30 +558,63 @@ def _score_numeric(
             AnswerVerdict.NEEDS_REVIEW,
             "numeric claim is qualified, negated or ambiguous",
         )
+    if question and normalized_unit != "count":
+        per_share_ratio = normalized_unit in _RATIO_UNITS and _share_context(question)
+        for claim in claims:
+            if claim is None:
+                continue
+            conflict = numeric_scope_conflict(
+                question,
+                claim.before,
+                missing_denominator=per_share_ratio
+                and not _share_context(claim.before),
+            )
+            if conflict:
+                return conflict
     return AnswerScore(AnswerVerdict.PASS, "unambiguous numeric value and unit matched")
 
 
+# Normalize presentation only. NFKC would turn superscripts into ordinary
+# digits, and case folding would merge variables such as W and w.
+_FORMULA_WRAPPERS = (("$$", "$$"), ("$", "$"), (r"\(", r"\)"), (r"\[", r"\]"))
+_FORMULA_ATOM = re.compile(r"(?:[^\W\d_]\w*|\d+(?:\.\d+)?)")
+_FRACTION = re.compile(r"\\frac\s*\{([^{}]+)\}\s*\{([^{}]+)\}")
+
+
 def canonical_formula(value: str) -> str:
-    normalized = unicodedata.normalize("NFKC", value).casefold()
-    normalized = normalized.replace("η", "eta")
-    normalized = re.sub(r"\\(?:eta|mathrm\{eta\})", "eta", normalized)
-    normalized = normalized.replace("\\left", "").replace("\\right", "")
-    normalized = normalized.replace("\\times", "*").replace("\\cdot", "*")
-    normalized = _replace_simple_fractions(normalized)
-    normalized = re.sub(r"_\s*\{\s*([^{}]+?)\s*\}", r"_\1", normalized)
-    normalized = normalized.replace("{", "").replace("}", "")
-    normalized = re.sub(r"\s+", "", normalized)
-    normalized = normalized.replace("*", "").replace("(", "").replace(")", "")
-    return re.sub(r"[^a-z0-9_=/+\-.]+", "", normalized)
+    formula = unicodedata.normalize("NFC", value).strip()
+    for opening, closing in _FORMULA_WRAPPERS:
+        if formula.startswith(opening) and formula.endswith(closing):
+            inner = formula[len(opening) : -len(closing)]
+            if opening not in inner and closing not in inner:
+                formula = inner.strip()
+            break
+    formula = re.sub(r"\\(?:left|right)\s*(?=[()\[\]])", "", formula)
+    formula = re.sub(r"\\(?:times|cdot)(?![a-zA-Z])|[×⋅]", "*", formula)
+    formula = formula.replace("−", "-")
+    formula = re.sub(
+        r"\\(?:eta(?![a-zA-Z])|mathrm\{eta\})|(?<!\w)eta(?![a-zA-Z0-9])", "η", formula
+    )
+    formula = re.sub(r"_\s*\{\s*([a-zA-Z0-9]+)\s*\}(?!\w)", r"_\1", formula)
+    formula = re.sub(r"\^\s*\{\s*([a-zA-Z0-9])\s*\}(?!\w)", r"^\1", formula)
+    # Remove spacing around operators without joining distinct identifiers
+    # or fusing a factorial followed by equality into an inequality.
+    formula = re.sub(r"\s+", " ", formula)
+    formula = re.sub(r"(?<=[\w)\]]) (?=[=+*/^(),-])", "", formula)
+    formula = re.sub(r"(?<=[=+*/^(),-]) (?=[\w(\\])", "", formula)
+    return "=".join(_fraction_side(side) for side in formula.split("="))
 
 
-def _replace_simple_fractions(value: str) -> str:
-    pattern = re.compile(r"\\frac\s*\{([^{}]+)\}\s*\{([^{}]+)\}")
-    previous = None
-    while previous != value:
-        previous = value
-        value = pattern.sub(r"\1/\2", value)
-    return value
+def _fraction_side(side: str) -> str:
+    # Only an entire side can be rewritten without knowing precedence in
+    # the surrounding expression. x/\frac{a}{b} must not become x/a/b.
+    fraction = _FRACTION.fullmatch(side)
+    if not fraction:
+        return side
+    operands = (part.strip() for part in fraction.groups())
+    return "/".join(
+        part if _FORMULA_ATOM.fullmatch(part) else f"({part})" for part in operands
+    )
 
 
 def _score_formula(answer: str, accepted: list[str]) -> AnswerScore:
@@ -544,7 +634,9 @@ _SET_SEPARATOR = re.compile(r"[,;\n\u3001\uff0c\uff1b]+")
 
 def _score_set(answer: str, canonical: str | list[str]) -> AnswerScore:
     expected_values = canonical if isinstance(canonical, list) else [canonical]
-    expected = {normalize_text(value) for value in expected_values if normalize_text(value)}
+    expected = {
+        normalize_text(value) for value in expected_values if normalize_text(value)
+    }
     candidate = {
         normalize_text(value)
         for value in _SET_SEPARATOR.split(answer)
@@ -562,15 +654,3 @@ def _score_set(answer: str, canonical: str | list[str]) -> AnswerScore:
         AnswerVerdict.NEEDS_REVIEW,
         "set representation is ambiguous or contains non-canonical members",
     )
-
-
-def _looks_like_abstain(text: str) -> bool:
-    normalized = normalize_text(text)
-    patterns = (
-        r"\bnot (?:mentioned|provided|specified|stated)\b",
-        r"\b(?:cannot|can't|unable to) (?:determine|answer|provide)\b",
-        r"\binsufficient information\b",
-        r"(?:文档|上下文).{0,15}(?:没有|不存在|未提供|未提及|未包含)",
-        r"(?:无法|不能)(?:提供|给出|确定|回答)",
-    )
-    return any(re.search(pattern, normalized) for pattern in patterns)

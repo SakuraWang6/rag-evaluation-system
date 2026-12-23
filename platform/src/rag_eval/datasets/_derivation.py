@@ -27,8 +27,12 @@ _PERCENT = re.compile(
     r"(?:[%％]|\b(?:pct|percent(?:age)?|per\s+cent)\b)", re.IGNORECASE
 )
 _POINTS = re.compile(
-    r"\b(?:bps?|pp|basis\s+points?|percent(?:age)?\s+points?)\b", re.IGNORECASE
+    r"\b(?:bps?|pp|basis\s+points?|percent(?:age)?\s+points?)\b|个百分点|基点",
+    re.IGNORECASE,
 )
+PERCENTAGE_POINTS = "percentage points"
+BASIS_POINTS = "basis points"
+POINT_UNITS = frozenset({PERCENTAGE_POINTS, BASIS_POINTS})
 _DENOMINATOR = re.compile(
     r"(?:/|per\b|each\b|(?:for each|a|an)\s+(?:[a-z]+ )?[a-z]+\b|每)", re.IGNORECASE
 )
@@ -40,16 +44,39 @@ _RATE_PREFIX = re.compile(
 _RATIO = re.compile(r"\b(?:rates?|ratios?|proportions?|margins?)\b", re.IGNORECASE)
 _DENOMINATOR_LABEL = re.compile(
     r"\b(?:per\s+(?!cent\b)|each\s+)[a-z]+|/\s*[a-z]+|"
-    r"\b(?:(?:exchange|fx|conversion)\s+rates?|eps)\b|每股|汇率",
+    r"\b(?:(?:exchange|fx|conversion)\s+rates?|eps|a (?:diluted |common )?share)\b|每股|汇率",
     re.IGNORECASE,
 )
-_CURRENCY = (
-    r"(?<![A-Za-z])(?:USD|EUR|GBP|JPY|CNY|CAD|AUD|HKD|INR|CHF|USDT|USDC)"
-    r"(?![A-Za-z])|(?<![A-Za-z])(?:[a-z]{1,3})?\$|[€£¥￥]"
+_CURRENCY_CODE = (
+    r"USD[A-Za-z_]*|EUR|GBP|JPY|CNY|CAD|AUD|HKD|INR|CHF|NZD|SGD|KRW|ZAR|SEK|MXN|BRL"
 )
-CURRENCY_TOKEN = re.compile(_CURRENCY, re.IGNORECASE)
-_SCALE = r"\b(thousand|million|billion|trillion)s?\b"
-SCALE_WORD = re.compile(_SCALE, re.IGNORECASE)
+_CURRENCY = (
+    rf"(?<![A-Za-z])(?:{_CURRENCY_CODE})(?![A-Za-z])|"
+    r"(?<![A-Za-z])(?:[a-z]{1,3})?\$|[€£¥￥]|美元|欧元|人民币|日元|英镑|港元|澳元|加元"
+)
+_SCALE = (
+    r"['’]?(\b(?:thousand|million|billion|trillion|mn|bn|tn)(?=s?\b)|"
+    r"(?<![\d,.])(?:000){1,4}(?=s?\b)|万亿|十亿|千万|百万|千|万|亿)s?"
+)
+_SCALE_WORD = re.compile(_SCALE, re.IGNORECASE)
+_ABBREVIATIONS = {
+    "mn": "million",
+    "bn": "billion",
+    "tn": "trillion",
+    "000": "thousand",
+    "000000": "million",
+    "000000000": "billion",
+    "000000000000": "trillion",
+    "千": "thousand",
+    "百万": "million",
+    "十亿": "billion",
+    "万亿": "trillion",
+}
+_COMPACT_PREFIX = re.compile(rf"(?<![A-Za-z])(?:{_CURRENCY_CODE})(?=\d)", re.IGNORECASE)
+_COMPACT_SUFFIX = re.compile(
+    rf"(?<=\d)\s*(thousands?|millions?|billions?|trillions?|mn|bn|tn|[kmb]|bps?|pp|pct|{_CURRENCY_CODE})(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
 _MONEY = rf"{_CURRENCY}|\b(?:US )?dollars?\b|\beuros?\b|\bpounds?(?: sterling)?\b"
 _MONEY_WORD = re.compile(_MONEY, re.IGNORECASE)
 _UNIT = rf"(?P<unit>{_MONEY}|{_SCALE}|{_POINTS.pattern}|{_PERCENT.pattern})"
@@ -65,6 +92,15 @@ _CURRENCY_NAMES = {
     "a$": "aud",
     "au$": "aud",
     "hk$": "hkd",
+    "nz$": "nzd",
+    "美元": "usd",
+    "欧元": "eur",
+    "人民币": "cny",
+    "日元": "jpy",
+    "英镑": "gbp",
+    "港元": "hkd",
+    "澳元": "aud",
+    "加元": "cad",
     "€": "eur",
     "£": "gbp",
     "￥": "¥",
@@ -75,6 +111,13 @@ _CURRENCY_NAMES = {
 def currency_name(name: str) -> str:
     value = name.strip().casefold()
     return _CURRENCY_NAMES.get(value, value)
+
+
+def point_unit(text: str) -> str | None:
+    value = _UNIT_JOIN.sub(" ", text.strip()).casefold()
+    if _POINTS.fullmatch(value):
+        return BASIS_POINTS if value.startswith(("b", "基")) else PERCENTAGE_POINTS
+    return None
 
 
 def compatible_currencies(codes: set[str]) -> bool:
@@ -95,6 +138,10 @@ def _observed_currency(value: str) -> str:
     return currency_name(value)
 
 
+def currency_markers(text: str) -> tuple[str, ...]:
+    return tuple(_observed_currency(t) for t in _MONEY_WORD.findall(text))
+
+
 class DimensionConflict(ImportIssue):
     def __init__(self, reason: str, paths: Iterable[str]) -> None:
         super().__init__(reason)
@@ -107,6 +154,13 @@ def normalize_witness_signs(text: str) -> str:
     return re.sub(
         rf"([+-])\s*((?:{_CURRENCY})\s*)?(?=\d)", r"\2\1", text, flags=re.IGNORECASE
     )
+
+
+def normalize_quantity(text: str) -> str:
+    """Separate only recognized attached markers, without splitting FY2024 or IDs."""
+    text = _COMPACT_PREFIX.sub(r"\g<0> ", normalize_witness_signs(text))
+    short = {"k": "thousand", "m": "million", "b": "billion"}
+    return _COMPACT_SUFFIX.sub(lambda m: " " + short.get(m[1].casefold(), m[1]), text)
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,7 +178,7 @@ class _Units:
     currencies: tuple[str, ...]
     scales: tuple[str, ...]
     rate: bool
-    points: bool
+    points: frozenset[str]
     ratio: bool
 
 
@@ -134,15 +188,42 @@ def _units(path: str, label: str, *, rate: bool = False) -> _Units:
     text = _UNIT_JOIN.sub(
         " ", re.split(r"\bexcept\b", label, maxsplit=1, flags=re.IGNORECASE)[0]
     )
+    if path.endswith("/title"):
+        # Company names and report topics are not unit declarations. Read
+        # only self-contained qualified phrases such as "(USD millions)"
+        # or "All amounts in billions of US dollars".
+        candidates = [text, *_UNIT_WRAPPER.findall(text)]
+        candidates.extend(re.split(r"\bin\s+|[:,]\s*", text, flags=re.IGNORECASE)[1:])
+        markers = []
+        for candidate in candidates:
+            units, rest = _adjacent_units(candidate, before=False)
+            if not rest.strip(" .,)）]"):
+                markers.extend(units)
+        text = " ".join(markers)
+    scales = tuple(
+        _ABBREVIATIONS.get(token, token)
+        for token in _SCALE_WORD.findall(text.casefold())
+    )
+    if path.endswith(("/scale", "/unit")) and text.strip().casefold() == "ones":
+        scales = ("ones",)
+    currencies = currency_markers(text)
+    percent = bool(_PERCENT.search(_POINTS.sub(" ", text)))
+    points = frozenset(
+        name for word in _POINTS.findall(text) if (name := point_unit(word))
+    )
+    if path.endswith(("/currency", "/unit")) and not (
+        currencies or scales or percent or points
+    ):
+        # A declared currency or unit is authoritative even if its name is
+        # outside the set of words recognized in ordinary prose.
+        currencies = (currency_name(text),)
     return _Units(
         path=path,
-        percent=bool(_PERCENT.search(text)),
-        currencies=tuple(_observed_currency(t) for t in _MONEY_WORD.findall(text)),
-        scales=("ones",)
-        if path.endswith("/scale") and text == "ones"
-        else tuple(t.casefold() for t in SCALE_WORD.findall(text)),
+        percent=percent,
+        currencies=currencies,
+        scales=scales,
         rate=rate or bool(_DENOMINATOR_LABEL.search(text)),
-        points=bool(_POINTS.search(text)),
+        points=points,
         ratio=bool(_RATIO.search(text)),
     )
 
@@ -168,6 +249,11 @@ def _adjacent_units(context: str, *, before: bool) -> tuple[list[str], str]:
     # Strip only matched unit wrappers on one side of the number. Parentheses
     # around the number itself must survive to be read as an accounting sign.
     context = _UNIT_JOIN.sub(" ", _UNIT_WRAPPER.sub(r" \1 ", context)).strip()
+    if not before:
+        # A qualified unit such as '97 (in billions)' belongs to 97.
+        context = re.sub(
+            r"^(?:(?:amounts?|expressed)\s+)?in\s+", "", context, flags=re.IGNORECASE
+        )
     token = _UNIT_BEFORE if before else _UNIT_AFTER
     units = []
     while match := token.search(context):
@@ -175,28 +261,76 @@ def _adjacent_units(context: str, *, before: bool) -> tuple[list[str], str]:
         context = (
             context[: match.start()] if before else context[match.end() :]
         ).strip()
-        if not before and SCALE_WORD.fullmatch(units[-1]):
+        if not before and _SCALE_WORD.fullmatch(units[-1]):
             context = re.sub(r"^of\s+", "", context, flags=re.IGNORECASE)
     return units, context
+
+
+@dataclass(frozen=True, slots=True)
+class NumericLiteral:
+    number: str
+    unit: str = ""
+    scale: str = ""
+
+    @property
+    def value(self) -> Decimal:
+        return Decimal(self.number.replace(",", ""))
+
+
+def numeric_literal(
+    span: str, *, declared: bool, paths: Iterable[str]
+) -> NumericLiteral | None:
+    """Recognize a complete quantity using the same vocabulary as its witnesses."""
+    text = normalize_quantity(span)
+    match = _WITNESS.search(text)
+    if match:
+        prefix, before = _adjacent_units(text[: match.start()], before=True)
+        suffix, after = _adjacent_units(text[match.end() :], before=False)
+        if not before and not after:
+            labels = _units("", " ".join(prefix + suffix))
+            units = set(labels.currencies) | set(labels.points)
+            scales = set(labels.scales)
+            if labels.percent:
+                units.add("%")
+                scales.add("percent")
+            if (
+                not compatible_currencies(units)
+                or len(scales) > 1
+                or (labels.points and scales)
+            ):
+                raise DimensionConflict("conflicting_annotations", paths)
+            unit = next(iter(units - {"¥"}), "¥" if units else "")
+            return NumericLiteral(
+                match[1],
+                unit if labels.points else unit.upper(),
+                next(iter(scales), ""),
+            )
+    # Preserve genuine prose. An unsupported amount, approximation, composite
+    # or range must never silently become an exact-match textual answer.
+    if declared or (re.search(r"\d", text) and re.search(_UNIT, text, re.IGNORECASE)):
+        raise DimensionConflict("ambiguous_gold", paths)
+    return None
 
 
 def _observations(witnesses: dict[str, NumericWitness]) -> Iterator[_Observation]:
     """Bind units to the matching number, even in a multi-amount paragraph."""
     labels: dict[str, _Units] = {}
     for path, witness in witnesses.items():
-        text = normalize_witness_signs(witness.text)
+        text = normalize_quantity(witness.text)
         for key, label in witness.declarations.items():
             if key not in labels:
                 labels[key] = _units(key, label)
         headings = tuple(labels[key] for key in witness.declarations)
-        for match in _WITNESS.finditer(text):
+        matches = list(_WITNESS.finditer(text))
+        single_cell = path.startswith("/table/table/") and len(matches) == 1
+        for match in matches:
             before = text[max(0, match.start() - 64) : match.start()]
             after = text[match.end() : match.end() + 64]
             prefix, left = _adjacent_units(before, before=True)
             suffix, end = _adjacent_units(after, before=False)
-            markers = prefix + suffix
+            markers = text if single_cell else " ".join(prefix + suffix)
             if left.endswith("百分之"):
-                markers.append("%")
+                markers += " %"
             # A trailing minus in a financial cell denotes a negative amount.
             # A hyphen before more text (e.g. “97-day”) is not a trailing sign.
             trailing_minus = end == "-" and not text[match.end() + len(after) :].strip()
@@ -211,7 +345,7 @@ def _observations(witnesses: dict[str, NumericWitness]) -> Iterator[_Observation
                 value=value,
                 local=_units(
                     path,
-                    " ".join(markers),
+                    markers,
                     rate=bool(_DENOMINATOR.match(end) or _RATE_PREFIX.search(left)),
                 ),
                 headings=headings,
@@ -234,21 +368,59 @@ def _check_units(
         }
 
     expected = currency_name(unit)
-    points = locations(lambda _, label: label.points)
+    requested = _units("", question)
+    # The verified arithmetic subset cannot establish a per-share or other
+    # denominator from a total, even if the final result is a growth rate.
+    if requested.rate:
+        raise DimensionConflict(
+            "dimension_conflict_denominator", (o.path for o in used)
+        )
+    point_mismatch = requested.points and requested.points != {expected}
+    if point_mismatch or (
+        expected in POINT_UNITS
+        and not requested.points
+        and (
+            requested.percent
+            or requested.currencies
+            or re.search(r"\brelative\b", question, re.IGNORECASE)
+        )
+    ):
+        raise DimensionConflict("dimension_conflict_point_unit", (o.path for o in used))
+    if expected in POINT_UNITS and not derived:
+        # A direct quote must carry its own point denomination. Conversion
+        # between bp and pp is permitted at scoring, never inferred in Gold.
+        incompatible = {
+            o.path for o in used if not any(h.points for h in o.labels)
+        } | locations(
+            lambda o, label: (
+                bool(label.points and label.points != {expected})
+                or label.percent
+                or label.rate
+                or (label is o.local and bool(label.currencies or label.scales))
+            )
+        )
+        if incompatible:
+            raise DimensionConflict("dimension_conflict_point_unit", incompatible)
+        return
+    points = locations(lambda _, label: bool(label.points))
     rates = locations(lambda o, label: label.rate or (label.ratio and not o.percent))
     if points:
         raise DimensionConflict("dimension_conflict_basis_points", points)
     if rates:
         raise DimensionConflict("dimension_conflict_denominator", rates)
+    if expected in POINT_UNITS:
+        if any(not o.percent for o in used):
+            raise DimensionConflict(
+                "dimension_conflict_point_unit", (o.path for o in used)
+            )
+        return
     if expected == "percent":
-        if _MONEY_WORD.search(question) and not (
-            _PERCENT.search(question) or _RATIO.search(question)
-        ):
+        if requested.currencies and not (requested.percent or requested.ratio):
             raise DimensionConflict(
                 "dimension_conflict_amount_as_percent", (o.path for o in used)
             )
         if derived:
-            _check_ratio_operands(used)
+            _check_ratio_operands(used, requested)
         else:
             # A marked percentage row/cell is an exception to a monetary
             # table default. A bare figure still inherits that default.
@@ -262,9 +434,13 @@ def _check_units(
                 raise DimensionConflict("dimension_conflict_amount_as_percent", amounts)
         return
     ratios = locations(lambda _, label: label.percent)
-    if ratios or (_PERCENT.search(question) and not _MONEY_WORD.search(question)):
+    if ratios or requested.percent:
         raise DimensionConflict(
             "dimension_conflict_percent_as_amount", ratios or (o.path for o in used)
+        )
+    if requested.ratio:
+        raise DimensionConflict(
+            "dimension_conflict_denominator", (o.path for o in used)
         )
     foreign = {
         o.path
@@ -281,15 +457,21 @@ def _check_units(
     )
     if mismatches:
         raise DimensionConflict("conflicting_annotations", mismatches)
+    if not compatible_currencies({expected, *requested.currencies}) or any(
+        value != scale for value in requested.scales
+    ):
+        raise DimensionConflict("conflicting_annotations", (o.path for o in used))
 
 
-def _check_ratio_operands(used: list[_Observation]) -> None:
+def _check_ratio_operands(used: list[_Observation], requested: _Units) -> None:
     """Only like amounts can cancel to leave a dimensionless ratio."""
     labels = [u for o in used if not o.percent for u in o.labels]
     conflicts = set()
-    if not compatible_currencies({code for u in labels for code in u.currencies}):
+    if not compatible_currencies(
+        {code for u in (*labels, requested) for code in u.currencies}
+    ):
         conflicts.update(u.path for u in labels if u.currencies)
-    if len({scale for u in labels for scale in u.scales}) > 1:
+    if len({scale for u in (*labels, requested) for scale in u.scales}) > 1:
         conflicts.update(u.path for u in labels if u.scales)
     if conflicts:
         raise DimensionConflict("dimension_conflict_incompatible_operands", conflicts)
@@ -317,23 +499,36 @@ def verify_numeric_span(
 class _Dimension:
     amount: int
     percent: int
+    conversion: int = 0
+    difference: bool = False
 
 
 _AMOUNT = _Dimension(1, 0)
+_RATIO_VALUE = _Dimension(0, 0)
+_GROWTH_VALUE = _Dimension(0, 0, 0, True)
 _PERCENT_VALUE = _Dimension(0, 1)
+_CONVERSION = _Dimension(0, 0, 1)
+_POINT_DIFFERENCE = _Dimension(0, 1, 0, True)
+_BASIS_DIFFERENCE = _Dimension(0, 1, 1, True)
 
 
 def _combine(
     op: str, left: _Dimension | None, right: _Dimension | None
 ) -> _Dimension | None:
-    """A ratio cancels amount units. Conversion to percent is a separate power."""
+    """Separate a rate difference, a ratio, and a factor of 100."""
     if left is None or right is None:
         return None
     if op in ("+", "-"):
+        if op == "-" and left == right == _PERCENT_VALUE:
+            return _POINT_DIFFERENCE
         return left if left == right else None
+    if op == "*" and {left, right} == {_POINT_DIFFERENCE, _CONVERSION}:
+        return _BASIS_DIFFERENCE
     sign = 1 if op == "*" else -1
     return _Dimension(
-        left.amount + sign * right.amount, left.percent + sign * right.percent
+        left.amount + sign * right.amount,
+        left.percent + sign * right.percent,
+        left.conversion + sign * right.conversion,
     )
 
 
@@ -391,15 +586,35 @@ def _calculate(
             )
             if not factor:
                 operands.add(number)
-            power = _PERCENT_VALUE if factor or number in percentages else _AMOUNT
+            power = (
+                _CONVERSION
+                if factor
+                else _PERCENT_VALUE
+                if number in percentages
+                else _AMOUNT
+            )
             result = Fraction(number)
             index += 1
         while (priority := _PRECEDENCE.get(tokens[index], 0)) >= minimum:
             op = tokens[index]
             index += 1
+            # A completed ratio can subtract the dimensionless identity
+            # before conversion to percent. In (150 - 1) / 120 or 150 / 1
+            # the literal is still an amount and needs its own witness.
+            if (
+                percent
+                and op == "-"
+                and power == _RATIO_VALUE
+                and re.fullmatch(r"1(?:\.0+)?", tokens[index])
+                and tokens[index + 1] == ")"
+            ):
+                result -= 1
+                power = _GROWTH_VALUE
+                index += 1
+                continue
             right, right_power = expression(
                 priority + 1,
-                op == "*" or (op in ("+", "-") and power == _PERCENT_VALUE),
+                op == "*" or (op in ("+", "-") and power == _CONVERSION),
             )
             if op == "/" and not right:
                 raise ImportIssue("unverifiable_derivation")
@@ -425,8 +640,11 @@ def verify_derivation(
     """Never evaluate source code or look for operands outside the cited objects."""
     observations = list(_observations(witnesses))
     percentages = {o.value for o in observations if o.percent}
-    percent = currency_name(unit) == "percent"
-    result, operands, power = _calculate(source, percentages, percent)
+    expected_unit = currency_name(unit)
+    percent = expected_unit == "percent"
+    result, operands, power = _calculate(
+        source, percentages, percent or expected_unit in POINT_UNITS
+    )
     used = [o for o in observations if o.value in operands]
     missing = operands - {o.value for o in used}
     if missing:
@@ -446,11 +664,16 @@ def verify_derivation(
     if missing:
         raise ImportIssue("unmappable_evidence")
     _check_units(used, unit, scale, question, derived=True)
-    if percent and power is not None and power.amount == 0 and power.percent != 1:
+    if percent and power is not None and power.amount == 0 and power != _CONVERSION:
         raise DimensionConflict(
             "dimension_conflict_percent_scale", (o.path for o in used)
         )
-    if power != (_PERCENT_VALUE if percent else _AMOUNT) or any(
+    target = {
+        "percent": _CONVERSION,
+        PERCENTAGE_POINTS: _POINT_DIFFERENCE,
+        BASIS_POINTS: _BASIS_DIFFERENCE,
+    }.get(expected_unit, _AMOUNT)
+    if power != target or any(
         o.value in percentages
         and (o.local.currencies or o.local.scales or not o.percent)
         for o in used

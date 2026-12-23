@@ -29,6 +29,7 @@ from rag_eval.authoring.ledger import (
     AuthoringRelease,
     CaseRevision,
     EvidenceRole,
+    GoldAnswer,
     GoldRevision,
     LedgerError,
     LifecycleState,
@@ -76,6 +77,14 @@ FORMAL_REPORT_SCHEMA_VERSION = "formal-validation-report/1.0"
 FORMAL_RELEASE_SCHEMA_VERSION = "formal-dataset-release/2.0"
 FORMAL_READ_MODEL_SCHEMA_VERSION = "formal-release-read-model/1"
 _WORDPROCESSINGML = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+
+
+def benchmark_answer(answer: GoldAnswer, question: str) -> BenchmarkAnswerV2:
+    """Bind published Gold to the same question at resolution and verification."""
+    return BenchmarkAnswerV2(
+        **answer.model_dump(),
+        scoring_question=question if answer.kind in {"numeric", "abstain"} else None,
+    )
 
 
 class FormalDatasetError(ValueError):
@@ -1936,14 +1945,7 @@ class FormalDatasetReleaseService:
                 case_id=gold.case_id,
                 case_revision_id=gold.case_revision_id,
                 source_identity=source_identity,
-                answer=BenchmarkAnswerV2(
-                    kind=gold.payload.answer.kind,
-                    canonical=gold.payload.answer.canonical,
-                    accepted_values=gold.payload.answer.accepted_values,
-                    locale=gold.payload.answer.locale,
-                    unit=gold.payload.answer.unit,
-                    tolerance=gold.payload.answer.tolerance,
-                ),
+                answer=benchmark_answer(gold.payload.answer, case.draft.question),
                 evidence=tuple(evidence),
                 mses_paths=tuple(
                     BenchmarkMsesPathV2(

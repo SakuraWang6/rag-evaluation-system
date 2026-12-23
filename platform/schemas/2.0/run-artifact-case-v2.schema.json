@@ -353,6 +353,19 @@
           ],
           "default": null,
           "title": "Tolerance"
+        },
+        "scoring_question": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Scoring Question"
         }
       },
       "required": [
