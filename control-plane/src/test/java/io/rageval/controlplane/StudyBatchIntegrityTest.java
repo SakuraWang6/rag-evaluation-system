@@ -69,13 +69,17 @@ class StudyBatchIntegrityTest extends GovernanceSupport {
                        experiment_id,plan_ref,plan_digest,
                        CASE WHEN fault='policy' THEN '{}' ELSE execution_policy END,
                        CASE WHEN fault='expected' THEN expected-'seed' ELSE expected END
-                FROM batch WHERE fault<>'missing'
+                FROM batch WHERE fault NOT IN ('missing','mixed')
+                UNION ALL
+                SELECT owner_id,gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),
+                       gen_random_uuid(),NULL,experiment_id,plan_ref,plan_digest,'{}','{"split":"dev"}'
+                FROM batch WHERE fault='mixed'
                 """, change, approved);
     }
 
     @Test
     void oneMissingOrSubstitutedAdmissionRejectsTheEntireMatrix() {
-        for (var change : List.of("missing", "owner", "grant", "policy", "expected")) {
+        for (var change : List.of("missing", "mixed", "owner", "grant", "policy", "expected")) {
             rejected(change, () -> admitBatch(change));
         }
         assertThat(admitBatch("")).isEqualTo(JOBS_IN_BATCH);
@@ -97,7 +101,12 @@ class StudyBatchIntegrityTest extends GovernanceSupport {
                 )
                 INSERT INTO eval_jobs(job_id,admission_id,study_id,registration_id,suite_id,member_id,arm_id,
                     grant_id,experiment_id,plan_ref,plan_digest,execution_policy,status,total)
-                SELECT job_id,admission_id,study_id,registration_id,suite_id,member_id,
+                SELECT job_id,
+                       CASE WHEN ?='swap' THEN CASE experiment_id
+                           WHEN 'papers-1-A' THEN (SELECT admission_id FROM batch WHERE experiment_id='papers-1-B')
+                           WHEN 'papers-1-B' THEN (SELECT admission_id FROM batch WHERE experiment_id='papers-1-A')
+                           ELSE admission_id END ELSE admission_id END,
+                       study_id,registration_id,suite_id,member_id,
                        CASE WHEN fault='arm' THEN gen_random_uuid() ELSE arm_id END,
                        CASE WHEN fault='grant' THEN NULL ELSE grant_id END,
                        experiment_id,CASE WHEN fault='plan' THEN 'other' ELSE plan_ref END,plan_digest,
@@ -106,12 +115,12 @@ class StudyBatchIntegrityTest extends GovernanceSupport {
                        CASE WHEN fault='status' THEN 'CANCELLED' ELSE 'QUEUED' END,
                        CASE WHEN fault='total' THEN 1 ELSE 10 END
                 FROM jobs WHERE fault<>'missing'
-                """, change);
+                """, change, change);
     }
 
     @Test
     void allJobsMustMatchTheirAdmissionsAndTheExactApprovedIndexSource() {
-        for (var change : List.of("missing", "grant", "arm", "plan", "total", "status", "policy",
+        for (var change : List.of("missing", "swap", "grant", "arm", "plan", "total", "status", "policy",
                 "source", "self", "group", "member", "domain")) {
             rejected(change, () -> {
                 assertThat(admitBatch("")).isEqualTo(JOBS_IN_BATCH);

@@ -81,12 +81,22 @@ final class ManagedEngine {
         if (process != null && process.isAlive()) {
             return;
         }
-        var log = home.resolve("engine.log");
-        String url = "http://127.0.0.1:" + controlPort;
         var builder = production
                 ? python("rag_eval.cli", "--home", home.toString(), "serve", "--managed-worker", "--port", Integer.toString(port))
-                : python("tests.rag_eval_platform.managed_fixture", home.toString(), Integer.toString(port), url);
-        builder.environment().put("RAG_EVAL_CONTROL_URL", url);
+                : python("tests.rag_eval_platform.managed_fixture", home.toString(), Integer.toString(port),
+                        "http://127.0.0.1:" + controlPort);
+        launch(home, controlPort, builder);
+    }
+
+    void startReportFixture(Path home, int controlPort, int questions) throws Exception {
+        stop();
+        launch(home, controlPort, python("tests.rag_eval_platform.report_delivery",
+                home.toString(), Integer.toString(port), Integer.toString(questions)));
+    }
+
+    private void launch(Path home, int controlPort, ProcessBuilder builder) throws Exception {
+        var log = home.resolve("engine.log");
+        builder.environment().put("RAG_EVAL_CONTROL_URL", "http://127.0.0.1:" + controlPort);
         builder.environment().put("RAG_EVAL_SERVICE_SECRET", SECRET);
         process = builder.redirectOutput(ProcessBuilder.Redirect.appendTo(log.toFile())).start();
         await().atMost(Duration.ofSeconds(20)).until(() -> {

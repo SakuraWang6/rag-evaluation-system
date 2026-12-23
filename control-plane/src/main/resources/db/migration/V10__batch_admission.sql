@@ -20,7 +20,14 @@ LANGUAGE sql STABLE AS $$
            p.expected->>'plan_digest', p.policy || jsonb_build_object('analysis',p.analysis), p.expected
     FROM plans p
     JOIN registration_suites s USING (registration_id, suite_id, batch_id)
-    JOIN suite_plans b USING (batch_id, suite_id, member_id, arm_code, expected)
+    -- A batch prefix alone can identify tens of thousands of plans. Require
+    -- the complete publication key before looking up its one immutable row.
+    CROSS JOIN LATERAL (
+        SELECT 1 FROM suite_plans b
+        WHERE (b.batch_id,b.member_id,b.arm_code) = (p.batch_id,p.member_id,p.arm_code)
+          AND b.suite_id=p.suite_id AND b.expected=p.expected
+        LIMIT 1
+    ) AS publication
     JOIN sealed_test_grants g USING (registration_id, suite_id, pool_id)
     JOIN grant_arms ga USING (grant_id, pool_id)
     JOIN study_arms a USING (study_id, arm_id, config_digest, arm_code)
@@ -74,40 +81,49 @@ CREATE TRIGGER governed_admission AFTER INSERT ON job_admissions
 CREATE FUNCTION check_governed_jobs() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     IF EXISTS (
+        -- Compare the two sets by unique admission ID. A full join detects
+        -- extras on either side and never needs to hash full JSON policies
+        -- or repeatedly scan the uncommitted batch.
         WITH governed AS MATERIALIZED (
-            SELECT j.*, a.execution_policy AS approved_policy, a.expected,
-                   a.study_id AS approved_study, a.suite_id AS approved_suite, a.member_id AS approved_member,
-                   a.arm_id AS approved_arm, a.grant_id AS approved_grant, a.experiment_id AS approved_experiment,
-                   a.plan_ref AS approved_ref, a.plan_digest AS approved_digest,
-                   min(j.job_id::text) FILTER (WHERE j.experiment_id =
-                       a.execution_policy#>>'{index_snapshot,experiment_ids,0}') OVER (
-                           PARTITION BY j.registration_id, j.grant_id, j.member_id,
-                                        a.execution_policy->'index_snapshot'
-                       ) AS approved_source_id
-            FROM queued j JOIN job_admissions a USING(admission_id,registration_id)
+            SELECT j.*, j.execution_policy #- '{index_snapshot,source_job_id}' AS submitted
+            FROM queued j
             WHERE EXISTS (SELECT FROM experiment_registrations WHERE registration_id=j.registration_id)
                OR EXISTS (SELECT FROM eval_studies WHERE study_id=j.study_id)
                OR EXISTS (SELECT FROM study_arms WHERE arm_id=j.arm_id)
                OR EXISTS (SELECT FROM benchmark_suites WHERE suite_id=j.suite_id AND split='sealed_test')
                OR EXISTS (SELECT FROM suite_members m JOIN benchmark_suites s USING(suite_id)
                           WHERE m.member_id=j.member_id AND s.split='sealed_test')
+        ), batches AS MATERIALIZED (
+            SELECT registration_id, count(*) AS total FROM governed GROUP BY registration_id
+        ), admitted AS (
+            SELECT * FROM job_admissions
+            WHERE registration_id IN (SELECT registration_id FROM batches)
+        ), shared AS (
+            SELECT execution_policy, submitted,
+                   min(job_id::text) FILTER (WHERE experiment_id =
+                       submitted#>>'{index_snapshot,experiment_ids,0}') OVER (
+                           PARTITION BY registration_id, grant_id, member_id, submitted->'index_snapshot'
+                       ) AS source_id
+            FROM governed WHERE submitted ? 'index_snapshot'
         )
-        SELECT FROM (SELECT registration_id,count(*) AS total FROM governed GROUP BY registration_id) j
-        LEFT JOIN experiment_registrations r USING(registration_id)
+        SELECT FROM batches j LEFT JOIN experiment_registrations r USING(registration_id)
         WHERE j.total IS DISTINCT FROM jsonb_array_length(r.manifest->'plans')
            OR EXISTS (SELECT FROM job_grants g WHERE g.registration_id=j.registration_id
                       AND (g.revoked_at IS NOT NULL OR g.expires_at<=clock_timestamp()))
         UNION ALL
-        SELECT FROM governed j
-        WHERE (j.study_id,j.suite_id,j.member_id,j.arm_id,j.grant_id,j.experiment_id,j.plan_ref,j.plan_digest)
-              IS DISTINCT FROM (j.approved_study,j.approved_suite,j.approved_member,j.approved_arm,
-                                j.approved_grant,j.approved_experiment,j.approved_ref,j.approved_digest)
+        SELECT FROM governed j FULL JOIN admitted a ON a.admission_id=j.admission_id
+        WHERE j.admission_id IS NULL OR a.admission_id IS NULL
+           OR (j.study_id,j.registration_id,j.suite_id,j.member_id,j.arm_id,j.grant_id,
+               j.experiment_id,j.plan_ref,j.plan_digest,j.submitted)
+              IS DISTINCT FROM
+              (a.study_id,a.registration_id,a.suite_id,a.member_id,a.arm_id,a.grant_id,
+               a.experiment_id,a.plan_ref,a.plan_digest,a.execution_policy)
            OR j.status<>'QUEUED' OR j.completed<>0
-           OR j.total IS DISTINCT FROM jsonb_array_length(j.expected->'case_ids') * (j.expected->>'repetitions')::int
-           OR j.execution_policy IS DISTINCT FROM
-                CASE WHEN j.approved_policy ? 'index_snapshot' THEN
-                    jsonb_set(j.approved_policy,'{index_snapshot,source_job_id}',to_jsonb(j.approved_source_id))
-                ELSE j.approved_policy END
+           OR j.total IS DISTINCT FROM jsonb_array_length(a.expected->'case_ids') * (a.expected->>'repetitions')::int
+        UNION ALL
+        SELECT FROM shared
+        WHERE source_id IS NULL OR execution_policy IS DISTINCT FROM
+            jsonb_set(submitted,'{index_snapshot,source_job_id}',to_jsonb(source_id))
     ) THEN
         RAISE EXCEPTION 'jobs outside approved scope' USING ERRCODE = '23514';
     END IF;
