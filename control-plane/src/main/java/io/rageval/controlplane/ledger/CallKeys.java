@@ -17,7 +17,11 @@ record CallKeys(JdbcTemplate jdbc) {
         String scope = sha256("POST " + route + "\n" + permit.registrationId() + "\n" + permit.jobId()
                 + "\n" + permit.attemptId() + "\n" + permit.reviewDigest(), permit.authScope().getBytes(UTF_8));
         String keyHash = sha256("key", key.getBytes(UTF_8));
-        String request = sha256(binding + "\n" + permit.phase(), canonical);
+        String context = binding + "\n" + permit.phase();
+        if (permit.repetition() != null && !"query".equals(permit.phase())) {
+            context += "\n" + permit.repetition() + "\n" + permit.warmupIndex();
+        }
+        String request = sha256(context, canonical);
         int count = jdbc.update("""
                 INSERT INTO gateway_call_keys (scope_hash, key_hash, request_hash, call_id)
                 VALUES (?, ?, ?, ?) ON CONFLICT (scope_hash, key_hash) DO NOTHING

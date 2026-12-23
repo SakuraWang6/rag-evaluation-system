@@ -224,7 +224,7 @@ class RunExecutor:
                             self.run_records.mark_running(run_id)
 
                     if managed:
-                        managed.preparing(client, health)
+                        managed.preparing(client, health, repetition)
                     host_config = ResolvedAdapterConfigV2(
                         run_id=worker_run_id,
                         work_dir=str(work_dir),
@@ -581,10 +581,13 @@ def run_latency_warmup(
     client,
     prepared: PreparedSystemV2,
     experiment: ExperimentSpec,
+    before_query: Callable[[int], None] | None = None,
 ) -> None:
     assert experiment.latency_protocol is not None
     protocol = experiment.latency_protocol
     for index in range(protocol.warmup_queries):
+        if before_query:
+            before_query(index + 1)
         result = client.query(
             prepared,
             NativeQueryV2(

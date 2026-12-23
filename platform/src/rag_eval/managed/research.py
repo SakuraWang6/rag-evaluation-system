@@ -20,6 +20,64 @@ if TYPE_CHECKING:
     from rag_eval.managed.admission import Policy
 
 
+LIGHTRAG_FACTORY = "rag_eval_lightrag_adapter.adapter:create_worker_definition"
+
+
+def managed_models(experiment: ExperimentSpec) -> dict[str, dict[str, object]]:
+    """Routes for the native Worker. Never include launch endpoints or secrets."""
+    selection = experiment.runtime_model_selection
+    if (
+        experiment.adapter_id != "lightrag"
+        or selection is None
+        or not _models(experiment)
+    ):
+        raise ValueError("missing or inconsistent model locks")
+    return {
+        role: {
+            "provider": binding.provider_id,
+            "model": binding.model,
+            "revision": experiment.model_artifacts[role].identity,
+            "artifact": experiment.model_artifacts[role].model_dump(mode="json"),
+        }
+        for role, binding in (
+            ("llm", selection.generation),
+            ("embedding", selection.embedding),
+        )
+    }
+
+
+def native_bindings(experiment: ExperimentSpec) -> dict[str, str]:
+    selection = experiment.runtime_model_selection
+    if selection is None:
+        raise ValueError("native Worker requires frozen routes")
+    return {
+        "llm_binding": "openai",
+        "llm_model": selection.generation.model,
+        "query_llm_binding": "openai",
+        "query_llm_model": selection.generation.model,
+        "embedding_binding": "openai",
+        "embedding_model": selection.embedding.model,
+    }
+
+
+def _native_routes_match(experiment: ExperimentSpec) -> bool:
+    config = experiment.adapter_config
+    model = config.get("model")
+    if (
+        experiment.runtime_model_selection is None
+        or not isinstance(model, dict)
+        or config.get("service_url") is not None
+        or config.get("enable_rerank", False) is not False
+        or config.get("rerank_model") is not None
+    ):
+        return False
+    expected = native_bindings(experiment)
+    return all(model.get(k) == v for k, v in expected.items()) and all(
+        key in expected or key == "llm_num_ctx" or value is None
+        for key, value in model.items()
+    )
+
+
 class _Thresholds(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     minimum_gain: float = Field(ge=0, le=1)
@@ -67,11 +125,16 @@ class WorkerPin(BaseModel):
         ):
             raise ValueError("hybrid reference requires an observed local build")
 
-    def check_health(self, health: WorkerHealthV2) -> None:
+    def check_health(self, health: WorkerHealthV2, experiment: ExperimentSpec) -> None:
         if (
             not health.ready
             or health.identity != self.worker
             or health.details.get("model_transport") != self.model_transport
+            or (
+                self.worker.adapter_id == "lightrag"
+                and health.details.get("managed_models_digest")
+                != digest_json(managed_models(experiment))
+            )
         ):
             raise ValueError(
                 "worker identity or model transport differs from admission"
@@ -109,6 +172,15 @@ def measured_fields(experiment: ExperimentSpec) -> dict[str, object]:
     config = experiment.adapter_config
     return {
         "model_artifacts": models,
+        "model_transport": "gateway",
+        "managed_models_digest": digest_json(managed_models(experiment)),
+        "runtime": native_bindings(experiment),
+        "ingestion_policy": {
+            "parser": "native",
+            "process_options": "F",
+            "kg_extraction": True,
+            "kg_extraction_model": models["llm"],
+        },
         "query_mode": config["query_mode"],
         "context_policy": config["context_policy"],
         "target_source_digest": config["expected_target_source_digest"],
@@ -175,11 +247,12 @@ def _eligible(experiment: ExperimentSpec, plan: ResolvedRunPlanV2) -> bool:
         return False
     if experiment.adapter_id != "lightrag":
         return experiment.adapter_id in {"hybrid-rag", "closed-book"}
-    # The bundled native process starts its own model clients outside the
-    # gateway. A config flag or even an operator pin cannot retrofit metering.
+    # Only the bundled bridge implements per-RPC gateway transport for the
+    # target subprocess. A pin alone cannot confer this capability.
     return (
-        system.adapter_factory
-        != "rag_eval_lightrag_adapter.adapter:create_worker_definition"
+        system.adapter_factory == LIGHTRAG_FACTORY
+        and system.system_id == system.adapter_id == "lightrag"
+        and _native_routes_match(experiment)
         and spec.tier == "strict_controlled"
         and spec.model_lock_digest == experiment.model_lock_digest
         and spec.primary_metrics == ["answer_pass_rate"]
@@ -261,14 +334,18 @@ class Research:
             "generation_model": self.pin.required_models[0] if self.pin else None,
         }
 
-    def validate_policy(self, experiment: ExperimentSpec, policy: Policy) -> None:
+    def validate_policy(
+        self, experiment: ExperimentSpec, policy: Policy, *, sealed: bool
+    ) -> None:
         if self.synthetic:
             return
         extras = policy.model_extra or {}
         if not self.pin or extras.get("allowed_models") != list(
             self.pin.required_models
         ):
-            raise ValueError("unverified sealed study identity or routes")
+            raise ValueError("unverified managed identity or routes")
+        if not sealed:
+            return
         _StudyAnalysis.model_validate(extras.get("analysis"))
         if experiment.adapter_id == "lightrag" and (
             policy.index_snapshot is None

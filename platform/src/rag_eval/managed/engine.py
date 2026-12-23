@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import fcntl
+import json
 import logging
+import os
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
@@ -19,6 +21,7 @@ from rag_eval.execution import RunExecutor
 from rag_eval.managed.admission import Admission, Dispatch, resolve
 from rag_eval.managed.coordination import Execution, Rejected, Stopped
 from rag_eval.managed.receipts import ReceiptStore, publication
+from rag_eval.managed.research import LIGHTRAG_FACTORY, managed_models, native_bindings
 from rag_eval.managed.tokens import Scope, ServiceTokens
 from rag_eval.runs.artifacts import ArtifactV2Reader
 from rag_eval.runs.models import ARTIFACT_V2_DIRECTORY
@@ -31,13 +34,44 @@ from rag_eval.worker.process import WorkerCommand
 _LOG = logging.getLogger(__name__)
 
 
-def _managed_command(command: WorkerCommand) -> WorkerCommand:
+def _managed_command(command: WorkerCommand, admitted: Admission) -> WorkerCommand:
     """The gateway holds provider credentials. Workers receive only per-RPC permits."""
+    if (
+        admitted.experiment.adapter_id == "lightrag"
+        or command.adapter_id == "lightrag"
+        or command.adapter_factory == LIGHTRAG_FACTORY
+    ):
+        pin = admitted.research.pin
+        experiment = admitted.experiment
+        if (
+            pin is None
+            or command.adapter_factory != LIGHTRAG_FACTORY
+            or command.adapter_id != "lightrag"
+            or pin.worker.adapter_id != command.adapter_id
+            or command.environment.get("RAG_EVAL_CONNECTION_MODE") != "managed_worker"
+            or "RAG_EVAL_SERVICE_URL" in command.environment
+        ):
+            raise ValueError("native worker requires a pinned gateway profile")
+        routes = {k.upper(): v for k, v in native_bindings(experiment).items()}
+        if any(command.environment.get(k) != v for k, v in routes.items()):
+            raise ValueError("resolved native model routes differ from admission")
+        # Rebuild the launch environment. The target process must never see
+        # direct provider URLs, proxy settings, API keys, or import overrides.
+        environment = {
+            **routes,
+            "RAG_EVAL_CONNECTION_MODE": "managed_worker",
+            "RAG_EVAL_MANAGED_WORKER": "1",
+            "RAG_EVAL_MANAGED_MODELS": json.dumps(managed_models(experiment)),
+        }
+        if cache := os.environ.get("TIKTOKEN_CACHE_DIR"):
+            environment["TIKTOKEN_CACHE_DIR"] = cache
+        return replace(command, environment=environment)
     environment = {
         key: value
         for key, value in command.environment.items()
         if not key.upper().endswith(("_API_KEY", "_TOKEN", "_SECRET", "_PASSWORD"))
         and not key.upper().startswith(("JOBS_", "GATEWAY_"))
+        and key.upper() != "RAG_EVAL_MANAGED_MODELS"
     }
     environment["RAG_EVAL_MANAGED_WORKER"] = "1"
     return replace(command, environment=environment)
@@ -302,6 +336,9 @@ class ManagedEngine:
             provider=admitted.plan.system.execution_provider,
             runtime_model_selection=experiment.runtime_model_selection,
         )
+        if experiment.adapter_id == "lightrag":
+            # The controller handshake can outlive a deployment or pin change.
+            resolve(service, experiment.experiment_id).validate(execution.dispatch)
         executor = RunExecutor(
             admitted.catalog,
             service.run_records,
@@ -310,7 +347,7 @@ class ManagedEngine:
         )
         return executor.execute(
             experiment,
-            _managed_command(resolved.command),
+            _managed_command(resolved.command, admitted),
             run_id=run_id,
             resolved_plan=admitted.plan,
             resolved_plan_reference=admitted.reference,

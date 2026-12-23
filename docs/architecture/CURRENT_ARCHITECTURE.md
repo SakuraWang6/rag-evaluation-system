@@ -11,13 +11,18 @@ Original DOCX
   -> AdapterRunResultV2 / UnifiedTrace
   -> Unified Evaluation
   -> Artifact 2.0
-  -> Platform API
-  -> WebUI
+  -> standalone Platform API -> WebUI
+  or managed report snapshot -> authorized disclosure via Java
 ```
 
-This is the only supported evaluation route. A Benchmark is not regenerated
-for each RAG, and the Platform does not replace native chunks with Canonical
-segments.
+Both deployments share the same evaluation chain. They reuse the immutable
+Benchmark and preserve each target's native chunks.
+
+For [managed LightRAG Mix](../../control-plane/README.md#原生-lightrag-的模型调用),
+the native server sends model requests to a Worker-local listener. The Worker
+attaches the current operation's permit. The Java gateway selects the frozen
+provider, supplies credentials and meters each attempt. Snapshot mounts
+cannot call models.
 
 ## Ownership
 

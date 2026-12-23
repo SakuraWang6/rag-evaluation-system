@@ -19,6 +19,16 @@ export JAVA_HOME=/Users/sakura/.local/share/mise/installs/java/zulu-21.54.201.0
 ./mvnw -Dtest=GatewayRoutingTest#tracesWorkerToProviderAndLedgerWithoutPersistingPayloads test
 ```
 
+原生 Mix 验收单独运行。先按[本地开发与同索引对照](../adapters/lightrag/README.md#本地开发与同索引对照)安装独立 Worker 并准备分词器缓存，再在仓库根目录执行。
+
+```sh
+export RAG_EVAL_LIGHTRAG_WORKER_PYTHON="$PWD/.workspace/workers/lightrag/bin/python"
+export TIKTOKEN_CACHE_DIR="$PWD/.workspace/tiktoken"
+./mvnw -f control-plane/pom.xml -Dtest=NativeLightRagGatewayIT test
+```
+
+[原生集成测试](src/test/java/io/rageval/controlplane/NativeLightRagGatewayIT.java) 使用合成文档、实际 LightRAG 服务和回环模拟模型。A/B 重复两轮，每轮 A 建库，B 挂载同轮快照，两组各预热一次、答一道题。测试按 `X-Call-Id` 核对上游请求、提供方、路由、冻结版本和报告资格。另一用例让回答请求返回无拒绝执行证据的 502，核对只发一次、检查点转为 `UNKNOWN` 且任务不能直接续跑。该演练不评估真实模型效果。
+
 ## 启动与配置
 
 先创建空的托管数据库。部署时使用独立 Flyway 迁移账号，运行账号只授予必要的表和序列权限，禁止拥有表、执行 DDL 或清空表。`audit_logs` 仅允许查询与追加。使用独立 Redis 实例或隔离的命名空间，限制执行域和运维账号的访问。通过部署系统注入密钥。跨主机访问须使用受保护的服务网络和加密传输。
@@ -109,7 +119,15 @@ JOBS_DISPATCH_ENABLED=true ./mvnw -f control-plane/pom.xml spring-boot:run
 
 合成演练、额外批次和获批例外只可用于探索。正式预览要求 A/B 的 `ComparisonSpec`、分析契约、模型锁、实测版本和时延协议匹配，处理因素仅为上下文策略。登记采用 `answer_pass_rate`、A/B 配对、`v1` 评分、文档重采样、Holm 校正、无事后排除。报告按题、文档、领域分层汇总，缺判时不填通过率。确认性资格还要求真实执行记录满足注册方案、计量完整且证据覆盖达到阈值。资格本身不代表效果显著。盲评事件发生前不生成已完成的 `BlindProtocol`。
 
-受控部署须由保管员在 `PlatformPaths.product/managed-pins/<system_digest 的十六进制部分>.json` 预置 [WorkerPin](../platform/src/rag_eval/managed/research.py)，绑定系统摘要、完整 Worker 身份、`model_transport=gateway` 及按生成、嵌入顺序排列的版本化路由。闭卷组只需生成路由。运行时再查 Worker 健康信息、实际配置、索引来源与逐题用量。当前自带原生 LightRAG 仍自行调用模型，无法证明全程经过网关，正式封存准入会被拒绝。[验收](../docs/design/07-acceptance.md) 使用合成材料和测试 Worker，未验证真实模型效果。
+受控部署须由保管员在 `PlatformPaths.product/managed-pins/<system_digest 的十六进制部分>.json` 预置 [WorkerPin](../platform/src/rag_eval/managed/research.py)，绑定系统摘要、完整 Worker 身份、`model_transport=gateway` 及按生成、嵌入顺序排列的版本化路由。闭卷组只需生成路由。运行时再查 Worker 健康信息、实际配置、索引来源与逐题用量。
+
+### 原生 LightRAG 的模型调用
+
+原生 A/B 使用[自带适配器](../adapters/lightrag/README.md#控制面托管的原生查询)、支持 Mix 的产品配置、已核验的目标源码摘要及两个 OpenAI 兼容模型。将提供方、模型名和不可变版本同时固定在计划、WorkerPin、执行策略和网关路由中。版本由部署方核验并固定，网关拒绝上游明确报告的版本冲突。建议预先准备离线分词器缓存，并限制子进程出站网络仅可连接 Worker 的回环服务。
+
+Worker 按操作接收许可。长时间建库可跨多次心跳，正式 Mix 许可的最晚过期时间取本次登记最早到期的授权。网关每次派发仍核验当前租约、代次、授权与阶段。切换准备阶段、下一道预热或开始正式题次会使之前的准备许可失效。查询许可绑定轮次、检查点和具体尝试。B 挂载时不签发建库许可。
+
+[V5 迁移](src/main/resources/db/migration/V5__metered_model_routes.sql) 在逐次账本中增加 `route`、`repetition`、`warmup_index`，历史未知字段留空。正式报告逐轮核对来源组建库、两组每道预热及每个已核验题次的聊天与嵌入请求。查询至少需要两个独立聊天调用，分别用于关键词和回答。网关在同一调用下的重试只算一次。缺少必要调用、用量不全、命中缓存或执行结果不明时，不保留确认性资格。
 
 ### 准入和操作
 
@@ -163,6 +181,6 @@ JOBS_DISPATCH_ENABLED=true ./mvnw -f control-plane/pom.xml spring-boot:run
 - 只对明确选择 `DEV`、`OPT_IN_ENABLED` 且协议允许的确定性请求使用 Redis 响应缓存。聊天还要求显式零温度和整数种子。封存与 `FORMAL_LATENCY` 禁止读取和写入。缓存键覆盖提供方、模型及版本、用途、授权范围、路径和完整规范请求。缓存默认保留 5 分钟。命中计为一次 `CACHE_HIT`，不访问上游。
 - [V1 迁移](src/main/resources/db/migration/V1__init_llm_usage_ledger.sql) 以 `(call_id, attempt_no)` 唯一标识尝试。每次发送前先独立提交保守的 `INDETERMINATE` 行，完成后只允许结算一次。`finished_at IS NULL` 表示尚未结算，可能仍在执行。按 `ingestion`、`warmup`、`query`、`review` 汇总时，重试已计入阶段总量。日志与用量表不保存提示、回答、密钥或 Gold。
 - 发送后超时、连接中断和缺少拒绝证据的错误均禁止重放。查询结果不明时网关发布 [ReviewRequired](src/main/java/io/rageval/controlplane/recovery/QueryRecovery.java)。Worker 在查询中失联且没有持久化核验回执时，Python 报告未知结果。任一路径都将数据库检查点变为 `UNKNOWN`、任务变为 `NEEDS_REVIEW`。模型调用成功本身不能证明整题回执已落盘。
-- [托管模型传输](../platform/src/rag_eval/managed/gateway.py) 支持共享适配器传输层的 OpenAI 格式聊天、嵌入和重排。原生 Ollama 协议及由目标进程自行发起的调用不在此计量范围内。部署方须另行限制 Worker 的出站网络。缺少可验证的版本或无法证明完整计量时，不应据此宣称正式对照成立或承诺硬性费用上限。
+- [托管模型传输](../platform/src/rag_eval/managed/gateway.py) 支持 OpenAI 格式聊天、嵌入和重排。原生 LightRAG 通过 [Worker 回环服务](../adapters/lightrag/src/rag_eval_lightrag_adapter/gateway_bridge.py) 接入聊天与嵌入。独立运行的 Ollama、外部直连服务和未经接入的目标进程不在计量范围内。部署方须另行限制 Worker 的出站网络。缺少可验证的版本或无法证明完整计量时，不应据此宣称正式对照成立或承诺硬性费用上限。
 
 边界依据见[架构](../docs/design/03-architecture.md)、[数据模型](../docs/design/04-data.md)、[接口与故障处理](../docs/design/05-interfaces.md)及[验收矩阵](../docs/design/07-acceptance.md)。

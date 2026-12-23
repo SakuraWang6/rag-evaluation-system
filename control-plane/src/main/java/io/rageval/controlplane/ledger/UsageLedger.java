@@ -32,14 +32,15 @@ public class UsageLedger {
                 return original;
             }
         }
-        begin(call.callId(), 1, call.permit(), binding.provider(), binding.model(), binding.revision(), call.traceId());
+        begin(call, 1);
         return call.callId();
     }
 
     /** A crash after dispatch leaves durable evidence for reconciliation, even if finish never runs. */
-    public void begin(UUID callId, int attemptNo, ExecutionPermit permit,
-                      String provider, String model, String revision, String traceId) {
-        insert(callId, attemptNo, permit, provider, model, revision, traceId, "INDETERMINATE");
+    public void begin(ModelCall call, int attemptNo) {
+        var binding = call.binding();
+        insert(call.callId(), attemptNo, call.permit(), binding.provider(), binding.model(), binding.revision(),
+                call.traceId(), call.route(), "INDETERMINATE");
     }
 
     public UUID external(String key, UUID callId, ExecutionPermit permit, String route, String traceId) {
@@ -48,22 +49,23 @@ public class UsageLedger {
         }
         UUID original = keys.claim(key, callId, permit, route, "external", new byte[0]);
         if (callId.equals(original)) {
-            insert(callId, 1, permit, null, null, null, traceId, "UNMETERED_EXTERNAL");
+            insert(callId, 1, permit, null, null, null, traceId, route, "UNMETERED_EXTERNAL");
         }
         return original;
     }
 
     private void insert(UUID callId, int attemptNo, ExecutionPermit permit, String provider,
-                        String model, String revision, String traceId, String outcome) {
+                        String model, String revision, String traceId, String route, String outcome) {
         jdbc.update("""
                 INSERT INTO llm_usage_ledger (
                     registration_id, job_id, run_id, checkpoint_id, case_id, attempt_id,
                     review_digest, phase, trace_id, call_id, attempt_no,
-                    provider, model, model_revision, outcome, finished_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? THEN now() END)
+                    provider, model, model_revision, route, repetition, warmup_index, outcome, finished_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? THEN now() END)
                 """, permit.registrationId(), permit.jobId(), permit.runId(), permit.checkpointId(),
                 permit.caseId(), permit.attemptId(), permit.reviewDigest(), permit.phase(), traceId,
-                callId, attemptNo, provider, model, revision, outcome, outcome.equals("UNMETERED_EXTERNAL"));
+                callId, attemptNo, provider, model, revision, route, permit.repetition(), permit.warmupIndex(),
+                outcome, outcome.equals("UNMETERED_EXTERNAL"));
     }
 
     public void finish(UUID callId, int attemptNo, String outcome, Long latencyMs,

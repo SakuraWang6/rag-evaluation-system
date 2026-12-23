@@ -1,5 +1,7 @@
 """Only synthetic releases, locally built locks, and measured Worker doubles."""
 
+import json
+from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from uuid import UUID
@@ -24,10 +26,17 @@ from rag_eval.contracts.wire import WorkerHealthV2, WorkerIdentityV2
 from rag_eval.execution import adapter_field_digests
 from rag_eval.managed import qualification
 from rag_eval.managed.admission import Admission, Dispatch
-from rag_eval.managed.research import Research, WorkerPin, measured_fields
+from rag_eval.managed.engine import _managed_command
+from rag_eval.managed.research import (
+    LIGHTRAG_FACTORY,
+    Research,
+    WorkerPin,
+    measured_fields,
+)
 from rag_eval.runs.plans import digest_json
 from rag_eval.runs.records import RunRecordStateV2
 from rag_eval.runtime_admission import admit_new_public_experiment
+from rag_eval.worker.process import WorkerCommand
 from tests.rag_eval_platform.managed_fixture import fixture, pin_synthetic
 from tests.rag_eval_platform.test_resolved_run_plan_v2 import _native_experiment
 
@@ -113,6 +122,14 @@ def make_arm(tmp_path):
                     "query_mode": "mix",
                     "context_policy": "native" if code == "A" else "protected_text_kg",
                     "expected_target_source_digest": DIGEST,
+                    "model": {
+                        "llm_binding": "openai",
+                        "llm_model": "llm",
+                        "query_llm_binding": "openai",
+                        "query_llm_model": "llm",
+                        "embedding_binding": "openai",
+                        "embedding_model": "embedding",
+                    },
                 }
                 if adapter == "lightrag"
                 else {},
@@ -123,7 +140,9 @@ def make_arm(tmp_path):
             update={
                 "adapter_id": adapter,
                 "system_id": adapter,
-                "adapter_factory": "fixture:gateway",
+                "adapter_factory": LIGHTRAG_FACTORY
+                if adapter == "lightrag"
+                else "fixture:gateway",
                 **(system_overrides or {}),
             }
         )
@@ -206,11 +225,7 @@ def test_rehearsal_needs_both_controlled_source_and_test_factory(tmp_path, monke
     [
         {"system_overrides": {"worker_profile_version": "unversioned"}},
         {"worker_overrides": {"system_version": "unknown"}},
-        {
-            "system_overrides": {
-                "adapter_factory": "rag_eval_lightrag_adapter.adapter:create_worker_definition"
-            }
-        },
+        {"system_overrides": {"adapter_factory": "untrusted:gateway"}},
         {"spec_overrides": {"analysis_contract_digest": DIGEST}},
         {"spec_overrides": {"model_lock_digest": DIGEST}},
         {"spec_overrides": {"latency_protocol_digest": DIGEST}},
@@ -228,6 +243,18 @@ def test_routes_index_and_analysis_are_preregistered(make_arm, tmp_path):
     job = _dispatch(arm)
     arm.validate(job)
     assert job.expected["research"]["generation_model"] == "fixture/llm@v5"
+    # A controlled development run still needs its exact model scope but
+    # does not need a sealed grant, shared index or domain analysis.
+    dev = replace(arm, split="dev")
+    request = _dispatch(dev)
+    policy = request.execution_policy.model_copy(update={"index_snapshot": None})
+    policy.model_extra.pop("analysis")
+    dev.validate(
+        request.model_copy(update={"execution_policy": policy, "grant_id": None})
+    )
+    policy.model_extra["allowed_models"] = []
+    with pytest.raises(ValueError, match="routes"):
+        dev.validate(request.model_copy(update={"execution_policy": policy}))
     for key, value in (
         ("analysis", {}),
         ("analysis", {**ANALYSIS, "gold_revealed_at": "2026-01-01"}),
@@ -255,26 +282,120 @@ def test_routes_index_and_analysis_are_preregistered(make_arm, tmp_path):
 def test_worker_must_observe_version_model_and_treatment_before_queries(make_arm):
     arm = make_arm("A")
     pin = arm.research.pin
+    fields = measured_fields(arm.experiment)
     health = WorkerHealthV2(
         identity=pin.worker,
         status="ok",
         ready=True,
-        details={"model_transport": "gateway"},
+        details={
+            "model_transport": "gateway",
+            "managed_models_digest": fields["managed_models_digest"],
+        },
     )
-    pin.check_health(health)
-    with pytest.raises(ValueError):
-        pin.check_health(health.model_copy(update={"details": {}}))
+    pin.check_health(health, arm.experiment)
+    for details in (
+        {},
+        {"model_transport": "gateway"},
+        {**health.details, "managed_models_digest": DIGEST},
+    ):
+        with pytest.raises(ValueError):
+            pin.check_health(
+                health.model_copy(update={"details": details}), arm.experiment
+            )
     with pytest.raises(ValueError):
         changed = pin.worker.model_copy(update={"system_version": "5.1"})
-        pin.check_health(health.model_copy(update={"identity": changed}))
+        pin.check_health(
+            health.model_copy(update={"identity": changed}), arm.experiment
+        )
     prepared = SimpleNamespace(
         runtime_profile=pin.worker, observation_profile=pin.worker
     )
-    fields = measured_fields(arm.experiment)
     pin.check_prepared(arm.experiment, prepared, fields)
     for key in fields:
         with pytest.raises(ValueError):
             pin.check_prepared(arm.experiment, prepared, {**fields, key: None})
+    for key, value in (
+        ("runtime", {**fields["runtime"], "query_llm_model": "wrong"}),
+        ("ingestion_policy", {**fields["ingestion_policy"], "kg_extraction_model": {}}),
+    ):
+        with pytest.raises(ValueError):
+            pin.check_prepared(arm.experiment, prepared, {**fields, key: value})
+
+
+def test_native_config_cannot_override_approved_routes(make_arm, tmp_path):
+    arm = make_arm("A")
+    model = arm.experiment.adapter_config["model"]
+    for change in (
+        {"connection_mode": "direct_service"},
+        {"service_url": "https://example.invalid"},
+        {"enable_rerank": True},
+        {"rerank_model": "external"},
+        {"model": {**model, "query_llm_host": "https://example.invalid"}},
+        {"model": {**model, "llm_binding": "ollama"}},
+        {"model": {**model, "embedding_model": "replacement"}},
+        {"model": {**model, "query_llm_model": "replacement"}},
+        {"model": {}},
+    ):
+        experiment = arm.experiment.model_copy(
+            update={
+                "adapter_config": {**arm.experiment.adapter_config, **change},
+            }
+        )
+        assert Research.resolve(tmp_path, experiment, arm.plan).pin is None
+
+
+def test_native_launch_uses_only_operator_pins_and_command_bindings(
+    make_arm, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(tmp_path))
+    arm = make_arm("A")
+    bindings = {
+        key.upper(): value
+        for key, value in arm.experiment.adapter_config["model"].items()
+    }
+    command = WorkerCommand(
+        adapter_id="lightrag",
+        adapter_factory=LIGHTRAG_FACTORY,
+        environment={
+            **bindings,
+            "RAG_EVAL_CONNECTION_MODE": "managed_worker",
+            "RAG_EVAL_MANAGED_MODELS": "forged",
+            "LLM_BINDING_HOST": "https://example.invalid",
+            "LLM_BINDING_API_KEY": "secret",
+            "OLLAMA_HOST": "https://example.invalid",
+            "PYTHONPATH": "untrusted",
+            "HTTPS_PROXY": "https://example.invalid",
+        },
+    )
+    env = _managed_command(command, arm).environment
+    assert env.keys() == bindings.keys() | {
+        "RAG_EVAL_MANAGED_MODELS",
+        "RAG_EVAL_MANAGED_WORKER",
+        "RAG_EVAL_CONNECTION_MODE",
+        "TIKTOKEN_CACHE_DIR",
+    }
+    models = json.loads(env["RAG_EVAL_MANAGED_MODELS"])
+    for role in ("llm", "embedding"):
+        assert models[role] == {
+            "provider": "fixture",
+            "model": role,
+            "revision": "v5",
+            "artifact": arm.experiment.model_artifacts[role].model_dump(mode="json"),
+        }
+    assert (
+        digest_json(models) == measured_fields(arm.experiment)["managed_models_digest"]
+    )
+    for overrides in (
+        {"RAG_EVAL_CONNECTION_MODE": "direct_service"},
+        {"RAG_EVAL_SERVICE_URL": "https://example.invalid"},
+        {"QUERY_LLM_MODEL": "override"},
+    ):
+        with pytest.raises(ValueError):
+            _managed_command(
+                replace(command, environment=command.environment | overrides), arm
+            )
+    with pytest.raises(ValueError):
+        _managed_command(command, replace(arm, research=Research()))
 
 
 def _receipt(arm, dispatch, run_id, source):

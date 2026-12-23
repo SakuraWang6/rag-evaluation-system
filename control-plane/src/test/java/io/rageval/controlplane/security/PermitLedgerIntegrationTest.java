@@ -7,6 +7,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.rageval.controlplane.GatewayTestSupport;
 import io.rageval.controlplane.api.GatewayException;
+import io.rageval.controlplane.api.ModelCall;
+import io.rageval.controlplane.config.GatewayProperties;
 import io.rageval.controlplane.ledger.UsageLedger;
 import java.math.BigDecimal;
 import java.security.MessageDigest;
@@ -30,6 +32,12 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 class PermitLedgerIntegrationTest extends GatewayTestSupport {
     @Autowired UsageLedger ledger;
+    @Autowired GatewayProperties gateway;
+
+    private ModelCall call(ExecutionPermit permit) {
+        return new ModelCall(UUID.randomUUID(), "tr_1234", permit, gateway.resolve("mock", "test-chat", CHAT),
+                CHAT, mapper.createObjectNode());
+    }
 
     @ParameterizedTest
     @ValueSource(strings = {"iss", "aud"})
@@ -149,9 +157,10 @@ class PermitLedgerIntegrationTest extends GatewayTestSupport {
     void unfinishedDispatchSurvivesCallerRollbackAndCannotBeReplaced(
             @Autowired TransactionTemplate transactions) {
         var permit = queryPermit();
-        var callId = UUID.randomUUID();
+        var call = call(permit);
+        var callId = call.callId();
         transactions.executeWithoutResult(status -> {
-            ledger.begin(callId, 1, permit, "mock", "test-chat", "r1", "tr_1234");
+            ledger.begin(call, 1);
             status.setRollbackOnly();
         });
 
@@ -159,7 +168,7 @@ class PermitLedgerIntegrationTest extends GatewayTestSupport {
                 .containsEntry("outcome", "INDETERMINATE")
                 .containsEntry("finished_at", null)
                 .containsEntry("attempt_id", permit.attemptId()));
-        assertThatThrownBy(() -> ledger.begin(callId, 1, permit, "mock", "test-chat", "r1", "tr_1234"))
+        assertThatThrownBy(() -> ledger.begin(call, 1))
                 .isInstanceOf(DuplicateKeyException.class);
         ledger.finish(callId, 1, "INDETERMINATE", 200L, null, null, false);
         assertThatThrownBy(() -> ledger.finish(callId, 1, "SUCCESS", 1L, 1L, 1L, false))
@@ -170,9 +179,10 @@ class PermitLedgerIntegrationTest extends GatewayTestSupport {
     @ParameterizedTest
     @ValueSource(strings = {"attempt_no = 0", "latency_ms = -1", "input_tokens = -1",
             "output_tokens = -1", "phase = 'other'", "job_id = NULL", "checkpoint_id = NULL",
-            "attempt_id = NULL", "phase = 'review'"})
+            "attempt_id = NULL", "phase = 'review'", "route = '/elsewhere'", "repetition = 0",
+            "repetition = 1, warmup_index = 1"})
     void postgresRejectsInconsistentUsage(String assignment) {
-        ledger.begin(UUID.randomUUID(), 1, queryPermit(), "mock", "test-chat", "r1", "tr_1234");
+        ledger.begin(call(queryPermit()), 1);
         assertThatThrownBy(() -> jdbc.update("UPDATE llm_usage_ledger SET " + assignment))
                 .isInstanceOf(DataIntegrityViolationException.class);
     }

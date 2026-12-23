@@ -18,7 +18,7 @@
 | `GET /jobs/{job_id}`、`POST /jobs/{job_id}/cancel` | 查询或请求取消本地任务 |
 | `GET /runs/{run_id}/summary`、`GET /runs/{run_id}/cases/{case_id}`、`GET /runs/{run_id}/artifacts/verify` | 读取已发布的结果或校验信息 |
 
-当前 [JobStore](../../platform/src/rag_eval/jobs.py) 在重启后把活跃任务标为中断。[RunExecutor](../../platform/src/rag_eval/execution.py) 每轮启动 Worker 并执行准备，轮内逐题处理，暂存于内存，收齐后发布。以下托管接口均为设计草案，单机客户端继续使用现有协议。
+单机 [JobStore](../../platform/src/rag_eval/jobs.py) 在重启后把活跃任务标为中断。[RunExecutor](../../platform/src/rag_eval/execution.py) 每轮启动 Worker 并执行准备，轮内逐题处理，收齐后发布。以下给出托管协议设计，已实现的接口和本地验收步骤见[控制面说明](../../control-plane/README.md)。单机客户端继续使用现有协议。
 
 ### 托管入口的共同规则
 
@@ -250,6 +250,8 @@ data: {"study_code":"ST-024","completed":204,"total":300,"status":"RUNNING"}
 4. 运行中封存流仅定期发送批次汇总，不含题号、逐题成败、原文、分数、调用参数或按组拆分的成本。收到终态事件后重新鉴权取快照。执行完成不自动开放报告。
 
 ## 5.7 模型网关与故障验收
+
+受控原生 LightRAG 子进程只连接 [Worker 回环服务](../../adapters/lightrag/src/rag_eval_lightrag_adapter/gateway_bridge.py)。抽取、关键词与回答共用登记的聊天模型，向量请求使用登记的嵌入模型。Worker 按轮次、预热序号或题次绑定许可，只转发聊天和嵌入。挂载快照时禁止模型请求。
 
 支持显式路由的 Worker 使用网关的 `POST /v1/chat/completions`、`POST /v1/embeddings` 和 `POST /v1/rerank`。这些是模型代理路径，与控制面的 `/api/v1` 分开。按提供方与模型核算请求和 Token，入站验证任务凭证，出站由网关注入模型密钥。独立模型复核需核验复核范围和输入许可，按冻结的复核版本计量，不能借用原 Worker 的执行凭证。封存与正式延迟测量禁用响应缓存。直连服务无法核实的耗时、用量和模型身份应显示未知。
 

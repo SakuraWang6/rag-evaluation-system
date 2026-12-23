@@ -75,7 +75,7 @@ class GatewayController {
         String model = body.get("model").textValue();
         tokens.requireDeclaredModel(permit, provider, model);
         var binding = settings.resolve(provider, model, route);
-        tokens.requireModel(permit, binding.provider(), binding.model(), binding.revision());
+        tokens.requireModel(permit, binding.provider(), binding.model(), binding.revision(), route);
         var call = new ModelCall(callId, trace, permit, binding, route, body);
         try {
             var result = gateway.execute(call, key);

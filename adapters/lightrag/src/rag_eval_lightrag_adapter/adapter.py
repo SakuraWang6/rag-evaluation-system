@@ -32,6 +32,8 @@ from rag_eval.contracts.native import (
 )
 from rag_eval.contracts.observation import AdapterRunResultV2, ObservationStatus
 from rag_eval.contracts.wire import WorkerIdentityV2
+from rag_eval.managed.gateway import managed_call
+from rag_eval.runs.plans import digest_json
 from rag_eval.worker.app import WorkerDefinition
 
 from rag_eval_lightrag_adapter.canonical_provenance import (
@@ -41,6 +43,7 @@ from rag_eval_lightrag_adapter.canonical_provenance import (
     load_native_docx_document_map,
     write_provenance_manifest,
 )
+from rag_eval_lightrag_adapter.gateway_bridge import NativeGateway
 from rag_eval_lightrag_adapter.native_observation import (
     NativeObservationSnapshot,
     build_native_observation_snapshot,
@@ -290,6 +293,9 @@ class LightRAGAdapter:
         self, *, connection_mode: str | None = None, service_url: str | None = None
     ) -> None:
         self._connection_mode = connection_mode
+        self._gateway = NativeGateway() if managed_call() else None
+        if self._gateway and connection_mode == "direct_service":
+            raise ValueError("managed LightRAG requires an isolated server")
         self._service_url = service_url
         self._config: LightRAGAdapterConfig | None = None
         self._resolved_config: ResolvedAdapterConfigV2 | None = None
@@ -314,6 +320,27 @@ class LightRAGAdapter:
         self._prepared_system: PreparedSystemV2 | None = None
 
     async def prepare(
+        self,
+        original_docx: OriginalDocumentV2,
+        resolved_config: ResolvedAdapterConfigV2,
+    ) -> PreparedSystemV2:
+        if self._gateway:
+            config = resolve_config(dict(resolved_config.adapter_config))
+            self._gateway.validate_config(config)
+            snapshot = resolved_config.index_snapshot
+            mount = (
+                snapshot is not None and snapshot.preparation_mode == "snapshot_mount"
+            )
+            await self._gateway.start()
+            async with self._gateway.operation(
+                mount=mount, require_chat=config.uses_kg and not mount
+            ):
+                return await self._prepare(original_docx, resolved_config)
+        if managed_call():
+            raise ValueError("managed LightRAG transport was not initialized")
+        return await self._prepare(original_docx, resolved_config)
+
+    async def _prepare(
         self,
         original_docx: OriginalDocumentV2,
         resolved_config: ResolvedAdapterConfigV2,
@@ -464,26 +491,38 @@ class LightRAGAdapter:
         core_version = health.get("core_version")
         if core_version and core_version != target["lightrag"]["package_version"]:
             raise RuntimeError("LightRAG server and installed version differ")
-        runtime_identity = safe_runtime_identity(
-            build_server_environment(effective, work_dir)
-        )
         observed = health.get("configuration") or {}
-        for name in (
-            "llm_binding",
-            "llm_model",
-            "llm_binding_host",
-            "embedding_binding",
-            "embedding_model",
-            "embedding_binding_host",
-        ):
-            if isinstance(observed.get(name), str) and observed[name]:
-                runtime_identity[name] = observed[name]
-        model_artifacts = await ollama_model_artifacts(runtime_identity)
-        kg_model = (
-            await extraction_model_identity(runtime_identity, model_artifacts)
-            if effective.uses_kg
-            else None
-        )
+        if self._gateway:
+            runtime_identity = self._gateway.verify_runtime(observed)
+            model_artifacts = {
+                role: binding.artifact.model_dump(mode="json")
+                for role, binding in self._gateway.bindings.items()
+            }
+        else:
+            runtime_identity = safe_runtime_identity(
+                build_server_environment(effective, work_dir)
+            )
+            for name in (
+                "llm_binding",
+                "llm_model",
+                "llm_binding_host",
+                "embedding_binding",
+                "embedding_model",
+                "embedding_binding_host",
+            ):
+                if isinstance(observed.get(name), str) and observed[name]:
+                    runtime_identity[name] = observed[name]
+            model_artifacts = await ollama_model_artifacts(runtime_identity)
+        kg_model = None
+        if effective.uses_kg:
+            if self._gateway:
+                kg_model = self._gateway.bindings["llm"].artifact.model_dump(
+                    mode="json", exclude={"resolved_at"}
+                )
+            else:
+                kg_model = await extraction_model_identity(
+                    runtime_identity, model_artifacts
+                )
         if snapshot:
             required = {"embedding": model_artifacts.get("embedding")}
             if effective.uses_kg:
@@ -492,7 +531,10 @@ class LightRAGAdapter:
                 if (
                     not model
                     or not model.get("verified")
-                    or not model.get("resolved_digest")
+                    or not (
+                        model.get("resolved_digest")
+                        or (self._gateway and model.get("revision"))
+                    )
                 ):
                     raise RuntimeError(
                         f"LightRAG snapshot requires a verified {role} model digest"
@@ -500,6 +542,7 @@ class LightRAGAdapter:
         return _RuntimePreparation(
             effective_config={
                 **effective.model_dump(mode="json"),
+                **(self._gateway.details if self._gateway else {}),
                 "ingestion_policy": {
                     "parser": "native",
                     "process_options": effective.process_options,
@@ -569,7 +612,12 @@ class LightRAGAdapter:
                     },
                 )
             return NativeHealthReportV2(
-                status="initialized", ready=True, details={"prepared": False}
+                status="initialized",
+                ready=True,
+                details={
+                    "prepared": False,
+                    **(self._gateway.details if self._gateway else {}),
+                },
             )
         if self._server.poll() is not None:
             return NativeHealthReportV2(
@@ -586,7 +634,11 @@ class LightRAGAdapter:
         return NativeHealthReportV2(
             status=str(payload.get("status") or "ready"),
             ready=True,
-            details={"endpoint": "loopback", "prepared": True},
+            details={
+                "endpoint": "loopback",
+                "prepared": True,
+                **(self._gateway.details if self._gateway else {}),
+            },
         )
 
     async def _ingest_document(
@@ -799,7 +851,15 @@ class LightRAGAdapter:
         payload.update(generation_payload(config, request.generation_options))
         started = monotonic()
         endpoint = "/query" if request.generate_answer else "/query/data"
-        response = await self._post_json(endpoint, payload)
+        if self._gateway:
+            async with self._gateway.operation(
+                require_chat=config.uses_kg, require_answer=request.generate_answer
+            ):
+                response = await self._post_json(endpoint, payload)
+        elif managed_call():
+            raise ValueError("managed LightRAG transport was not initialized")
+        else:
+            response = await self._post_json(endpoint, payload)
         elapsed = monotonic() - started
         if config.connection_mode == "direct_service":
             answer = response.get("response") if request.generate_answer else None
@@ -946,6 +1006,8 @@ class LightRAGAdapter:
         if self._closed:
             return
         self._closed = True
+        if self._gateway:
+            await self._gateway.close()
         client, self._client = self._client, None
         if client is not None:
             await client.aclose()
@@ -974,6 +1036,8 @@ class LightRAGAdapter:
         self._server_log_path = work_dir / "lightrag-server.log"
         self._server_log = self._server_log_path.open("a", encoding="utf-8")
         environment = build_server_environment(self._config, work_dir)
+        if self._gateway:
+            self._gateway.configure(environment, self._config)
         self._server_log_redactions = runtime_log_redactions(environment)
         resolved = self._require_resolved_config()
         # LightRAG embeds its workspace name in storage paths. Both arms
@@ -1014,6 +1078,7 @@ class LightRAGAdapter:
         # which made a successfully started LightRAG process look unhealthy.
         self._client = httpx.AsyncClient(
             base_url=self._endpoint,
+            headers={"X-API-Key": self._gateway.server_key} if self._gateway else {},
             timeout=180.0,
             trust_env=False,
         )
@@ -1521,15 +1586,23 @@ async def ollama_model_artifacts(
 
 
 def model_digests(artifacts: dict[str, dict[str, Any]]) -> dict[str, str]:
-    return {
-        role: str(
-            value.get("resolved_digest")
-            or identity_digest(
+    digests = {}
+    for role, value in artifacts.items():
+        if value.get("resolved_digest"):
+            digests[role] = str(value["resolved_digest"])
+        elif value.get("revision"):
+            digests[role] = digest_json(
+                {
+                    "provider": value["resolver"],
+                    "model": value["requested_ref"],
+                    "revision": value["revision"],
+                }
+            )
+        else:
+            digests[role] = identity_digest(
                 str(value.get("resolver")), str(value.get("requested_ref"))
             )
-        )
-        for role, value in artifacts.items()
-    }
+    return digests
 
 
 async def extraction_model_identity(

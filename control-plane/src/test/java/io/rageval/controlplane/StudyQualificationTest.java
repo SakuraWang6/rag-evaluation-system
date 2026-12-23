@@ -4,11 +4,14 @@ import static java.util.UUID.randomUUID;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.rageval.controlplane.jobs.Lease;
+import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
 
-/** Exercise pinned metadata with no provider traffic. The Python tests cover how those pins are earned. */
+/** Exercise pinned metadata and route permissions against a local mock upstream. */
 class StudyQualificationTest extends GovernanceSupport {
     private static final String CHAT = "mock/test-chat@r1";
     private static final String EMBEDDING = "mock/shared@r1";
@@ -37,6 +40,106 @@ class StudyQualificationTest extends GovernanceSupport {
 
     private Exchange preview(ObjectNode body) throws Exception {
         return write("owner", "researcher", "/api/v1/studies", body, randomUUID().toString());
+    }
+
+    private UUID claimSource() throws Exception {
+        var preview = preview(proposal("metered", EMBEDDING, null)).body();
+        var pins = mapper.createObjectNode().put("study_id", preview.required("study_id").asText())
+                .put("preview_digest", preview.required("preview_digest").asText());
+        var request = (ObjectNode) write("owner", "researcher", "/api/v1/registrations", pins, "register").body();
+        String study = request.remove("study_id").asText();
+        var approval = request.deepCopy().put("reason", "test gateway binding")
+                .put("expires_at", Instant.now().plusSeconds(3600).toString());
+        assertThat(write("reviewer", "approver", "/api/v1/grants", approval, "approve").status()).isEqualTo(200);
+        assertThat(write("owner", "researcher", "/api/v1/studies/" + study + "/start", request, "start").status())
+                .isEqualTo(202);
+        return jobs.claim("worker", 1).orElseThrow().jobId();
+    }
+
+    @Test
+    void managedPermitsBindModelRoleRoundAndWarmupAndExpireAtQueryStart() throws Exception {
+        UUID job = claimSource();
+        var build = mapper.createObjectNode().put("phase", "PREPARING").put("model_phase", "ingestion");
+        assertThat(callback(job, "POST", "heartbeat", build).status()).isEqualTo(422);
+        assertThat(callback(job, "POST", "heartbeat", build.put("repetition", 3)).status()).isEqualTo(422);
+        var prep = callback(job, "POST", "heartbeat", build.put("repetition", 1)).header("X-Gateway-Token");
+        var expiry = tokens.authenticate("Bearer " + prep).expiresAt();
+        assertThat(expiry).isAfter(Instant.now().plusSeconds(900));
+        assertThat(callback(job, "POST", "heartbeat", mapper.createObjectNode().put("phase", "PREPARING")).status())
+                .isEqualTo(200);
+        assertThat(tokens.authenticate("Bearer " + prep).expiresAt()).isEqualTo(expiry);
+        var provider = Map.of("X-Provider", "mock");
+        var vectors = """
+                {"model":"shared","input":"embedding request"}
+                """;
+        assertThat(post(prep, GatewayTestSupport.CHAT, vectors, provider).status()).isEqualTo(403);
+        assertThat(post(prep, EMBEDDINGS, REQUEST, provider).status()).isEqualTo(403);
+        assertThat(post(prep, EMBEDDINGS, vectors, Map.of("X-Provider", "another")).status()).isEqualTo(403);
+        assertThat(rows()).isEmpty();
+        assertThat(requests).isEmpty();
+        assertThat(post(prep, EMBEDDINGS, vectors, provider).status()).isEqualTo(200);
+        var warm = mapper.createObjectNode().put("phase", "RUNNING").put("model_phase", "warmup").put("repetition", 1);
+        assertThat(callback(job, "POST", "heartbeat", warm).status()).isEqualTo(422);
+        assertThat(callback(job, "POST", "heartbeat", warm.put("warmup_index", 2)).status()).isEqualTo(422);
+        var token = callback(job, "POST", "heartbeat", warm.put("warmup_index", 1)).header("X-Gateway-Token");
+        assertThat(post(prep, EMBEDDINGS, vectors, provider).status()).isEqualTo(403);
+        assertThat(callback(job, "POST", "heartbeat", mapper.createObjectNode().put("phase", "RUNNING")).status())
+                .isEqualTo(200);
+        assertThat(post(token, GatewayTestSupport.CHAT, REQUEST, provider).status()).isEqualTo(200);
+        var identity = mapper.createObjectNode().put("case_id", "metered-1-Q1").put("repetition", 1)
+                .put("seed", 17).put("binding_digest", EVIDENCE);
+        var query = callback(job, "POST", "attempts", identity).header("X-Gateway-Token");
+        assertThat(post(token, GatewayTestSupport.CHAT, REQUEST, provider).status()).isEqualTo(403);
+        assertThat(callback(job, "POST", "heartbeat", warm).status()).isEqualTo(409);
+        assertThat(post(query, GatewayTestSupport.CHAT, REQUEST, provider).status()).isEqualTo(200);
+        var usage = rows();
+        assertThat(usage).extracting("phase").containsExactly("ingestion", "warmup", "query");
+        assertThat(usage).allSatisfy(row -> assertThat(row).containsEntry("job_id", job)
+                .containsEntry("repetition", 1).containsEntry("provider", "mock"));
+        assertThat(usage.get(0)).containsEntry("route", EMBEDDINGS).containsEntry("warmup_index", null);
+        assertThat(usage.get(1)).containsEntry("route", GatewayTestSupport.CHAT).containsEntry("warmup_index", 1);
+        assertThat(usage.get(2)).containsEntry("case_id", "metered-1-Q1").containsEntry("warmup_index", null);
+    }
+
+    private Exchange recovered(Lease lease, String path, ObjectNode body) throws Exception {
+        String purpose = path.substring(path.lastIndexOf('/') + 1);
+        String token = serviceTokens.issue(purpose, lease.jobId(), lease.planDigest(), lease.leaseEpoch());
+        return exchange(purpose.equals("receipt") ? "PUT" : "POST", "/internal/v1/jobs/" + lease.jobId() + "/" + path,
+                body.put("run_id", runId(lease.jobId())).put("lease_epoch", lease.leaseEpoch()),
+                Map.of("Authorization", "Bearer " + token));
+    }
+
+    @Test
+    void replacementCanPrepareBeforeReconcilingThePreviousMixAttemptWithoutResendingIt() throws Exception {
+        UUID job = claimSource();
+        var running = mapper.createObjectNode().put("phase", "RUNNING");
+        assertThat(callback(job, "POST", "heartbeat", running).status()).isEqualTo(200);
+        var first = mapper.createObjectNode().put("case_id", "metered-1-Q1").put("repetition", 1)
+                .put("seed", 17).put("binding_digest", EVIDENCE);
+        var issued = callback(job, "POST", "attempts", first);
+        String attempt = issued.body().required("attempt_id").asText();
+        var prepare = mapper.createObjectNode().put("phase", "PREPARING").put("model_phase", "ingestion")
+                .put("repetition", 1);
+        assertThat(callback(job, "POST", "heartbeat", prepare).status()).isEqualTo(409);
+        expire(job);
+        jobs.sweep();
+        var replacement = jobs.claim("replacement", 1).orElseThrow();
+        assertThat(replacement.jobId()).isEqualTo(job);
+        assertThat(replacement.leaseEpoch()).isEqualTo(2);
+        assertThat(replacement.payload().required("recovery").required(0).required("status").asText())
+                .isEqualTo("IN_FLIGHT");
+        assertThat(recovered(replacement, "heartbeat", prepare).status()).isEqualTo(200);
+        assertThat(recovered(replacement, "heartbeat", running).status()).isEqualTo(200);
+        assertThat(post(issued.header("X-Gateway-Token"), GatewayTestSupport.CHAT, REQUEST).status()).isEqualTo(409);
+        var next = first.deepCopy().put("case_id", "metered-1-Q2");
+        assertThat(recovered(replacement, "attempts", next).body().required("code").asText())
+                .isEqualTo("RECONCILIATION_REQUIRED");
+        var receipt = mapper.createObjectNode().put("status", "VERIFIED").put("binding_digest", EVIDENCE)
+                .put("receipt_digest", EVIDENCE).put("receipt_ref", "managed/" + runId(job) + "/receipts/" + attempt + ".json");
+        assertThat(recovered(replacement, "attempts/" + attempt + "/receipt", receipt).status()).isEqualTo(200);
+        assertThat(recovered(replacement, "attempts", first).body().required("permitted").asBoolean()).isFalse();
+        assertThat(recovered(replacement, "attempts", next).body().required("permitted").asBoolean()).isTrue();
+        assertThat(requests).isEmpty();
     }
 
     @Test

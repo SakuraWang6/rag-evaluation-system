@@ -42,7 +42,7 @@ close()                                 -> 释放本次运行的资源
 | `model_binding` | `independent` 独立选择生成和嵌入服务，`shared_ollama` 共用同一 Ollama 提供者，`worker_managed` 由 Worker 管理模型 |
 | `retrieval_supported`、`offline_bindings` | 独立模型配置可声明无需检索（省略嵌入服务）以及支持的显式离线绑定。仅远程角色发起模型探测 |
 | `default_logical_endpoint` | 平台管理的模型默认使用 `ollama.local`。自管 Worker 使用 `worker.managed` |
-| `managed_credential_keys` | 托管模式可接收的凭据环境变量名，必须以 `_API_KEY` 结尾。不要在声明中写入值 |
+| `managed_credential_keys` | 单机启动 `managed_worker` 可接收的凭据环境变量名，必须以 `_API_KEY` 结尾。不要在声明中写入值。控制面托管时提供方密钥由网关持有 |
 | `direct_service_supported`、`direct_service_credential_key` | 自愿启用直连，并按需指定独立的服务密钥名称。直连仅支持本地 Worker |
 
 平台将连接方式放在 `RAG_EVAL_CONNECTION_MODE`，直连时另传 `RAG_EVAL_SERVICE_URL` 和当前模式的凭据。直连 Worker 在 `prepare` 前就应能执行只读健康检查。检索深度、最终上下文数量和预算从 `NativeQueryV2` 读取。不要通过浏览器传入解释器、工厂、搜索路径或启动环境变量。

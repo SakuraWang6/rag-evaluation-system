@@ -60,13 +60,24 @@ def managed_call() -> bool:
     return _permit.get() is not None or os.getenv("RAG_EVAL_MANAGED_WORKER") == "1"
 
 
-async def gateway_call(route: str, payload: dict[str, Any]) -> dict[str, Any]:
-    """One logical call. Java alone owns retries, model selection checks and metering."""
+def require_gateway_permit() -> None:
     permit = _permit.get()
-    if permit is None or not permit[1] or route not in _ROUTES:
+    if permit is None or not permit[1]:
+        raise GatewayFailure(indeterminate=False)
+
+
+async def gateway_call(
+    route: str, payload: dict[str, Any], *, provider: str | None = None
+) -> dict[str, Any]:
+    """One logical call. Java alone owns retries, model selection checks and metering."""
+    require_gateway_permit()
+    permit = _permit.get()
+    if permit is None or route not in _ROUTES:
         raise GatewayFailure(indeterminate=False)
     url, token = permit
     headers = {"Authorization": f"Bearer {token}", "Idempotency-Key": uuid.uuid4().hex}
+    if provider is not None:
+        headers["X-Provider"] = provider
     try:
         async with httpx.AsyncClient(trust_env=False, timeout=120) as client:
             response = await client.post(url + route, headers=headers, json=payload)

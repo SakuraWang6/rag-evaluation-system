@@ -153,8 +153,9 @@ class Admission:
             or (policy.formal_latency and policy.concurrency != 1)
         ):
             raise ValueError("dispatch differs from the frozen plan")
-        if self.split == "sealed_test":
-            self.research.validate_policy(self.experiment, policy)
+        sealed = self.split == "sealed_test"
+        if sealed or self.experiment.adapter_id == "lightrag":
+            self.research.validate_policy(self.experiment, policy, sealed=sealed)
         keys = set()
         for item in dispatch.recovery:
             key = item.repetition, item.case_id
@@ -273,4 +274,15 @@ def resolve(service: PlatformService, experiment_id: str) -> Admission:
     research = Research.resolve(
         service.paths.product / "managed-pins", experiment, plan
     )
+    if research.pin and experiment.adapter_id == "lightrag":
+        # Earlier versions of the native profile support only naive retrieval.
+        profile = (
+            service.products.profiles.get(
+                plan.system.worker_profile_id, plan.system.worker_profile_version
+            )
+            if service.products
+            else None
+        )
+        if profile is None or "mix" not in profile.query_modes:
+            raise ValueError("worker profile does not support the registered mode")
     return Admission(experiment, plan, reference, catalog, split, research)

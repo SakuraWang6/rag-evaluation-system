@@ -87,9 +87,16 @@ public class ExecutionTokens {
         throw audit.reject(permit, 403, "MODEL_NOT_ALLOWED");
     }
 
-    public void requireModel(ExecutionPermit permit, String provider, String model, String revision) {
-        if (!permit.allowedModels().contains(provider + "/" + model + "@" + revision)) {
+    public void requireModel(ExecutionPermit permit, String provider, String model, String revision, String route) {
+        String identity = provider + "/" + model + "@" + revision;
+        if (!permit.allowedModels().contains(identity)) {
             throw audit.reject(permit, 403, "MODEL_FORBIDDEN");
+        }
+        if (permit.generationModel() != null) {
+            String expected = identity.equals(permit.generationModel()) ? "/v1/chat/completions" : "/v1/embeddings";
+            if (!expected.equals(route)) {
+                throw audit.reject(permit, 403, "MODEL_ROUTE_FORBIDDEN");
+            }
         }
     }
 

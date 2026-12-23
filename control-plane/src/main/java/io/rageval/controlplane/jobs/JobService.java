@@ -189,7 +189,8 @@ public class JobService {
             require(permit.expiresAt() != null && permit.expiresAt().isAfter(Instant.now()), 401, "TOKEN_EXPIRED");
             boolean query = permit.phase().equals("query");
             var scope = job.permit(permit.phase(), query ? permit.checkpointId() : null,
-                    query ? permit.caseId() : null, query ? permit.attemptId() : null, permit.expiresAt());
+                    query ? permit.caseId() : null, query ? permit.attemptId() : null, permit.expiresAt(),
+                    permit.repetition(), permit.warmupIndex());
             require(permit.equals(scope), 403, "INVALID_SCOPE");
             String phase = permit.phase().equals("ingestion") ? "PREPARING" : "RUNNING";
             require(job.status().equals(phase), 403, "INVALID_PHASE");
@@ -197,9 +198,9 @@ public class JobService {
                 require(jdbc.queryForObject("""
                         SELECT EXISTS (SELECT FROM eval_case_checkpoints JOIN eval_runs USING (run_pk)
                             WHERE job_id = ? AND checkpoint_id = ? AND case_id = ? AND attempt_id = ?
-                              AND lease_epoch = ? AND status = 'IN_FLIGHT')
+                              AND lease_epoch = ? AND status = 'IN_FLIGHT' AND repetition = coalesce(?,repetition))
                         """, Boolean.class, job.id(), permit.checkpointId(), permit.caseId(), permit.attemptId(),
-                        job.epoch()), 403, "ATTEMPT_CLOSED");
+                        job.epoch(), permit.repetition()), 403, "ATTEMPT_CLOSED");
             }
             return true;
         });

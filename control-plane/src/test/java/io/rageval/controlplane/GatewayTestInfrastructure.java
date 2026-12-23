@@ -62,6 +62,8 @@ class GatewayTestInfrastructure {
             model(properties, 3, "mock", "slow", 100, 100);
             model(properties, 4, "mock", "shared", 100, 100);
             model(properties, 5, "another", "shared", 100, 100);
+            model(properties, 6, "mock", "test-embed", 100, 600_000);
+            model(properties, 7, "another", "test-embed", 100, 600_000);
             String breaker = "resilience4j.circuitbreaker.configs.default.";
             properties.add(breaker + "minimum-number-of-calls", () -> 3);
             properties.add(breaker + "sliding-window-size", () -> 3);

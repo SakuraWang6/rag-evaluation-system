@@ -42,7 +42,6 @@ public class GatewayService {
     /** The controller has verified the original grant and model. Recheck after each wait. */
     public Result execute(ModelCall call, String idempotencyKey) {
         long deadline = System.nanoTime() + settings.callTimeout().toNanos();
-        var model = call.binding();
         byte[] request = CanonicalJson.bytes(call.body());
         String cacheKey = cache.key(call, request);
         UUID original = ledger.start(call, idempotencyKey, request);
@@ -52,8 +51,7 @@ public class GatewayService {
         for (int attempt = 1; ; attempt++) {
             if (attempt > 1) {
                 permits.verify(call.permit());
-                ledger.begin(call.callId(), attempt, call.permit(), model.provider(), model.model(),
-                        model.revision(), call.traceId());
+                ledger.begin(call, attempt);
             }
             long started = System.nanoTime();
             if (attempt == 1) {

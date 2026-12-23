@@ -3581,6 +3581,7 @@ name = "rag-eval-adapter-lightrag"
 version = "0.1.0"
 source = { editable = "adapters/lightrag" }
 dependencies = [
+    { name = "aiohttp" },
     { name = "defusedxml" },
     { name = "httpx" },
     { name = "lightrag-hku", extra = ["api"] },
@@ -3590,6 +3591,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
+    { name = "aiohttp", specifier = ">=3.10,<4" },
     { name = "defusedxml", specifier = ">=0.7,<1" },
     { name = "httpx", specifier = ">=0.28" },
     { name = "lightrag-hku", extras = ["api"], specifier = ">=1.4,<1.6" },

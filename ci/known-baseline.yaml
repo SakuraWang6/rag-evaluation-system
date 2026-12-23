@@ -1,5 +1,5 @@
 schema_version: 2
-captured_at: "2026-12-23T13:20:00+08:00"
+captured_at: "2026-12-23T15:41:00+08:00"
 
 adapter_pytest:
   python: "3.11.15"
@@ -39,6 +39,7 @@ lightrag_native_pytest:
     adapters/lightrag/tests/test_runtime_secret_forwarding.py
     adapters/lightrag/tests/test_direct_service_worker.py
     adapters/lightrag/tests/test_lightrag_modes.py
+    adapters/lightrag/tests/test_gateway_bridge.py
   test_paths:
     - adapters/lightrag/tests/test_native_input_contract.py
     - adapters/lightrag/tests/test_native_unified_trace.py
@@ -46,7 +47,8 @@ lightrag_native_pytest:
     - adapters/lightrag/tests/test_runtime_secret_forwarding.py
     - adapters/lightrag/tests/test_direct_service_worker.py
     - adapters/lightrag/tests/test_lightrag_modes.py
-  expected_passed: 83
+    - adapters/lightrag/tests/test_gateway_bridge.py
+  expected_passed: 112
   exact_failed_node_ids: []
   required_passed_node_ids:
     - adapters/lightrag/tests/test_native_unified_trace.py::test_native_snapshot_projects_one_chunk_to_paragraph_and_text_span
@@ -73,6 +75,12 @@ lightrag_native_pytest:
     - adapters/lightrag/tests/test_lightrag_modes.py::test_adapter_reopens_staged_index_without_native_upload[none]
     - adapters/lightrag/tests/test_lightrag_modes.py::test_unknown_graph_or_source_coverage_never_scores_as_a_miss[graph-only]
     - adapters/lightrag/tests/test_lightrag_modes.py::test_unknown_graph_or_source_coverage_never_scores_as_a_miss[no-recall]
+    - adapters/lightrag/tests/test_gateway_bridge.py::test_concurrent_operations_forward_only_the_current_permit
+    - adapters/lightrag/tests/test_gateway_bridge.py::test_idle_missing_authority_and_snapshot_mount_cannot_call_models
+    - adapters/lightrag/tests/test_gateway_bridge.py::test_failure_stops_forwarding_and_prevents_retry[uncertain]
+    - adapters/lightrag/tests/test_gateway_bridge.py::test_unfinished_requests_prevent_handoff_to_the_next_permit
+    - adapters/lightrag/tests/test_gateway_bridge.py::test_managed_environment_and_health_pin_all_native_roles
+    - adapters/lightrag/tests/test_gateway_bridge.py::test_missing_required_model_calls_invalidate_the_operation[answer]
 
 rag_anything_pytest:
   gate_kind: adapter_pytest
@@ -152,8 +160,10 @@ platform_pytest:
   pytest: "9.1.1"
   test_paths:
     - platform/tests
-  expected_collected: 623
+  expected_collected: 625
   required_passed_node_ids:
+    - platform/tests/rag_eval_platform/test_managed_qualification.py::test_native_config_cannot_override_approved_routes
+    - platform/tests/rag_eval_platform/test_managed_qualification.py::test_native_launch_uses_only_operator_pins_and_command_bindings
     - platform/tests/rag_eval_platform/test_contracts.py::test_all_public_contracts_emit_json_schema
     - platform/tests/rag_eval_platform/test_contracts.py::test_zero_ingestion_receipts_bind_the_declared_policy[closed_book_no_retrieval]
     - platform/tests/rag_eval_platform/test_adapter_manifests.py::test_generation_only_worker_cannot_receive_retrieval_credentials

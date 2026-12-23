@@ -60,6 +60,7 @@ class GatewayRoutingTest extends GatewayTestSupport {
                     .containsEntry("case_id", permit.caseId())
                     .containsEntry("attempt_id", permit.attemptId())
                     .containsEntry("phase", "query")
+                    .containsEntry("route", path)
                     .containsEntry("trace_id", "tr_61ae")
                     .containsEntry("call_id", UUID.fromString(reply.header("X-Call-Id")))
                     .containsEntry("attempt_no", 1)
@@ -169,6 +170,7 @@ class GatewayRoutingTest extends GatewayTestSupport {
         assertThat(requests).isEmpty();
         assertThat(rows()).singleElement().satisfies(row -> {
             assertThat(row).containsEntry("outcome", "UNMETERED_EXTERNAL")
+                    .containsEntry("route", "/v1/unmetered-external")
                     .containsEntry("call_id", UUID.fromString(reply.header("X-Call-Id")));
             for (String field : new String[]{"latency_ms", "input_tokens", "output_tokens", "cache_hit",
                     "provider", "model", "model_revision"}) {

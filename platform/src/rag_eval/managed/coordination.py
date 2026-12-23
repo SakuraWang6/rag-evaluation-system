@@ -49,7 +49,7 @@ class Execution:
         self._authorization = dispatch.authorization
         self.plan = admission.plan
         self._experiment = admission.experiment
-        self._pin = admission.research.pin if admission.split == "sealed_test" else None
+        self._pin = admission.research.pin
         self.receipts = receipts
         self.run_id = receipts.run_id
         self._stopped = stopped
@@ -99,7 +99,7 @@ class Execution:
         response.raise_for_status()
         return response
 
-    def heartbeat(self, phase: str | None = None, **fields: str) -> str | None:
+    def heartbeat(self, phase: str | None = None, **fields: str | int) -> str | None:
         with self._lock:
             self._phase = phase or self._phase
             if self._runtime:
@@ -153,10 +153,12 @@ class Execution:
         )
         raise Stopped
 
-    def preparing(self, client: WorkerClient, health: WorkerHealthV2) -> None:
+    def preparing(
+        self, client: WorkerClient, health: WorkerHealthV2, repetition: int
+    ) -> None:
         if self._pin:
-            self._pin.check_health(health)
-        token = self.heartbeat("PREPARING", model_phase="ingestion")
+            self._pin.check_health(health, self._experiment)
+        token = self.heartbeat("PREPARING", model_phase="ingestion", repetition=repetition)
         configure_gateway(client, self.gateway_url, token)
 
     def run_round(
@@ -168,7 +170,7 @@ class Execution:
         repetition: int,
         seed: int,
         evaluate: Callable[[BenchmarkCaseV2], RunArtifactCaseV2],
-        warmup: Callable[[], None],
+        warmup: Callable[[Callable[[int], None]], None],
     ) -> list[RunArtifactCaseV2]:
         if (
             prepared.source_identity.document_id
@@ -203,9 +205,13 @@ class Execution:
             results[case.case_id] = case
 
         if pending and self.dispatch.execution_policy.warmup_queries:
-            token = self.heartbeat(model_phase="warmup")
-            configure_gateway(client, self.gateway_url, token)
-            warmup()
+            def authorize_warmup(index: int) -> None:
+                token = self.heartbeat(
+                    model_phase="warmup", repetition=repetition, warmup_index=index
+                )
+                configure_gateway(client, self.gateway_url, token)
+
+            warmup(authorize_warmup)
 
         def execute(benchmark: BenchmarkCaseV2) -> RunArtifactCaseV2:
             return self.query(client, prepared, benchmark, repetition, seed, evaluate)

@@ -15,7 +15,7 @@
 | C · Hybrid | 固定切分、BM25、向量模型、排名融合和可选重排器 | 纯文本系统的质量与资源开销参考，不参与主假设检验 |
 | D · Closed-Book（可选） | 轻量适配器只把问题交给同一生成模型，不检索或提供文档 | 分域报告闭卷回答通过率，估计公开题可能受预训练记忆影响的程度 |
 
-**已有**　[LightRAG 配置](../../platform/src/rag_eval/adapters/manifests/lightrag.json)仅声明 `naive`。表中各组均为目标配置。策略须由目标仓库提供，适配器在同一次真实查询中观察原生各阶段。平台不拼接两次结果，不向 Worker 提供 Gold 或评分规则。
+**已有**　[LightRAG 配置](../../platform/src/rag_eval/adapters/manifests/lightrag.json)的旧版本仅支持 `naive`，`1.1.0` 另支持 `local`、`global`、`hybrid` 和 `mix`。受控 A/B 需核验目标源码、策略能力和[网关计量](../../control-plane/README.md#原生-lightrag-的模型调用)。策略由目标仓库提供，适配器在同一次查询中观察原生各阶段。平台不拼接两次结果，不向 Worker 提供 Gold 或评分规则。
 
 若 B 改变了上游检索、索引或构建版本，须在冻结前改为“完整配置对照”。若执行中才发现差异，记录偏离并停止对策略单独归因。直连服务无法核实索引、模型或证据来源时，仅可开展能力范围内的探索。
 

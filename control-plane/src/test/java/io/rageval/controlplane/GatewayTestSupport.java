@@ -23,6 +23,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiFunction;
 import java.util.function.IntFunction;
 import okhttp3.mockwebserver.Dispatcher;
 import okhttp3.mockwebserver.MockResponse;
@@ -98,12 +99,16 @@ public abstract class GatewayTestSupport {
     }
 
     protected void respondWith(IntFunction<MockResponse> script) {
+        respondToRequest((index, request) -> script.apply(index));
+    }
+
+    protected void respondToRequest(BiFunction<Integer, RecordedRequest, MockResponse> script) {
         AtomicInteger invocation = new AtomicInteger();
         server.setDispatcher(new Dispatcher() {
             @Override
             public MockResponse dispatch(RecordedRequest request) {
                 requests.add(request);
-                return script.apply(invocation.incrementAndGet())
+                return script.apply(invocation.incrementAndGet(), request)
                         .setHeader("Content-Type", "application/json")
                         .setHeader("Connection", "close");
             }

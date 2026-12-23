@@ -35,10 +35,21 @@ record Job(UUID id, UUID studyId, UUID registrationId, UUID grantId, String owne
         return models;
     }
 
-    ExecutionPermit permit(String phase, UUID checkpoint, String caseId, UUID attempt, Instant expires) {
+    boolean lightRagMix() {
+        var research = plan.path("research");
+        return grantId != null && research.path("formal").asBoolean()
+                && "lightrag".equals(research.path("adapter_id").asText()) && "mix".equals(plan.path("query_mode").asText());
+    }
+
+    ExecutionPermit permit(String phase, UUID checkpoint, String caseId, UUID attempt, Instant expires,
+                           Integer repetition, Integer warmupIndex) {
+        var research = plan.path("research");
+        String generation = grantId != null && research.path("formal").asBoolean()
+                ? field(research, "generation_model") : null;
         return new ExecutionPermit("MODEL_CALL", registrationId, id, runId(), checkpoint, caseId, attempt,
                 null, planDigest, epoch, phase, grantId == null ? "DEV" : "SEALED",
-                formal() ? "FORMAL_LATENCY" : "STANDARD", models(), registrationId.toString(), "DISABLED", expires);
+                formal() ? "FORMAL_LATENCY" : "STANDARD", models(), registrationId.toString(), "DISABLED", expires,
+                repetition, warmupIndex, generation, lightRagMix() && !"query".equals(phase) ? version : null);
     }
 
     static void require(boolean valid, int status, String code) {

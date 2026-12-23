@@ -9,7 +9,7 @@ import org.testcontainers.containers.PostgreSQLContainer;
 
 class JobMigrationTest {
     @Test
-    void existingUsageSurvivesV2AndPostgresBackupRestore() throws Exception {
+    void existingUsageSurvivesV5AndPostgresBackupRestoreWithoutInventingRoutesOrRepetitions() throws Exception {
         try (var db = new PostgreSQLContainer<>("postgres:18-alpine")) {
             db.start();
             var config = Flyway.configure().dataSource(db.getJdbcUrl(), db.getUsername(), db.getPassword());
@@ -27,7 +27,15 @@ class JobMigrationTest {
                         INSERT INTO job_grants (grant_id, registration_id, suite_id, expires_at, revoked_at)
                         VALUES (gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), now(), now())
                         """);
-                assertThat(config.target("latest").load().migrate().migrationsExecuted).isEqualTo(2);
+                assertThat(config.target("4").load().migrate().migrationsExecuted).isEqualTo(2);
+                statement.executeUpdate("""
+                        INSERT INTO llm_usage_ledger
+                            (registration_id,job_id,run_id,phase,trace_id,call_id,attempt_no,provider,model,
+                             model_revision,outcome,finished_at,input_tokens,output_tokens,cache_hit)
+                        VALUES (gen_random_uuid(),gen_random_uuid(),'v4','warmup','old-call',gen_random_uuid(),1,
+                                'mock','test-chat','r1','SUCCESS',now(),7,2,false)
+                        """);
+                assertThat(config.target("latest").load().migrate().migrationsExecuted).isOne();
                 statement.execute("CREATE DATABASE restored");
             }
 
@@ -40,10 +48,12 @@ class JobMigrationTest {
             var restored = db.execInContainer("psql", "-U", db.getUsername(), "-d", "restored", "-Atc", """
                     SELECT run_id, (SELECT count(*) FROM job_grants WHERE revoked_at IS NOT NULL),
                         (SELECT count(*) FROM eval_jobs), (SELECT count(*) FROM flyway_schema_history WHERE success)
-                    FROM llm_usage_ledger WHERE trace_id = 'before-upgrade'
+                    FROM llm_usage_ledger WHERE trace_id = 'before-upgrade';
+                    SELECT run_id,input_tokens,output_tokens,route IS NULL,repetition IS NULL,warmup_index IS NULL
+                    FROM llm_usage_ledger WHERE trace_id='old-call';
                     """);
             assertThat(restored.getExitCode()).as(restored.getStderr()).isZero();
-            assertThat(restored.getStdout().trim()).isEqualTo("original|1|0|4");
+            assertThat(restored.getStdout().trim()).isEqualTo("original|1|0|5\nv4|7|2|t|t|t");
         }
     }
 }

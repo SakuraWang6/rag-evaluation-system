@@ -33,6 +33,7 @@ class GatewayRetryTest extends GatewayTestSupport {
         for (int i = 0; i < attempts.size(); i++) {
             assertThat(attempts.get(i))
                     .containsEntry("attempt_no", i + 1)
+                    .containsEntry("route", CHAT)
                     .containsEntry("attempt_id", permit.attemptId())
                     .containsEntry("checkpoint_id", permit.checkpointId())
                     .containsEntry("job_id", permit.jobId())

@@ -260,6 +260,10 @@ if __name__ == "__main__":
 
     home = Path(sys.argv[1])
     service = fixture(home, managed_secret=os.environ["RAG_EVAL_SERVICE_SECRET"])
+    if (home / "prepare-native").exists() and not (home / "native-suite.json").exists():
+        from tests.rag_eval_platform.managed_lightrag_fixture import prepare_native_pair
+
+        prepare_native_pair(service, home)
     if (home / "prepare-sealed").exists() and not (home / "sealed-pin").exists():
         prepare_sealed_pair(service, home)
     if (home / "prepare-st024").exists() and not (home / "st024.json").exists():

@@ -52,7 +52,7 @@ class StudyReports {
             return summary(id);
         }
         String classification = row.get("classification").toString();
-        if (!fullyMetered(registration)) {
+        if (classification.equals("CONFIRMATORY") && !fullyMetered(registration)) {
             classification = "EXPLORATORY";
         }
         var request = store.mapper.createObjectNode().put("registration_id", registration.toString())
@@ -114,23 +114,66 @@ class StudyReports {
         return reply;
     }
 
-    private boolean fullyMetered(UUID registration) {
+    /** Every required coordinate must be covered. Extra calls at one coordinate cannot fill a gap elsewhere. */
+    boolean fullyMetered(UUID registration) {
         return jdbc.queryForObject("""
-                SELECT NOT EXISTS (
-                    SELECT FROM eval_jobs j JOIN job_admissions a USING(admission_id) JOIN eval_runs r USING(job_id)
-                    JOIN eval_case_checkpoints c USING(run_pk)
-                    WHERE j.registration_id=? AND NOT EXISTS (
-                        SELECT FROM llm_usage_ledger u WHERE u.job_id=j.job_id AND u.checkpoint_id=c.checkpoint_id
-                          AND u.attempt_id=c.attempt_id AND u.phase='query' AND u.outcome='SUCCESS'
-                          AND u.registration_id=j.registration_id AND u.finished_at IS NOT NULL
-                          AND u.run_id=r.run_id AND u.case_id=c.case_id
-                          AND u.provider||'/'||u.model||'@'||u.model_revision=(a.expected #>> '{research,generation_model}')
-                          AND u.cache_hit=false AND u.input_tokens IS NOT NULL AND u.output_tokens IS NOT NULL
-                          AND jsonb_exists(j.execution_policy->'allowed_models',u.provider||'/'||u.model||'@'||u.model_revision)
-                    )
-                ) AND NOT EXISTS (
-                    SELECT FROM llm_usage_ledger WHERE registration_id=? AND
-                      (cache_hit OR finished_at IS NULL OR outcome IN ('UNMETERED_EXTERNAL','INDETERMINATE'))
+                WITH jobs AS (
+                    SELECT j.job_id, r.run_pk, r.run_id, j.execution_policy->'allowed_models' AS allowed,
+                           a.expected #>> '{research,generation_model}' AS chat,
+                           a.expected #>> '{research,required_models,1}' AS embedding,
+                           (a.expected->>'repetitions')::integer AS rounds,
+                           (a.expected->>'warmup_queries')::integer AS warmups,
+                           a.expected #>> '{research,adapter_id}'='lightrag' AND a.expected->>'query_mode'='mix' AS mix,
+                           j.execution_policy #>> '{index_snapshot,source_job_id}'=j.job_id::text AS builds
+                    FROM eval_jobs j JOIN job_admissions a USING(admission_id) JOIN eval_runs r USING(job_id)
+                    WHERE j.registration_id=?
+                ), calls AS (
+                    SELECT u.*, j.run_pk, j.chat, j.embedding, j.mix, j.builds, j.rounds, j.warmups, j.allowed,
+                           u.provider||'/'||u.model||'@'||u.model_revision AS binding
+                    FROM llm_usage_ledger u LEFT JOIN jobs j USING(job_id,run_id)
+                    WHERE u.registration_id=?
+                ), required AS (
+                    SELECT job_id,'query' AS phase,c.repetition,NULL::integer AS warmup_index,c.attempt_id
+                    FROM jobs JOIN eval_case_checkpoints c USING(run_pk) WHERE c.status='VERIFIED'
+                    UNION ALL
+                    SELECT job_id,'ingestion',n,NULL,NULL
+                    FROM jobs CROSS JOIN LATERAL generate_series(1,rounds) n WHERE mix AND builds
+                    UNION ALL
+                    SELECT job_id,'warmup',n,w,NULL
+                    FROM jobs CROSS JOIN LATERAL generate_series(1,rounds) n
+                              CROSS JOIN LATERAL generate_series(1,warmups) w WHERE mix
+                ), covered AS (
+                    SELECT job_id,phase,repetition,warmup_index,attempt_id FROM calls
+                    WHERE outcome='SUCCESS' AND phase<>'review'
+                    GROUP BY job_id,phase,repetition,warmup_index,attempt_id,mix
+                    -- Mix queries extract keywords and generate an answer. Warmup only extracts.
+                    HAVING count(DISTINCT call_id) FILTER (WHERE route='/v1/chat/completions')
+                               >= CASE WHEN mix AND phase='query' THEN 2 ELSE 1 END
+                       AND (NOT mix OR bool_or(route='/v1/embeddings'))
+                )
+                SELECT EXISTS (SELECT FROM jobs) AND NOT EXISTS (TABLE required EXCEPT TABLE covered)
+                AND NOT EXISTS (
+                    -- Check every call, including additional extraction and embedding requests.
+                    -- Confirmed rejections may be retried but cannot themselves supply coverage.
+                    SELECT FROM calls u WHERE finished_at IS NULL OR cache_hit IS DISTINCT FROM false
+                    OR outcome NOT IN ('SUCCESS','LOCAL_CONCURRENCY','LOCAL_THROTTLE','CONNECT_FAILED',
+                        'UPSTREAM_429','UPSTREAM_502','UPSTREAM_503','UPSTREAM_REJECTED',
+                        'CIRCUIT_OPEN','DISPATCH_CANCELLED','QUOTA_UNAVAILABLE','INVALID_TOKEN_OPTIONS')
+                    OR (phase<>'review' AND (
+                        run_pk IS NULL OR jsonb_exists(allowed,binding) IS NOT TRUE
+                        OR (CASE route WHEN '/v1/chat/completions' THEN binding=chat
+                                      WHEN '/v1/embeddings' THEN binding=embedding END) IS NOT TRUE
+                        OR (outcome='SUCCESS' AND (latency_ms IS NULL OR input_tokens IS NULL
+                            OR (route='/v1/chat/completions' AND output_tokens IS NULL)))
+                        OR (phase='query' AND outcome='SUCCESS' AND NOT EXISTS (
+                            SELECT FROM eval_case_checkpoints c WHERE c.run_pk=u.run_pk AND c.status='VERIFIED'
+                              AND c.checkpoint_id=u.checkpoint_id AND c.attempt_id=u.attempt_id
+                              AND c.repetition=u.repetition AND c.case_id=u.case_id
+                        ))
+                        OR (mix AND (repetition BETWEEN 1 AND rounds AND
+                            CASE phase WHEN 'warmup' THEN warmup_index BETWEEN 1 AND warmups
+                                       WHEN 'ingestion' THEN builds ELSE true END) IS NOT TRUE)
+                    ))
                 )
                 """, Boolean.class, registration, registration);
     }
