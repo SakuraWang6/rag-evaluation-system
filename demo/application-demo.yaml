@@ -34,6 +34,7 @@ gateway:
       model: test-embed
       revision: r1
       routes: [/v1/embeddings]
+      dimensions: 1536
       rps: 100
       tpm: 600000
       concurrency: 8

@@ -57,7 +57,7 @@ FROM base AS engine
 RUN apt-get update && apt-get install -y --no-install-recommends procps && apt-get clean
 COPY --from=build-engine /opt/app/.venv/ /opt/app/.venv/
 ENV PATH="/opt/app/.venv/bin:${PATH}" RAG_EVAL_CONTROL_URL=http://127.0.0.1:8080 HOME=/tmp
-COPY demo/driver.py demo/deployment.json ./
+COPY demo/driver.py demo/deployment.json demo/fixtures.json ./
 USER 10001:10001
 ENTRYPOINT ["python", "driver.py"]
 CMD ["engine"]

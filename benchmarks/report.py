@@ -5,20 +5,12 @@ import sys
 from pathlib import Path
 from statistics import median
 
-from stack import require
+from stack import ROOT, require
 
-FIXTURES = [
-    (
-        "quick-demo-qasper",
-        2,
-        "34ceea4ff73b1988d806b680ab7bfd82fbd02aca40ee8a4d74de7d5306646479",
-    ),
-    (
-        "quick-demo-tatqa",
-        2,
-        "98eaabcff280281a272c6b9785fca3c1a1decf2d0e6baaa217229f8b3e517e94",
-    ),
-]
+PINS = json.loads((ROOT / "demo/fixtures.json").read_bytes())
+FIXTURES = sorted(
+    (suite, PINS["revision"], digest) for suite, digest in PINS["suites"].items()
+)
 
 
 def check_fixtures(fixtures):

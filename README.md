@@ -95,7 +95,7 @@ flowchart TD
 | 观测 | `AdapterRunResultV2` 记录同次执行的回答与 `UnifiedTrace`，明确阶段缺失和来源映射限制 |
 | 评分与结果 | 统一评分器核验来源和证据，发布带完整性校验的 Artifact 2.0。人工与模型复核单独保存，保留原始结果 |
 
-每份运行计划以**单份原始 DOCX** 为输入。多文档套件按成员绑定多个 Release。单机和托管各用独立目录。托管路径由保管员核定文档家族，研究者冻结比较，独立审批者分配批次与配置额度。取消或撤销保留已分配额度。接管从已核验检查点继续，调用结果不明时进入复核。执行授权只允许查看封存汇总进度，报告与案例须另获披露批准。见[控制面操作](control-plane/README.md)、[架构图](docs/architecture/CURRENT_ARCHITECTURE.md)和[决策记录](docs/decisions/0005-managed-evaluation.md)。
+每份运行计划以**单份原始 DOCX** 为输入。多文档套件按成员绑定多个 Release。单机和托管各用独立目录。托管路径由保管员核定原文档家族。相同套件可追加多批成员计划。研究者选定批次，和独立审批者分别核对每组部署版本、模型、受控差异、运行种子、重复次数与预算。审批前校验每域独立文档数。换批需要重新审批，沿用同一额度池。取消或撤销保留已分配额度。接管从已核验检查点继续，调用结果不明时进入复核。执行授权只允许查看封存汇总进度，报告与案例须另获披露批准。见[控制面操作](control-plane/README.md)、[架构图](docs/architecture/CURRENT_ARCHITECTURE.md)和[决策记录](docs/decisions/0005-managed-evaluation.md)。
 
 平台支持接入遵循 Direct Worker 2.0 的系统。普通 HTTP 问答接口也需要适配器，把请求、身份和可观测范围转换为统一协议。
 
@@ -123,12 +123,13 @@ flowchart TD
 
 ## 验证结果与研究边界
 
-**两域留出对照仍在等待前置条件。** [#13 研究状态](docs/research/HOLDOUT.md)记录 QASPER 与 TAT-QA 的分母、配对规则、整文档重采样和 Holm 校正方案。财报原件映射与独立授权尚未就绪，保持封存。当前没有可报告的两域效应、区间或机制结论。
+**两域留出对照仍在等待前置条件。** [#13 研究状态](docs/research/HOLDOUT.md)记录 QASPER 与 TAT-QA 的分母、配对规则、整文档重采样、有界均值保护和 Holm 校正方案。财报原件映射与独立授权尚未就绪，保持封存。当前没有可报告的两域效应、区间或机制结论。
 
-- [公开开发预览](docs/research/PUBLIC_DEV.md)在 QASPER 的 1,005 题中保留 320 题，在 TAT-QA 的 1,668 题中保留 536 题。财报的 278 个上下文均缺已核实的原报告身份。这些开发数据不能计入留出分母。
+- [公开开发预览](docs/research/PUBLIC_DEV.md)在 QASPER 的 1,005 题中保留 320 题，在 TAT-QA 的 1,668 题中保留 525 题。财报的 278 个上下文均缺已核实的原报告身份。这些开发数据不能计入留出分母。
+- [合成校准](docs/research/HOLDOUT.md#合成校准与功效限制)在两个零均值、每域 8 文档且存在罕见大幅下降的模拟领域中复现了旧方法的误判。400 批里有 73 批被判为两域都改善。新方法在这 400 批中没有误判，代价是小样本下检出改善更难。
 - [早期回顾性实验](adapters/lightrag/docs/historical-experiments.md)在一份已知文档的 42 道可回答题上观察到 +7.14 个百分点。经过事后 Gold 清理，四项比较经 Holm 校正后的 p 值均为 1。
-- [网关验收](control-plane/README.md#本机-bge-m3-集成验收)使用真实 LightRAG 和本机 1024 维 BGE-M3、合成文档与模拟生成，核对索引共享和调用账本。
-- [#16 后端实测](benchmarks/README.md)在 Apple M4、10 vCPU、11.73 GiB 的 Linux 容器环境运行，每次模拟调用增加 150 ms。4 任务共 20 题次，3 轮冷缓存批次耗时中位数从串行 17.646 秒降到并发 6.010 秒（2.936 倍）。三次中断后恢复均无已完成题次重放，每次另有两次建库嵌入。用 `python3 benchmarks/report.py` 复算[原始测量汇总](benchmarks/measurements.json)，用 `python3 benchmarks/run.py` 独立重跑。结果仅适用于本机模拟负载。
+- [原生验收](docs/ROADMAP.md#2026-12-23-开发验收记录)使用 LightRAG `27c656d4`、合成文档和模拟上游，核对索引共享、两种向量维度和调用账本。当前锁定镜像只覆盖 `naive` 模式。[本机 BGE-M3 验收](control-plane/README.md#本机-bge-m3-集成验收)另行记录。
+- [#16 后端实测](benchmarks/README.md)在 Apple M4、10 vCPU、11.73 GiB 的 Linux 容器环境运行，每次模拟调用增加 150 ms。4 任务共 20 题次，3 轮冷缓存批次耗时中位数从串行 17.939 秒降到并发 6.072 秒（2.954 倍）。三次中断后恢复均无已完成题次重放，每次另有两次建库嵌入。用 `python3 benchmarks/report.py` 复算[原始测量汇总](benchmarks/measurements.json)，用 `python3 benchmarks/run.py` 独立重跑。结果仅适用于本机模拟负载。
 
 ## 代码导航
 
@@ -159,7 +160,7 @@ flowchart TD
 .venv/bin/rag-eval compare strict_controlled RUN_A RUN_B --spec comparison.json
 ```
 
-`task_comparable` 检查基准、题集、种子和重复次数等任务条件。严格对照另需预先登记实验 ID、控制因素、处理因素、主指标和协议摘要。[ComparisonSpec 示例](platform/examples/comparison-spec.strict.example.json)含占位值。比较工具检查已冻结的字段，仍需人工核对两套运行环境实际改变了什么。
+`task_comparable` 检查基准、题集、种子和重复次数等任务条件。严格对照要求每个正式实验各有一个独立的已完成运行。两边须在执行前冻结同一份 [ComparisonSpec](platform/examples/comparison-spec.strict.example.json)，示例中的 ID 和摘要需替换为实际值。平台复核实验、计划、模型锁、分析和时延协议，检查控制因素、处理因素及主指标定义与覆盖率。缺少已核实的观测不能按零分比较。仍需人工核对两套运行环境实际改变了什么。
 
 ## 开发与验证
 

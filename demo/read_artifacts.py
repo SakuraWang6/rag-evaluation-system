@@ -5,18 +5,13 @@ import re
 from collections import Counter
 from pathlib import Path
 
-from driver import HOME, OWNER, client
+from driver import HOME, OWNER, REVISION, SUITES, client
 from rag_eval.managed.admission import Dispatch, resolve
 from rag_eval.managed.attribution import stages
 from rag_eval.managed.receipts import publication
 from rag_eval.managed.reports import _locations
 from rag_eval.service import PlatformService
 from rag_eval.storage.layout import PlatformPaths
-
-SUITES = {
-    "quick-demo-qasper": "34ceea4ff73b1988d806b680ab7bfd82fbd02aca40ee8a4d74de7d5306646479",
-    "quick-demo-tatqa": "98eaabcff280281a272c6b9785fca3c1a1decf2d0e6baaa217229f8b3e517e94",
-}
 
 
 def inspect(service, control, run_id):
@@ -39,7 +34,7 @@ def inspect(service, control, run_id):
         dispatch.grant_id is not None
         or dispatch.expected["split"] != "dev"
         or binding["owner_id"] != OWNER
-        or binding["revision"] != 2
+        or binding["revision"] != REVISION
         or suite not in SUITES
         or binding["manifest_digest"] != SUITES[suite]
     ):

@@ -4,6 +4,6 @@
   "verified_at": "2026-09-01T00:00:00Z",
   "models": {
     "llm": {"provider": "mock", "model": "test-chat", "revision": "r1"},
-    "embedding": {"provider": "mock", "model": "test-embed", "revision": "r1"}
+    "embedding": {"provider": "mock", "model": "test-embed", "revision": "r1", "dimensions": 1536}
   }
 }

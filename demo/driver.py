@@ -9,6 +9,10 @@ from pathlib import Path
 
 import httpx
 
+FIXTURES = json.loads(Path(__file__).with_name("fixtures.json").read_bytes())
+REVISION = FIXTURES["revision"]
+SUITES = FIXTURES["suites"]
+
 HOME = Path("/data")
 OWNER = "demo-synthetic"
 CLI = ["rag-eval", "--home", str(HOME)]
@@ -32,7 +36,12 @@ def plan_suite(suite, deployment, seed=17, repetitions=1):
         suite["split"] != "dev"
         or suite.get("pool_key") is not None
         or suite["post_partition"]["cases"] != 5
+        or suite["revision"] != REVISION
+        or suite["synthetic_source"] is not True
+        or suite["source_dataset"] != suite["domain"]
         or suite["suite_key"] != "quick-demo-" + suite["domain"]
+        or suite["suite_key"] not in SUITES
+        or suite["manifest_digest"] != SUITES[suite["suite_key"]]
     ):
         raise ValueError("expected a five-case, synthetic development suite")
     result = cli(

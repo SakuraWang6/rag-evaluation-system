@@ -36,6 +36,7 @@
 !demo/
 !demo/bootstrap.py
 !demo/driver.py
+!demo/fixtures.json
 !demo/mock.py
 !demo/web.py
 !demo/deployment.json
