@@ -162,34 +162,8 @@ jobs:
         with:
           version: ${{ env.UV_VERSION }}
           enable-cache: true
-      - name: Build wheels and source distributions
-        shell: bash
-        run: |
-          uv build --package rag-eval-platform --out-dir dist/platform
-          uv build --package rag-eval-adapter-hybrid-rag --out-dir dist/hybrid-rag
-          uv build --package rag-eval-adapter-closed-book --out-dir dist/closed-book
-          uv build --package rag-eval-adapter-lightrag --out-dir dist/lightrag
-          uv build --package rag-eval-adapter-rag-anything --out-dir dist/rag-anything
-      - name: Install artifacts in a clean environment
-        shell: bash
-        run: |
-          uv venv "${RUNNER_TEMP}/package-smoke" --python "${PYTHON_BASELINE}"
-          uv pip install --python "${RUNNER_TEMP}/package-smoke/bin/python" dist/platform/*.whl
-          "${RUNNER_TEMP}/package-smoke/bin/python" -c \
-            "from rag_eval.adapters.profiles import SystemProfileRegistry; assert SystemProfileRegistry().list()"
-          uv pip install --python "${RUNNER_TEMP}/package-smoke/bin/python" --no-deps \
-            dist/lightrag/*.whl dist/rag-anything/*.whl dist/hybrid-rag/*.whl dist/closed-book/*.whl
-          "${RUNNER_TEMP}/package-smoke/bin/python" - <<'PY'
-          from rag_eval.adapters.profiles import SystemProfileRegistry
-          from rag_eval.worker.main import load_factory
-          profiles = SystemProfileRegistry()
-          for name in ("hybrid-rag", "closed-book"):
-              profile = profiles.latest(name)
-              assert load_factory(profile.adapter_factory)().identity.system_id == name
-          PY
-          "${RUNNER_TEMP}/package-smoke/bin/python" -c \
-            "from pathlib import Path; import rag_eval, rag_eval_lightrag_adapter, rag_eval_rag_anything_adapter; assert (Path(rag_eval.__file__).parent / 'resources/benchmark-v0/BENCHMARK_PROTOCOL_V0.md').is_file()"
-          "${RUNNER_TEMP}/package-smoke/bin/rag-eval" --help
+      - name: Build and check isolated platform and Worker wheels
+        run: bash ci/package_smoke.sh dist
       - name: Upload Python distributions
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
