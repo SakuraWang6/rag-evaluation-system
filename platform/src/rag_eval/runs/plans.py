@@ -219,7 +219,8 @@ class ResolvedRunPlanV2(RunPlanModel):
             and self.system.system_id == experiment.system_id
             and self.system.adapter_id == experiment.adapter_id
             and self.adapter_config_digest == digest_json(experiment.adapter_config)
-            and self.query_config == query_config
+            and digest_json(self.query_config.model_dump(mode="json"))
+            == digest_json(query_config.model_dump(mode="json"))
             and self.metric_config == metric_config
             and (
                 experiment.case_ids is None

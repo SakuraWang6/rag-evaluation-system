@@ -7,6 +7,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from rag_eval.adapters.treatments import applied_value, distinct_values
 from rag_eval.artifact_contract import artifact_digest
 from rag_eval.contracts.native import IngestionReceiptV2
 from rag_eval.contracts.research import ComparisonSpec
@@ -318,15 +319,37 @@ def _check_adapter_evidence(
     )
     if "adapter" in spec.treatment_factors or "configuration_digest" in treatments:
         reasons.append("a policy comparison must declare individual adapter fields")
+    for factor in spec.treatment_factors:
+        if factor == "query":
+            reasons.append("a policy comparison must declare individual query fields")
+        elif factor.startswith("query."):
+            values = [lookup_factor(config, factor) for config in plan_configs]
+            if any(v is _MISSING for v in values) or not _applied_contrast(
+                runs, factor, values, reasons
+            ):
+                reasons.append(f"no verified contrast for {factor}")
     if not context_comparison and not treatments:
         return
     required = treatments | {"context_policy"} if context_comparison else treatments
     for run, config in zip(runs, plan_configs, strict=True):
+        dependencies = set(required)
+        if run.plan.system.adapter_id in {"lightrag", "hybrid-rag"} and treatments & {
+            "rerank_model",
+            "rerank_binding",
+        }:
+            dependencies.add("enable_rerank")
+            if (
+                run.plan.system.adapter_id == "hybrid-rag"
+                and "rerank_model" in treatments
+            ):
+                dependencies.add("rerank_binding")
         config["adapter"] = _policy_fields(
-            run, summaries.get(run.run_id, {}), required, reasons
+            run, summaries.get(run.run_id, {}), frozenset(dependencies), reasons
         )
     unchanged = [
-        key for key in sorted(treatments) if not _policy_changed(plan_configs, key)
+        key
+        for key in sorted(treatments)
+        if not _policy_changed(runs, plan_configs, key, reasons)
     ]
     if len(unchanged) == len(treatments):
         reasons.append("no verified change in the declared adapter policy")
@@ -371,6 +394,9 @@ def _policy_fields(
                 and (not isinstance(value, str) or not value.strip())
             )
             or (key in _TOKEN_FIELDS and (type(value) is not int or value < 1))
+            or (key == "enable_rerank" and type(value) is not bool)
+            or (key == "generation" and not isinstance(value, dict))
+            or (key == "temperature" and type(value) not in {int, float})
         ):
             errors.append(f"{run.run_id}: missing or invalid frozen adapter.{key}")
             valid.pop(key, None)
@@ -395,10 +421,56 @@ def _policy_fields(
     }
 
 
-def _policy_changed(configs: Sequence[dict[str, Any]], key: str) -> bool:
-    values = [config["adapter"].get(key, (None, None)) for config in configs]
-    requested, reported = zip(*values, strict=True)
-    return None not in reported and len(set(requested)) > 1 and len(set(reported)) > 1
+def _policy_changed(
+    runs: Sequence[ArtifactComparisonRunV2],
+    configs: Sequence[dict[str, Any]],
+    key: str,
+    errors: list[str],
+) -> bool:
+    # The receipts establish exact evidence for each arm. A difference in
+    # JSON encodings alone cannot establish a numerical contrast.
+    values = []
+    for run, config in zip(runs, configs, strict=True):
+        if not run.experiment or config["adapter"].get(key, (None, None))[1] is None:
+            return False
+        values.append(run.experiment.adapter_config[key])
+    return _applied_contrast(runs, f"adapter.{key}", values, errors)
+
+
+def _applied_contrast(
+    runs: Sequence[ArtifactComparisonRunV2],
+    factor: str,
+    values: list[Any],
+    errors: list[str],
+) -> bool:
+    if not distinct_values(values):
+        return False
+    varied = set()
+    if factor == "adapter.generation":
+        varied = {
+            name
+            for name in set().union(*values)
+            if any(value.get(name) != values[0].get(name) for value in values[1:])
+        }
+    active = []
+    for run, value in zip(runs, values, strict=True):
+        if not run.experiment:
+            return False
+        try:
+            applied = applied_value(
+                run.plan.system.adapter_id,
+                run.experiment.adapter_config,
+                run.plan.query_config,
+                factor,
+                value,
+                varied,
+            )
+        except (TypeError, ValueError):
+            applied = None
+        if applied is None:
+            errors.append(f"{run.run_id}: query bypasses or overrides {factor}")
+        active.append(applied)
+    return distinct_values(active)
 
 
 def _index_equivalence_errors(

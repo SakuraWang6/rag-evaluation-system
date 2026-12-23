@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic
 
-from rag_eval.adapters.generation import GenerationOptions, generate_answer
+from rag_eval.adapters.generation import BASELINE_INSTRUCTIONS, generate_answer
 from rag_eval.adapters.installed import installed_version
 from rag_eval.contracts.canonical import canonical_json
 from rag_eval.contracts.native import (
@@ -59,10 +59,7 @@ def _implementation_version() -> str:
 
 
 SYSTEM_VERSION = _implementation_version()
-INSTRUCTIONS = (
-    "Answer the question concisely using only the context. "
-    "If the evidence is insufficient, say so. Preserve units."
-)
+INSTRUCTIONS = BASELINE_INSTRUCTIONS[ADAPTER_ID]
 
 
 @dataclass(frozen=True, slots=True)
@@ -198,9 +195,7 @@ class HybridRAGAdapter:
             raise ValueError("query requires this worker's prepared system")
         started = monotonic()
         config = session.config
-        options = GenerationOptions.model_validate(
-            {**config.generation.model_dump(), **request.generation_options}
-        )
+        options = config.generation.for_query(ADAPTER_ID, request.generation_options)
         question = request.question
         (query_vector,) = await embed(config.model, [question])
         candidates = fuse(
@@ -218,8 +213,7 @@ class HybridRAGAdapter:
         prompt = answer = None
         if request.generate_answer:
             prompt = (
-                f"{options.user_prompt or INSTRUCTIONS}\n\nContext:\n{rendered}"
-                f"\n\nQuestion: {question}"
+                f"{options.user_prompt}\n\nContext:\n{rendered}\n\nQuestion: {question}"
             )
             answer = await generate_answer(
                 config.model,

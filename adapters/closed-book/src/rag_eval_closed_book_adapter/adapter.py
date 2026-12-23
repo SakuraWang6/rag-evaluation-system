@@ -11,6 +11,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 from rag_eval.adapters.generation import (
+    BASELINE_INSTRUCTIONS,
     GenerationModel,
     GenerationOptions,
     generate_answer,
@@ -40,10 +41,7 @@ from rag_eval.worker.app import WorkerDefinition
 
 ADAPTER_ID = "closed-book"
 ADAPTER_VERSION = installed_version("rag-eval-adapter-closed-book") or "0.1.0"
-DEFAULT_INSTRUCTIONS = (
-    "Answer the question directly and concisely using your own knowledge. "
-    "If you do not know the answer, say so."
-)
+DEFAULT_INSTRUCTIONS = BASELINE_INSTRUCTIONS[ADAPTER_ID]
 
 
 class ClosedBookConfig(BaseModel):
@@ -170,11 +168,10 @@ class ClosedBookAdapter:
         _verify_source(session.source_dir, session.document)
         prompt = answer = None
         if request.generate_answer:
-            options = GenerationOptions.model_validate(
-                {**session.config.generation.model_dump(), **request.generation_options}
+            options = session.config.generation.for_query(
+                ADAPTER_ID, request.generation_options
             )
-            instructions = options.user_prompt or DEFAULT_INSTRUCTIONS
-            prompt = f"{instructions}\n\nQuestion: {request.question}"
+            prompt = f"{options.user_prompt}\n\nQuestion: {request.question}"
             answer = await generate_answer(
                 session.config.model, prompt, options, offline_answer=request.question
             )

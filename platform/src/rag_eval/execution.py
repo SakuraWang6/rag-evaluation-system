@@ -302,7 +302,9 @@ class RunExecutor:
                     }
                     if validation_effective_config is None:
                         validation_effective_config = current_effective
-                    elif current_effective != validation_effective_config:
+                    elif digest_json(current_effective) != digest_json(
+                        validation_effective_config
+                    ):
                         raise ValueError(
                             "effective configuration changed across repetitions"
                         )
@@ -541,9 +543,11 @@ def validate_prepared_v2(
         )
     if previous_effective is not None:
         previous_adapter = previous_effective.get("adapter")
-        if not isinstance(previous_adapter, dict) or stable_effective_config(
-            prepared.effective_config
-        ) != stable_effective_config(previous_adapter):
+        # The final field receipt represents every repetition. Compare the
+        # same JSON types it commits to, including nested booleans vs numbers.
+        if not isinstance(previous_adapter, dict) or digest_json(
+            stable_effective_config(prepared.effective_config)
+        ) != digest_json(stable_effective_config(previous_adapter)):
             raise ValueError("adapter effective config changed across repetitions")
     if experiment.formal:
         raw_artifacts = prepared.effective_config.get("model_artifacts")

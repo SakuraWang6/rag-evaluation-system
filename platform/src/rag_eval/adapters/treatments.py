@@ -1,0 +1,147 @@
+"""Resolve which verified adapter and query settings reach the requested operation."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from rag_eval.adapters.generation import (
+    BASELINE_INSTRUCTIONS,
+    GenerationModel,
+    GenerationOptions,
+)
+from rag_eval.runs.plans import NativeQueryConfigV2
+
+_QUERY_LIMITS = {"retrieval_candidate_k", "final_context_k", "max_context_tokens"}
+_RAG_ANYTHING_LIMITS = {
+    "top_k": "retrieval_candidate_k",
+    "chunk_top_k": "final_context_k",
+}
+
+
+def distinct_values(values: list[Any]) -> bool:
+    """Check for a value change in JSON, independent of numeric spelling."""
+    # Convert tuples to wire arrays and reject NaN and infinities. Python
+    # equality is deliberately conservative about 0 vs False and 1 vs True.
+    try:
+        first, *rest = json.loads(json.dumps(values, allow_nan=False))
+    except (TypeError, ValueError):
+        return False
+    return all(item is not None for item in values) and any(
+        item != first for item in rest
+    )
+
+
+def _generation_target(config: dict[str, Any]) -> tuple[str, str]:
+    model = config.get("model", {})
+    if not isinstance(model, dict):
+        raise TypeError("invalid generation model")
+    return GenerationModel.model_validate(
+        {key: model[key] for key in GenerationModel.model_fields if key in model}
+    ).query_target
+
+
+def _active_models(
+    adapter: str, config: dict[str, Any], query: NativeQueryConfigV2
+) -> dict[str, Any]:
+    """Ignore unused fallbacks and names that never select a model."""
+    active = {}
+    binding, name = _generation_target(config)
+    if query.generate_answer:
+        active["chat"] = (binding, name if binding != "deterministic" else None)
+    if adapter == "hybrid-rag":
+        model = config["model"]
+        binding = model.get("embedding_binding")
+        active["embedding"] = (
+            binding,
+            model.get("embedding_model") if binding != "deterministic_hash" else None,
+        )
+    return active
+
+
+def _generation_options(
+    adapter: str, config: dict[str, Any], query: NativeQueryConfigV2
+) -> dict[str, Any] | None:
+    if not query.generate_answer:
+        return None
+    defaults = config.get("generation", {})
+    if adapter in BASELINE_INSTRUCTIONS:
+        if _generation_target(config)[0] == "deterministic":
+            return None
+        return (
+            GenerationOptions.model_validate(defaults)
+            .for_query(adapter, query.generation_options)
+            .model_dump(exclude_none=True)
+        )
+    if adapter not in {"lightrag", "rag-anything"}:
+        return {**defaults, **query.generation_options}
+
+    # These Workers bind sampling during prepare. LightRAG also ignores a
+    # null sampling override and sends only non-null prompt/format options.
+    overrides = query.generation_options.copy()
+    for name in ("temperature", "seed"):
+        fixed = defaults.get(name)
+        option = overrides.pop(name, fixed)
+        if option != fixed and not (adapter == "lightrag" and option is None):
+            return None
+    options = {**defaults, **overrides}
+    return {key: value for key, value in options.items() if value is not None}
+
+
+def _rerank_value(adapter: str, config: dict[str, Any], key: str, value: Any) -> Any:
+    if config.get("enable_rerank") is not True:
+        return None
+    if adapter == "hybrid-rag":
+        # Both remote bindings issue the same rerank request.
+        lexical = config.get("rerank_binding", "lexical_overlap") == "lexical_overlap"
+        if key == "rerank_binding":
+            return "lexical" if lexical else "remote"
+        if lexical:
+            return None
+    return value
+
+
+def applied_value(
+    adapter: str,
+    config: dict[str, Any],
+    query: NativeQueryConfigV2,
+    factor: str,
+    value: Any,
+    varied: set[str],
+) -> Any:
+    """Return the setting used by the query, or None for an inactive treatment."""
+    scope, _, key = factor.partition(".")
+    if scope == "query":
+        if key in _QUERY_LIMITS and adapter == "closed-book":
+            return None
+        name, _, option = key.partition(".")
+        if name != "generation_options":
+            return value
+        options = _generation_options(adapter, config, query)
+        return options.get(option) if options and option else options
+
+    limit = _RAG_ANYTHING_LIMITS.get(key, key) if adapter == "rag-anything" else key
+    if limit in _QUERY_LIMITS and adapter in {"lightrag", "rag-anything", "hybrid-rag"}:
+        return value if type(value) is int and value == getattr(query, limit) else None
+    if key == "model" and adapter in BASELINE_INSTRUCTIONS:
+        return _active_models(adapter, config, query)
+    if key in {"rerank_model", "rerank_binding"} and adapter in {
+        "lightrag",
+        "hybrid-rag",
+    }:
+        return _rerank_value(adapter, config, key, value)
+    if key == "generation":
+        options = _generation_options(adapter, config, query)
+        # Only fields that actually vary must survive the query unchanged.
+        if (
+            not options
+            or not varied
+            or any(options.get(name) != value.get(name) for name in varied)
+        ):
+            return None
+        return options
+    if key in query.generation_options and query.generation_options[key] != value:
+        return None
+    if key == "temperature" and _generation_options(adapter, config, query) is None:
+        return None
+    return value

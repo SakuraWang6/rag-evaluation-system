@@ -13,6 +13,16 @@ from rag_eval.managed.gateway import managed_call
 from rag_eval.managed.model_routes import dispatch
 
 GenerationBinding = Literal["ollama", "openai", "deterministic"]
+BASELINE_INSTRUCTIONS = {
+    "closed-book": (
+        "Answer the question directly and concisely using your own knowledge. "
+        "If you do not know the answer, say so."
+    ),
+    "hybrid-rag": (
+        "Answer the question concisely using only the context. "
+        "If the evidence is insufficient, say so. Preserve units."
+    ),
+}
 
 
 class GenerationModel(BaseModel):
@@ -23,6 +33,14 @@ class GenerationModel(BaseModel):
     query_llm_binding: GenerationBinding | None = None
     query_llm_model: str | None = Field(default=None, min_length=1)
 
+    @property
+    def query_target(self) -> tuple[GenerationBinding, str]:
+        """Resolve the query overrides for both dispatch and strict comparison."""
+        return (
+            self.query_llm_binding or self.llm_binding,
+            self.query_llm_model or self.llm_model,
+        )
+
 
 class GenerationOptions(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
@@ -32,6 +50,15 @@ class GenerationOptions(BaseModel):
     top_p: float | None = Field(default=None, gt=0, le=1)
     seed: int | None = None
     user_prompt: str | None = Field(default=None, min_length=1)
+
+    def for_query(self, adapter: str, overrides: dict[str, Any]) -> GenerationOptions:
+        """Resolve prompt and sampling defaults exactly as sent to the model."""
+        options = GenerationOptions.model_validate({**self.model_dump(), **overrides})
+        if options.user_prompt is None:
+            return options.model_copy(
+                update={"user_prompt": BASELINE_INSTRUCTIONS[adapter]}
+            )
+        return options
 
 
 def model_endpoint(host: str, route: str) -> str:
@@ -97,10 +124,9 @@ async def generate_answer(
     *,
     offline_answer: str,
 ) -> str:
-    binding = model.query_llm_binding or model.llm_binding
+    binding, name = model.query_target
     if binding == "deterministic":
         return offline_answer
-    name = model.query_llm_model or model.llm_model
     host = os.getenv("QUERY_LLM_BINDING_HOST") or os.getenv("LLM_BINDING_HOST")
     key = os.getenv("QUERY_LLM_BINDING_API_KEY") or os.getenv("LLM_BINDING_API_KEY")
     params = options.model_dump(exclude={"user_prompt"}, exclude_none=True)
