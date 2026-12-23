@@ -110,7 +110,7 @@ def _request(
     )
 
 
-def _assert_empty(store: BenchmarkSuiteStore, *, observed_links: int = 0) -> None:
+def _assert_empty(store: BenchmarkSuiteStore, *, observed_links: int) -> None:
     with closing(sqlite3.connect(store.path)) as db:
         for (table,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'"):
             expected = observed_links if table == "observed_links" else 0
@@ -172,7 +172,7 @@ def test_family_overlap_aborts_entire_batch(
         store.freeze(
             _request(result, "private", 0), _request(result, "public", 1, split="dev")
         )
-    _assert_empty(store)
+    _assert_empty(store, observed_links=2)
 
 
 @pytest.mark.parametrize("report", [None, "unknown", "context-id"])
@@ -185,7 +185,7 @@ def test_context_only_financial_material_is_not_an_independent_report(
     assert review.reason == "unknown_document_family"
     with pytest.raises(ValueError, match="context-level"):
         store.freeze(_request(result, "test"))
-    _assert_empty(store)
+    _assert_empty(store, observed_links=1)
 
 
 def test_partition_respects_development_history_and_counts_losses(
@@ -296,7 +296,7 @@ def test_changed_source_or_import_pin_blocks_freeze(store: BenchmarkSuiteStore) 
     source.write_bytes(source.read_bytes() + b"!")
     with pytest.raises(ValueError, match="digest|sidecars"):
         store.freeze(_request(result, "study"))
-    _assert_empty(store)
+    _assert_empty(store, observed_links=0)
 
 
 @pytest.mark.parametrize(
@@ -403,7 +403,7 @@ def test_revised_short_paragraph_uid_preserves_family_across_tables(
         store.freeze(
             _request(result, "dev", 0, split="dev"), _request(result, "sealed", 1)
         )
-    _assert_empty(store)
+    _assert_empty(store, observed_links=2)
 
 
 def test_excluded_source_still_links_its_family_aliases(
@@ -424,7 +424,7 @@ def test_excluded_source_still_links_its_family_aliases(
         store.freeze(
             _request(result, "public", 0, split="dev"), _request(result, "private", 1)
         )
-    _assert_empty(store)
+    _assert_empty(store, observed_links=3)
 
 
 def test_broken_source_cannot_hide_a_family_link_or_leave_pool_state(
@@ -453,7 +453,7 @@ def test_broken_source_cannot_hide_a_family_link_or_leave_pool_state(
         )
     with pytest.raises(ValueError, match="incomplete"):
         store.record_development_contact(broken)
-    _assert_empty(store, observed_links=1)
+    _assert_empty(store, observed_links=3)
     bridge["full_text"] = []
     repaired = _import(store, one, bridge, two, excluded=1)
     assert not repaired.needs_review
@@ -462,7 +462,7 @@ def test_broken_source_cannot_hide_a_family_link_or_leave_pool_state(
     # Omitting a known alias cannot turn the linked pair into two families.
     with pytest.raises(ValueError, match="independent"):
         store.partition(_import(store, one, two), **options)
-    _assert_empty(store, observed_links=1)
+    _assert_empty(store, observed_links=4)
     clean = _import(store, one, _paper("three", "Wetlands."))
     dev, sealed = store.freeze(*store.partition(clean, **options))
     for suite in (dev, sealed):
@@ -482,4 +482,4 @@ def test_unreadable_alias_metadata_blocks_direct_freeze(store):
     assert result.needs_review[0].source_id == "unreadable"
     with pytest.raises(ValueError, match="incomplete"):
         store.freeze(_request(result, "sealed"))
-    _assert_empty(store)
+    _assert_empty(store, observed_links=2)

@@ -30,6 +30,21 @@ def _registry(store):
         return tuple(db.iterdump())
 
 
+def _publication_state(store, *, observing=None):
+    """Only the verified identity evidence may survive a failed admission."""
+    with closing(sqlite3.connect(store.path)) as db:
+        rows = set(db.execute("SELECT * FROM observed_links"))
+    if observing is not None:
+        rows.update(
+            (
+                FamilyEvidence.from_document(observing.metadata, doc).grouping_digest,
+                observing.digest,
+            )
+            for doc in (*observing.documents, *observing.excluded_sources)
+        )
+    return _admissions(store), rows, store.family_conflicts()
+
+
 def _admissions(store):
     with closing(sqlite3.connect(store.path)) as db:
         return {
@@ -73,9 +88,10 @@ def test_cli_reopens_and_reimports_a_bridge_without_losing_its_aliases(
 
     service = PlatformService(PlatformPaths(home))
     store = curation_store(service)
-    before = _registry(store)
+    before = _admissions(store)
     run(*review("third", "sealed_test", _paper("two", "Dunes.")), expected=2)
-    assert _registry(store) == before
+    assert _admissions(store) == before
+    assert not store.family_conflicts()
     run("verify-suite", "third", 1, expected=2)
     for receipt in (first, second):
         (suite,) = receipt["suites"]
@@ -111,10 +127,10 @@ def test_alias_chain_survives_import_order_and_reopening(
     )
     _open(tmp_path).freeze(_request(middle, "middle", split=split))
     final = _import(store, _paper("final", "Dunes."))
-    before = _registry(store)
+    expected = _publication_state(store, observing=final)
     with pytest.raises(ValueError):
         _open(tmp_path).freeze(_request(final, "leak", split=opposite))
-    assert _registry(store) == before
+    assert _publication_state(store) == expected
     (same,) = _open(tmp_path).freeze(_request(final, "same", split=split))
     original = store.verify("start", 1)
     assert same.members[0].family_key == original.members[0].family_key
@@ -207,10 +223,10 @@ def test_unselected_source_can_bridge_future_imports(tmp_path, excluded):
     one = _import(reopened, _paper("one", "Tides."))
     two = _import(reopened, _paper("two", "Dunes."))
     reopened.freeze(_request(one, "first", split="dev"))
-    before = _registry(reopened)
+    expected = _publication_state(reopened, observing=two)
     with pytest.raises(ValueError):
         _open(tmp_path).freeze(_request(two, "last"))
-    assert _registry(reopened) == before
+    assert _publication_state(reopened) == expected
 
 
 _ADMISSION_TABLES = (
@@ -311,10 +327,10 @@ def test_reserved_domain_requires_the_corresponding_source(
         record = _table("boats", "acme", "Dover")
     imported = _import(store, record)
     request = _request(imported, "sample")
-    before = _registry(store)
+    expected = _publication_state(store, observing=imported)
     with pytest.raises(ValueError):
         store.freeze(request.model_copy(update={"domain": wrong}))
-    assert _registry(store) == before
+    assert _publication_state(store) == expected
     (admitted,) = store.freeze(request.model_copy(update={"domain": valid}))
     assert _open(tmp_path).verify("sample", 1, admitted.manifest_digest).domain == valid
 
@@ -510,12 +526,14 @@ def test_material_kind_is_pinned_and_cannot_change_between_batches(tmp_path):
     before = _registry(store)
     with pytest.raises(ValueError):
         store.freeze(_request(relabeled, "rehearsal"))
+    assert _registry(store) == before
     other = _import(store, _paper("two", "Dunes."))
+    expected = _publication_state(store, observing=other)
     with pytest.raises(ValueError):
         store.freeze(
             _request(other, "mixed").model_copy(update={"imports": (original, other)})
         )
-    assert _registry(store) == before
+    assert _publication_state(store) == expected
     assert store.verify("real", 1) == frozen
 
 

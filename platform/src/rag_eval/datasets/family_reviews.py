@@ -1,8 +1,8 @@
 """Append-only custodian decisions on links between already frozen families.
 
 A rejected batch never creates members, contacts or grants. Retain the
-specific witnesses that caused rejection by reference to their verified
-import ledgers. They cannot silently become an accepted family assignment.
+grouping evidence by reference to verified import ledgers, including
+sources with no publishable cases. Observations never assign a split.
 """
 
 from __future__ import annotations
@@ -231,7 +231,7 @@ def inspect_links(
     blocked = not current.keys().isdisjoint(quarantined)
     findings: dict[str, _Conflict] = {}
     unsafe: set[FamilyEvidence] = set()
-    implicated: set[FamilyEvidence] = set()
+    mislabeled: set[str] = set()
 
     for cluster in family_components((*historical, *incoming), boundaries=quarantined):
         if current.keys().isdisjoint(cluster):
@@ -240,10 +240,12 @@ def inspect_links(
         witnesses = incoming.intersection(cluster)
         contacts = {quarantined[e] for e in cluster if e in quarantined}
         if len({(e.dataset, e.synthetic) for e in cluster if e not in quarantined}) > 1:
+            # A source relabelled from synthetic to public (or vice versa)
+            # cannot pin the provenance of its other, independent records.
+            mislabeled.update(current[e] for e in witnesses)
             unsafe.update(witnesses)
         if contacts or registered & restricted:
             blocked = True
-            implicated.update(witnesses)
         if not witnesses:
             continue
 
@@ -273,18 +275,15 @@ def inspect_links(
             "ON CONFLICT(conflict_digest) DO NOTHING",
             ((digest, canonical_json(item)) for digest, item in findings.items()),
         )
-    # CLI-only empty imports and damaged projections may never reach a suite.
-    # Keep safe extensions of pending links, too. Otherwise another attempt
-    # could omit an intermediate alias and enter under its new identifier.
-    links = {e.grouping_digest: current[e] for e in implicated - unsafe}
-    for result in results:
-        for doc in result.excluded_sources:
-            if doc.aliases and (not result.documents or not doc.content.strip()):
-                item = FamilyEvidence.from_document(
-                    result.metadata, doc, observation_only=True
-                )
-                if item in incoming and item not in unsafe:
-                    links[item.grouping_digest] = result.digest
+    # A usable ID, title, excerpt or alias can link two later revisions even
+    # when an unrelated source prevents publication of the whole batch.
+    # Retain every safe observation. Contested witnesses belong only in
+    # family_conflicts so dismissing a false link really removes the edge.
+    links = {
+        e.grouping_digest: current[e]
+        for e in incoming - unsafe
+        if current[e] not in mislabeled
+    }
     if links:
         db.executemany(
             "INSERT OR IGNORE INTO observed_links VALUES(?,?)", links.items()
