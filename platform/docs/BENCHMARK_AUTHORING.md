@@ -268,14 +268,14 @@ fails. Use a new revision for changes. Repeating an identical import is safe.
 
 ### Supported projections
 
-The current importer accepts `public-docx-projection/4`. Each dataset ID
+The current importer accepts `public-docx-projection/5`. Each dataset ID
 binds the conversion digest and every complete case, including the question,
 answer, aliases, evidence paths and dependencies. Verification reconstructs
 these from the pinned source. A correction requires a fresh review and suite
 revision even when the DOCX bytes stay the same. Earlier import ledgers and
 public Releases cannot enter new evaluations, including Releases already
 copied to a standalone development catalog. The bundled `quick-demo` freezes
-suite revision 4 for both datasets.
+suite revision 5 for both datasets.
 
 - **QASPER** accepts a paper-ID map, individual record or list with `id`,
   including columnar sections and questions. Supply `question_id`, `question`
@@ -330,7 +330,7 @@ suite revision 4 for both datasets.
 
 ### Score numeric answers
 
-`typed-answer` 1.7 uses the frozen question to check the metric, direction,
+`typed-answer` 1.8 uses the frozen question to check the metric, direction,
 sign, currency and denominator. Before registration, freeze the canonical
 value, unit, accepted alternatives, and any nonzero absolute tolerance.
 For the same currency and denominator the scorer converts supported
@@ -367,6 +367,31 @@ Bounds, negations, conditional claims and competing values cannot pass as an
 exact amount. Failed or truncated executions cannot be repaired by changing
 a verdict. Interpret historical Artifacts using their recorded version and
 source digest. Their original verdicts remain unchanged.
+
+Use the full metric or count noun in the question. “Non-operating expenses”
+and “operating expenses” are distinct even if the values match. For one
+employee benefit plan, “1 employee” names the wrong object. Check the
+[financial cases](../tests/rag_eval_platform/test_financial_release_claims.py)
+when selecting the source table and units. RMB and CNY both denote yuan.
+A heading in thousands of yuan conflicts with a Gold in millions of USD.
+The importer records an exclusion when it cannot establish a consistent
+amount, including for spans. Ordinary text spans remain available.
+
+An alternative such as `17000000 USD` for `17 million USD` denotes that
+same amount. The scorer compares each quantity in the canonical unit. An
+alias cannot turn `17 USD` into another valid amount. Put a tolerance in
+the canonical unit only when rounding is intended.
+
+### Check the claim in context
+
+The scorer uses the frozen question to identify the missing fact in a
+refusal. An explicit refusal on an answerable question is incorrect. A
+citation alone, a rejected option, or a conflicting assertion cannot establish
+the answer. A clear answer can still include a source. For formula questions,
+write out vector or scalar intent. Dot and cross products stay distinct.
+Only established scalar multiplication admits equivalent multiplication
+signs. Inspect uncertain claims in the review queue. See the
+[answer examples](../tests/rag_eval_platform/test_answer_claims.py).
 
 ### Resolve late family conflicts
 
@@ -415,7 +440,11 @@ Explicitly reported development exposure is recorded for each independent
 source before deciding whether the batch can be admitted. This includes
 otherwise usable sources alongside a damaged or disputed record. Submitting
 the same contact while it is pending is idempotent. An explicit report after
-a dismissal opens a new incident linked to the previous decision. A confirmed development contact permanently
+a dismissal opens a new incident linked to the previous decision. When a
+reported document supplies a disputed alias, dismissing the alias does not
+erase exposure of the independently identifiable document. Removing the
+alias or renaming the document cannot make its content eligible for holdout.
+A confirmed development contact permanently
 blocks use of the affected holdout. Other overlapping incidents and
 independent aliases retain their own history. Replaying an
 identical decision is safe. Changing one in place is forbidden. Correct
@@ -525,7 +554,7 @@ as `MANIFEST`, the operator's `deployment_digest` as `DEPLOYMENT` and the
 researcher's subject as `OWNER`.
 
 ```bash
-.venv/bin/rag-eval --home "$MANAGED_HOME" create-suite-plans quick-demo-qasper 4 \
+.venv/bin/rag-eval --home "$MANAGED_HOME" create-suite-plans quick-demo-qasper 5 \
   --digest "$MANIFEST" --deployment "$DEPLOYMENT" --owner "$OWNER" \
   --seed 17 --repetitions 1
 ```

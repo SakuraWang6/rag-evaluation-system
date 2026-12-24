@@ -10,11 +10,12 @@
 | --- | --- |
 | `product/` | 编制工作区、正式发布版本、系统连接、模型配置和复核记录 |
 | `product/curation/` | 保管员专用的原始来源、导入账本、套件清单和家族接触历史 |
+| `product/curation-checkpoint.sqlite3` | 与第 4 版登记库同一事务更新的校验记录。停写后[成套备份和恢复](BENCHMARK_AUTHORING.md#restore-a-custody-home)，并与独立审计核对 |
 | `experiments/`、`jobs/` | 冻结的评测配置和调度状态 |
 | `resolved-run-plans/` | 运行计划与身份摘要 |
 | `runs/<run_id>/artifact-v2/` | 可校验的案例、指标与观测结果 |
 
-升级前让已有任务结束，保存原目录及控制面的授权、额度和审计记录。公开数据使用 `public-docx-projection/4`，导入时必须以布尔值 `synthetic` 明确标记材料是否为合成数据。套件清单使用 `benchmark-suite/2`。旧投影即使已复制到开发目录，也不能再启动新评测。旧版或不完整的套件库会拒绝打开。由保管员核对来源和历次接触记录，重新审核、导入并冻结新版本。不得删除旧库或另开空库来重置家族归属和已用额度。历史运行保留原始判分。
+升级前让已有任务结束，保存原目录及控制面的授权、额度和审计记录。公开数据使用 `public-docx-projection/5`，导入时必须以布尔值 `synthetic` 明确标记材料是否为合成数据。套件清单使用 `benchmark-suite/2`。旧投影即使已复制到开发目录，也不能再启动新评测。旧版或不完整的套件库会拒绝打开。由保管员核对来源和历次接触记录，重新审核、导入并冻结新版本。不得删除旧库或另开空库来重置家族归属和已用额度。历史运行保留原始判分。
 
 ## 先跑十道开发演示题
 
@@ -28,12 +29,12 @@ uv run --project platform --frozen --python 3.12.12 rag-eval --home "$DEMO_HOME"
 命令从随包分发的合成论文和财报各构建 5 题，冻结两个修订号为 4 的 `dev` 套件，使用内置 FakeAdapter 各执行一次，再读回并校验两个 Artifact 2.0。`verified_cases` 应为 10，表示完成核验的题数，不代表回答准确率。保留输出的清单摘要和 Run ID，便于独立复验。
 
 ```bash
-.venv/bin/rag-eval --home "$DEMO_HOME" verify-suite quick-demo-qasper 4
-.venv/bin/rag-eval --home "$DEMO_HOME" verify-suite quick-demo-tatqa 4
+.venv/bin/rag-eval --home "$DEMO_HOME" verify-suite quick-demo-qasper 5
+.venv/bin/rag-eval --home "$DEMO_HOME" verify-suite quick-demo-tatqa 5
 .venv/bin/rag-eval --home "$DEMO_HOME" verify-run RUN_ID
 ```
 
-将 `RUN_ID` 分别替换为输出中两条 `runs[].run_id` 的值。`quick-demo` 每次创建新运行，在同一套件和评分器源码摘要下复用计划。当前数值评分器为 `typed-answer` 1.7，评分器摘要变化会产生新实验 ID。按题预先登记单位、可接受答案和非零绝对容差。同币种、同分母的相容量级自动换算至标准单位，再按容差比较，默认为零。不同币种、每股与总额、百分比与百分点分别判断。旧 Artifact 保留原评分版本与裁决。参见[数值复核示例](BENCHMARK_AUTHORING.md#score-numeric-answers)。仅构建套件可用 `quick-demo --build-only`。同名 `fake-rag` 连接配置冲突时，演示停止并保留原配置。
+将 `RUN_ID` 分别替换为输出中两条 `runs[].run_id` 的值。`quick-demo` 每次创建新运行，在同一套件和评分器源码摘要下复用计划。当前回答评分器为 `typed-answer` 1.8，评分器摘要变化会产生新实验 ID。按题预先登记单位、可接受答案和非零绝对容差。同币种、同分母的相容量级自动换算至标准单位，再按容差比较，默认为零。不同币种、每股与总额、百分比与百分点分别判断。旧 Artifact 保留原评分版本与裁决。参见[数值复核示例](BENCHMARK_AUTHORING.md#score-numeric-answers)。仅构建套件可用 `quick-demo --build-only`。同名 `fake-rag` 连接配置冲突时，演示停止并保留原配置。
 
 ### 托管开发演示
 
@@ -88,6 +89,12 @@ curl --noproxy '*' -fsS http://127.0.0.1:8765/api/v1/product/systems
 3. **发布。** 核对问题、答案、别名和全部最小充分证据路径。审核通过后发布不可变版本。详见[编制规范](BENCHMARK_AUTHORING.md)。
 4. **运行。** 选择通过连接测试的系统和正式基准，核对题目范围、检索深度、上下文预算、模型、种子与重复次数。预览配置后提交任务。
 5. **判读。** 先核对运行时身份和数据完整性，再比较证据覆盖、完整路径召回与回答。不可观测的检索阶段不能据此判为零分。后续复核记录与原始结果分开保存。
+
+### 回答复核
+
+同一次运行、题目和重复轮次中，正确性与支持度各自保存连续的修订序号。写入期间按记录加锁，读取最新历史后再分配序号。人工裁决优先。遇到 HTTP 409 时先重新读取最新历史。多进程服务须共用支持文件锁和原子替换的存储目录。
+
+复核明细和汇总中的 `reviewable` 对应人工入口，`semantic_reviewable` 对应模型入口。超时、未观测、空白或截断的回答不可改判，提交时返回 422。已有历史仍可查阅，原始失败与已冻结的报告不变。完整的待复核回答可交给人工。模型仅复核尚未裁决的项目，正确性限待复核的文本和公式，支持度要求实际观测到最终上下文。
 
 ## 按提交复测
 

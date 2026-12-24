@@ -6,7 +6,7 @@
     "tatqa_dataset_dev.json": "8da095a819af6db3c14877c6df2d4d29960e41d1a63dd1fa853507bd2a616af5"
   },
   "qasper": {
-    "converter": "public-docx-projection/4",
+    "converter": "public-docx-projection/5",
     "coverage": {
       "logical_cell": 0,
       "negative_scope": 53,
@@ -20,7 +20,7 @@
       "missing_evidence": 28,
       "unmappable_evidence": 68
     },
-    "import_digest": "eac47031b4366b370e4881bf92439f4d655a9ad23a16f1d9af5b88a976631b33",
+    "import_digest": "deda08577e337c38e1b3459986785023e46f33fab7bf9f7666faa462a6e7f653",
     "inputs": 281,
     "projected_questions": 320,
     "questions": 1005,
@@ -29,23 +29,24 @@
   },
   "scope": "dev_preview_only",
   "tatqa": {
-    "converter": "public-docx-projection/4",
+    "converter": "public-docx-projection/5",
     "coverage": {
       "logical_cell": 0,
       "negative_scope": 0,
-      "paragraph": 403,
-      "table": 173
+      "paragraph": 350,
+      "table": 159
     },
     "exclusions": {
-      "ambiguous_gold": 225,
+      "ambiguous_gold": 231,
       "answer_leakage": 5,
-      "conflicting_annotations": 1,
+      "conflicting_annotations": 20,
       "conflicting_evidence": 5,
       "dimension_conflict_accounting_sign": 10,
       "dimension_conflict_amount_as_percent": 1,
+      "dimension_conflict_currency": 28,
       "dimension_conflict_denominator": 5,
-      "dimension_conflict_incompatible_operands": 5,
-      "dimension_conflict_percent_scale": 183,
+      "dimension_conflict_incompatible_operands": 9,
+      "dimension_conflict_percent_scale": 179,
       "duplicate_question": 4,
       "missing_gold": 1,
       "missing_scale": 20,
@@ -53,15 +54,15 @@
       "unmappable_evidence": 19,
       "unverifiable_derivation": 39
     },
-    "import_digest": "8c757ff6cfa40c6983245407c026be2a008768bc393b2f1077029b95517540bc",
+    "import_digest": "cfe6fec505e06d1095bc2c6df639eff795f08840b635cbf51f163286356ba064",
     "inputs": 278,
-    "projected_questions": 466,
+    "projected_questions": 413,
     "questions": 1668,
     "review_flags": {
       "unknown_document_family": 278,
       "unverifiable_derivation": 39
     },
-    "verified_projections": 224
+    "verified_projections": 211
   },
   "tatqa_source_candidates": {
     "candidate_files": 118,
