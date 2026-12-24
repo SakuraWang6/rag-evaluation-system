@@ -32,7 +32,7 @@
 
 [StudyLifecycleTest](../../control-plane/src/test/java/io/rageval/controlplane/StudyLifecycleTest.java) 单独覆盖混合状态、已消耗额度、停止后复核、并发幂等和事件失败回滚。[ProgressStreamTest](../../control-plane/src/test/java/io/rageval/controlplane/ProgressStreamTest.java) 对照停止响应与 SSE 终态，终态游标重连返回 204。表内未测在途模型请求，也未覆盖 120,000 题次的整批取消。
 
-## 慢复验时的登记和启动
+## 慢复验时的套件创建、登记和启动
 
 2026-12-24 用同一组隔离夹具对照 `d664c50` 和[事务外复验](https://github.com/SakuraWang6/rag-evaluation-system/commit/1d491ea)。每个入口各发 10 个同主体、同正文、同键请求。第一个请求在模拟引擎处等待，其他请求跟进。在 500 毫秒内每 10 毫秒采样一次连接数，随后发进度请求。每个入口在等待前、中、后各读一次进度。
 
@@ -43,6 +43,10 @@
 | 启动 | 10 → 0 | 503 → 200 | 5,014 → 2 | 2 → 3 |
 
 登记只产生一条记录，启动只产生预定的三个作业。同键不同正文返回冲突。测试还覆盖引擎故障后重试、撤权、过期、复验期间取消，以及成功后授权失效的同键重放。已失效的授权在请求引擎前返回 403。另以两个域做并发对照，12 个不同键的启动同时等待期间撤销第二个授权，12 次都返回 403，作业数为零。
+
+**套件创建。** 另取一个已生成预览的研究，阻塞保管员发布另一套件时的计划解析，按同一方法发起 10 个同键 `POST /api/v1/suites`。改动前的活跃连接峰值为 10，等待期 GET 用时 5,058 毫秒，返回 503，仅留下 2 条进度审计。改动后两次独立验收的峰值均为 0，GET 分别用时 7 和 12 毫秒，均返回 200，3 次进度均可核查。两阶段远端解析分别注入超时、取消与 I/O 异常，均返回 503，原键可重试。不同键并发提交同一来源的冲突家族时，仅一个请求创建成功，另一个收到 409。
+
+同一控制面进程内，同键请求在数据库事务外排队。跨实例依靠数据库唯一约束保证提交一次，不能据此声称远端只核验一次。最终事务仍持有建立家族、成员和计划绑定所需的锁。该测试只覆盖上述入口。
 
 ## 撤权后的后台清理
 
@@ -62,5 +66,5 @@
 
 ```sh
 ./mvnw -f control-plane/pom.xml \
-  -Dtest=GrantServiceTest,StudyCancellationIT,StudyLifecycleTest,ProgressStreamTest,ManagedPolicyTest test
+  -Dtest=GrantServiceTest,SuiteBatchTest,StudyCancellationIT,StudyLifecycleTest,ProgressStreamTest,ManagedPolicyTest test
 ```

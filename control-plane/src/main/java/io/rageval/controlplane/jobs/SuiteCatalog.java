@@ -16,6 +16,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CancellationException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Propagation;
@@ -35,27 +36,37 @@ class SuiteCatalog {
         this.python = python;
     }
 
-    @Transactional(propagation = Propagation.MANDATORY)
-    ObjectNode create(UUID batchId, JsonNode body, boolean replay) {
-        if (replay) {
-            return receipt(batchId);
-        }
+    record PreparedSuite(ObjectNode suite, String batchDigest, int planCount,
+                         Map<String, Map<String, ObjectNode>> byRelease) {}
+
+    @Transactional(propagation = Propagation.NEVER)
+    PreparedSuite prepare(JsonNode body) {
         String key = field(body, "suite_key");
         String digest = pin(body, "manifest_digest");
         JsonNode revision = body.path("revision");
         JsonNode plans = body.path("plans");
         require(body.size() == 4 && revision.isInt() && revision.intValue() > 0 && plans.isArray(),
                 422, "INVALID_SUITE");
-        ObjectNode suite;
-        Batch batch;
         try {
-            suite = python.resolveSuite(key, revision.intValue(), digest.substring("sha256:".length()));
+            var suite = python.resolveSuite(key, revision.intValue(), digest.substring("sha256:".length()));
             require(key.equals(field(suite, "suite_key")) && revision.equals(suite.path("revision"))
                     && digest.equals(pin(suite, "manifest_digest")), 409, "SUITE_DRIFT");
-            batch = resolvePlans(suite, plans);
-        } catch (IOException unavailable) {
+            return resolvePlans(suite, plans);
+        } catch (IOException | CancellationException unavailable) {
             throw new GatewayException(503, "ENGINE_UNAVAILABLE");
         }
+    }
+
+    @Transactional(propagation = Propagation.MANDATORY)
+    ObjectNode create(UUID batchId, boolean replay, PreparedSuite batch) {
+        if (replay) {
+            return receipt(batchId);
+        }
+        require(batch != null, 409, "SUITE_DRIFT");
+        var suite = batch.suite();
+        String key = field(suite, "suite_key");
+        String digest = pin(suite, "manifest_digest");
+        int revision = suite.required("revision").intValue();
 
         // Serialize first contact of a source across suites, even if two callers supplied
         // different family keys. No engine I/O or quota allocation while holding this lock.
@@ -69,14 +80,14 @@ class SuiteCatalog {
         boolean first = jdbc.update("""
                 INSERT INTO benchmark_suites (suite_id,suite_key,revision,domain,split,pool_id,manifest_digest)
                 VALUES (?,?,?,?,?,?,?) ON CONFLICT DO NOTHING
-                """, candidate, key, revision.intValue(), field(suite, "domain"), split, pool, digest) == 1;
+                """, candidate, key, revision, field(suite, "domain"), split, pool, digest) == 1;
         UUID suiteId = candidate;
         Map<String, UUID> memberIds;
         if (!first) {
             var existing = jdbc.queryForList("""
                     SELECT suite_id FROM benchmark_suites WHERE suite_key=? AND revision=?
                     AND manifest_digest=? AND split=? AND domain=? AND pool_id IS NOT DISTINCT FROM ?
-                    """, UUID.class, key, revision.intValue(), digest, split, field(suite, "domain"), pool);
+                    """, UUID.class, key, revision, digest, split, field(suite, "domain"), pool);
             require(existing.size() == 1, 409, "SUITE_CONFLICT");
             suiteId = existing.getFirst();
             memberIds = verifyMembers(suiteId, suite);
@@ -86,9 +97,9 @@ class SuiteCatalog {
         require(jdbc.update("""
                 INSERT INTO suite_plan_batches (batch_id,suite_id,batch_digest,plan_count,source_dataset,synthetic_source)
                 VALUES (?,?,?,?,?,?) ON CONFLICT DO NOTHING
-                """, batchId, suiteId, batch.digest(), plans.size(), source,
+                """, batchId, suiteId, batch.batchDigest(), batch.planCount(), source,
                 suite.required("synthetic_source").booleanValue()) == 1, 409, "SUITE_CONFLICT");
-        var rows = new ArrayList<PlanRow>(plans.size());
+        var rows = new ArrayList<PlanRow>(batch.planCount());
         for (var member : suite.path("members")) {
             String release = field(member, "release_id");
             var memberId = memberIds.get(release);
@@ -125,9 +136,7 @@ class SuiteCatalog {
         });
     }
 
-    private record Batch(String digest, Map<String, Map<String, ObjectNode>> byRelease) {}
-
-    private Batch resolvePlans(JsonNode suite, JsonNode plans)
+    private PreparedSuite resolvePlans(ObjectNode suite, JsonNode plans)
             throws IOException {
         var members = suite.path("members");
         String split = field(suite, "split");
@@ -180,7 +189,7 @@ class SuiteCatalog {
                         && pin(member, "source_digest").equals(pin(plan, "source_sha256")), 409, "RELEASE_DRIFT");
             }
         }
-        return new Batch(batches.iterator().next(), byRelease);
+        return new PreparedSuite(suite, batches.iterator().next(), plans.size(), byRelease);
     }
 
     private Map<String, UUID> verifyMembers(UUID suiteId, JsonNode suite) {

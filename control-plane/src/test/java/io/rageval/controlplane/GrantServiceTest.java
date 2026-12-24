@@ -103,6 +103,11 @@ class GrantServiceTest extends GovernanceSupport {
 
     private Transition transition(String operation) throws Exception {
         var catalog = List.of(createSuite("papers", 1));
+        if ("suite.create".equals(operation)) {
+            var study = previewStudy("owner", catalog);
+            return new Transition("/api/v1/studies/" + study.required("study_id").asText(),
+                    "curator", "custodian", "/api/v1/suites", suiteBody("finance", 1), 201);
+        }
         if ("registration.freeze".equals(operation)) {
             var body = previewStudy("owner", catalog);
             return new Transition("/api/v1/studies/" + body.required("study_id").asText(),
@@ -123,9 +128,10 @@ class GrantServiceTest extends GovernanceSupport {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"registration.freeze", "grant.approve", "study.start"})
+    @ValueSource(strings = {"suite.create", "registration.freeze", "grant.approve", "study.start"})
     void slowRevalidationAndSameKeyRetriesLeaveProgressAndAuditAvailable(String operation) throws Exception {
         var action = transition(operation);
+        int previous = count("SELECT count(*) FROM audit_logs WHERE action=? AND reason_code='OK'", operation);
         String path = action.path();
         var owner = headers("owner", "researcher");
         var inside = new CountDownLatch(1);
@@ -197,15 +203,21 @@ class GrantServiceTest extends GovernanceSupport {
         denied(write(action.principal(), action.role(), action.url(), different, "same"), 409, "IDEMPOTENCY_CONFLICT");
         verify(stubPython).resolveSuite(anyString(), anyInt(), anyString());
         verify(stubPython).resolveBatch(anyList(), anyList());
-        assertThat(count("SELECT count(*) FROM experiment_registrations")).isOne();
-        int approvals = operation.equals("registration.freeze") ? 0 : 1;
+        int suites = operation.equals("suite.create") ? 2 : 1;
+        assertThat(count("SELECT count(*) FROM benchmark_suites")).isEqualTo(suites);
+        assertThat(count("SELECT count(*) FROM suite_plan_batches")).isEqualTo(suites);
+        assertThat(count("SELECT count(*) FROM suite_plans")).isEqualTo(suites * 3);
+        assertThat(count("SELECT count(*) FROM experiment_registrations"))
+                .isEqualTo(operation.equals("suite.create") ? 0 : 1);
+        int approvals = operation.equals("grant.approve") || operation.equals("study.start") ? 1 : 0;
         assertThat(count("SELECT count(*) FROM registration_decisions")).isEqualTo(approvals);
         assertThat(count("SELECT count(*) FROM sealed_test_grants")).isEqualTo(approvals);
         assertThat(count("SELECT count(*) FROM job_grants")).isEqualTo(approvals);
         assertThat(count("SELECT count(*) FROM grant_arms")).isEqualTo(approvals * 3);
         assertThat(count("SELECT count(*) FROM eval_runs")).isZero();
         assertThat(count("SELECT count(*) FROM eval_jobs")).isEqualTo(operation.equals("study.start") ? 3 : 0);
-        assertThat(count("SELECT count(*) FROM audit_logs WHERE action=? AND reason_code='OK'", operation)).isOne();
+        assertThat(count("SELECT count(*) FROM audit_logs WHERE action=? AND reason_code='OK'", operation))
+                .isEqualTo(previous + 1);
         assertThat(count("SELECT count(*) FROM audit_logs WHERE action=? AND reason_code='REPLAY'", operation))
                 .isEqualTo(pool - 1);
     }
@@ -213,6 +225,61 @@ class GrantServiceTest extends GovernanceSupport {
     private boolean databaseLeased() {
         return TransactionSynchronizationManager.isActualTransactionActive()
                 || TransactionSynchronizationManager.hasResource(db);
+    }
+
+    @Test
+    void concurrentSuitePreparationsCannotBindTheSameSourceToDifferentFamilies() throws Exception {
+        var first = suiteBody("papers", 1);
+        var second = suiteBody("books", 1);
+        String source = suites.get("papers").at("/members/0/source_digest").textValue();
+        suites.get("books").withObject("/members/0").put("source_digest", source);
+        second.required("plans").forEach(ref -> plans.get(ref.required("experiment_id").textValue())
+                .put("source_sha256", source));
+        var resolved = new CyclicBarrier(2);
+        doAnswer(call -> {
+            var rows = batch(call.getArgument(0));
+            resolved.await(10, TimeUnit.SECONDS);
+            return rows;
+        }).when(stubPython).resolveBatch(anyList(), anyList());
+
+        var replies = race(List.of(
+                () -> write("curator", "custodian", "/api/v1/suites", first, "first"),
+                () -> write("curator", "custodian", "/api/v1/suites", second, "second")));
+        assertThat(replies).extracting(Exchange::status).containsExactlyInAnyOrder(201, 409);
+        denied(replies.stream().filter(r -> r.status() == 409).findFirst().orElseThrow(), 409, "FAMILY_CONFLICT");
+        assertThat(count("SELECT count(*) FROM benchmark_suites")).isOne();
+        assertThat(count("SELECT count(*) FROM suite_members")).isOne();
+        assertThat(count("SELECT count(*) FROM document_families")).isOne();
+        assertThat(count("SELECT count(*) FROM suite_plan_batches")).isOne();
+        assertThat(count("SELECT count(*) FROM suite_plans")).isEqualTo(3);
+        assertThat(count("SELECT count(*) FROM idempotency_records WHERE operation='suite.create'")).isOne();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"catalog", "plans"})
+    void suiteResolutionFailureDoesNotPublishOrConsumeTheKey(String failure) throws Exception {
+        var body = suiteBody("finance", 1);
+        var fail = doThrow(new SocketTimeoutException(), new CancellationException(), new IOException());
+        if ("catalog".equals(failure)) {
+            fail.doAnswer(call -> suites.get("finance").deepCopy())
+                    .when(stubPython).resolveSuite(anyString(), anyInt(), anyString());
+        } else {
+            fail.doAnswer(call -> batch(call.getArgument(0))).when(stubPython).resolveBatch(anyList(), anyList());
+        }
+        for (int i = 0; i < 3; i++) {
+            denied(write("curator", "custodian", "/api/v1/suites", body, "retry"), 503, "ENGINE_UNAVAILABLE");
+        }
+        assertThat(count("SELECT count(*) FROM benchmark_suites")).isZero();
+        assertThat(count("SELECT count(*) FROM suite_plan_batches")).isZero();
+        assertThat(count("SELECT count(*) FROM idempotency_records WHERE operation='suite.create'")).isZero();
+        assertThat(count("""
+                SELECT count(*) FROM audit_logs WHERE action='suite.create' AND decision='DENY'
+                    AND reason_code='ENGINE_UNAVAILABLE'
+                """)).isEqualTo(3);
+        assertThat(write("curator", "custodian", "/api/v1/suites", body, "retry").status()).isEqualTo(201);
+        assertThat(count("SELECT count(*) FROM idempotency_records WHERE operation='suite.create'")).isOne();
+        assertThat(count("SELECT count(*) FROM suite_plan_batches")).isOne();
+        assertThat(count("SELECT count(*) FROM suite_plans")).isEqualTo(3);
     }
 
     @ParameterizedTest

@@ -45,8 +45,8 @@ class GovernanceController {
 
     @PostMapping("/suites")
     ResponseEntity<ObjectNode> createSuite(HttpServletRequest request, @RequestBody JsonNode body) {
-        return created("suites", "suite_id", requests.run(request, "custodian", "suite.create", null, body,
-                (actor, id, replay) -> catalog.create(id, body, replay)));
+        return created("suites", "suite_id", requests.runPrepared(request, "custodian", "suite.create", null, body,
+                actor -> catalog.prepare(body), (actor, id, replay, checked) -> catalog.create(id, replay, checked)));
     }
 
     @GetMapping("/suites")
