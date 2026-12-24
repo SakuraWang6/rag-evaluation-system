@@ -1,5 +1,5 @@
 schema_version: 2
-captured_at: "2026-12-24T17:12:47+08:00"
+captured_at: "2026-12-24T17:45:40+08:00"
 
 adapter_pytest:
   python: "3.11.15"
@@ -178,8 +178,19 @@ platform_pytest:
   pytest: "9.1.1"
   test_paths:
     - platform/tests
-  expected_collected: 2112
+  expected_collected: 2209
   required_passed_node_ids:
+    - "platform/tests/rag_eval_platform/test_answer_claims.py::test_refusal_is_scoped_to_the_missing_fact[The paper never states the manufacturer.-correct]"
+    - "platform/tests/rag_eval_platform/test_answer_claims.py::test_numeric_citations_cannot_hide_competing_claims[(Source: Table 1). Correction: 17 million EUR.]"
+    - "platform/tests/rag_eval_platform/test_answer_claims.py::test_numeric_citations_cannot_supply_a_missing_or_wrong_answer"
+    - "platform/tests/rag_eval_platform/test_exposure_paths.py::test_cross_family_exposure_survives_each_review_step[four-link-one-two]"
+    - "platform/tests/rag_eval_platform/test_exposure_paths.py::test_false_links_release_the_prior_suite_but_not_the_exposure[bridge]"
+    - "platform/tests/rag_eval_platform/test_exposure_paths.py::test_registered_source_reports_a_second_family[dev-renamed-pending-two]"
+    - "platform/tests/rag_eval_platform/test_exposure_paths.py::test_registered_source_keeps_its_uncontested_alias[confirmed]"
+    - "platform/tests/rag_eval_platform/test_family_isolation.py::test_dismissing_contact_with_one_sealed_family_keeps_the_exposed_document[frozen-alias]"
+    - "platform/tests/rag_eval_platform/test_family_isolation.py::test_separate_link_observed_while_contact_is_pending_needs_its_own_review"
+    - "platform/tests/rag_eval_platform/test_registry_restore.py::test_matched_registry_pair_must_cover_existing_plan_batches[older]"
+    - "platform/tests/rag_eval_platform/test_registry_restore.py::test_matched_registry_pair_must_cover_published_development[older]"
     - "platform/tests/rag_eval_platform/test_answer_claims.py::test_refusal_is_scoped_to_the_missing_fact[The paper makes no mention of the manufacturer.-correct]"
     - "platform/tests/rag_eval_platform/test_answer_claims.py::test_citations_negation_and_competing_claims_require_review[Reedbank Basin (Source: Table 1). Correction: Canada.]"
     - "platform/tests/rag_eval_platform/test_answer_claims.py::test_scalar_equations_survive_authoring_and_publication[\\u77e9\\u5f62\\u9762\\u79ef-A=3\\xd74-equivalents0]"
