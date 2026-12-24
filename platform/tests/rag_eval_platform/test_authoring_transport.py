@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import io
 import json
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -10,6 +12,7 @@ from threading import Event, Thread
 
 import pytest
 
+from rag_eval.authoring.quality import REQUIRED_QUALITY_DIMENSIONS
 from tests.rag_eval_platform.test_configuration_and_submission_safety import (
     RecordingSecrets,
 )
@@ -24,6 +27,7 @@ class Origin:
         self.requests: list[tuple[str, str | None, dict]] = []
         self.status = 200
         self.responses: list[dict] = []
+        self.answer_quality = False
         self.url = ""
         self.handling = Event()
         self.resume = Event()
@@ -51,6 +55,9 @@ def upstream():
                 return
             if origin.status != 200:
                 self.reply(origin.status, {"error": KEY})
+                return
+            if origin.answer_quality:
+                self.reply(200, _quality_response(_quality_source(body)))
                 return
             result = origin.responses.pop(0) if origin.responses else {}
             self.reply(200, result)
@@ -355,7 +362,9 @@ def test_question_reply_cannot_create_a_candidate_after_archive(tmp_path, upstre
     assert before.status_code == 200
     with ThreadPoolExecutor() as pool:
         generation = pool.submit(
-            client.post, f"{url}/generate", json={**REMOTE, "target_id": target.target_id}
+            client.post,
+            f"{url}/generate",
+            json={**REMOTE, "target_id": target.target_id},
         )
         try:
             assert upstream.handling.wait(5)
@@ -367,3 +376,181 @@ def test_question_reply_cannot_create_a_candidate_after_archive(tmp_path, upstre
     assert reply.status_code in {400, 409} and "editable" in reply.text
     assert client.get(url).json() == before.json()
     assert client.get(root).json()["state"] == "archived"
+
+
+def _resolved(client, root, target, question, answer="42 ms"):
+    created = client.post(
+        f"{root}/candidates", json={"target_id": target.target_id, "question": question}
+    )
+    url = f"{root}/candidates/{created.json()['candidate_id']}"
+    response = client.post(
+        f"{url}/resolve",
+        json={
+            "resolution": {**_answer(target), "canonical_answer": answer},
+            "expected_candidate_version": 1,
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["state"] == "review_required", response.text
+    return response.json()
+
+
+def _quality_source(request):
+    content = request["messages"][-1]["content"]
+    return json.loads(content.split("\n\nSOURCE JSON:\n")[1])[0]
+
+
+def _quality_response(source):
+    finding = {
+        "judgment": "PASS",
+        "reason": "Synthetic review",
+        "confidence": "MEDIUM",
+        "needs_human_review": True,
+    }
+    return _chat(
+        {
+            "overall_reason": "Synthetic proposal for human review",
+            "gold_completeness": "HUMAN_REVIEW_REQUIRED",
+            "findings": {
+                dimension.value: finding for dimension in REQUIRED_QUALITY_DIMENSIONS
+            },
+            "alternative_screenings": {
+                row["alternative_id"]: {**finding, "judgment": "UNCERTAIN"}
+                for row in source["alternative_candidates"]
+            },
+        }
+    )
+
+
+@pytest.mark.parametrize("changed", [None, "subject", "peer"])
+def test_quality_result_requires_the_same_subject_and_peer_revisions(
+    tmp_path, upstream, changed
+):
+    client, root, target, _ = _compatible(tmp_path, upstream)
+    subject = _resolved(client, root, target, "延迟指标对应的数值是多少？")
+    peer = _resolved(client, root, target, "表中标明的延迟为多少毫秒？")
+    assessments_url = f"{root}/candidates/{subject['candidate_id']}/quality-assessments"
+    before = client.get(assessments_url).json()
+    upstream.resume.clear()
+    with ThreadPoolExecutor() as pool:
+        pending = pool.submit(
+            client.post,
+            f"{root}/quality-jobs",
+            json={**REMOTE, "candidate_ids": [subject["candidate_id"]]},
+        )
+        try:
+            assert upstream.handling.wait(5), pending.result(timeout=2).text
+            source = _quality_source(upstream.requests[-1][2])
+            assert [row["candidate_id"] for row in source["duplicate_candidates"]] == [
+                peer["candidate_id"]
+            ]
+            upstream.responses.append(_quality_response(source))
+            if changed:
+                edited = subject if changed == "subject" else peer
+                update = client.post(
+                    f"{root}/candidates/{edited['candidate_id']}/resolve",
+                    json={
+                        "resolution": _answer(target),
+                        "expected_candidate_version": edited["version"],
+                    },
+                )
+                assert update.status_code == 200, update.text
+                assert update.json()["version"] > edited["version"]
+        finally:
+            upstream.resume.set()
+        assert pending.result(timeout=5).status_code == 202
+    job = client.get(f"{root}/quality-jobs").json()[0]
+    after = client.get(assessments_url).json()
+    assert len(upstream.requests) == 1
+    if changed:
+        assert job["state"] == "failed", job
+        assert job["items"][0]["error_code"] == "quality_inputs_changed"
+        assert not job["items"][0]["assessment_id"]
+        assert not any(row["audit_method"] == "LLM_ASSISTED_SEMANTIC" for row in after)
+    else:
+        assert job["state"] == "completed", job
+        assert len(after) == len(before) + 1
+        assert job["items"][0]["assessment_id"] in {
+            row["assessment_id"] for row in after
+        }
+
+
+def test_quality_batch_reads_gold_and_targets_once_for_the_cohort(
+    tmp_path, upstream, monkeypatch
+):
+    client, root, target, _ = _compatible(tmp_path, upstream)
+    rows = [
+        _resolved(client, root, target, question)
+        for question in (
+            "延迟指标对应的数值是多少？",
+            "表中标明的延迟为多少毫秒？",
+            "能在表中查到怎样的响应时长？",
+        )
+    ]
+    ids = [row["candidate_id"] for row in rows]
+    upstream.answer_quality = True
+    reads = Counter()
+    io_open = io.open
+
+    def counted(file, mode="r", *args, **kwargs):
+        if "r" in mode and isinstance(file, (str, Path)):
+            path = Path(file)
+            if "gold" in path.parts or path.name == "targets.json":
+                reads[path] += 1
+        return io_open(file, mode, *args, **kwargs)
+
+    with monkeypatch.context() as observation:
+        observation.setattr(io, "open", counted)
+        response = client.post(
+            f"{root}/quality-jobs", json={**REMOTE, "candidate_ids": ids}
+        )
+    assert response.status_code == 202, response.text
+    job = client.get(f"{root}/quality-jobs").json()[0]
+    assert job["state"] == "completed", job
+    sources = [_quality_source(body) for _, _, body in upstream.requests]
+    assert [row["current_candidate"]["candidate_id"] for row in sources] == ids
+    for subject, source in zip(ids, sources, strict=True):
+        peers = source["duplicate_candidates"]
+        assert [p["candidate_id"] for p in peers] == sorted(set(ids) - {subject})
+        assert all(p["expected_answer"]["canonical"] == "42 ms" for p in peers)
+        assert all(
+            p["required_evidence_capability"] == target.capability for p in peers
+        )
+    assert sum(n for path, n in reads.items() if path.name == "targets.json") == 1
+    assert len([path for path in reads if "gold" in path.parts]) >= len(rows)
+    assert max(reads.values()) == 1
+
+
+def test_quality_job_excludes_candidates_of_superseded_targets(tmp_path, upstream):
+    client, root, table, _ = _compatible(tmp_path, upstream)
+    targets = client.get(f"{root}/targets?generation_eligible=true").json()
+    row = next(
+        item for item in targets if item["capability"] == "single_document_retrieval"
+    )
+    prose = type(table).model_validate(
+        {key: row[key] for key in type(table).model_fields}
+    )
+    old = _resolved(client, root, table, "延迟指标对应的数值是多少？")
+    active = _resolved(
+        client, root, prose, "概述中关于受控延迟的原句是什么？", "受控延迟为 42 ms。"
+    )
+    revision = client.post(
+        f"{root}/targets/{table.target_id}/revisions",
+        json={"reviewer": "editor", "reason": "correct the target scope"},
+    )
+    assert revision.status_code == 201, revision.text
+    upstream.answer_quality = True
+    response = client.post(
+        f"{root}/quality-jobs",
+        json={**REMOTE, "candidate_ids": [old["candidate_id"], active["candidate_id"]]},
+    )
+    assert response.status_code == 202, response.text
+    sources = [_quality_source(body) for _, _, body in upstream.requests]
+    assert [row["current_candidate"]["candidate_id"] for row in sources] == [
+        active["candidate_id"]
+    ]
+    assert sources[0]["duplicate_candidates"] == []
+    job = client.get(f"{root}/quality-jobs").json()[0]
+    assert job["state"] == "partial"
+    assert job["items"][0]["error_code"] == "target_not_generation_eligible"
+    assert job["items"][1]["state"] == "succeeded"

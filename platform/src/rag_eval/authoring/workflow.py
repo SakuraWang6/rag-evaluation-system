@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Lock, RLock
+from types import MappingProxyType
 from typing import Any
 
 from rag_eval.authoring.disclosure import disclosed_answers
@@ -81,6 +82,7 @@ from rag_eval.authoring.quality import (
     TargetAdmissionAssessment,
     canonical_digest,
 )
+from rag_eval.authoring.quality_batch import QualityBatch, QualityInputVersions
 from rag_eval.authoring.storage import AuthoringWorkspaceStore
 from rag_eval.llm import LLMConfigurationService, LLMStage
 from rag_eval.storage.atomic import atomic_write_json
@@ -92,6 +94,10 @@ class AuthoringWorkflowError(ValueError):
 
 class CandidateConflictError(AuthoringWorkflowError):
     """A caller attempted to mutate a candidate snapshot it did not read."""
+
+
+class QualityInputsChanged(CandidateConflictError):
+    """The subject or a comparison input changed during semantic review."""
 
 
 class AuthoringJobConflictError(AuthoringWorkflowError):
@@ -1361,12 +1367,21 @@ class AuthoringWorkflow:
         return assessment
 
     def _quality_input(
-        self, dataset: AuthoringDataset, candidate: QuestionCandidate, *, human_review: bool = False
+        self,
+        dataset: AuthoringDataset,
+        candidate: QuestionCandidate,
+        *,
+        human_review: bool = False,
+        batch: QualityBatch | None = None,
     ) -> _QualityInput:
         self._validate_candidate_source(dataset, candidate)
         case_id = self.ledger.case_id_for_candidate(candidate.candidate_id)
-        case = self.ledger.current_case(dataset.authoring_dataset_id, case_id)
-        gold = self.ledger.current_gold_for_case(dataset.authoring_dataset_id, case_id)
+        if batch is None:
+            case = self.ledger.current_case(dataset.authoring_dataset_id, case_id)
+            gold = self.ledger.current_gold_for_case(dataset.authoring_dataset_id, case_id)
+        else:
+            case = batch.cases[case_id]
+            gold = batch.gold.for_case(case_id)
         # An independent revision can be confirmed only by a human after
         # approval. Its immutable proposal is then just the origin of the Case.
         formal = human_review and candidate.state == CandidateState.APPROVED
@@ -1387,7 +1402,10 @@ class AuthoringWorkflow:
                 raise CandidateConflictError(
                     "candidate differs from the current Case or Gold. Edit and review again"
                 )
-            target = self._target(dataset, candidate.target_id)
+            target = (
+                self._target(dataset, candidate.target_id)
+                if batch is None else self._eligible_target(batch.targets[candidate.target_id])
+            )
         if target.target_revision_digest is None:
             raise AuthoringWorkflowError("legacy target has no quality-bound revision")
         question = {
@@ -1504,7 +1522,12 @@ class AuthoringWorkflow:
         return self._alternative_evidence(dataset, candidate, current)
 
     def _alternative_evidence(
-        self, dataset: AuthoringDataset, candidate: QuestionCandidate, current: _QualityInput
+        self,
+        dataset: AuthoringDataset,
+        candidate: QuestionCandidate,
+        current: _QualityInput,
+        *,
+        batch: QualityBatch | None = None,
     ) -> tuple[AlternativeEvidenceCandidate, ...]:
         gold = current.gold
         answer = gold.payload.answer
@@ -1528,7 +1551,9 @@ class AuthoringWorkflow:
         registered = {
             item.canonical_object_id for item in gold.payload.evidence
         }
-        records = self._records(dataset.authoring_dataset_id)
+        records = (
+            self._records(dataset.authoring_dataset_id) if batch is None else batch.records.values()
+        )
         registered_records = {
             str(item["object_id"]): item
             for item in records
@@ -1607,7 +1632,8 @@ class AuthoringWorkflow:
         }
         bm25 = _bm25_scores(_semantic_terms(semantic_query), terms_by_object)
         relation_neighbours: dict[str, set[str]] = defaultdict(set)
-        for relation in self._canonical_relations(dataset):
+        relations = self._canonical_relations(dataset) if batch is None else batch.relations
+        for relation in relations:
             source_id = str(relation.get("source_object_id") or "")
             target_id = str(relation.get("target_object_id") or "")
             relation_type = str(relation.get("relation_type") or "unknown")
@@ -1934,6 +1960,52 @@ class AuthoringWorkflow:
             )
         return self._save_quality_assessment(dataset, assessment)
 
+    def _prepare_quality_batch(self, dataset: AuthoringDataset) -> QualityBatch:
+        with self._editing(dataset) as current:
+            dataset_id = current.authoring_dataset_id
+            versions = QualityInputVersions.capture(self.store.workspace(dataset_id))
+            candidates = {row.candidate_id: row for row in self.list_candidates(current)}
+            targets = {row.target_id: row for row in self.list_targets(current)}
+            gold = self.ledger.current_gold_index(dataset_id)
+            cases = {}
+            peers = []
+            for peer in candidates.values():
+                if peer.answer_evidence is None:
+                    continue
+                case_id = self.ledger.case_id_for_candidate(peer.candidate_id)
+                case = cases[case_id] = self.ledger.current_case(dataset_id, case_id)
+                if peer.state in {CandidateState.REJECTED, CandidateState.BLOCKED}:
+                    continue
+                if not _matches_case(peer, case) or not targets[peer.target_id].generation_eligible:
+                    continue
+                answer = gold.for_case(case_id).payload.answer
+                if (
+                    answer != self.ledger.gold_answer_from_candidate(peer.answer_evidence)
+                    or self._failed_gate_ids(peer.question, answer, peer.gates)
+                ):
+                    continue
+                peers.append(
+                    {
+                        "candidate_id": peer.candidate_id,
+                        "question": peer.question,
+                        "expected_answer": answer.model_dump(mode="json"),
+                        "required_evidence_capability": targets[peer.target_id].capability,
+                    }
+                )
+            return QualityBatch(
+                dataset=current,
+                versions=versions,
+                candidates=MappingProxyType(candidates),
+                cases=MappingProxyType(cases),
+                gold=gold,
+                targets=MappingProxyType(targets),
+                records=MappingProxyType({
+                    str(row["object_id"]): row for row in self._records(dataset_id)
+                }),
+                relations=tuple(self._canonical_relations(current)),
+                peers=tuple(peers),
+            )
+
     def assess_candidate_semantically(
         self,
         dataset: AuthoringDataset,
@@ -1946,21 +2018,40 @@ class AuthoringWorkflow:
     ) -> CandidateQualityAssessment:
         """Persist an LLM proposal that can never become release authority."""
 
-        candidate = self.get_candidate(dataset, candidate_id)
+        return self._assess_from_batch(
+            self._prepare_quality_batch(dataset),
+            candidate_id=candidate_id,
+            provider=provider,
+            seed=seed,
+            remote_consent=remote_consent,
+            timeout_seconds=timeout_seconds,
+        )
+
+    def _assess_from_batch(
+        self,
+        batch: QualityBatch,
+        *,
+        candidate_id: str,
+        provider: DiscoveryMethod,
+        seed: int,
+        remote_consent: bool,
+        timeout_seconds: float,
+    ) -> CandidateQualityAssessment:
+        dataset = batch.dataset
+        if not batch.versions.current():
+            raise QualityInputsChanged("quality inputs changed before semantic review")
+        candidate = batch.candidates[candidate_id]
         if candidate.answer_evidence is None:
             raise AuthoringWorkflowError("candidate has no answer/evidence resolution")
-        current = self._quality_input(dataset, candidate)
+        current = self._quality_input(dataset, candidate, batch=batch)
         if current.failed_gates:
             raise AuthoringWorkflowError("structurally blocked candidates are not sent to semantic review")
-        alternatives = self._alternative_evidence(dataset, candidate, current)
+        alternatives = self._alternative_evidence(dataset, candidate, current, batch=batch)
         gold = current.gold
         proposed_gold_ids = {
             item.canonical_object_id for item in gold.payload.evidence
         }
-        records = {
-            str(item["object_id"]): item
-            for item in self._records(dataset.authoring_dataset_id)
-        }
+        records = batch.records
         source_ids = sorted(
             {
                 *current.case.draft.source_object_ids,
@@ -1980,36 +2071,9 @@ class AuthoringWorkflow:
             for object_id in source_ids
             if object_id in records
         ]
-        duplicate_candidates = []
-        for peer in self.list_candidates(dataset):
-            if (
-                peer.candidate_id == candidate.candidate_id
-                or peer.state in {CandidateState.REJECTED, CandidateState.BLOCKED}
-                or peer.answer_evidence is None
-            ):
-                continue
-            peer_case_id = self.ledger.case_id_for_candidate(peer.candidate_id)
-            peer_case = self.ledger.current_case(dataset.authoring_dataset_id, peer_case_id)
-            if not _matches_case(peer, peer_case):
-                continue
-            peer_gold = self.ledger.current_gold_for_case(
-                dataset.authoring_dataset_id, peer_case_id
-            )
-            if (
-                peer_gold.payload.answer != self.ledger.gold_answer_from_candidate(peer.answer_evidence)
-                or self._failed_gate_ids(peer.question, peer_gold.payload.answer, peer.gates)
-            ):
-                continue
-            duplicate_candidates.append(
-                {
-                    "candidate_id": peer.candidate_id,
-                    "question": peer.question,
-                    "expected_answer": peer_gold.payload.answer.model_dump(mode="json"),
-                    "required_evidence_capability": self._target(
-                        dataset, peer.target_id
-                    ).capability,
-                }
-            )
+        duplicate_candidates = [
+            row for row in batch.peers if row["candidate_id"] != candidate_id
+        ]
         prompt = (
             "Assess one proposed RAG benchmark Case. Return JSON with overall_reason, "
             "gold_completeness, and findings. findings must be a JSON object with exactly "
@@ -2149,7 +2213,10 @@ class AuthoringWorkflow:
             model_identity=str(metadata["model"]),
             prompt_digest=str(metadata["prompt_digest"]),
         )
-        return self._save_quality_assessment(dataset, assessment)
+        with self._editing(dataset) as current_dataset:
+            if not batch.versions.current():
+                raise QualityInputsChanged("quality inputs changed during semantic review")
+            return self._save_quality_assessment(current_dataset, assessment)
 
     def create_quality_assessment_job(
         self,
@@ -2417,6 +2484,7 @@ class AuthoringWorkflow:
                 }
             )
         )
+        batch = None
         for index, item in enumerate(job.items):
             job = self.get_quality_assessment_job(dataset, job_id=job_id)
             if job.cancel_requested:
@@ -2435,8 +2503,10 @@ class AuthoringWorkflow:
             values[index] = running
             job = self._save_quality_assessment_job(job.model_copy(update={"items": values}))
             try:
-                assessment = self.assess_candidate_semantically(
-                    self.store.get(dataset.authoring_dataset_id),
+                if batch is None:
+                    batch = self._prepare_quality_batch(dataset)
+                assessment = self._assess_from_batch(
+                    batch,
                     candidate_id=item.candidate_id,
                     provider=job.provider,
                     seed=job.seed,
@@ -3455,6 +3525,8 @@ class AuthoringWorkflow:
     @staticmethod
     def _generation_failure(exc: Exception) -> tuple[str, str]:
         detail = str(exc).strip() or exc.__class__.__name__
+        if isinstance(exc, QualityInputsChanged):
+            return "quality_inputs_changed", detail
         if isinstance(exc, ProposalProviderError):
             return exc.code, detail
         if isinstance(exc, AuthoringWorkflowError):
@@ -5180,14 +5252,17 @@ class AuthoringWorkflow:
     def _require_generation_eligible_target(
         self, dataset: AuthoringDataset, target_id: str
     ) -> BenchmarkTargetCandidate:
-        target = self._target(dataset, target_id)
+        return self._eligible_target(self._target(dataset, target_id))
+
+    @staticmethod
+    def _eligible_target(target: BenchmarkTargetCandidate) -> BenchmarkTargetCandidate:
         if target.generation_eligible:
             return target
         latest = target.admission_assessments[-1] if target.admission_assessments else None
         result = latest.assessment_result.value if latest is not None else "UNASSESSED"
         reasons = ",".join(latest.reason_codes) if latest is not None else "legacy_unassessed"
         raise AuthoringWorkflowError(
-            f"target {target_id} is not generation-eligible "
+            f"target {target.target_id} is not generation-eligible "
             f"(admission_state={target.admission_state.value}, assessment_result={result}, reasons={reasons})"
         )
 

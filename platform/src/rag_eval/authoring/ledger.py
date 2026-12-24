@@ -11,7 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
@@ -384,6 +384,27 @@ class LedgerEvent(LedgerModel):
     actor: str = Field(min_length=1)
     reason: str = Field(min_length=1)
     created_at: datetime
+
+
+class CurrentGold:
+    """Resolve the one live Gold per Case after applying supersession records."""
+
+    def __init__(self, revisions: Iterable[GoldRevision], supersessions: Iterable[Supersession]):
+        superseded = {
+            item.superseded_revision_id
+            for item in supersessions
+            if item.target_kind == TargetKind.GOLD
+        }
+        self._by_case: dict[str, list[GoldRevision]] = {}
+        for revision in revisions:
+            if revision.gold_revision_id not in superseded:
+                self._by_case.setdefault(revision.case_id, []).append(revision)
+
+    def for_case(self, case_id: str) -> GoldRevision:
+        candidates = self._by_case.get(case_id, [])
+        if len(candidates) != 1:
+            raise LedgerError("case must have exactly one current Gold revision")
+        return candidates[0]
 
 
 class AuthoringLedger:
@@ -875,23 +896,17 @@ class AuthoringLedger:
             raise LedgerError("unknown Gold")
         return history[-1]
 
-    def current_gold_for_case(self, dataset_id: str, case_id: str) -> GoldRevision:
-        candidates: list[GoldRevision] = []
+    def current_gold_index(self, dataset_id: str) -> CurrentGold:
         root = self._root(dataset_id) / "gold"
-        for entity in sorted(root.iterdir()):
-            if entity.is_dir():
-                current = self.gold_history(dataset_id, entity.name)[-1]
-                if current.case_id == case_id:
-                    candidates.append(current)
-        superseded = {
-            item.superseded_revision_id
-            for item in self.list_supersessions(dataset_id)
-            if item.target_kind == TargetKind.GOLD
-        }
-        candidates = [item for item in candidates if item.gold_revision_id not in superseded]
-        if len(candidates) != 1:
-            raise LedgerError("case must have exactly one current Gold revision")
-        return candidates[0]
+        revisions = (
+            self.current_gold(dataset_id, entity.name)
+            for entity in sorted(root.iterdir())
+            if entity.is_dir()
+        )
+        return CurrentGold(revisions, self.list_supersessions(dataset_id))
+
+    def current_gold_for_case(self, dataset_id: str, case_id: str) -> GoldRevision:
+        return self.current_gold_index(dataset_id).for_case(case_id)
 
     def get_case_revision(self, dataset_id: str, revision_id: str) -> CaseRevision:
         """Load one immutable Case revision by its formal revision ID."""
