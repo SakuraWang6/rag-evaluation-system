@@ -5,6 +5,7 @@ matrix. Keep the signed engine routes, one-use callback, inference, immutable
 publication, read verification and serialization on the production path.
 """
 
+import json
 import os
 import socket
 import sys
@@ -16,6 +17,7 @@ import uvicorn
 
 from rag_eval.managed import reports
 from rag_eval.managed.api import create_managed_app
+from rag_eval.managed.inference import InferencePlan
 from tests.rag_eval_platform.managed_fixture import fixture
 from tests.rag_eval_platform.test_managed_inference import guarded_parameters
 from tests.rag_eval_platform.test_managed_reports import DIGEST, _paired_study
@@ -30,6 +32,12 @@ def serve(home: Path, size: int, stride: int, resamples: int):
         plan=guarded_parameters(resamples=resamples),
         counts=lambda i: (1, 1, 0, int(i % size % stride == 0)),
     )
+    # Expose actual Python bounds to the Java test even on small, routine runs.
+    limits = {
+        "documents": reports.MAX_DOCUMENTS,
+        "resamples": InferencePlan.model_json_schema()["properties"]["resamples"]["maximum"],
+    }
+    (home / "limits.json").write_text(json.dumps(limits))
     (home / "request.json").write_text(batch.model_dump_json())
     dispatch = SimpleNamespace(authorization=DIGEST)
     pins = {pin.run_id: pin for pin in batch.runs}

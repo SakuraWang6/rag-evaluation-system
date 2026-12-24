@@ -38,7 +38,8 @@ class ReportTransportTest {
         var cases = Stream.of(Arguments.of(5_110, 14, 2_000), Arguments.of(1_789, 10, 50_000));
         // Opt in to both ceilings together without slowing the regular unit suite.
         if (Boolean.getBoolean("rageval.it.maxReport")) {
-            return Stream.concat(cases, Stream.of(Arguments.of(ReportCapacity.MAX_DOCUMENTS / 2, 14, 50_000)));
+            return Stream.concat(cases, Stream.of(
+                    Arguments.of(ReportCapacity.MAX_DOCUMENTS / 2, 14, StudyProtocol.MAX_RESAMPLES)));
         }
         return cases;
     }
@@ -72,6 +73,7 @@ class ReportTransportTest {
                 var endpoint = URI.create("http://127.0.0.1:" + Files.readString(home.resolve("port")));
                 var client = new PythonClient(endpoint, mapper, tokens);
                 byte[] payload = Files.readAllBytes(home.resolve("request.json"));
+                verifyProtocolLimits(payload, n, draws);
                 long start = System.nanoTime();
                 var version = client.report(true, payload);
                 long ms = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
@@ -92,6 +94,7 @@ class ReportTransportTest {
                 if (n >= 5_110) {
                     assertThat(bytes).isGreaterThan(4 * 1024 * 1024);
                 }
+                assertThat(result.at("/inference/resamples").intValue()).isEqualTo(draws);
                 assertThat(result.at("/inference/effect").asText()).isEqualTo("BOTH_DOMAINS_IMPROVED");
                 assertThat(result.required("domains")).hasSize(2);
                 for (var domain : result.required("domains")) {
@@ -125,6 +128,24 @@ class ReportTransportTest {
         } finally {
             control.stop(0);
         }
+    }
+
+    private void verifyProtocolLimits(byte[] payload, int documentsPerDomain, int draws) throws Exception {
+        var limits = mapper.readTree(home.resolve("limits.json").toFile());
+        assertThat(limits.required("documents").intValue()).isEqualTo(ReportCapacity.MAX_DOCUMENTS);
+        assertThat(limits.required("resamples").intValue()).isEqualTo(StudyProtocol.MAX_RESAMPLES);
+        assertThat(ReportCapacity.MAX_DOCUMENTS % 2).isZero();
+        var analysis = mapper.readTree(payload).required("analysis");
+        var inference = (ObjectNode) analysis.required("inference");
+        assertThat(inference.required("resamples").intValue()).isEqualTo(draws);
+        assertThat(inference.required("domains")).hasSize(2);
+        if (documentsPerDomain * 2 == ReportCapacity.MAX_DOCUMENTS) {
+            assertThat(draws).isEqualTo(StudyProtocol.MAX_RESAMPLES);
+        }
+        inference.put("resamples", StudyProtocol.MAX_RESAMPLES);
+        StudyProtocol.frozen(analysis);
+        inference.put("resamples", StudyProtocol.MAX_RESAMPLES + 1);
+        assertThatThrownBy(() -> StudyProtocol.frozen(analysis)).hasMessage("INVALID_INFERENCE_PLAN");
     }
 
     private Process engine(int port, int n, int stride, int draws) throws Exception {

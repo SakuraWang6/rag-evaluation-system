@@ -14,6 +14,7 @@ import java.util.stream.StreamSupport;
 
 /** Both services load the same packaged registry. Request data cannot define or relax a role. */
 record StudyProtocol(JsonNode definition) {
+    static final int MAX_RESAMPLES = 100_000;
     static final List<String> QUERY_LIMITS = List.of("retrieval_candidate_k", "final_context_k", "max_context_tokens");
     private static final JsonNode CATALOG = load();
 
@@ -64,7 +65,7 @@ record StudyProtocol(JsonNode definition) {
                 && "holm".equals(field(analysis, "correction"))
                 && analysis.path("exclusions").isEmpty(), 422, "INVALID_INFERENCE_PLAN");
         decimal(plan, "confidence_level", 0.90, 0.99);
-        integer(plan, "resamples", 1000, 100_000);
+        integer(plan, "resamples", 1000, MAX_RESAMPLES);
         integer(plan, "seed", 0, Integer.MAX_VALUE);
         rules.fields().forEachRemaining(entry -> {
             var rule = entry.getValue();

@@ -35,6 +35,17 @@ def parameters(domains=("qasper", "tatqa"), **overrides):
     }
 
 
+def test_resample_protocol_ceiling_matches_published_contract():
+    maximum = InferencePlan.model_json_schema()["properties"]["resamples"]["maximum"]
+    assert maximum == 100_000
+    analysis = study_analysis()
+    analysis["inference"]["resamples"] = maximum
+    assert plan_for(analysis).resamples == maximum
+    analysis["inference"]["resamples"] = maximum + 1
+    with pytest.raises(ValidationError, match="resamples"):
+        plan_for(analysis)
+
+
 def guarded_parameters(**overrides):
     return parameters(
         version="document-bootstrap/2",

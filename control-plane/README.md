@@ -318,7 +318,7 @@ Java 向受控引擎提交的冻结正文上限为 48 MiB。读取完整报告�
 
 `./mvnw -f control-plane/pom.xml -Dtest=ReportTransportTest,St024Test test` 可从仓库根目录复核。其中前者以合成裁决代替真实作业和身份探测，通过签名 HTTP 请求执行冻结、授权回调、摘要校验、拒绝重放及撤销后读取。每域 5,110 篇、2,000 次重采样的两域结果超过 4 MiB，每域 1,789 篇另测 50,000 次重采样。后者用隔离数据库和模拟 Worker 验证实际审批、作业、披露与审计。两种测试都不访问正式封存材料。
 
-需要同时核对文档数与重采样次数的上限时，运行 `./mvnw -f control-plane/pom.xml -Drageval.it.maxReport=true -Dtest=ReportTransportTest test`。额外场景在两个领域各放入 6,000 篇单题文档，设置 50,000 次重采样。检查所有配对都能读回、重试结果不变、重复凭证和已撤销授权均被拒绝。
+需要同时核对文档数与重采样次数的上限时，运行 `./mvnw -f control-plane/pom.xml -Drageval.it.maxReport=true -Dtest=ReportTransportTest test`。额外场景在两个领域各放入 6,000 篇单题文档，设置 100,000 次重采样。检查所有配对都能读回、重试结果不变、重复凭证和已撤销授权均被拒绝。常规回归校验两端协议边界与报告所用的实际次数。[合成容量测量](../docs/research/HOLDOUT.md) 单列 50,000 次的历史耗时和 100,000 次的双上限耗时。
 
 大批量验收可单独运行 `./mvnw -f control-plane/pom.xml -Dtest=PlanBatchTransportTest,StudyBatchIntegrityTest,StudyCapacityIT,StudyMeteringCapacityIT test`。前两项检查签名分批和错误矩阵拒绝。[StudyCapacityIT](src/test/java/io/rageval/controlplane/StudyCapacityIT.java) 经 Java HTTP 完成两域登记、审批、手动启动、冻结、授权、索引与末题读取、撤销和审计。分别检查每域 5,110 篇各一题、每域 6,000 篇各五题的 A/B 对照。另测审批过程中首批出现冲突时，后批被拒绝且不扣额度。
 
