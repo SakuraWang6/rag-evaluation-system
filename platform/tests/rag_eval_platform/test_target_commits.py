@@ -11,6 +11,7 @@ from threading import Event
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+
 from rag_eval.api import create_app
 from rag_eval.authoring.models import (
     AnalysisJobPhase,
@@ -24,7 +25,6 @@ from rag_eval.authoring.quality import AdmissionState, AssessmentResult
 from rag_eval.authoring.service import AuthoringService
 from rag_eval.service import PlatformService
 from rag_eval.storage.layout import PlatformPaths
-
 from tests.rag_eval_platform.test_authoring import mini_docx
 
 

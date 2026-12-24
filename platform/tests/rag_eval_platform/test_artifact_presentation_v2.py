@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+
 from rag_eval.api import create_app
 from rag_eval.contracts.schema import PUBLIC_MODELS
 from rag_eval.runs import ArtifactV2Reader, ArtifactWriter
@@ -21,7 +22,6 @@ from rag_eval.runs.plans import (
 )
 from rag_eval.service import PlatformService
 from rag_eval.storage.layout import PlatformPaths
-
 from tests.rag_eval_platform.test_run_artifact_v2 import (
     _benchmark_identity,
     _evaluated_case,

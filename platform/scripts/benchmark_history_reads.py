@@ -24,6 +24,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from httpx import ASGITransport, AsyncClient
+
 from rag_eval.api import create_app
 from rag_eval.contracts.run import ExperimentSpec
 from rag_eval.jobs import JobRecord, JobStatus

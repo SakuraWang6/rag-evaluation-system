@@ -11,12 +11,12 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
+
 from rag_eval.api import create_app
 from rag_eval.jobs import JobStatus
 from rag_eval.runs import ArtifactV2Reader, RunRecordStateV2
 from rag_eval.service import PlatformService
 from rag_eval.storage.layout import PlatformPaths
-
 from tests.rag_eval_platform.test_adapter_manifests import DEMO
 from tests.rag_eval_platform.test_bundle_v3 import _release_context
 from tests.rag_eval_platform.test_executor_integration import require_loopback_bind

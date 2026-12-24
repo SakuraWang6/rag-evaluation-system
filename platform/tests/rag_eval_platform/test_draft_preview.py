@@ -8,10 +8,10 @@ from threading import Event
 
 import pytest
 from fastapi.testclient import TestClient
+
 from rag_eval.api import create_app
 from rag_eval.llm import LLMHealthStatus, LLMProviderConfig, LLMProviderKind
 from rag_eval.service import PlatformService
-
 from tests.rag_eval_platform.test_native_formal_cutover import (
     _mark_connection_ready,
     _native_draft,
