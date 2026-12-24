@@ -999,6 +999,18 @@ class AuthoringLedger:
         )
 
     @staticmethod
+    def gold_answer_from_candidate(value: AnswerEvidenceCandidate) -> GoldAnswer:
+        canonical = value.canonical_answer
+        return GoldAnswer(
+            kind=value.answer_kind,
+            canonical=tuple(canonical) if isinstance(canonical, list) else canonical,
+            accepted_values=tuple(value.accepted_values),
+            locale=value.locale,
+            unit=value.unit,
+            tolerance=str(value.tolerance) if value.tolerance is not None else None,
+        )
+
+    @staticmethod
     def gold_payload_from_candidate(value: AnswerEvidenceCandidate) -> GoldPayload:
         required: list[GoldEvidence] = []
         near_miss: list[GoldEvidence] = []
@@ -1029,7 +1041,6 @@ class AuthoringLedger:
                     ),
                 ),
             )
-        canonical = tuple(value.canonical_answer) if isinstance(value.canonical_answer, list) else value.canonical_answer
         dependencies: list[EvidenceDependency] = []
         # Legacy dependency graph entries do not have stable node identifiers.
         # Retain their ordered multi-hop assertion with new formal IDs rather
@@ -1044,14 +1055,7 @@ class AuthoringLedger:
                 )
             )
         return GoldPayload(
-            answer=GoldAnswer(
-                kind=value.answer_kind,
-                canonical=canonical,
-                accepted_values=tuple(value.accepted_values),
-                locale=value.locale,
-                unit=value.unit,
-                tolerance=str(value.tolerance) if value.tolerance is not None else None,
-            ),
+            answer=AuthoringLedger.gold_answer_from_candidate(value),
             evidence=evidence,
             mses_paths=paths,
             dependencies=tuple(dependencies),

@@ -1269,6 +1269,10 @@ class AuthoringWorkflow:
         return (
             candidate.version != assessment.candidate_version
             or current != assessment.binding
+            or (
+                assessment.assessment_result != AssessmentResult.FAIL
+                and bool(self._failed_gate_ids(candidate))
+            )
         )
 
     def _save_quality_assessment(
@@ -1295,6 +1299,15 @@ class AuthoringWorkflow:
         case_id = self.ledger.case_id_for_candidate(candidate.candidate_id)
         case = self.ledger.current_case(dataset.authoring_dataset_id, case_id)
         gold = self.ledger.current_gold_for_case(dataset.authoring_dataset_id, case_id)
+        # Never bind a candidate's gate result to an independently edited key.
+        if (
+            candidate.answer_evidence is None
+            or case.draft.question != candidate.question
+            or gold.payload.answer != self.ledger.gold_answer_from_candidate(candidate.answer_evidence)
+        ):
+            raise CandidateConflictError(
+                "candidate question or answer differs from the current Case or Gold; edit and review again"
+            )
         question = {
             "question": case.draft.question,
             "language": case.draft.language,
@@ -1648,7 +1661,7 @@ class AuthoringWorkflow:
         alternatives = self.discover_alternative_evidence(
             dataset, candidate_id=candidate_id
         )
-        failed_gates = {item.gate_id for item in candidate.gates if item.status == GateStatus.FAIL}
+        failed_gates = self._failed_gate_ids(candidate)
         duplicate_result, duplicate_reason = self._deterministic_duplicate_status(
             dataset, candidate
         )
@@ -1828,6 +1841,11 @@ class AuthoringWorkflow:
             audit_method=AuditMethod.HUMAN_VERIFIED,
             assessor_identity=reviewer.strip(),
         )
+        if assessment.human_release_eligible and (failed := self._failed_gate_ids(candidate)):
+            raise AuthoringWorkflowError(
+                f"failed quality gates: {', '.join(sorted(failed))}. "
+                "Edit the candidate and submit for review again"
+            )
         return self._save_quality_assessment(dataset, assessment)
 
     def assess_candidate_semantically(
@@ -1845,7 +1863,7 @@ class AuthoringWorkflow:
         candidate = self.get_candidate(dataset, candidate_id)
         if candidate.answer_evidence is None:
             raise AuthoringWorkflowError("candidate has no answer/evidence resolution")
-        if any(item.status == GateStatus.FAIL for item in candidate.gates):
+        if self._failed_gate_ids(candidate):
             raise AuthoringWorkflowError("structurally blocked candidates are not sent to semantic review")
         binding = self._quality_input_binding(dataset, candidate)
         alternatives = self.discover_alternative_evidence(
@@ -1881,15 +1899,19 @@ class AuthoringWorkflow:
         ]
         duplicate_candidates = []
         for peer in self.list_candidates(dataset):
-            if peer.candidate_id == candidate.candidate_id or peer.state in {
-                CandidateState.REJECTED,
-                CandidateState.BLOCKED,
-            }:
+            if (
+                peer.candidate_id == candidate.candidate_id
+                or peer.state in {CandidateState.REJECTED, CandidateState.BLOCKED}
+                or peer.answer_evidence is None
+                or self._failed_gate_ids(peer)
+            ):
                 continue
             peer_case_id = self.ledger.case_id_for_candidate(peer.candidate_id)
             peer_gold = self.ledger.current_gold_for_case(
                 dataset.authoring_dataset_id, peer_case_id
             )
+            if peer_gold.payload.answer != self.ledger.gold_answer_from_candidate(peer.answer_evidence):
+                continue
             duplicate_candidates.append(
                 {
                     "candidate_id": peer.candidate_id,
@@ -4625,6 +4647,30 @@ class AuthoringWorkflow:
             },
         )
 
+    def _failed_gate_ids(self, candidate: QuestionCandidate) -> set[str]:
+        # Existing failures require an edit. Recheck disclosure against today's
+        # rules without rerunning peer-dependent gates on a historical proposal.
+        failed = {gate.gate_id for gate in candidate.gates if gate.status == GateStatus.FAIL}
+        leakage = self._answer_leakage_gate(candidate)
+        if leakage.status == GateStatus.FAIL:
+            failed.add(leakage.gate_id)
+        return failed
+
+    def _answer_leakage_gate(self, candidate: QuestionCandidate) -> QualityGateResult:
+        answer = candidate.answer_evidence
+        if answer is None:
+            raise AuthoringWorkflowError("candidate has no answer/evidence resolution")
+        leaked_answers = disclosed_answers(
+            candidate.question, answer.canonical_answer, answer.accepted_values, answer.unit
+        )
+        return self._gate(
+            "answer_leakage",
+            GateStatus.FAIL if leaked_answers else GateStatus.PASS,
+            "question contains the proposed answer or an accepted alias"
+            if leaked_answers else "no direct answer or alias in the question",
+            {"matches": leaked_answers},
+        )
+
     def _run_gates(self, dataset: AuthoringDataset, candidate: QuestionCandidate) -> list[QualityGateResult]:
         assert candidate.answer_evidence is not None
         answer = candidate.answer_evidence
@@ -4637,16 +4683,7 @@ class AuthoringWorkflow:
         cue_values = [filename, Path(filename).stem, candidate.candidate_id.casefold(), dataset.document_id or ""] + candidate.source_object_ids
         leakage = [item for item in cue_values if item and _normalize(item) in question_norm]
         gates.append(self._gate("title_file_object_id_leakage", GateStatus.FAIL if leakage else GateStatus.PASS, "question exposes title/file/object identity" if leakage else "question contains no file or object-ID cue", {"matches": leakage}))
-        leaked_answers = disclosed_answers(
-            candidate.question, answer.canonical_answer, answer.accepted_values, answer.unit
-        )
-        gates.append(self._gate(
-            "answer_leakage",
-            GateStatus.FAIL if leaked_answers else GateStatus.PASS,
-            "question contains the proposed answer or an accepted alias"
-            if leaked_answers else "no direct answer or alias in the question",
-            {"matches": leaked_answers},
-        ))
+        gates.append(self._answer_leakage_gate(candidate))
         all_questions = [
             item
             for item in self.list_candidates(dataset)
