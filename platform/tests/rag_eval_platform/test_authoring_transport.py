@@ -556,3 +556,58 @@ def test_quality_job_excludes_candidates_of_superseded_targets(tmp_path, upstrea
     assert job["state"] == "partial"
     assert job["items"][0]["error_code"] == "target_not_generation_eligible"
     assert job["items"][1]["state"] == "succeeded"
+
+
+def test_terminal_quality_receipts_load_once_and_mark_only_the_edited_item_stale(
+    tmp_path, upstream, monkeypatch
+):
+    client, root, target, _ = _compatible(tmp_path, upstream)
+    rows = [
+        _resolved(client, root, target, question)
+        for question in ("表中延迟是多少毫秒？", "延迟指标对应的数值是多少？", "响应时长是多少？")
+    ]
+    upstream.answer_quality = True
+    response = client.post(
+        f"{root}/quality-jobs",
+        json={**REMOTE, "candidate_ids": [row["candidate_id"] for row in rows]},
+    )
+    assert response.status_code == 202, response.text
+    job = client.get(f"{root}/quality-jobs").json()[0]
+    assert job["state"] == "completed", job
+    subject = rows[1]
+    edit = client.post(
+        f"{root}/candidates/{subject['candidate_id']}/review",
+        json={
+            "expected_candidate_version": subject["version"],
+            "decision": "edit",
+            "reviewer": "editor",
+            "edited_question": "延迟指标值在表格中是多少？",
+        },
+    )
+    assert edit.status_code == 200, edit.text
+
+    reads = Counter()
+    io_open = io.open
+
+    def counted(file, mode="r", *args, **kwargs):
+        if "r" in mode and isinstance(file, Path) and file.suffix == ".json":
+            reads[file] += 1
+        return io_open(file, mode, *args, **kwargs)
+
+    with monkeypatch.context() as probe:
+        probe.setattr(io, "open", counted)
+        results = client.get(f"{root}/quality-jobs/{job['job_id']}/assessments")
+    assert results.status_code == 200, results.text
+    assert [item["assessment_id"] for item in results.json()] == [
+        item["assessment_id"] for item in job["items"]
+    ]
+    assert {item["candidate_id"]: item["stale"] for item in results.json()} == {
+        row["candidate_id"]: row == subject for row in rows
+    }
+    assessments = {path.stem for path in reads if path.parent.name == "quality-assessments"}
+    assert assessments == {item["assessment_id"] for item in job["items"]}
+    shared = [
+        count for path, count in reads.items()
+        if path.name == "targets.json" or "gold" in path.parts or path.stem in assessments
+    ]
+    assert max(shared) == 1

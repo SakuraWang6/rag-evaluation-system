@@ -9,6 +9,7 @@ import type {
   CandidateQualityAssessment,
   QualityDimension,
 } from '../types'
+import { isAuthoringJobActive } from './background'
 import { currentQualityAssessment, type AlternativeReviewDraft } from './review'
 
 interface ReviewDraft {
@@ -75,11 +76,34 @@ export function useCandidateReviews(dataset: AuthoringDataset | null, job: Autho
   }, [datasetId])
 
   useEffect(() => {
-    if (!job || job.authoring_dataset_id !== datasetId || ['queued', 'running'].includes(job.state)) return
-    for (const item of job.items) {
-      if (item.assessment_id) void load(item.candidate_id, 'load')
+    if (!job || !datasetId || job.authoring_dataset_id !== datasetId || isAuthoringJobActive(job)) return
+    const items = job.items.filter(item => item.state === 'succeeded' && item.assessment_id)
+    if (!items.length) return
+    const request = Symbol()
+    setReviews(current => {
+      const next = { ...current }
+      for (const item of items) next[item.candidate_id] = { request }
+      return next
+    })
+    const finish = (results: CandidateQualityAssessment[], error?: string) => {
+      const byId = new Map(results.map(result => [result.assessment_id, result]))
+      setReviews(current => {
+        const next = { ...current }
+        for (const { candidate_id: id, assessment_id } of items) {
+          if (current[id]?.request !== request) continue
+          const receipt = assessment_id && byId.get(assessment_id)
+          next[id] = receipt && receipt.candidate_id === id ? { assessments: [receipt] } : { error }
+        }
+        return next
+      })
     }
-  }, [datasetId, job?.job_id, job?.state, load])
+    let cancelled = false
+    void api.authoringQualityJobAssessments(datasetId, job.job_id).then(
+      results => { if (!cancelled) finish(results) },
+      cause => { if (!cancelled) finish([], cause instanceof Error ? cause.message : String(cause)) },
+    )
+    return () => { cancelled = true }
+  }, [datasetId, job?.job_id, job?.state])
 
   function invalidate(id: string) {
     setReviews(current => {

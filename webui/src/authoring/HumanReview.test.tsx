@@ -95,7 +95,7 @@ async function openReview(load: () => Response | Promise<Response> = () => Respo
     if (path.endsWith('-jobs')) return Response.json([])
     if (path.endsWith('/targets')) return Response.json([target])
     if (path.endsWith('/candidates')) return Response.json([candidate])
-    if (path.endsWith('/candidate-a/quality-assessments')) return load()
+    if (path.endsWith('/candidate-a/quality-assessments') || path.endsWith('/quality-jobs/completed-check/assessments')) return load()
     if (path.endsWith('/candidate-a/quality-assessments/structural')) return load()
     throw new Error('Unexpected request ' + path)
   })
@@ -371,7 +371,7 @@ it('shows a late assessment after the last quality poll without a manual reload'
           }],
         }])
       }
-      if (path.endsWith('/candidate-a/quality-assessments')) return pending
+      if (path.endsWith('/quality-jobs/check-candidates/assessments')) return pending
       if (path.endsWith('-jobs')) return Response.json([])
       if (path.endsWith('/targets')) return Response.json([target])
       if (path.endsWith('/candidates')) return Response.json([candidate])
@@ -450,4 +450,30 @@ it('keeps the created question and unsaved answer when a two-step manual submiss
   expect(mount.querySelector<HTMLTextAreaElement>('[placeholder="根据已冻结原文独立填写答案"]')?.value).toBe('杭州')
   await click('保存答案')
   expect(endpoints).toEqual(['candidates', 'resolve', 'resolve'])
+})
+
+it('loads exact results once per terminal quality job and leaves stale candidates unverified', async () => {
+  const ids = ['candidate-a', 'candidate-b']
+  const reads: string[] = []
+  vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+    const path = new URL(String(input)).pathname
+    if (path.endsWith('/quality-jobs')) return Response.json([{
+      authoring_dataset_id: 'manual', job_id: 'batch', state: 'completed',
+      requested_at: date, started_at: date, completed_at: date,
+      items: ids.map((candidate_id, i) => ({ candidate_id, assessment_id: 'receipt-' + i, state: 'succeeded' })),
+    }])
+    if (path.endsWith('-jobs')) return Response.json([])
+    if (path.endsWith('/targets')) return Response.json([target])
+    if (path.endsWith('/candidates')) return Response.json(ids.map(candidate_id => ({ ...candidate, candidate_id })))
+    reads.push(path)
+    return Response.json(ids.map((candidate_id, i) => ({
+      ...assessment, candidate_id, assessment_id: 'receipt-' + i, assessor_identity: 'assessor-' + i, stale: i === 1,
+    })))
+  })
+  await renderPage()
+  await click('继续编辑')
+  expect(reads).toHaveLength(1)
+  expect(reads[0]).toMatch(/\/manual\/quality-jobs\/batch\/assessments$/)
+  expect(mount.textContent).toContain('assessor-0')
+  expect(mount.textContent).not.toContain('assessor-1')
 })

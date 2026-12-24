@@ -1295,6 +1295,26 @@ def create_app(
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail="authoring dataset not found") from exc
 
+    @app.get(
+        "/api/v1/authoring/datasets/{authoring_dataset_id}/quality-jobs/{job_id}/assessments"
+    )
+    def authoring_quality_job_assessments(
+        authoring_dataset_id: str, job_id: str
+    ) -> list[dict[str, Any]]:
+        authoring = require_authoring()
+        try:
+            results = authoring.workflow.quality_job_results(
+                authoring.get(authoring_dataset_id), job_id
+            )
+            return [
+                {**assessment.model_dump(mode="json"), "stale": stale}
+                for assessment, stale in results
+            ]
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="quality job or input not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.post(
         "/api/v1/authoring/datasets/{authoring_dataset_id}/quality-jobs",
         status_code=202,

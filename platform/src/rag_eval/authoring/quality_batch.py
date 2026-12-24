@@ -95,15 +95,22 @@ class EvidenceRelations:
 
 
 @dataclass(frozen=True)
+class QualityIndex:
+    """Revision bindings for one assessment request or one job."""
+
+    candidates: Mapping[str, QuestionCandidate]
+    cases: Mapping[str, CaseRevision]
+    gold: CurrentGold
+    targets: Mapping[str, BenchmarkTargetCandidate]
+
+
+@dataclass(frozen=True)
 class QualityBatch:
     """One job's read-only inputs. Do not share them across jobs or retries."""
 
     dataset: AuthoringDataset
     versions: QualityInputVersions
-    candidates: Mapping[str, QuestionCandidate]
-    cases: Mapping[str, CaseRevision]
-    gold: CurrentGold
-    targets: Mapping[str, BenchmarkTargetCandidate]
+    index: QualityIndex
     records: Mapping[str, dict[str, Any]]
     relations: EvidenceRelations
     peers: tuple[dict[str, Any], ...]
