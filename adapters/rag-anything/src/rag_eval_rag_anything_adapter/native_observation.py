@@ -162,6 +162,7 @@ class RuntimeQueryCapture:
 class _CanonicalTextObject:
     object_id: str
     object_type: str
+    parent_block_id: str | None
     representation_status: str
     witness: str | None
     locator: SourceSpan
@@ -252,6 +253,14 @@ def _source_span(record: Mapping[str, Any]) -> SourceSpan | None:
         return SourceSpan.model_validate(spans[0])
     except (TypeError, ValueError):
         return None
+
+
+def _parent_block_id(record: Mapping[str, Any], locator: SourceSpan) -> str | None:
+    block_id = locator.coordinates.get("block_id")
+    attributes = record.get("attributes", {})
+    if not isinstance(block_id, str) or not isinstance(attributes, Mapping):
+        return None
+    return block_id if attributes.get("block_id", block_id) == block_id else None
 
 
 def _canonical_extent(
@@ -353,6 +362,7 @@ def _load_canonical_objects(
             _CanonicalTextObject(
                 object_id=object_id,
                 object_type=object_type,
+                parent_block_id=_parent_block_id(record, locator),
                 representation_status=representation_status,
                 witness=witness,
                 locator=locator,
@@ -377,6 +387,28 @@ def _load_canonical_objects(
                 )
             )
     return tuple(objects), expected_digest, tuple(diagnostics)
+
+
+def _is_full_block_span(
+    item: _CanonicalTextObject, blocks: Mapping[str, _CanonicalTextObject]
+) -> bool:
+    """A whole-block span is another view of the same DOCX source occurrence."""
+
+    if item.object_type != "text_span" or not item.witness or not item.parent_block_id:
+        return False
+    span = item.locator
+    block = blocks.get(item.parent_block_id)
+    if block is None or block.witness != item.witness:
+        return False
+    parent = block.locator
+    ordinal = span.coordinates.get("body_ordinal")
+    return (
+        ordinal is not None
+        and ordinal == parent.coordinates.get("body_ordinal")
+        and span.part == parent.part
+        and span.text_start == parent.text_start == 0
+        and span.text_end == parent.text_end == len(item.witness)
+    )
 
 
 def _native_lineage(
@@ -585,7 +617,16 @@ def build_native_observation_snapshot(
     edges: list[ProvenanceEdge] = []
     mappings: list[CanonicalMappingRecord] = []
     diagnostics = [*catalog_diagnostics, *runtime_diagnostics]
-    source_counts = Counter(item.witness for item in objects if item.supported)
+    blocks = {
+        item.object_id: item
+        for item in objects
+        if item.supported and item.object_type in {"paragraph", "heading"}
+    }
+    source_counts = Counter(
+        item.witness
+        for item in objects
+        if item.supported and not _is_full_block_span(item, blocks)
+    )
 
     for item in sorted(objects, key=lambda value: value.object_id):
         item_edges: list[ProvenanceEdge] = []

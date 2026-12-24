@@ -1552,6 +1552,7 @@ def _native_lineage_runtime_chunk_mapping(
             seen.add(item.object_id)
     if ambiguous_atoms:
         base["ambiguous_objects"] = ambiguous_atoms
+    witness_failures.extend(table_witness_failures)
     if witness_failures:
         base["witness_failures"] = witness_failures
     if unmatched_objects:
@@ -1587,7 +1588,6 @@ def _native_lineage_runtime_chunk_mapping(
     base["lineage_status"] = base["provenance_status"]
     if table_witness_failures:
         base["reason"] = "native_table_source_value_witness_mismatch"
-        base["witness_failures"] = table_witness_failures
     elif ambiguous_atoms:
         base["reason"] = "ambiguous_native_structural_locator"
     elif witness_failures:

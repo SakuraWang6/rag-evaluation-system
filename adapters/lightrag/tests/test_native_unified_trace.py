@@ -6,6 +6,21 @@ import json
 from functools import partial
 
 from rag_eval.adapters.observation_tck import assert_unified_observation_tck
+from rag_eval.contracts.benchmark import (
+    BenchmarkAnswerKindV2,
+    BenchmarkAnswerV2,
+    BenchmarkEvidenceRoleV2,
+    BenchmarkEvidenceV2,
+    BenchmarkGoldV2,
+    BenchmarkMsesClauseV2,
+    BenchmarkMsesPathV2,
+    BenchmarkSourceIdentityV2,
+)
+from rag_eval.contracts.canonical import (
+    CANONICAL_SCHEMA_VERSION,
+    CanonicalObjectType,
+    SourceSpan,
+)
 from rag_eval.contracts.native import (
     IngestionReceiptV2,
     NativeQueryV2,
@@ -14,12 +29,14 @@ from rag_eval.contracts.native import (
 from rag_eval.contracts.observation import (
     AdapterRunResultV2,
     ContentObservation,
+    MappingDiagnosticStatus,
     ObservationCompleteness,
     ObservationStatus,
     ReverseMappingStatus,
     StageName,
     StageTransitionMode,
 )
+from rag_eval.evaluation.unified.models import EvaluationMetricStatus, FailureKind
 from rag_eval_lightrag_adapter.adapter import (
     ADAPTER_VERSION,
     LightRAGAdapter,
@@ -435,6 +452,113 @@ def test_sparse_tables_keep_exact_merged_cells_and_chunk_membership() -> None:
         "edge_count": 108,
         "canonical_record_count": 74,
     }
+
+
+def _logical_cell_gold(document: NativeDocxDocumentMap, cell_id: str) -> BenchmarkGoldV2:
+    cell = next(item for item in document.objects if item.object_id == cell_id)
+    coordinates = dict(cell.locator)
+    part = coordinates.pop("part")
+    return BenchmarkGoldV2(
+        gold_id="gold",
+        gold_revision_id="g-1",
+        case_id="case-1",
+        case_revision_id="c-1",
+        source_identity=BenchmarkSourceIdentityV2(
+            document_id=document.document_id,
+            source_sha256=document.source_sha256,
+            canonical_schema_version=CANONICAL_SCHEMA_VERSION,
+            canonical_digest=document.canonical_digest,
+            canonical_catalog_sha256=document.canonical_sidecar_sha256,
+            parser_identity="fixture-parser/1",
+            canonicalizer_identity=document.canonicalizer,
+            configuration_digest="d" * 64,
+        ),
+        answer=BenchmarkAnswerV2(
+            kind=BenchmarkAnswerKindV2.TEXT, canonical=cell.canonical_value
+        ),
+        evidence=(
+            BenchmarkEvidenceV2(
+                evidence_id="proof",
+                document_id=document.document_id,
+                canonical_object_id=cell_id,
+                role=BenchmarkEvidenceRoleV2.REQUIRED,
+                canonical_object_type=CanonicalObjectType.LOGICAL_CELL,
+                source_spans=(SourceSpan(part=part, coordinates=coordinates),),
+                canonical_value=cell.canonical_value,
+                canonical_witness_sha256=cell.witness_sha256,
+            ),
+        ),
+        mses_paths=(
+            BenchmarkMsesPathV2(
+                path_id="path",
+                clauses=(
+                    BenchmarkMsesClauseV2(clause_id="first", alternatives=("proof",)),
+                ),
+            ),
+        ),
+    )
+
+
+def test_table_witness_failure_cannot_hide_a_failed_cell_in_the_same_chunk(
+    evaluate_native_result,
+) -> None:
+    document, chunks = sparse_tables(table_count=1, row_pairs=1, width=2)
+    for chunk in chunks.values():
+        table = chunk["lineage"]["atoms"][0]
+        for witness in (table, table["cells"][0]):
+            witness.update(source_value="changed", source_value_sha256=_sha("changed"))
+    snapshot = observe_sparse_tables(document, chunks)
+    rows = [
+        {
+            "rank": rank,
+            "native_id": chunk_id,
+            "content": chunk["content"],
+            "lineage_sha256": snapshot.runtime_mappings[chunk_id]["lineage_sha256"],
+        }
+        for rank, (chunk_id, chunk) in enumerate(chunks.items(), 1)
+    ]
+    result = build_native_run_result_v2(
+        snapshot=snapshot,
+        case_id="case-1",
+        retrieval_stages={
+            stage: rows
+            for stage in ("raw_retrieval", "ranked_retrieval", "final_context")
+        },
+        final_prompt="prompt",
+        answer=ContentObservation.observed("table-0-0-0"),
+        candidate_cutoff=5,
+        ranked_cutoff=5,
+        context_cutoff=5,
+        generate_answer=True,
+    )
+    case = evaluate_native_result(
+        result,
+        _logical_cell_gold(document, "table-0-0-0-logical"),
+        adapter_id="lightrag",
+        depth=5,
+    )
+    for metric_id in (
+        "ranked_evidence_coverage@5",
+        "ranked_complete_evidence_recall@5",
+        "ranked_complete_evidence_mrr@5",
+    ):
+        metric = case.evaluation.metric(metric_id)
+        assert metric.value is None
+        assert metric.status == EvaluationMetricStatus.UNAVAILABLE
+    assert case.evaluation.failure is not None
+    assert case.evaluation.failure.kind == FailureKind.UNOBSERVABLE
+    assert {
+        item.canonical_object_id
+        for item in result.trace.mapping_diagnostics
+        if item.status == MappingDiagnosticStatus.CORRUPTED
+    } == {"table-0", "table-0-0-0-origin", "table-0-0-0-continuation"}
+    neighbor = evaluate_native_result(
+        result,
+        _logical_cell_gold(document, "table-0-0-1-logical"),
+        adapter_id="lightrag",
+        depth=5,
+    )
+    assert neighbor.evaluation.metric("ranked_complete_evidence_recall@5").value == 1
 
 
 def test_split_merged_table_chunks_union_to_complete_logical_evidence() -> None:

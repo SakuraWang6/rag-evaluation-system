@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import zipfile
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,6 +10,7 @@ from typing import ClassVar
 
 import pytest
 from rag_eval.adapters.observation_tck import assert_unified_observation_tck
+from rag_eval.authoring.canonical import DocxCanonicalizer
 from rag_eval.contracts.benchmark import (
     BenchmarkAnswerKindV2,
     BenchmarkAnswerV2,
@@ -18,8 +20,14 @@ from rag_eval.contracts.benchmark import (
     BenchmarkMsesClauseV2,
     BenchmarkMsesPathV2,
     BenchmarkSourceIdentityV2,
+    native_canonical_catalog_bytes,
 )
-from rag_eval.contracts.canonical import CanonicalObjectType, SourceSpan
+from rag_eval.contracts.canonical import (
+    CanonicalDocument,
+    CanonicalObject,
+    CanonicalObjectType,
+    SourceSpan,
+)
 from rag_eval.contracts.native import (
     NativeQueryV2,
     OriginalDocumentV2,
@@ -140,10 +148,14 @@ def _write_native_inputs(
         ),
         encoding="utf-8",
     )
+    return _native_inputs(docx, sidecar, document_id="doc-1", full_text=full_text)
+
+
+def _native_inputs(docx: Path, sidecar: Path, *, document_id: str, full_text: str):
     context = ResolvedAdapterConfigV2(
         run_id="run-native",
-        work_dir=str(tmp_path / "work"),
-        source_dir=str(source),
+        work_dir=str(docx.parent.parent / "work"),
+        source_dir=str(docx.parent),
         platform_version="0.1.0",
         seed=0,
         repetition=1,
@@ -151,9 +163,9 @@ def _write_native_inputs(
         adapter_config_digest=digest_json({}),
     )
     document = OriginalDocumentV2(
-        document_id="doc-1",
+        document_id=document_id,
         source_path=docx.name,
-        source_sha256=source_sha256,
+        source_sha256=_sha(docx.read_bytes()),
         original_name="source.docx",
         canonical_catalog_path=sidecar.name,
         canonical_catalog_sha256=_sha(sidecar.read_bytes()),
@@ -162,20 +174,20 @@ def _write_native_inputs(
         chunks={
             "chunk-a": {
                 "content": "alpha beta ",
-                "full_doc_id": "doc-1",
+                "full_doc_id": document_id,
                 "chunk_order_index": 0,
                 "tokens": 3,
                 "file_path": "source.docx",
             },
             "chunk-b": {
                 "content": "beta gamma",
-                "full_doc_id": "doc-1",
+                "full_doc_id": document_id,
                 "chunk_order_index": 1,
                 "tokens": 2,
                 "file_path": "source.docx",
             },
         },
-        full_documents={"doc-1": full_text},
+        full_documents={document_id: full_text},
         storage_identity="JsonKVStorage",
     )
     return context, document, capture
@@ -563,14 +575,26 @@ async def test_adapter_emits_typed_native_trace_and_unions_split_evidence(
     assert scored.metric("ranked_complete_evidence_mrr@5").value == 0.5
 
 
-def _paragraph_gold(document: OriginalDocumentV2) -> BenchmarkGoldV2:
+def _paragraph_gold(
+    document: OriginalDocumentV2,
+    *,
+    item: CanonicalObject | None = None,
+    source_identity: BenchmarkSourceIdentityV2 | None = None,
+) -> BenchmarkGoldV2:
+    value = item.canonical_value if item else "alpha beta gamma"
+    spans = (
+        item.provenance.source_spans
+        if item
+        else (SourceSpan(part="word/document.xml", coordinates={"body_ordinal": 1}),)
+    )
     return BenchmarkGoldV2(
         gold_id="gold-1",
         gold_revision_id="gold-revision-1",
         case_id="case-1",
         case_revision_id="case-revision-1",
-        source_identity=BenchmarkSourceIdentityV2(
-            document_id="doc-1",
+        source_identity=source_identity
+        or BenchmarkSourceIdentityV2(
+            document_id=document.document_id,
             source_sha256=document.source_sha256,
             canonical_schema_version="1.3",
             canonical_digest="c" * 64,
@@ -586,18 +610,15 @@ def _paragraph_gold(document: OriginalDocumentV2) -> BenchmarkGoldV2:
         evidence=(
             BenchmarkEvidenceV2(
                 evidence_id="evidence-1",
-                document_id="doc-1",
-                canonical_object_id="paragraph-1",
+                document_id=document.document_id,
+                canonical_object_id=item.object_id if item else "paragraph-1",
                 role=BenchmarkEvidenceRoleV2.REQUIRED,
-                canonical_object_type=CanonicalObjectType.PARAGRAPH,
-                source_spans=(
-                    SourceSpan(
-                        part="word/document.xml",
-                        coordinates={"body_ordinal": 1},
-                    ),
-                ),
-                canonical_value="alpha beta gamma",
-                canonical_witness_sha256=_sha("alpha beta gamma"),
+                canonical_object_type=item.object_type
+                if item
+                else CanonicalObjectType.PARAGRAPH,
+                source_spans=spans,
+                canonical_value=value,
+                canonical_witness_sha256=_sha(value),
             ),
         ),
         mses_paths=(
@@ -611,6 +632,129 @@ def _paragraph_gold(document: OriginalDocumentV2) -> BenchmarkGoldV2:
                 ),
             ),
         ),
+    )
+
+
+def _authored_inputs(tmp_path: Path, style: str):
+    source = tmp_path / "source"
+    source.mkdir()
+    docx = source / "source.docx"
+    with zipfile.ZipFile(docx, "w") as package:
+        package.writestr(
+            zipfile.ZipInfo("word/document.xml"),
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            f'<w:body><w:p><w:pPr><w:pStyle w:val="{style}"/></w:pPr>'
+            "<w:r><w:t>alpha beta gamma</w:t></w:r></w:p></w:body></w:document>",
+        )
+    built = DocxCanonicalizer().canonicalize(
+        source_path=docx,
+        output_root=tmp_path / "snapshot",
+        source_sha256=_sha(docx.read_bytes()),
+        configuration_digest="a" * 64,
+    )
+    canonical = CanonicalDocument.model_validate(
+        {
+            "manifest": json.loads(built.contract_manifest_path.read_bytes()),
+            "objects": [
+                json.loads(line)
+                for line in built.contract_objects_path.read_bytes().splitlines()
+            ],
+            "relations": [
+                json.loads(line)
+                for line in built.contract_relations_path.read_bytes().splitlines()
+            ],
+        }
+    )
+    sidecar = source / "canonical.jsonl"
+    sidecar.write_bytes(native_canonical_catalog_bytes(canonical))
+    return canonical, _native_inputs(
+        docx, sidecar, document_id=built.document_id, full_text="alpha beta gamma"
+    )
+
+
+@pytest.mark.parametrize(
+    ("style", "parent_type", "gold_type"),
+    [
+        ("Normal", "paragraph", "paragraph"),
+        ("Normal", "paragraph", "text_span"),
+        ("Heading1", "heading", "text_span"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_authored_block_and_its_full_text_span_share_one_source_occurrence(
+    monkeypatch, tmp_path, evaluate_native_result, style, parent_type, gold_type
+):
+    canonical, inputs = _authored_inputs(tmp_path, style)
+    context, document, ingestion = inputs
+    result = await _observe_paragraphs(monkeypatch, context, document, ingestion)
+    manifest = canonical.manifest
+    source_identity = BenchmarkSourceIdentityV2(
+        document_id=manifest.document_id,
+        source_sha256=manifest.source_sha256,
+        canonical_schema_version=manifest.schema_version,
+        canonical_digest=manifest.canonical_digest,
+        canonical_catalog_sha256=document.canonical_catalog_sha256,
+        parser_identity=manifest.parser_identity,
+        canonicalizer_identity=manifest.canonicalizer_identity,
+        configuration_digest=manifest.configuration_digest,
+    )
+    by_type = {item.object_type: item for item in canonical.objects}
+    assert by_type[gold_type].gold_evidence_eligible
+    gold = _paragraph_gold(
+        document, item=by_type[gold_type], source_identity=source_identity
+    )
+    case = evaluate_native_result(result, gold, adapter_id="rag-anything", depth=5)
+    assert case.evaluation.metric("ranked_evidence_coverage@5").value == 1
+    assert case.evaluation.metric("ranked_complete_evidence_recall@5").value == 1
+    assert case.evaluation.metric("ranked_complete_evidence_mrr@5").value == 0.5
+    assert len(result.trace.ranked_retrieval.items) == 2
+    assert {
+        item.canonical_object_id: item.native_chunk_ids
+        for item in result.trace.canonical_mapping_records
+        if item.reverse_mapping_status == ReverseMappingStatus.COMPLETE
+    } == {
+        by_type[parent_type].object_id: ("chunk-a", "chunk-b"),
+        by_type["text_span"].object_id: ("chunk-a", "chunk-b"),
+    }
+
+
+@pytest.mark.parametrize(
+    ("field", "change"),
+    [
+        ("attributes", {"block_id": "other-block"}),
+        ("coordinates", {"block_id": "other-block"}),
+        ("coordinates", {"body_ordinal": 1}),
+        ("span", {"part": "word/footnotes.xml"}),
+        ("span", {"text_start": 1}),
+        ("span", {"text_end": 10}),
+        ("span", {"text_start": None, "text_end": None}),
+    ],
+)
+def test_unverified_parent_and_span_cannot_share_a_parser_occurrence(
+    tmp_path, field, change
+):
+    _, (context, document, ingestion) = _authored_inputs(tmp_path, "Normal")
+    catalog = Path(context.source_dir) / document.canonical_catalog_path
+    records = [json.loads(line) for line in catalog.read_bytes().splitlines()]
+    child = next(item for item in records if item["object_type"] == "text_span")
+    span = child["provenance"]["source_spans"][0]
+    locations = {
+        "attributes": child["attributes"],
+        "coordinates": span["coordinates"],
+        "span": span,
+    }
+    locations[field].update(change)
+    catalog.write_text(
+        "".join(json.dumps(row) + "\n" for row in records), encoding="utf-8"
+    )
+    document = document.model_copy(
+        update={"canonical_catalog_sha256": _sha(catalog.read_bytes())}
+    )
+    snapshot = _snapshot(context, document, ingestion)
+    assert not snapshot.provenance_edges
+    assert all(
+        item.reverse_mapping_status == ReverseMappingStatus.UNSUPPORTED
+        for item in snapshot.canonical_mapping_records
     )
 
 
