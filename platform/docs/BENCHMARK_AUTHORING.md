@@ -407,11 +407,23 @@ must point to a new file.
 `pending` and `confirmed` both block new use, including renamed aliases,
 new plans and reusing a queued or saved plan. An archival receipt confirms
 only the historical digest and review status. It carries no executable
-member references. A verified `false_link` releases only the disputed link.
-Other overlapping cases still need their own decisions. Replaying an
+member references. The `kind` field distinguishes
+a `family_link` from a `development_contact`. Each direct link has its own
+witness and decision. A verified `false_link` dismisses only the reported
+link or erroneous contact. A confirmed development contact permanently
+blocks use of the affected holdout. Other overlapping incidents and
+independent aliases retain their own history. Replaying an
 identical decision is safe. Changing one in place is forbidden. Correct
 the underlying source before submitting the dismissed evidence again.
 Never recreate a pool to work around a restriction.
+
+Use `--record-development-contact` for an actual exposure. A report that
+touches an already sealed family returns a nonzero status and creates a
+pending incident even if the source was seen before or has no usable
+questions. Check `suite-conflicts` before taking any further action. The
+original split, pool and receipt stay intact. Independently identifiable
+development families in the same report also retain their exposure.
+An ordinary failed cross-split import does not declare such a contact.
 
 ### Reserve families before development
 
@@ -468,12 +480,28 @@ The private `product/curation/` directory contains workspaces, the immutable
 freeze leaves no new family, pool, membership or suite rows. Private input
 ledgers remain available for review. Only selected development documents
 reach the standalone catalog. Renaming, splitting or revising a sealed suite
-retains its existing pool. The registry accepts SQLite schema version 3 only.
-Keep an incompatible or damaged registry intact. The custodian must rebuild
-from reviewed sources and reconcile all previous contacts, family and pool
-assignments and consumed allowances before further study use. A fresh
-directory cannot establish that a family was untouched. Keep the study
-sealed if its exposure history cannot be verified.
+retains its existing pool.
+
+### Restore a custody home
+
+SQLite schema version 4 pairs the registry with
+`product/curation-checkpoint.sqlite3`. The checkpoint stores a random
+generation value only. Both databases advance together in one SQLite
+transaction. Use the default rollback journal and keep both on the same
+filesystem. Stop all writers before backing up or restoring the whole
+home, including the checkpoint, private curation directory, development
+catalog, plan batches and run records. Preserve the matching control-plane
+database and its consumption records separately.
+
+A missing, foreign or stale registry fails closed. Neither listing conflicts
+nor resubmitting the original import repairs lost history. Preserve the
+damaged copy. The custodian must reconcile the backup against the independent
+audit trail, including subsequent exposure reports, reviews, family and
+pool assignments and consumed allowances. Restore the matching files together,
+check `suite-conflicts`, and verify the original manifest digests and pool
+identities before resuming. A matching pair alone cannot detect a rollback
+of the entire home. A new home, empty database or older schema cannot attest
+to past isolation. Keep access sealed whenever the evidence is incomplete.
 
 ### Hand off a managed plan
 

@@ -1,6 +1,6 @@
 """Append-only custodian decisions on links between already frozen families.
 
-A rejected batch never creates members, contacts or grants. Retain the
+A rejected publication never creates members, contacts or grants. Retain the
 grouping evidence by reference to verified import ledgers, including
 sources with no publishable cases. Observations never assign a split.
 """
@@ -65,7 +65,8 @@ class _Record(BaseModel):
 
 
 class _Conflict(_Record):
-    families: tuple[str, ...] = Field(min_length=2)
+    kind: Literal["family_link", "development_contact"]
+    families: tuple[str, ...] = Field(min_length=1)
     # Source grouping digest -> pinned import containing that precise observation.
     witnesses: dict[_Digest, _Digest] = Field(min_length=1)
 
@@ -91,6 +92,7 @@ class FamilyConflict:
     def summary(self) -> dict:
         return {
             "conflict_digest": self.finding.digest,
+            "kind": self.finding.kind,
             "status": self.status,
             "family_count": len(self.finding.families),
             "witness_count": len(self.finding.witnesses),
@@ -192,15 +194,72 @@ def observed_links(
     )
 
 
+def _remember(db: sqlite3.Connection, finding: _Conflict) -> None:
+    db.execute(
+        "INSERT INTO family_conflicts(conflict_digest,payload) VALUES(?,?) "
+        "ON CONFLICT(conflict_digest) DO NOTHING",
+        (finding.digest, canonical_json(finding)),
+    )
+
+
+def _direct_links(
+    prior: dict[FamilyEvidence, str],
+    historical: set[FamilyEvidence],
+    incoming: set[FamilyEvidence],
+) -> dict[FamilyEvidence, set[str]]:
+    # Boundaries touch but never join historical components. In particular a
+    # direct A--B bridge must not drag an unrelated A--new alias into its review.
+    adjacent: dict[FamilyEvidence, set[str]] = {}
+    if len(set(prior.values())) >= 2 and len(incoming) > 1:
+        for cluster in family_components(historical, boundaries=incoming):
+            families = {prior[e] for e in cluster if e in prior}
+            for witness in incoming.intersection(cluster):
+                adjacent.setdefault(witness, set()).update(families)
+    return {e: families for e, families in adjacent.items() if len(families) > 1}
+
+
+def _report_contact(
+    db: sqlite3.Connection,
+    current: dict[FamilyEvidence, str],
+    prior: dict[FamilyEvidence, str],
+    historical: set[FamilyEvidence],
+) -> None:
+    """An explicit report applies even to an already known, disputed or excluded source."""
+    sealed = {
+        key
+        for (key,) in db.execute(
+            "SELECT family_key FROM document_families WHERE split='sealed_test'"
+        )
+    }
+    if not sealed:
+        return
+    for cluster in family_components((*historical, *current)):
+        witnesses = current.keys() & set(cluster)
+        if not witnesses:
+            continue
+        for family in {prior[e] for e in cluster if e in prior} & sealed:
+            _remember(
+                db,
+                _Conflict(
+                    kind="development_contact",
+                    families=(family,),
+                    witnesses={e.grouping_digest: current[e] for e in witnesses},
+                ),
+            )
+
+
 def inspect_links(
     db: sqlite3.Connection,
     formal: FormalDatasetReleaseService,
     results: tuple[PublicImportResult, ...],
     prior: dict[FamilyEvidence, str],
     retained: tuple[FamilyEvidence, ...],
+    *,
+    report_contact: bool,
 ) -> None:
     """Inspect verified inputs under BEGIN IMMEDIATE, before any admission writes."""
-    records = conflicts(db)
+    incidents = conflicts(db)
+    records = [item for item in incidents if item.finding.kind == "family_link"]
     refused = [
         item.finding.witnesses.keys() for item in records if item.status == "false_link"
     ]
@@ -220,11 +279,20 @@ def inspect_links(
         evidence: pending[evidence.grouping_digest]
         for evidence in _load_links(formal, active)
     }
-    restricted = set().union(*pending.values())
+    restricted = {
+        family
+        for item in incidents
+        if item.status != "false_link"
+        for family in item.finding.families
+    }
     current: dict[FamilyEvidence, str] = {}
     for result in sorted(results, key=lambda r: r.digest):
         for evidence in _observations(result).values():
             current.setdefault(evidence, result.digest)
+    historical = set(prior).union(retained)
+    if report_contact:
+        _report_contact(db, current, prior, historical)
+
     # A corrected source can be submitted. The exact witness dismissed by a
     # custodian cannot be reintroduced under another suite or import name.
     by_digest = {e.grouping_digest: e for e in current}
@@ -232,14 +300,27 @@ def inspect_links(
     for key in repeated:
         del current[by_digest[key]]
 
-    historical = set(prior).union(retained)
     incoming = current.keys() - historical - quarantined.keys()
     blocked = not current.keys().isdisjoint(quarantined)
-    findings: dict[str, _Conflict] = {}
     unsafe: set[FamilyEvidence] = set()
     mislabeled: set[str] = set()
 
-    for cluster in family_components((*historical, *incoming), boundaries=quarantined):
+    direct = _direct_links(prior, historical, incoming)
+    for evidence, families in direct.items():
+        blocked = True
+        unsafe.add(evidence)
+        _remember(
+            db,
+            _Conflict(
+                kind="family_link",
+                families=tuple(sorted(families)),
+                witnesses={evidence.grouping_digest: current[evidence]},
+            ),
+        )
+
+    for cluster in family_components(
+        (*historical, *(incoming - unsafe)), boundaries=quarantined
+    ):
         if current.keys().isdisjoint(cluster):
             continue
         registered = {prior[e] for e in cluster if e in prior}
@@ -250,7 +331,9 @@ def inspect_links(
             # cannot pin the provenance of its other, independent records.
             mislabeled.update(current[e] for e in witnesses)
             unsafe.update(witnesses)
-        if contacts or registered & restricted:
+        if (contacts or registered & restricted) and not (
+            report_contact and registered
+        ):
             blocked = True
         if not witnesses:
             continue
@@ -269,18 +352,15 @@ def inspect_links(
         if any({e.grouping_digest for e in witnesses} <= group for group in refused):
             repeated.update(e.grouping_digest for e in witnesses)
             continue
-        finding = _Conflict(
-            families=tuple(sorted(registered.union(*neighbors))),
-            witnesses={e.grouping_digest: current[e] for e in witnesses},
+        _remember(
+            db,
+            _Conflict(
+                kind="family_link",
+                families=tuple(sorted(registered.union(*neighbors))),
+                witnesses={e.grouping_digest: current[e] for e in witnesses},
+            ),
         )
-        findings[finding.digest] = finding
 
-    if findings:
-        db.executemany(
-            "INSERT INTO family_conflicts(conflict_digest,payload) VALUES(?,?) "
-            "ON CONFLICT(conflict_digest) DO NOTHING",
-            ((digest, canonical_json(item)) for digest, item in findings.items()),
-        )
     # A usable ID, title, excerpt or alias can link two later revisions even
     # when an unrelated source prevents publication of the whole batch.
     # Retain every safe observation. Contested witnesses belong only in

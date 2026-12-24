@@ -113,7 +113,9 @@ def _request(
 def _assert_empty(store: BenchmarkSuiteStore, *, observed_links: int) -> None:
     with closing(sqlite3.connect(store.path)) as db:
         for (table,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'"):
-            expected = observed_links if table == "observed_links" else 0
+            expected = {"observed_links": observed_links, "registry_checkpoint": 1}.get(
+                table, 0
+            )
             assert db.execute(f"SELECT count(*) FROM {table}").fetchone() == (expected,)
 
 

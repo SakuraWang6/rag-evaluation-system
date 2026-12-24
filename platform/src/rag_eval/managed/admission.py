@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from rag_eval.contracts.run import ExperimentSpec
 from rag_eval.datasets.curation import curation_store
+from rag_eval.datasets.registry_checkpoint import has_history, is_projection
 from rag_eval.datasets.suites import ReleaseIndex, SuitePosition
 from rag_eval.evaluation.answers import ANSWER_SCORER_VERSION
 from rag_eval.managed.bindings import Batch, PlanPublications, binding
@@ -292,7 +293,13 @@ def _catalog(
     public = service.formal_datasets
     if public is None:
         raise ValueError("release service unavailable")
-    if batch is None and not (service.paths.product / "curation").exists():
+    if (
+        batch is None
+        and not (service.paths.product / "curation").exists()
+        and not has_history(service.paths)
+    ):
+        if is_projection(public, plan.benchmark_release.release_id):
+            raise ValueError("missing suite registry for a public projection")
         return public, "dev"
 
     # The curator retains both partitions. Only a published development
@@ -324,7 +331,7 @@ def _catalog(
     try:
         private = store.formal.releases.get(pin.release_id)
     except FileNotFoundError:
-        if split == "sealed_test" or batch:
+        if split == "sealed_test" or batch or (split is None and is_projection(public, pin.release_id)):
             raise ValueError("missing controlled release") from None
         return public, "dev"
     if split is None or private.release_digest != pin.release_digest:

@@ -18,6 +18,7 @@ from rag_eval.contracts.run import ExperimentSpec
 from rag_eval.datasets.admission import BenchmarkAdmissionService
 from rag_eval.datasets.formal import FormalDatasetReleaseService
 from rag_eval.datasets.portfolio import BenchmarkPortfolioService
+from rag_eval.datasets.registry_checkpoint import has_history, is_projection
 from rag_eval.datasets.suites import BenchmarkSuiteStore
 from rag_eval.execution import RunExecutor
 from rag_eval.execution_provider import ExecutionProviderRegistry, ExecutionRequest
@@ -338,14 +339,16 @@ class PlatformService:
 
     def require_active_release(self, release_id: str) -> None:
         registry = self.paths.product / "curation" / "benchmark-suites.sqlite3"
-        if registry.exists() or registry.is_symlink():
-            try:
+        try:
+            if registry.exists() or registry.is_symlink() or has_history(self.paths):
                 BenchmarkSuiteStore(self).require_active_release(release_id)
-            except (OSError, ValueError, sqlite3.Error):
-                # A local Job's error is public. Never copy private review metadata.
-                raise NewRunAdmissionError(
-                    "development Release is not eligible for execution"
-                ) from None
+            elif is_projection(self.formal_datasets, release_id):
+                raise ValueError("missing suite registry for a public projection")
+        except (OSError, ValueError, sqlite3.Error):
+            # A local Job's error is public. Never copy private review metadata.
+            raise NewRunAdmissionError(
+                "development Release is not eligible for execution"
+            ) from None
 
     def resolve_new_public_experiment(
         self,

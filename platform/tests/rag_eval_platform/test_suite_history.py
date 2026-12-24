@@ -251,6 +251,8 @@ _REGISTRY_TABLES = (
         "PRAGMA user_version=0",
         "PRAGMA user_version=1",
         "PRAGMA user_version=2",
+        "PRAGMA user_version=3",
+        "DROP TABLE registry_checkpoint",
         "PRAGMA user_version=99",
         *(f"DROP TABLE {table}" for table in _REGISTRY_TABLES),
     ],
@@ -260,7 +262,7 @@ def test_incompatible_registry_is_neither_opened_nor_modified(tmp_path, corrupti
     one = _import(store, _paper("one", "Tides."))
     store.freeze(_request(one, "first"))
     with closing(sqlite3.connect(store.path)) as db, db:
-        assert db.execute("PRAGMA user_version").fetchone() == (3,)
+        assert db.execute("PRAGMA user_version").fetchone() == (4,)
         assert not db.execute(
             "SELECT 1 FROM sqlite_master WHERE name='suite_links'"
         ).fetchone()

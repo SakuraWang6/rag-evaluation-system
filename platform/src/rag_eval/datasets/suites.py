@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Literal
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, computed_field
 
 from rag_eval.contracts.canonical import CanonicalObjectType, canonical_json
+from rag_eval.datasets import registry_checkpoint
 from rag_eval.datasets.families import (
     FamilyAssignments,
     FamilyEvidence,
@@ -155,7 +156,7 @@ class BenchmarkSuiteManifest(_Model):
         return _digest(self.payload())
 
 
-_REGISTRY_VERSION = 3
+_REGISTRY_VERSION = 4
 _SCHEMA = (
     """
 CREATE TABLE holdout_pools(
@@ -192,6 +193,7 @@ CREATE TABLE suite_members(
 );
 """
     + REVIEW_SCHEMA
+    + registry_checkpoint.CHECKPOINT_SCHEMA
 )
 
 
@@ -340,6 +342,7 @@ class ReleaseIndex:
         self.store = store
         self._db = db
         self._identity = identity
+        self._checkpoint = store.checkpoint.lstat()
         self._version = db.execute("PRAGMA data_version").fetchone()
         self._releases: dict[str, tuple[Split, str | None, str, str]] = {}
         self._positions: dict[tuple[str, str], SuitePosition] = {}
@@ -394,6 +397,7 @@ class ReleaseIndex:
         if (
             path.parent.is_symlink()
             or not os.path.samestat(self._identity, path.lstat())
+            or not os.path.samestat(self._checkpoint, self.store.checkpoint.lstat())
             or self._db.execute("PRAGMA data_version").fetchone() != self._version
         ):
             raise ValueError("suite registry changed during verification")
@@ -475,8 +479,11 @@ class BenchmarkSuiteStore:
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         if self.path.parent.is_symlink() or self.path.parent.stat().st_mode & 0o077:
             raise ValueError("curation storage must be a private directory")
+        self.checkpoint = registry_checkpoint.checkpoint_path(service.paths)
         fresh = not self.path.exists()
-        with closing(self._connect()) as db, db:
+        if fresh and registry_checkpoint.has_history(service.paths):
+            raise ValueError("suite registry missing in an existing custody home")
+        with closing(self._connect(initialize=fresh)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             version = db.execute("PRAGMA user_version").fetchone()[0]
             tables = {
@@ -491,6 +498,7 @@ class BenchmarkSuiteStore:
                         db.execute(statement)
                 install_review_guards(db)
                 db.execute(f"PRAGMA user_version={_REGISTRY_VERSION}")
+                registry_checkpoint.install(db)
             elif version != _REGISTRY_VERSION or tables != set(
                 re.findall(r"CREATE TABLE (\w+)", _SCHEMA)
             ):
@@ -498,6 +506,7 @@ class BenchmarkSuiteStore:
                     "unsupported or incomplete suite registry schema; preserve the "
                     "archive and rebuild from reviewed sources and contact history"
                 )
+            registry_checkpoint.check_generation(db)
 
     def _group(
         self,
@@ -505,6 +514,7 @@ class BenchmarkSuiteStore:
         results: tuple[PublicImportResult, ...],
         *,
         admission: bool = False,
+        report_contact: bool = False,
         index: ReleaseIndex | None = None,
     ) -> FamilyAssignments:
         prior = _registered(db)
@@ -524,7 +534,9 @@ class BenchmarkSuiteStore:
         if admission:
             # No admission writes have occurred. A new overlap must survive
             # rejection even though the entire publication rolls back.
-            inspect_links(db, self.formal, results, prior, retained)
+            inspect_links(
+                db, self.formal, results, prior, retained, report_contact=report_contact
+            )
             unresolved = {
                 e.reason
                 for result in results
@@ -643,13 +655,10 @@ class BenchmarkSuiteStore:
             ):
                 raise ValueError("historical suite member differs from pinned import")
 
-    def _connect(self) -> sqlite3.Connection:
-        if self.path.is_symlink():
-            raise ValueError("suite registry cannot be a symlink")
-        db = sqlite3.connect(self.path, timeout=60)
-        db.execute("PRAGMA foreign_keys=ON")
-        db.execute("PRAGMA recursive_triggers=ON")
-        return db
+    def _connect(self, *, initialize: bool = False) -> sqlite3.Connection:
+        return registry_checkpoint.connect(
+            self.path, self.checkpoint, initialize=initialize
+        )
 
     def _verified(
         self, results: tuple[PublicImportResult, ...]
@@ -666,7 +675,7 @@ class BenchmarkSuiteStore:
 
     @contextmanager
     def _admission(
-        self, results: tuple[PublicImportResult, ...]
+        self, results: tuple[PublicImportResult, ...], *, report_contact: bool = False
     ) -> Iterator[tuple[sqlite3.Connection, FamilyAssignments]]:
         """Keep incident evidence while rolling back every publication write."""
         with closing(self._connect()) as db, db:
@@ -675,11 +684,16 @@ class BenchmarkSuiteStore:
             if not verified:
                 raise ValueError("incomplete development contact provenance")
             try:
-                groups = self._group(db, verified, admission=True)
+                groups = self._group(
+                    db, verified, admission=True, report_contact=report_contact
+                )
             except ValueError:
                 # At this point only conflict/observation rows can have changed.
+                registry_checkpoint.advance(db, 0)
                 db.commit()
                 raise
+            registry_checkpoint.advance(db, 0)
+            before = db.total_changes
             db.execute("SAVEPOINT publication")
             try:
                 yield db, groups
@@ -687,6 +701,7 @@ class BenchmarkSuiteStore:
                 db.execute("ROLLBACK TO publication")
                 db.commit()
                 raise
+            registry_checkpoint.advance(db, before)
 
     def observe_rejected(self, result: PublicImportResult) -> None:
         """Check even a verified import with no publishable cases for late links."""
@@ -695,9 +710,20 @@ class BenchmarkSuiteStore:
 
     def record_development_contact(self, *results: PublicImportResult) -> None:
         """Register pre-existing exposure even when no dev suite was frozen."""
-        with self._admission(results) as (db, groups):
+        disputed = False
+        with self._admission(results, report_contact=True) as (db, groups):
+            history = _lineage(db)
             for family, evidence in groups.evidence.items():
-                _bind(db, family, "dev", None, evidence)
+                if family in history and history[family][0] == "sealed_test":
+                    disputed = True
+                else:
+                    _bind(db, family, "dev", None, evidence)
+        # Other independent exposures are facts even if this batch also
+        # reported prior contact with one of the protected families.
+        if disputed:
+            raise ValueError(
+                "sealed family development contact reported; review required"
+            )
 
     def partition(
         self,
@@ -962,7 +988,9 @@ class BenchmarkSuiteStore:
     def review_conflict(self, review: FamilyReview) -> dict:
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            return decide(db, self.formal, review).summary()
+            decision = decide(db, self.formal, review)
+            registry_checkpoint.advance(db, 0)
+            return decision.summary()
 
     def require_active_release(self, release_id: str) -> None:
         """Recheck published development copies before standalone experiments."""
@@ -973,6 +1001,8 @@ class BenchmarkSuiteStore:
                 LEFT JOIN document_families f USING(family_key) WHERE m.release_id=?""",
                 (release_id,),
             ).fetchall()
+            if not rows and registry_checkpoint.is_projection(self.formal, release_id):
+                raise ValueError("public projection missing from suite registry")
             if any(split != "dev" for _, split in rows):
                 raise ValueError("release is not available for development")
             require_clear(db, {family for family, _ in rows})
