@@ -383,7 +383,6 @@ def test_invalid_model_citation_is_retained_as_a_rejected_proposal(
             ]
         },
         provider=DiscoveryMethod.OLLAMA,
-        metadata={"provider": "fixture"},
     )
     assessed = authoring.workflow._assess_target_snapshot(
         dataset,

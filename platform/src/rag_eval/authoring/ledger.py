@@ -543,6 +543,7 @@ class AuthoringLedger:
         actor: str,
         reason: str,
         case_revision: CaseRevision | None = None,
+        proposal_origin: AuthoringOrigin | None = None,
     ) -> GoldRevision:
         current = self.current_gold(dataset.authoring_dataset_id, gold_id)
         if current.lifecycle in {LifecycleState.FROZEN, LifecycleState.INVALIDATED}:
@@ -551,7 +552,8 @@ class AuthoringLedger:
             dataset,
             current,
             payload=payload,
-            actor=actor,
+            actor=actor if payload != current.payload else current.actor,
+            proposal_origin=proposal_origin if payload != current.payload else None,
             reason=reason,
             case_revision=case_revision,
             lifecycle=LifecycleState.DRAFT,
@@ -1103,7 +1105,18 @@ class AuthoringLedger:
         self._event(dataset.authoring_dataset_id, "case_revision_created", TargetKind.CASE, current.case_id, actor, reason, result.case_revision_id)
         return result
 
-    def _append_gold_revision(self, dataset: AuthoringDataset, current: GoldRevision, *, payload: GoldPayload, actor: str, reason: str, lifecycle: LifecycleState, case_revision: CaseRevision | None = None) -> GoldRevision:
+    def _append_gold_revision(
+        self,
+        dataset: AuthoringDataset,
+        current: GoldRevision,
+        *,
+        payload: GoldPayload,
+        actor: str,
+        reason: str,
+        lifecycle: LifecycleState,
+        case_revision: CaseRevision | None = None,
+        proposal_origin: AuthoringOrigin | None = None,
+    ) -> GoldRevision:
         revision = current.revision + 1
         case = case_revision or self.current_case(dataset.authoring_dataset_id, current.case_id)
         result = GoldRevision(
@@ -1115,7 +1128,7 @@ class AuthoringLedger:
             case_revision_id=case.case_revision_id,
             lifecycle=lifecycle,
             payload=payload,
-            origin=current.origin,
+            origin=proposal_origin or current.origin,
             actor=actor,
             created_at=self._clock(),
             reason=reason,

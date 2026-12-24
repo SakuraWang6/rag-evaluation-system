@@ -1073,6 +1073,14 @@ class AuthoringWorkflow:
                 update={"accepted_values": cleaned_values}
             )
         self._validate_resolution(dataset, resolution)
+        prior = candidate.answer_evidence
+        if (
+            prior is not None
+            and self.ledger.gold_payload_from_candidate(resolution)
+            == self.ledger.gold_payload_from_candidate(prior)
+        ):
+            # Repeating the same answer does not transfer authorship or provenance.
+            resolution = prior
         resolved = candidate.model_copy(
             update={
                 "version": candidate.version + 1,
@@ -3776,13 +3784,18 @@ class AuthoringWorkflow:
             )
         gold_id = self.ledger.gold_id_for_case(case_id)
         payload = self.ledger.gold_payload_from_candidate(resolved.answer_evidence)
-        history = self.ledger.gold_history(dataset.authoring_dataset_id, gold_id)
-        if history:
+        origin = self.ledger.proposal_origin(
+            dataset,
+            resolved.answer_evidence.resolution_method,
+            resolved.answer_evidence.provider_metadata,
+        )
+        if self.ledger.gold_history(dataset.authoring_dataset_id, gold_id):
             gold = self.ledger.revise_gold(
                 dataset,
                 gold_id=gold_id,
                 payload=payload,
-                actor=editor if payload != history[-1].payload else history[-1].actor,
+                actor=editor,
+                proposal_origin=origin,
                 reason="create a new Gold revision from answer/evidence resolution",
                 case_revision=case,
             )
@@ -3792,11 +3805,7 @@ class AuthoringWorkflow:
                 gold_id=gold_id,
                 case_revision=case,
                 payload=payload,
-                origin=self.ledger.proposal_origin(
-                    dataset,
-                    resolved.answer_evidence.resolution_method,
-                    resolved.answer_evidence.provider_metadata,
-                ),
+                origin=origin,
                 actor=editor,
                 reason="create independent Gold draft from answer/evidence resolution",
             )
@@ -4038,7 +4047,7 @@ class AuthoringWorkflow:
                         dataset,
                         gold_id=gold_id,
                         payload=payload,
-                        actor=reviewer if payload != gold.payload else gold.actor,
+                        actor=reviewer,
                         reason="apply reviewer-requested Gold changes",
                         case_revision=new_case,
                     )
@@ -4188,7 +4197,7 @@ class AuthoringWorkflow:
             remote_consent=False, timeout_seconds=timeout_seconds,
         )
         value = provider.propose(task="target_discovery", source=source, prompt=prompt, seed=seed)
-        return self._proposal_targets(dataset, value, provider=DiscoveryMethod.OLLAMA, metadata=provider_metadata(provider, prompt=prompt, seed=seed))
+        return self._proposal_targets(dataset, value, provider=DiscoveryMethod.OLLAMA)
 
     def _remote_targets(
         self,
@@ -4205,9 +4214,11 @@ class AuthoringWorkflow:
             remote_consent=True, timeout_seconds=timeout_seconds,
         )
         value = provider.propose(task="target_discovery", source=source, prompt=prompt, seed=seed)
-        return self._proposal_targets(dataset, value, provider=DiscoveryMethod.REMOTE, metadata=provider_metadata(provider, prompt=prompt, seed=seed))
+        return self._proposal_targets(dataset, value, provider=DiscoveryMethod.REMOTE)
 
-    def _proposal_targets(self, dataset: AuthoringDataset, value: dict[str, Any], *, provider: DiscoveryMethod, metadata: dict[str, Any]) -> list[BenchmarkTargetCandidate]:
+    def _proposal_targets(
+        self, dataset: AuthoringDataset, value: dict[str, Any], *, provider: DiscoveryMethod
+    ) -> list[BenchmarkTargetCandidate]:
         raw_targets = value.get("targets")
         if not isinstance(raw_targets, list):
             raise AuthoringWorkflowError("target proposal must contain a targets array")

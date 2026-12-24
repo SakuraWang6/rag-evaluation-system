@@ -13,10 +13,11 @@ from threading import Event, Thread
 import pytest
 
 from rag_eval.authoring.quality import REQUIRED_QUALITY_DIMENSIONS
+from tests.rag_eval_platform.test_authoring import verified_quality_decision
 from tests.rag_eval_platform.test_configuration_and_submission_safety import (
     RecordingSecrets,
 )
-from tests.rag_eval_platform.test_publication_recovery import _start
+from tests.rag_eval_platform.test_publication_recovery import _confirmed, _open, _start
 
 REMOTE = {"provider": "remote", "remote_consent": True}
 KEY = "synthetic-authoring-token"
@@ -611,3 +612,57 @@ def test_terminal_quality_receipts_load_once_and_mark_only_the_edited_item_stale
         if path.name == "targets.json" or "gold" in path.parts or path.stem in assessments
     ]
     assert max(shared) == 1
+
+
+def test_regenerating_changed_gold_binds_the_actual_proposal_origin(
+    tmp_path: Path, upstream: Origin
+) -> None:
+    client, root, target, _ = _compatible(tmp_path, upstream)
+    dataset_id = root.rsplit("/", 1)[1]
+    initial = _resolved(client, root, target, "表中延迟是多少毫秒？")
+    candidate = initial["candidate_id"]
+    path = f"{root}/candidates/{candidate}"
+    answer = {**_answer(target), "accepted_values": ["42 milliseconds"]}
+    upstream.responses.append(_chat(answer))
+    generated = client.post(
+        f"{path}/resolve/generate",
+        json={**REMOTE, "expected_candidate_version": initial["version"]},
+    )
+    assert generated.status_code == 200, generated.text
+    # Resubmitting the unchanged proposal manually cannot erase the model origin.
+    same = client.post(
+        f"{path}/resolve",
+        json={
+            "editor": "another",
+            "resolution": answer,
+            "expected_candidate_version": generated.json()["version"],
+        },
+    )
+    assert same.status_code == 200, same.text
+    assert same.json()["answer_evidence"] == generated.json()["answer_evidence"]
+    platform, after = _open(tmp_path)
+    authoring = platform.authoring
+    decision = verified_quality_decision(authoring, authoring.get(dataset_id), candidate)
+    approved = after.post(
+        f"{path}/review",
+        json={
+            "decision": "accept",
+            "reviewer": "curator",
+            "quality_decision": decision.model_dump(mode="json"),
+            "expected_candidate_version": same.json()["version"],
+        },
+    )
+    assert approved.status_code == 200, approved.text
+    url, request = _confirmed(after, dataset_id)
+    published = after.post(url, json=request)
+    assert published.status_code == 201, published.text
+    release = platform.formal_datasets.releases.get(published.json()["release_id"])
+    assert release.gold[0].origin_kind == "semi-synthetic"
+    history = authoring.workflow.ledger.gold_history(dataset_id, release.gold[0].gold_id)
+    assert history[0].origin.kind == "human"
+    assert history[-1].actor == "generator:remote"
+    assert history[-1].origin.generator_identity == "upstream"
+    metadata = generated.json()["answer_evidence"]["provider_metadata"]
+    assert history[-1].origin.configuration_digest == metadata["configuration_digest"]
+    assert release.gold[0].origin_configuration_digest == metadata["configuration_digest"]
+    assert KEY not in generated.text and upstream.url not in generated.text

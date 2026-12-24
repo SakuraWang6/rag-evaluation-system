@@ -11,7 +11,7 @@ from typing import Any, Protocol
 
 import httpx
 
-from rag_eval.authoring.quality import REQUIRED_QUALITY_DIMENSIONS
+from rag_eval.authoring.quality import REQUIRED_QUALITY_DIMENSIONS, canonical_digest
 
 DEFAULT_OLLAMA_MODEL = "qwen3:4b-instruct"
 
@@ -144,6 +144,8 @@ class ProposalProviderError(RuntimeError):
 class StructuredProposalProvider(Protocol):
     provider_id: str
     model: str
+    endpoint: str
+    timeout_seconds: float | None
 
     def propose(self, *, task: str, source: list[dict[str, Any]], prompt: str, seed: int) -> dict[str, Any]: ...
 
@@ -279,9 +281,16 @@ class ConfiguredRemoteProvider:
 
 
 def provider_metadata(provider: StructuredProposalProvider, *, prompt: str, seed: int) -> dict[str, Any]:
-    return {
+    metadata = {
         "provider": provider.provider_id,
         "model": provider.model,
         "prompt_digest": sha256(prompt.encode("utf-8")).hexdigest(),
         "seed": seed,
     }
+    # Pin the resolved model route without recording its address or credentials.
+    configuration = {
+        **metadata,
+        "endpoint": provider.endpoint,
+        "timeout_seconds": provider.timeout_seconds,
+    }
+    return {**metadata, "configuration_digest": canonical_digest(configuration)}
