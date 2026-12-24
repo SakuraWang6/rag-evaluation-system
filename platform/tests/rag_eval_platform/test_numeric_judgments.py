@@ -135,7 +135,7 @@ def test_tolerance_is_in_declared_units_and_aliases_are_allowed():
 
 
 def test_answer_scorer_is_frozen_and_legacy_judgments_are_readable(monkeypatch):
-    assert answers.ANSWER_SCORER_VERSION == "1.8"
+    assert answers.ANSWER_SCORER_VERSION == "1.9"
     digest = scorer_source_digest()
     monkeypatch.setattr(answers, "ANSWER_SCORER_DIGEST", "sha256:" + "0" * 64)
     assert scorer_source_digest() != digest

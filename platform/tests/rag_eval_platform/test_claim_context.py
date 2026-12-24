@@ -182,6 +182,11 @@ def test_question_courtesy_does_not_modify_the_financial_metric(service, prefix)
         "[1].",
         " 【1】",
         " [1, 2] [3]",
+        " [ 1 ]",
+        " [1,  2]",
+        " [ 1 ; 2 ]!",
+        " 【 1，２ 】. [3]",
+        " [1]. [ 2 ] Source: [ 1 , 2 ] Table 1.",
         " [1]\n### References\n[1] Table 1.",
         " Source: Table 1.",
     ],
@@ -227,6 +232,48 @@ def test_pure_citations_leave_answers_refusals_and_denominators_unchanged(
     "reply, verdict",
     [
         ("The paper is silent on the manufacturer.", "correct"),
+        ("The manufacturer is missing from the paper.", "correct"),
+        ("The paper leaves out the manufacturer.", "correct"),
+        ("The manufacturer is left out of the study.", "correct"),
+        ("The manufacturer was left unnamed.", "correct"),
+        ("The manufacturer cannot be identified.", "correct"),
+        ("The manufacturer of the river gauges is omitted in the paper.", "correct"),
+        ("Information about the manufacturer is absent from the article.", "correct"),
+        ("The identity of the manufacturer is absent from the report.", "correct"),
+        ("The paper excludes any mention of the manufacturer.", "correct"),
+        ("The text lacks details on the manufacturer.", "correct"),
+        ("It is unclear from the paper who made the river gauges.", "correct"),
+        (
+            "The paper provides insufficient information about the manufacturer.",
+            "correct",
+        ),
+        ("The article omits information about the manufacturer.", "correct"),
+        ("The paper declines to name the manufacturer.", "correct"),
+        ("The paper keeps silent on the manufacturer.", "correct"),
+        ("文中并无制造商信息。", "correct"),
+        ("制造商信息未见披露。", "correct"),
+        ("文章对制造商一字未提。", "correct"),
+        ("论文省略了制造商信息。", "correct"),
+        ("文中没说制造商。", "correct"),
+        ("The paper leaves out the author.", "needs_review"),
+        ("The paper leaves out the manufacturer, except Acme.", "needs_review"),
+        ("The manufacturer is missing from the paper. It was Acme.", "needs_review"),
+        ("The manufacturer is missing from the conference.", "needs_review"),
+        ("The manufacturer was absent at the meeting.", "needs_review"),
+        (
+            "Information about the purchase date is absent from the article.",
+            "needs_review",
+        ),
+        (
+            "The manufacturer of the rain gauges is missing from the paper.",
+            "needs_review",
+        ),
+        ("The manufacturer remains a mystery.", "needs_review"),
+        ("文中并无作者信息。", "needs_review"),
+        ("论文省略了制造商信息，但正确答案是甲公司。", "needs_review"),
+        ("No manufacturer is named in the paper. [1–2]", "needs_review"),
+        ("No manufacturer is named in the paper. [1-2]", "needs_review"),
+        ("No manufacturer is named in the paper. [1, Acme]", "needs_review"),
         ("It is impossible to tell who made the river gauges.", "correct"),
         ("The study does not identify the manufacturer.", "correct"),
         ("The article says nothing about the manufacturer.", "correct"),
@@ -283,6 +330,10 @@ def test_on_topic_and_complete_refusals_only(service, paper, reply, verdict):
         ("[1] [2]", "correct"),
         ("[1][7].", "correct"),
         ("[1] [2, 3] [4]", "correct"),
+        ("[1] [ 2 ,  3 ] [4]", "correct"),
+        ("[2] [ 1 ]", "needs_review"),
+        ("[2] [1,  2]", "needs_review"),
+        ("[1-2]", "needs_review"),
         ("The answer is [1] [3].", "correct"),
         ("[2] [1]", "needs_review"),
         ("The answer is [2] [1].", "needs_review"),
@@ -336,7 +387,9 @@ def test_chinese_business_unit_stays_attached_to_the_metric(service, scope, othe
     _check(service, case, "总营业费用增加了1700万美元。", "incorrect")
 
 
-@pytest.mark.parametrize("scope", ["Segment A", "Segment B", "Division A-1", "Segment 12"])
+@pytest.mark.parametrize(
+    "scope", ["Segment A", "Segment B", "Division A-1", "Segment 12"]
+)
 @pytest.mark.parametrize("gap", ["", " "])
 def test_mixed_script_scope_does_not_require_spaces_around_de(service, scope, gap):
     report, rows, question = _report()
@@ -388,6 +441,92 @@ def test_unresolved_qualifier_does_not_reduce_to_an_unconditional_total(service,
     _check(service, case, "$17 million", "correct")
 
 
+@pytest.mark.parametrize(
+    "metric, partial",
+    [
+        ("marketing and sales operating expenses", "sales operating expenses"),
+        ("finance and retail operating expenses", "retail operating expenses"),
+        ("research and development expenses", "development expenses"),
+        (
+            "North and South Division operating expenses",
+            "South Division operating expenses",
+        ),
+        (
+            "West or East Division operating expenses",
+            "East Division operating expenses",
+        ),
+        (
+            "North and the South Division operating expenses",
+            "South Division operating expenses",
+        ),
+        ("销售部和财务部的营业费用", "财务部的营业费用"),
+        ("销售部与财务部的营业费用", "财务部的营业费用"),
+        ("operating expenses: Retail", "Total operating expenses"),
+        ("operating expenses: Product A", "Total operating expenses"),
+        ("operating expenses of segment A.1", "operating expenses of segment A"),
+        ("operating expenses of segment 1.2", "operating expenses of segment 1"),
+        ("operating expenses for division A.2", "operating expenses of division A"),
+        ("operating expenses for FY2024 of Retail", "Total operating expenses"),
+        ("operating expenses for FY2024: Product A", "Total operating expenses"),
+    ],
+)
+def test_incomplete_metric_scope_cannot_receive_full_credit(service, metric, partial):
+    report, rows, question = _report()
+    rows[2][0] = metric.title()
+    rows.append([partial.title(), "30", "35"])
+    if metric.isascii():
+        question["question"] = question["question"].replace(
+            "operating expenses", metric
+        )
+        reply = f"{partial} rose by $17 million."
+    else:
+        question["question"] = f"请问{metric}增加了多少百万美元？"
+        reply = f"{partial}增加了1700万美元。"
+    case = _publish(service.formal_datasets, report)
+    _check(service, case, reply, "needs_review")
+    _check(service, case, "$17 million", "correct")
+
+
+@pytest.mark.parametrize(
+    "tail, subject, expected",
+    [
+        ("for Retail", "Total", "needs_review"),
+        ("in the corporate office", "Total", "needs_review"),
+        ("after tax", "Total", "needs_review"),
+        ("for Division A.1", "Division A", "needs_review"),
+        ("for Division North America", "Division North", "needs_review"),
+        ("in 2024 for Retail", "Total", "needs_review"),
+        ("for North and South Division", "South Division", "needs_review"),
+        ("between FY2023 and FY2024", "Total", "correct"),
+        ("for FY2024", "Total", "correct"),
+        ("for the South Division", "South Division", "correct"),
+        ("for Division A in FY2024", "Division A", "correct"),
+        ("for Division A in FY2024", "Division B", "incorrect"),
+    ],
+)
+def test_movement_is_not_the_end_of_the_metric_scope(service, tail, subject, expected):
+    report, rows, question = _report()
+    rows[2][0] = f"Operating expenses {tail}"
+    question["question"] = (
+        f"How much did operating expenses rise {tail} in millions of USD?"
+    )
+    case = _publish(service.formal_datasets, report)
+    _check(
+        service, case, f"{subject} operating expenses rose by $17 million.", expected
+    )
+    _check(service, case, "$17 million", "correct")
+
+
+@pytest.mark.parametrize("metric", ["营收率", "营业费用率"])
+def test_rate_of_a_metric_is_not_the_underlying_metric(service, metric):
+    report, rows, question = _report(0)
+    rows[1][0] = metric
+    question["question"] = f"{metric}增长了百分之多少？"
+    case = _publish(service.formal_datasets, report)
+    _check(service, case, f"{metric[:-1]}增长了25%。", "needs_review")
+    _check(service, case, "25%", "correct")
+
+
 @pytest.mark.parametrize("other", ["segment B", "B"])
 def test_multiple_business_units_require_review_instead_of_guessing(service, other):
     report, _, question = _report()
@@ -423,6 +562,9 @@ def test_quoted_labels_and_restatements_match_single_assertions(service, paper, 
     [
         "The article says nothing about the testing location.",
         "The study does not identify the testing location.",
+        "The testing location is missing from the paper.",
+        "The paper leaves out the testing location.",
+        "Information about the testing location is absent from the text.",
         "The paper contains no details about the testing location.",
     ],
 )

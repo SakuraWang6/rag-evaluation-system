@@ -1,4 +1,4 @@
-"""Typed deterministic answer scorer v1.8.
+"""Typed deterministic answer scorer.
 
 The scorer owns only outcomes it can establish without interpretation.  Text
 answers which are neither an exact match nor a mechanical contradiction are
@@ -32,7 +32,7 @@ from rag_eval.evaluation._answer_semantics import (
 canonical_formula = _formula.canonical_formula
 
 ANSWER_SCORER_ID = "typed-answer"
-ANSWER_SCORER_VERSION = "1.8"
+ANSWER_SCORER_VERSION = "1.9"
 
 
 def scorer_source_digest() -> str:
@@ -117,9 +117,11 @@ _REFERENCE_LABEL = re.compile(
     r"(?:\*\*)?(?:[ \t]*[:：](?:\*\*)?|(?=[ \t]*(?:\r?\n|$)))",
     re.IGNORECASE,
 )
-_INDEX_LIST = r"\d+(?:, ?\d+){0,15}"
+# Keep ranges and prose intact. Only a bounded list of complete indices
+# qualifies, irrespective of spaces around its brackets and separators.
+_INDEX_LIST = r"[ \t]*\d+(?:[ \t]*[,;][ \t]*\d+){0,15}[ \t]*"
 _REFERENCE_INDEX = rf"(?:\[{_INDEX_LIST}\]|【{_INDEX_LIST}】)"
-_CITATION_NUMBER = re.compile(rf"(?:\s*{_REFERENCE_INDEX}){{1,16}}[.。]?$")
+_CITATION_NUMBER = re.compile(rf"(?:{_REFERENCE_INDEX}[.。!]?\s*){{1,16}}$")
 # Only discard references that can be consumed in full. A free-form suffix
 # can contain a second answer, regardless of sentence or line boundaries.
 _REFERENCE_BULLET = re.compile(r"^(?:[-*]|\d+[.)])\s+")
@@ -199,11 +201,7 @@ def _matches_text_value(candidate: str, values: set[str]) -> bool:
     # If a complete answer is itself an index, only the *first* index
     # can supply the answer. Later citations never supply a missing value.
     first = re.match(_REFERENCE_INDEX, candidate)
-    return bool(
-        first
-        and first[0] in values
-        and _CITATION_NUMBER.fullmatch(candidate[first.end() :])
-    )
+    return bool(first and first[0] in values and _CITATION_NUMBER.fullmatch(candidate))
 
 
 def _score_text(

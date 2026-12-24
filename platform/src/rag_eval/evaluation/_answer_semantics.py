@@ -11,6 +11,8 @@ import re
 from dataclasses import dataclass
 from enum import StrEnum
 
+from rag_eval.contracts import currency
+
 
 class AnswerVerdict(StrEnum):
     PASS = "pass"
@@ -70,11 +72,12 @@ _METRICS = {
 # Only after collecting the modifiers do we resolve the longest known head.
 _HEAD = "(?:" + "|".join(f"(?P<{k}>{v})" for k, v in _METRICS.items()) + ")"
 _METRIC_HEAD = re.compile(rf"(?<![a-z-]){_HEAD}$")
-_BOUNDARY = (
-    r"(?:a|an|the|is|was|were|are|do|does|did|had|have|has|what|which|how|"
-    r"much|in|at|by|from|during|for|of|to|on|as|per|and|or|versus|vs|between|"
+_FRAME_WORD = (
+    r"(?:an|the|is|was|were|are|do|does|did|had|have|has|what|which|how|"
+    r"much|in|at|by|from|during|for|of|to|on|as|per|between|"
     r"reported|actual|total|its|their|our|this|that)"
 )
+_BOUNDARY = rf"(?:a|and|or|versus|vs|{_FRAME_WORD})"
 _MODIFIER = (
     rf"(?!{_BOUNDARY}\b)[a-z]+(?:-[a-z]+)* "
     r"|(?![的和或与及从为是年总])[\u4e00-\u9fff]的?"
@@ -158,38 +161,62 @@ def metric_label_numbers(text: str) -> set[tuple[int, int]]:
     }
 
 
-_REPORTING_BASIS = re.compile(
-    r"(?:in|for|at|from|during|of) (?:the )?(?:fy\s*\d{2,4}|q[1-4]|\d{4}|"
-    r"(?:fiscal |financial |calendar )?(?:years?|quarters?|periods?)|"
-    r"total|thousands?|millions?|billions?|trillions?|usd|eur|dollars?|percent|(?:a |one )share)\b"
+_PERIOD = (
+    r"(?:fy\s*\d{2,4}|q[1-4]|\d{4}|"
+    r"(?:fiscal |financial |calendar )?(?:years?|quarters?|periods?)(?: \d{4})?)"
 )
-# In a frozen question, an isolated A can be a label rather than an
-# article ("Product A operating expenses"). Never discard it silently.
-# The owner, its Chinese particle 的 and any modifier must be accounted for.
-# A leftover 的 can hide an unknown name in a mixed-script question.
-_SUBJECT_START = re.compile(rf"(?:\b(?!a\b){_BOUNDARY}|[和或与及从为是总]|年的?)$")
+_CURRENCY = rf"(?:{currency.CODE_PATTERN}|{currency.NAME_PATTERN}|[$€£¥₹])"
+_SCALE = r"(?:thousands?|millions?|billions?|trillions?)"
+_DENOMINATION = (
+    rf"(?:{_SCALE}(?: (?:of )?{_CURRENCY})?|{_CURRENCY}(?: {_SCALE})?"
+    r"|percent(?:age points?)?|basis points?)"
+)
+_REPORTING_BASIS = re.compile(
+    rf"(?:(?:in|for|at|from|during|of|to) (?:the )?{_PERIOD}"
+    rf"|between (?:the (?:two )?)?{_PERIOD}(?: and {_PERIOD})?"
+    r"|per (?:(?:common|ordinary) )?share|of (?:a share|one share|the company)|in total)\b"
+    rf"|in {_DENOMINATION}(?!\w)|\((?:in )?{_DENOMINATION}\)"
+    rf"|(?:百万|千万|十亿|万亿|千|万|亿)?{currency.CJK_PATTERN}|百分之|百分点"
+)
+# Only syntactic framing may remain before an explicit metric. A conjunction
+# can join two owners or modifiers, and a standalone A can be a name. Looking
+# at just the final boundary would drop "North and the" from a joint subject.
+_SUBJECT_PREFIX = re.compile(
+    rf"(?:{_FRAME_WORD}|{_CHANGE_NOUN}|percentage|amount|[从为是总]|(?:\d{{4}})?年的?)"
+)
+# "Revenue growth rate" can describe the requested change. A bare
+# "rate" can instead qualify the metric itself, as in 营业费用率.
+_CHANGE_RATE = re.compile(rf"{_CHANGE_NOUN} rate\b|增长率")
 _PREDICATE = re.compile(
-    r"(?:is|was|are|were|between|equal(?:s| to)?|amount(?:ed|s)? to|"
-    r"total(?:led|ed|s)?|per (?:(?:common|ordinary) )?share)\b|"
-    r"(?:是|为|共|合计|总计|多少)"
+    r"(?:is|was|are|were|equal(?:s| to)?|amount(?:ed|s)? to|"
+    r"total(?:led|ed|s)?|by|exactly)\b|是|为|共|合计|总计|多少|了"
 )
 
 
 def _unresolved_qualifier(tail: str, has_owner: bool) -> bool:
-    """Accept only a complete qualifier followed by a known clause boundary."""
-    if has_owner and (scope := _POSTPOSED_OWNER.match(tail)):
-        tail = tail[scope.end() :]
-    elif tail.startswith(" of the company "):
-        tail = tail.removeprefix(" of the company ")
-    rest = tail.lstrip()
-    return bool(rest) and not (
-        rest[0] in ".?:="
-        or _PREDICATE.match(rest)
-        or _REPORTING_BASIS.match(rest)
-        or _UP.match(rest)
-        or _DOWN.match(rest)
-        or _CHANGE.match(rest)
-    )
+    """Account for the entire tail, including qualifiers after a movement."""
+    tail = tail.rstrip()
+    pos = 0
+    while pos < len(tail):
+        if has_owner and (unit := _POSTPOSED_OWNER.match(tail, pos)):
+            has_owner = False
+            pos = unit.end()
+        elif tail[pos] in " ,":
+            pos += 1
+        elif (
+            token := _REPORTING_BASIS.match(tail, pos)
+            or _CHANGE_RATE.match(tail, pos)
+            or _UP.match(tail, pos)
+            or _DOWN.match(tail, pos)
+            or _CHANGE.match(tail, pos)
+            or _PREDICATE.match(tail, pos)
+        ):
+            pos = token.end()
+        else:
+            # In "Segment A.1" and "expenses: Retail" punctuation is part
+            # of a qualifier. Only terminal punctuation may be discarded.
+            return tail[pos:] not in {".", "?", ":", "=", "。"}
+    return False
 
 
 def _metric_keys(text: str) -> set[tuple[str, str, str]] | None:
@@ -209,7 +236,7 @@ def _metric_keys(text: str) -> set[tuple[str, str, str]] | None:
         if _unresolved_qualifier(text[match.end() :], bool(owner)):
             return None
         prefix = unscoped[: match.start()].rstrip(" ,-" if owner else " ")
-        if prefix and not _SUBJECT_START.search(prefix):
+        if not all(_SUBJECT_PREFIX.fullmatch(word) for word in prefix.split()):
             return None
         # Keep both sides of the attributive particle together. Recover the
         # same head for 非经营性的支出 and 非经营性支出 before comparing modifiers.
@@ -317,8 +344,8 @@ _NEVER_REPORT = (
 )
 _CANNOT = r"(?:(?:i|we) )?(?:cannot|can['’]t|can not|(?:(?:am|are) )?unable to)"
 _ZH_SOURCE = r"(?:(?:给定的?|提供的?|所给的?|该|这篇|原)?(?:论文|文章|文档|上下文|资料|报告|原文|本文|文中|文献|材料|文本)(?:中|里)?)"
-_ZH_NEGATIVE = r"(?:并)?(?:未(?:能)?|没有|没|不曾)"
-_ZH_REPORT = r"(?:明确)?(?:提到|提及|说明|指出|给出|提供|列出|标明|指明|披露|透露|记载|注明|交代|包含)"
+_ZH_NEGATIVE = r"(?:并)?(?:未(?:能|见)?|没有|没|不曾)"
+_ZH_REPORT = r"(?:明确)?(?:提到|提及|说(?:明)?|指出|给出|提供|列出|标明|指明|披露|透露|记载|注明|交代|包含)"
 _ZH_MISSING = rf"{_ZH_NEGATIVE}{_ZH_REPORT}"
 _GENERIC = re.compile(
     rf"(?:(?:it|this|the answer|this information|that information) is )?not {_MISSING}{_IN_SOURCE}"
@@ -335,21 +362,23 @@ _GENERIC = re.compile(
 _TARGETED = tuple(
     re.compile(pattern)
     for pattern in (
-        rf"{_SOURCE} (?:does not|doesn['’]t|did not|didn['’]t|fails? to|failed to) {_IDENTIFY} (?P<target>.+)",
+        rf"{_SOURCE} (?:does not|doesn['’]t|did not|didn['’]t|fails? to|failed to|declines? to|declined to) {_IDENTIFY} (?P<target>.+)",
         rf"{_SOURCE} (?:(?:has|had) )?never {_NEVER_REPORT} (?P<target>.+)",
         rf"{_SOURCE} (?:leaves|left) (?P<target>.+?) {_UNSPECIFIED}",
-        rf"{_SOURCE} (?:omits|omitted) (?P<target>.+)",
-        rf"{_SOURCE} (?:is|was|remains|remained) silent (?:on|about|as to|regarding) (?P<target>.+)",
+        rf"{_SOURCE} (?:omits|omitted|(?:leaves|left) out) (?P<target>.+)",
+        rf"{_SOURCE} (?:excludes|excluded) (?:any )?mention of (?P<target>.+)",
+        rf"{_SOURCE} (?:is|was|remains|remained|keeps|kept) silent (?:on|about|as to|regarding) (?P<target>.+)",
         rf"{_SOURCE} (?:says|said) nothing (?:on|about|regarding) (?P<target>.+)",
         rf"it (?:is|was) unclear (?P<target>.+?){_IN_SOURCE}",
+        rf"it (?:is|was) unclear from {_SOURCE} (?P<target>.+)",
         (
             r"(?:(?:it (?:is|was) )?(?:impossible|not possible)|there (?:is|was) no way) to "
             rf"(?:tell|determine|identify|know|establish|ascertain|say|find out) (?P<target>.+?){_IN_SOURCE}"
         ),
-        rf"{_SOURCE} lacks (?:any )?information (?:on|about) (?P<target>.+)",
+        rf"{_SOURCE} lacks (?:any )?(?:information|details) (?:on|about) (?P<target>.+)",
         (
             rf"(?:{_SOURCE} (?:gives|provides|contains)|(?:the )?authors (?:give|gave|provide|provided)) "
-            r"no (?:information|details) (?:on|about) (?P<target>.+)"
+            r"(?:no|insufficient) (?:information|details) (?:on|about) (?P<target>.+)"
         ),
         rf"{_SOURCE} (?:gives|provides) no (?:indication of )?(?P<target>.+)",
         (
@@ -363,15 +392,23 @@ _TARGETED = tuple(
             r"(?P<target>.+?) (?:(?:is|was|are|were) (?:not|never)|isn['’]t|wasn['’]t|"
             rf"(?:has|had) (?:not|never) been) {_MISSING}{_IN_SOURCE}"
         ),
-        rf"(?P<target>.+?) (?:is|was|remains|remained) {_UNSPECIFIED}{_IN_SOURCE}",
+        rf"(?P<target>.+?) (?:is|was|remains|remained) (?:left )?{_UNSPECIFIED}{_IN_SOURCE}",
+        # A party can be absent from a meeting. Require a documentary
+        # source to interpret absence as omission of the requested fact.
+        (
+            rf"(?P<target>.+?) (?:is|was|are|were) "
+            rf"(?:(?:missing|absent|omitted) (?:from|in)|left out of) {_SOURCE}"
+        ),
+        rf"(?P<target>.+?) (?:cannot|can['’]t) be (?:identified|determined|ascertained){_IN_SOURCE}",
         rf"(?:there is )?insufficient information to (?:identify|determine|name) (?P<target>.+?){_IN_SOURCE}",
         rf"it (?:is not|was not|isn['’]t|wasn['’]t) {_MISSING} (?P<target>.+)",
         rf"{_CANNOT} (?:identify|determine|name|tell|provide) (?P<target>.+?){_IN_SOURCE}",
         rf"(?:i|we) (?:do not|don['’]t) know (?P<target>.+?){_IN_SOURCE}",
         rf"(?:{_ZH_SOURCE})?{_ZH_MISSING}(?P<target>.+)",
-        rf"(?:{_ZH_SOURCE})?(?:对|关于)(?P<target>.+?)(?:只字未提|未作说明|未做说明|没有说明)",
+        rf"(?:{_ZH_SOURCE})?(?:对|关于)(?P<target>.+?)(?:[只一]字未提|未作说明|未做说明|没有说明)",
         rf"(?:从|根据){_ZH_SOURCE}(?:无法|不能)(?:确定|判断|知道|得知|确认|识别)(?P<target>.+)",
-        rf"(?:{_ZH_SOURCE})?(?:缺少|缺乏|缺失|没有)(?P<target>.+?)(?:的)?(?:相关)?信息",
+        rf"(?:{_ZH_SOURCE})?(?:缺少|缺乏|缺失|没有|并无)(?P<target>.+?)(?:的)?(?:相关)?信息",
+        rf"{_ZH_SOURCE}省略了?(?P<target>.+)",
         rf"(?P<target>.+?)(?:在{_ZH_SOURCE})?(?:缺失|不详|未知|不明)",
         rf"(?P<target>.+?)(?:在{_ZH_SOURCE})?{_ZH_MISSING}",
         rf"(?P<target>.+?){_ZH_NEGATIVE}在{_ZH_SOURCE}{_ZH_REPORT}",
@@ -380,8 +417,9 @@ _TARGETED = tuple(
 )
 _REFUSAL_CUE = re.compile(
     r"\b(?:no|not|never|cannot|can['’]t|[a-z]+n['’]t|unable|insufficient|silent|impossible|nothing|"
+    r"absent|missing|mystery|(?:leaves|left) out|declines? to|declined to|(?:excludes|excluded) (?:any )?mention|"
     rf"{_UNSPECIFIED}|unavailable|unclear|omits|omitted|fails? to|failed to|lacks)\b"
-    r"|未|不|无法|没有|没提|缺少|缺乏|缺失"
+    r"|未|不|无法|没有|没提|没说|缺少|缺乏|缺失|并无|省略"
 )
 _LOCATION_QUESTION = re.compile(
     r"^where\b|^(?:at |in )?(?:what|which) (?:\w+ )?(?:sites?|locations?|places?)\b"
@@ -496,7 +534,8 @@ def _refuses_target(body: str, question: str) -> bool:
     for pattern in _TARGETED:
         if match := pattern.fullmatch(body):
             target = re.sub(
-                r"^(?:(?:a|an|any) |关于|有关)|(?:的)?(?:相关)?信息$|的姓名$",
+                r"^(?:(?:a|an|any) |(?:information|details) (?:about|on) |关于|有关)"
+                r"|(?:的)?(?:相关)?信息$|的姓名$",
                 "",
                 match["target"],
             )
