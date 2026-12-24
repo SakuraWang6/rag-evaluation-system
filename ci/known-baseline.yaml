@@ -1,5 +1,5 @@
 schema_version: 2
-captured_at: "2026-12-25T00:07:23+08:00"
+captured_at: "2026-12-25T00:46:53+08:00"
 
 adapter_pytest:
   python: "3.11.15"
@@ -48,9 +48,18 @@ lightrag_native_pytest:
     - adapters/lightrag/tests/test_direct_service_worker.py
     - adapters/lightrag/tests/test_lightrag_modes.py
     - adapters/lightrag/tests/test_gateway_bridge.py
-  expected_passed: 161
+  expected_passed: 170
   exact_failed_node_ids: []
   required_passed_node_ids:
+    - "adapters/lightrag/tests/test_native_unified_trace.py::test_table_witness_failure_cannot_hide_a_failed_cell_in_the_same_chunk"
+    - "adapters/lightrag/tests/test_gateway_bridge.py::test_query_role_completion_reaches_real_adapter_grading[null]"
+    - "adapters/lightrag/tests/test_gateway_bridge.py::test_query_role_completion_reaches_real_adapter_grading[missing]"
+    - "adapters/lightrag/tests/test_gateway_bridge.py::test_query_role_completion_reaches_real_adapter_grading[unknown]"
+    - "adapters/lightrag/tests/test_gateway_bridge.py::test_query_role_completion_reaches_real_adapter_grading[stop]"
+    - "adapters/lightrag/tests/test_gateway_bridge.py::test_query_role_completion_reaches_real_adapter_grading[length]"
+    - "adapters/lightrag/tests/test_gateway_bridge.py::test_query_role_completion_reaches_real_adapter_grading[native-limit]"
+    - "adapters/lightrag/tests/test_gateway_bridge.py::test_query_role_completion_reaches_real_adapter_grading[multiple-answer-calls]"
+    - "adapters/lightrag/tests/test_gateway_bridge.py::test_query_role_stop_cannot_certify_changed_native_answer"
     - "adapters/lightrag/tests/test_native_unified_trace.py::test_proved_fragment_cannot_make_its_text_span_child_complete"
     - "adapters/lightrag/tests/test_native_unified_trace.py::test_ambiguous_fragment_cannot_prove_absence_of_its_text_span_child"
     - "adapters/lightrag/tests/test_native_unified_trace.py::test_lost_native_locator_cannot_turn_unidentified_text_into_a_miss"
@@ -134,9 +143,23 @@ rag_anything_pytest:
   test_paths:
     - adapters/rag-anything/tests/test_rag_anything_adapter.py
     - adapters/rag-anything/tests/test_rag_anything_native_observation.py
-  expected_passed: 32
+  expected_passed: 46
   exact_failed_node_ids: []
   required_passed_node_ids:
+    - "adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_native_answer_grading_requires_completion_evidence[no-marker]"
+    - "adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_native_answer_grading_requires_completion_evidence[complete]"
+    - "adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_authored_block_and_its_full_text_span_share_one_source_occurrence[Normal-paragraph-paragraph]"
+    - "adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_authored_block_and_its_full_text_span_share_one_source_occurrence[Normal-paragraph-text_span]"
+    - "adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_authored_block_and_its_full_text_span_share_one_source_occurrence[Heading1-heading-text_span]"
+    - "adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_unverified_parent_and_span_cannot_share_a_parser_occurrence[attributes-change0]"
+    - "adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_unverified_parent_and_span_cannot_share_a_parser_occurrence[coordinates-change1]"
+    - "adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_unverified_parent_and_span_cannot_share_a_parser_occurrence[coordinates-change2]"
+    - "adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_unverified_parent_and_span_cannot_share_a_parser_occurrence[span-change3]"
+    - "adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_unverified_parent_and_span_cannot_share_a_parser_occurrence[span-change4]"
+    - "adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_unverified_parent_and_span_cannot_share_a_parser_occurrence[span-change5]"
+    - "adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_unverified_parent_and_span_cannot_share_a_parser_occurrence[span-change6]"
+    - "adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_missing_ingestion_proof_does_not_erase_native_truncation[missing]"
+    - "adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_missing_ingestion_proof_does_not_erase_native_truncation[corrupt]"
     - "adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_unobservable_reranking_retains_same_execution_truncation"
     - "adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_native_llm_response_preserves_truncation_and_retrieval"
     - "adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_native_retrieval_prefix[top1]"
@@ -173,9 +196,18 @@ hybrid_rag_pytest:
   command: pytest -q --tb=short adapters/hybrid-rag/tests
   test_paths:
     - adapters/hybrid-rag/tests
-  expected_passed: 59
+  expected_passed: 68
   exact_failed_node_ids: []
   required_passed_node_ids:
+    - "adapters/hybrid-rag/tests/test_hybrid_adapter.py::test_observes_one_real_query_pipeline[openai-null]"
+    - "adapters/hybrid-rag/tests/test_hybrid_adapter.py::test_observes_one_real_query_pipeline[openai-missing]"
+    - "adapters/hybrid-rag/tests/test_hybrid_adapter.py::test_observes_one_real_query_pipeline[ollama-missing]"
+    - "adapters/hybrid-rag/tests/test_hybrid_adapter.py::test_observes_one_real_query_pipeline[ollama-in-progress]"
+    - "adapters/hybrid-rag/tests/test_hybrid_adapter.py::test_observes_one_real_query_pipeline[ollama-conflict]"
+    - "adapters/hybrid-rag/tests/test_hybrid_adapter.py::test_observes_one_real_query_pipeline[ollama-invalid-done]"
+    - "adapters/hybrid-rag/tests/test_hybrid_adapter.py::test_observes_one_real_query_pipeline[ollama-no-reason]"
+    - "adapters/hybrid-rag/tests/test_hybrid_adapter.py::test_observes_one_real_query_pipeline[ollama-finished]"
+    - "adapters/hybrid-rag/tests/test_hybrid_adapter.py::test_observes_one_real_query_pipeline[ollama-limit]"
     - "adapters/hybrid-rag/tests/test_hybrid_adapter.py::test_hybrid_retrieval_depth_is_proved_by_the_full_fusion_input[1]"
     - "adapters/hybrid-rag/tests/test_hybrid_adapter.py::test_hybrid_retrieval_depth_is_proved_by_the_full_fusion_input[3]"
     - "adapters/hybrid-rag/tests/test_hybrid_adapter.py::test_hybrid_retrieval_depth_is_proved_by_the_full_fusion_input[5]"
@@ -203,9 +235,18 @@ closed_book_pytest:
   command: pytest -q --tb=short adapters/closed-book/tests
   test_paths:
     - adapters/closed-book/tests
-  expected_passed: 13
+  expected_passed: 22
   exact_failed_node_ids: []
   required_passed_node_ids:
+    - "adapters/closed-book/tests/test_closed_book_adapter.py::test_model_receives_only_instructions_and_question[openai-null]"
+    - "adapters/closed-book/tests/test_closed_book_adapter.py::test_model_receives_only_instructions_and_question[openai-missing]"
+    - "adapters/closed-book/tests/test_closed_book_adapter.py::test_model_receives_only_instructions_and_question[ollama-missing]"
+    - "adapters/closed-book/tests/test_closed_book_adapter.py::test_model_receives_only_instructions_and_question[ollama-in-progress]"
+    - "adapters/closed-book/tests/test_closed_book_adapter.py::test_model_receives_only_instructions_and_question[ollama-conflict]"
+    - "adapters/closed-book/tests/test_closed_book_adapter.py::test_model_receives_only_instructions_and_question[ollama-invalid-done]"
+    - "adapters/closed-book/tests/test_closed_book_adapter.py::test_model_receives_only_instructions_and_question[ollama-no-reason]"
+    - "adapters/closed-book/tests/test_closed_book_adapter.py::test_model_receives_only_instructions_and_question[ollama-finished]"
+    - "adapters/closed-book/tests/test_closed_book_adapter.py::test_model_receives_only_instructions_and_question[ollama-limit]"
     - "adapters/closed-book/tests/test_closed_book_adapter.py::test_model_receives_only_instructions_and_question[openai-length]"
     - "adapters/closed-book/tests/test_closed_book_adapter.py::test_model_receives_only_instructions_and_question[ollama-length]"
     - "adapters/closed-book/tests/test_closed_book_adapter.py::test_model_receives_only_instructions_and_question[unknown-stop]"
@@ -223,8 +264,29 @@ platform_pytest:
   pytest: "9.1.1"
   test_paths:
     - platform/tests
-  expected_collected: 2903
+  expected_collected: 2924
   required_passed_node_ids:
+    - "platform/tests/rag_eval_platform/test_adapter_observation_tck.py::test_length_limit_overrides_an_untruncated_envelope"
+    - "platform/tests/rag_eval_platform/test_adapter_observation_tck.py::test_explicit_truncation_survives_an_unrecognized_provider_reason"
+    - "platform/tests/rag_eval_platform/test_authoring_http_isolation.py::test_health_remains_available_while_an_editor_waits_for_publication[approve]"
+    - "platform/tests/rag_eval_platform/test_authoring_http_isolation.py::test_health_remains_available_while_an_editor_waits_for_publication[admit]"
+    - "platform/tests/rag_eval_platform/test_authoring_ledger.py::test_exact_revision_reads_are_independent_of_unrelated_histories"
+    - "platform/tests/rag_eval_platform/test_authoring_transport.py::test_terminal_quality_receipts_load_once_and_mark_only_the_edited_item_stale"
+    - "platform/tests/rag_eval_platform/test_authoring_transport.py::test_regenerating_changed_gold_binds_the_actual_proposal_origin"
+    - "platform/tests/rag_eval_platform/test_history_reads.py::test_submissions_read_only_the_matching_active_experiment_across_instances"
+    - "platform/tests/rag_eval_platform/test_history_reads.py::test_missing_index_row_cannot_duplicate_an_active_job_or_skip_the_queue_head"
+    - "platform/tests/rag_eval_platform/test_history_reads.py::test_corrupted_index_is_rebuilt_once_before_claiming_a_job"
+    - "platform/tests/rag_eval_platform/test_history_reads.py::test_restart_reconciles_started_jobs_without_reading_the_waiting_queue"
+    - "platform/tests/rag_eval_platform/test_jobs_and_api.py::test_job_store_requires_run_records_for_publication_recovery[omitted]"
+    - "platform/tests/rag_eval_platform/test_jobs_and_api.py::test_job_store_requires_run_records_for_publication_recovery[null]"
+    - "platform/tests/rag_eval_platform/test_publication_recovery.py::test_manual_case_and_revised_gold_have_independent_editors"
+    - "platform/tests/rag_eval_platform/test_publication_recovery.py::test_manual_resolution_cannot_claim_a_model_as_provenance"
+    - "platform/tests/rag_eval_platform/test_publication_recovery.py::test_missing_authorship_cannot_be_recreated_from_candidate[cases]"
+    - "platform/tests/rag_eval_platform/test_publication_recovery.py::test_missing_authorship_cannot_be_recreated_from_candidate[gold]"
+    - "platform/tests/rag_eval_platform/test_publication_recovery.py::test_interrupted_release_pins_its_original_parent_after_another_publication[False]"
+    - "platform/tests/rag_eval_platform/test_publication_recovery.py::test_interrupted_release_pins_its_original_parent_after_another_publication[True]"
+    - "platform/tests/rag_eval_platform/test_publication_recovery.py::test_one_publication_reads_each_immutable_revision_once"
+    - "platform/tests/rag_eval_platform/test_publication_recovery.py::test_aborted_first_gold_cannot_block_an_unrelated_approved_release"
     - "platform/tests/rag_eval_platform/test_publication_selection.py::test_publish_requires_confirmed_members_even_when_all_are_current"
     - "platform/tests/rag_eval_platform/test_unified_evaluation_v2.py::test_unified_scorer_identity_covers_shared_interval_rules"
     - "platform/tests/rag_eval_platform/test_authoring_ledger.py::test_ledger_read_in_another_workspace_cannot_redirect_audit_events"
