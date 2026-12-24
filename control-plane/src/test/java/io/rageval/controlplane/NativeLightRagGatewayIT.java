@@ -25,6 +25,13 @@ class NativeLightRagGatewayIT extends MeteredStudySupport {
     @TempDir static Path inputs;
     private static final NativeEmbedding EMBED = NativeEmbedding.configured();
 
+    @Override
+    Duration requestTimeout() {
+        // Admission starts real workers. Let the synchronous verification finish
+        // before the next scenario resets the shared catalog.
+        return Duration.ofSeconds(30);
+    }
+
     @TestConfiguration(proxyBeanMethods = false)
     static class EmbeddingConfiguration {
         @Bean

@@ -6,6 +6,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.nio.file.Files;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -20,6 +21,12 @@ import org.springframework.test.context.TestPropertySource;
 class St024Test extends GovernanceSupport {
     private static final String API = "/api/v1/";
     private static final String OWNER = "researcher-1";
+
+    @Override
+    Duration requestTimeout() {
+        // Freezing and reading one case each revalidate all 30 runs in the real engine.
+        return Duration.ofSeconds(30);
+    }
 
     @Test
     void verifyBothDomainsBeforeDisclosingThePinnedReportAndOneCase() throws Exception {
