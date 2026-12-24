@@ -1,5 +1,5 @@
 schema_version: 2
-captured_at: "2026-12-24T03:49:07+08:00"
+captured_at: "2026-12-24T17:12:47+08:00"
 
 adapter_pytest:
   python: "3.11.15"
@@ -48,9 +48,21 @@ lightrag_native_pytest:
     - adapters/lightrag/tests/test_direct_service_worker.py
     - adapters/lightrag/tests/test_lightrag_modes.py
     - adapters/lightrag/tests/test_gateway_bridge.py
-  expected_passed: 118
+  expected_passed: 139
   exact_failed_node_ids: []
   required_passed_node_ids:
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_absent_policy_proof_is_not_ordinary_retrieval_loss[context_policy]
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_absent_policy_proof_is_not_ordinary_retrieval_loss[protected_text_tokens]
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_absent_policy_proof_is_not_ordinary_retrieval_loss[user_query]
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_absent_policy_proof_is_not_ordinary_retrieval_loss[answer_cache_hit]
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_absent_policy_proof_is_not_ordinary_retrieval_loss[system_prompt]
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_absent_policy_proof_is_not_ordinary_retrieval_loss[final_prompt]
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_absent_policy_proof_is_not_ordinary_retrieval_loss[max_entity_tokens]
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_absent_policy_proof_is_not_ordinary_retrieval_loss[max_relation_tokens]
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_prompt_and_cache_bypass_require_a_native_reason[empty]
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_prompt_and_cache_bypass_require_a_native_reason[no-keywords]
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_prompt_and_cache_bypass_require_a_native_reason[retrieval-only]
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_prompt_and_cache_bypass_require_a_native_reason[spurious]
     - adapters/lightrag/tests/test_gateway_bridge.py::test_invalid_native_call_never_reaches_control[resize]
     - adapters/lightrag/tests/test_gateway_bridge.py::test_invalid_native_call_never_reaches_control[chat-dimension]
     - adapters/lightrag/tests/test_native_unified_trace.py::test_native_snapshot_projects_one_chunk_to_paragraph_and_text_span
@@ -166,8 +178,51 @@ platform_pytest:
   pytest: "9.1.1"
   test_paths:
     - platform/tests
-  expected_collected: 1568
+  expected_collected: 2112
   required_passed_node_ids:
+    - "platform/tests/rag_eval_platform/test_answer_claims.py::test_refusal_is_scoped_to_the_missing_fact[The paper makes no mention of the manufacturer.-correct]"
+    - "platform/tests/rag_eval_platform/test_answer_claims.py::test_citations_negation_and_competing_claims_require_review[Reedbank Basin (Source: Table 1). Correction: Canada.]"
+    - "platform/tests/rag_eval_platform/test_answer_claims.py::test_scalar_equations_survive_authoring_and_publication[\\u77e9\\u5f62\\u9762\\u79ef-A=3\\xd74-equivalents0]"
+    - "platform/tests/rag_eval_platform/test_financial_release_claims.py::test_rounded_confirmation_cannot_change_the_currency[0.014 billion Swiss francs-False]"
+    - "platform/tests/rag_eval_platform/test_financial_release_claims.py::test_scope_qualifiers_are_part_of_the_requested_metric[adjusted operating expenses-operating expenses]"
+    - "platform/tests/rag_eval_platform/test_family_isolation.py::test_reported_bridge_keeps_its_own_exposure_without_its_aliases[initial-confirmed]"
+    - "platform/tests/rag_eval_platform/test_review_eligibility.py::test_ineligible_responses_never_acquire_an_effective_review[zero-width]"
+    - "platform/tests/rag_eval_platform/test_strict_execution.py::test_query_contrast_keeps_actual_adapter_controls_after_restart[mode-both]"
+    - "platform/tests/rag_eval_platform/test_strict_execution.py::test_query_contrast_keeps_actual_adapter_controls_after_restart[generation-missing]"
+    - "platform/tests/rag_eval_platform/test_policy_value_types.py::test_lightrag_sampling_must_reach_the_query_model[openai-False-False]"
+    - "platform/tests/rag_eval_platform/test_policy_value_types.py::test_lightrag_sampling_must_reach_the_query_model[openai-True-True]"
+    - "platform/tests/rag_eval_platform/test_policy_value_types.py::test_lightrag_treatment_requires_a_changed_native_setting[case]"
+    - "platform/tests/rag_eval_platform/test_policy_value_types.py::test_lightrag_treatment_requires_a_changed_native_setting[profile]"
+    - "platform/tests/rag_eval_platform/test_answer_claims.py::test_targeted_refusals_and_positive_set_control"
+    - "platform/tests/rag_eval_platform/test_answer_claims.py::test_reopening_a_v17_citation_false_positive_preserves_the_original_judgment"
+    - "platform/tests/rag_eval_platform/test_answer_claims.py::test_plain_affirmative_answers_with_optional_sources[The correct answer is Reedbank Basin.]"
+    - "platform/tests/rag_eval_platform/test_answer_claims.py::test_vector_operator_survives_authoring_and_publication[cross-\\\\vec{r}\\\\times\\\\vec{F}-\\\\vec{r}\\\\cdot\\\\vec{F}]"
+    - "platform/tests/rag_eval_platform/test_answer_claims.py::test_citations_negation_and_competing_claims_require_review[The answer is Canada.\\nSource: Reedbank Basin.]"
+    - "platform/tests/rag_eval_platform/test_financial_release_claims.py::test_operating_scope_survives_publication_and_scoring[operating expenses]"
+    - "platform/tests/rag_eval_platform/test_financial_release_claims.py::test_yuan_scale_is_bound_once_across_heading_cell_and_annotation"
+    - "platform/tests/rag_eval_platform/test_financial_release_claims.py::test_amount_question_recognizes_units_without_a_fixed_sentence_ending[14 rupees-What were cash reserves in millions of USD?]"
+    - "platform/tests/rag_eval_platform/test_financial_release_claims.py::test_count_aliases_require_a_complete_noun_phrase[1-employees-does Evergrove employ-labels0]"
+    - "platform/tests/rag_eval_platform/test_financial_release_claims.py::test_shared_currency_symbol_uses_the_entire_frozen_gold_group[million \\xa5-17 million CNY-aliases0-CNY]"
+    - "platform/tests/rag_eval_platform/test_family_isolation.py::test_rejected_reports_still_record_independent_development_exposure[already-disputed]"
+    - "platform/tests/rag_eval_platform/test_family_isolation.py::test_only_connecting_witnesses_are_disputed[2-True]"
+    - "platform/tests/rag_eval_platform/test_family_isolation.py::test_custody_history_and_checkpoint_must_be_restored_together"
+    - "platform/tests/rag_eval_platform/test_managed_inference.py::test_resample_protocol_ceiling_matches_published_contract"
+    - "platform/tests/rag_eval_platform/test_review_concurrency.py::test_late_model_proposal_conflicts_without_overwriting_human"
+    - "platform/tests/rag_eval_platform/test_review_concurrency.py::test_separate_processes_append_distinct_revisions"
+    - "platform/tests/rag_eval_platform/test_review_concurrency.py::test_concurrent_review_receipts_survive_restart[/review-answer_correctness-correctness-verdicts0-8]"
+    - "platform/tests/rag_eval_platform/test_review_eligibility.py::test_complete_pending_answer_is_reviewable_and_prior_freeze_is_immutable"
+    - "platform/tests/rag_eval_platform/test_review_eligibility.py::test_ineligible_responses_never_acquire_an_effective_review[timeout]"
+    - "platform/tests/rag_eval_platform/test_strict_execution.py::test_query_issue_survives_publication_without_erasing_measured_result[conflict]"
+    - "platform/tests/rag_eval_platform/test_strict_execution.py::test_query_contrast_keeps_actual_adapter_controls_after_restart[context-both]"
+    - "platform/tests/rag_eval_platform/test_strict_execution.py::test_only_version_can_change_across_managed_hybrid_builds[same-controls]"
+    - "platform/tests/rag_eval_platform/test_strict_execution.py::test_only_version_can_change_across_managed_hybrid_builds[bm25-candidate]"
+    - "platform/tests/rag_eval_platform/test_strict_execution.py::test_only_version_can_change_across_managed_hybrid_builds[bm25-both]"
+    - "platform/tests/rag_eval_platform/test_strict_execution.py::test_only_version_can_change_across_managed_hybrid_builds[tokenizer-both]"
+    - "platform/tests/rag_eval_platform/test_strict_execution.py::test_only_version_can_change_across_managed_hybrid_builds[chunk-size]"
+    - "platform/tests/rag_eval_platform/test_strict_execution.py::test_only_version_can_change_across_managed_hybrid_builds[rrf-both]"
+    - "platform/tests/rag_eval_platform/test_strict_execution.py::test_only_version_can_change_across_managed_hybrid_builds[rerank-model]"
+    - "platform/tests/rag_eval_platform/test_strict_execution.py::test_only_version_can_change_across_managed_hybrid_builds[generation-both]"
+    - "platform/tests/rag_eval_platform/test_review_eligibility.py::test_model_review_requires_eligible_gold_or_observed_context[42 ms or 20 ms]"
     - platform/tests/rag_eval_platform/test_answer_scope.py::test_release_to_initial_artifact_judgment[expense-increase-Operating expenses rose by 17 million USD.-pass]
     - platform/tests/rag_eval_platform/test_answer_scope.py::test_release_to_initial_artifact_judgment[expense-increase-Operating expenses fell by 17 million USD.-fail]
     - platform/tests/rag_eval_platform/test_answer_scope.py::test_release_to_initial_artifact_judgment[expense-increase-Revenue increased by 17 million USD.-fail]
