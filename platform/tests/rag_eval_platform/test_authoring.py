@@ -3,7 +3,7 @@ from __future__ import annotations
 import io
 import json
 from threading import Event, Thread
-from time import monotonic, sleep
+from time import sleep
 from types import SimpleNamespace
 import zipfile
 from pathlib import Path
@@ -380,38 +380,78 @@ def test_analysis_job_duplicate_dispatch_is_serialized_and_idempotent(
 
 
 def test_analysis_job_api_exposes_durable_progress_and_elapsed_time(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     service = PlatformService(PlatformPaths(tmp_path / "platform"), product_enabled=True)
-    client = TestClient(create_app(service, start_supervisor=False))
-    uploaded = client.post(
-        "/api/v1/authoring/datasets",
-        content=mini_docx(),
-        headers={"x-rag-eval-filename": "private.docx"},
-    )
-    dataset_id = uploaded.json()["authoring_dataset_id"]
+    assert service.authoring is not None
+    canonicalize = service.authoring.canonicalizer.canonicalize
+    run_analysis_job = service.authoring.run_analysis_job
+    started_or_finished = Event()
+    release = Event()
+    finished = Event()
 
-    queued = client.post(
-        f"/api/v1/authoring/datasets/{dataset_id}/analysis-jobs"
-    )
+    def paused_canonicalize(**kwargs):
+        started_or_finished.set()
+        assert release.wait(2), "analysis fixture was not released"
+        return canonicalize(**kwargs)
 
-    assert queued.status_code == 202
-    assert queued.json()["state"] == AnalysisJobStatus.QUEUED
-    assert queued.json()["phase"] == AnalysisJobPhase.QUEUED
-    assert queued.json()["elapsed_seconds"] == 0.0
-    deadline = monotonic() + 2
-    while True:
-        listed = client.get(
-            f"/api/v1/authoring/datasets/{dataset_id}/analysis-jobs"
+    def observed_run(*args, **kwargs):
+        try:
+            return run_analysis_job(*args, **kwargs)
+        finally:
+            started_or_finished.set()
+            finished.set()
+
+    monkeypatch.setattr(
+        service.authoring.canonicalizer, "canonicalize", paused_canonicalize
+    )
+    monkeypatch.setattr(service.authoring, "run_analysis_job", observed_run)
+    # The application owns the task beyond the POST request. Keep its loop alive.
+    with TestClient(create_app(service, start_supervisor=False)) as client:
+        uploaded = client.post(
+            "/api/v1/authoring/datasets",
+            content=mini_docx(),
+            headers={"x-rag-eval-filename": "private.docx"},
         )
-        if listed.json()[0]["state"] == AnalysisJobStatus.COMPLETED:
-            break
-        assert monotonic() < deadline
-        sleep(0.01)
-    assert listed.status_code == 200
-    assert listed.json()[0]["state"] == AnalysisJobStatus.COMPLETED
-    assert listed.json()[0]["phase"] == AnalysisJobPhase.COMPLETED
-    assert listed.json()[0]["elapsed_seconds"] >= 0
+        assert uploaded.status_code == 201
+        dataset_id = uploaded.json()["authoring_dataset_id"]
+        jobs_url = f"/api/v1/authoring/datasets/{dataset_id}/analysis-jobs"
+
+        def read_job():
+            listed = client.get(jobs_url)
+            assert listed.status_code == 200
+            (current,) = listed.json()
+            assert current["job_id"] == job["job_id"]
+            return current
+
+        try:
+            queued = client.post(jobs_url)
+            assert queued.status_code == 202
+            job = queued.json()
+            assert job["state"] == AnalysisJobStatus.QUEUED
+            assert job["phase"] == AnalysisJobPhase.QUEUED
+            assert job["elapsed_seconds"] == 0.0
+
+            assert started_or_finished.wait(2), "analysis worker did not start"
+            running = read_job()
+            assert running["state"] == AnalysisJobStatus.RUNNING, running
+            assert running["phase"] == AnalysisJobPhase.CANONICALIZING
+            assert running["elapsed_seconds"] >= 0
+        finally:
+            release.set()
+
+        assert finished.wait(2), "analysis worker did not finish"
+        completed = read_job()
+        assert completed["state"] == AnalysisJobStatus.COMPLETED, completed
+        assert completed["phase"] == AnalysisJobPhase.COMPLETED
+        assert completed["elapsed_seconds"] >= 0
+
+    persisted = service.authoring.get_analysis_job(dataset_id, job["job_id"])
+    assert persisted.state == AnalysisJobStatus.COMPLETED
+    assert persisted.attempts == 1
+    assert persisted.started_at is not None and persisted.completed_at is not None
+    elapsed = (persisted.completed_at - persisted.started_at).total_seconds()
+    assert completed["elapsed_seconds"] == round(elapsed, 3)
 
 
 def test_compatibility_analysis_endpoint_does_not_block_other_requests(
