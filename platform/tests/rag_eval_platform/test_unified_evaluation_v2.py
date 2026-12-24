@@ -810,6 +810,35 @@ def test_unknown_mapping_is_unavailable_unless_the_metric_is_already_one() -> No
     assert _metric(complete_result, "ranked_complete_evidence_mrr@5").value == 1
 
 
+def test_unsupported_gold_alignment_invalidates_a_missing_claim() -> None:
+    chunk = _chunk("noise")
+    item = _item(chunk, 1, ())
+    trace = _trace(
+        chunks=(chunk,),
+        edges=(),
+        mapping_statuses={"gold-a": ReverseMappingStatus.MISSING},
+        expected_extents={"gold-a": _text_extent("gold-a")},
+        candidate=(item,),
+        ranked=(item,),
+        context=(item,),
+        mapping_diagnostics=(
+            MappingDiagnostic(
+                canonical_object_id="gold-a",
+                status=MappingDiagnosticStatus.UNSUPPORTED,
+                reason_code="source_alignment_unavailable",
+            ),
+        ),
+    )
+
+    result = evaluate_unified_trace(_gold(("gold-a",)), trace, profile=_profile(1))
+
+    coverage = result.metric("ranked_evidence_coverage@1")
+    assert coverage.status == EvaluationMetricStatus.UNAVAILABLE
+    assert (coverage.lower_bound, coverage.upper_bound) == (0, 1)
+    assert result.failure is not None
+    assert result.failure.kind == FailureKind.UNOBSERVABLE
+
+
 def test_corrupted_gold_mapping_fails_closed_even_with_a_positive_edge() -> None:
     chunk = _chunk("chunk")
     extent = _text_extent("gold-a")

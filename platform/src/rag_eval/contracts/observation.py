@@ -7,6 +7,7 @@ do not import Benchmark Gold, scoring policy, or a concrete RAG integration.
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Iterable
 from enum import StrEnum
 from typing import Any, Literal
 
@@ -381,6 +382,19 @@ def _extent_digest(extent_kind: str, units: tuple[ExtentUnit, ...]) -> str:
     )
 
 
+def merged_intervals(
+    intervals: Iterable[tuple[int, int]],
+) -> tuple[tuple[int, int], ...]:
+    """Normalize half-open ranges in a single coordinate system."""
+    result: list[list[int]] = []
+    for start, end in sorted(intervals):
+        if not result or start > result[-1][1]:
+            result.append([start, end])
+        else:
+            result[-1][1] = max(result[-1][1], end)
+    return tuple((start, end) for start, end in result)
+
+
 class CanonicalExtent(ObservationModel):
     extent_kind: str = Field(min_length=1)
     units: tuple[ExtentUnit, ...] = Field(min_length=1)
@@ -416,6 +430,20 @@ class CanonicalExtent(ObservationModel):
             units=ordered,
             extent_digest=_extent_digest(extent_kind, ordered),
         )
+
+    def text_slice(self, start: int, end: int) -> CanonicalExtent:
+        """Project a witness-relative range into its canonical text coordinates."""
+        (unit,) = self.units
+        if (
+            unit.start is None
+            or unit.end is None
+            or not 0 <= start < end <= unit.end - unit.start
+        ):
+            raise ValueError("text slice exceeds its canonical extent")
+        covered = unit.model_copy(
+            update={"start": unit.start + start, "end": unit.start + end}
+        )
+        return CanonicalExtent.build(extent_kind=self.extent_kind, units=(covered,))
 
 
 def _unit_contains(expected: ExtentUnit, covered: ExtentUnit) -> bool:

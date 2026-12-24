@@ -52,6 +52,7 @@ from rag_eval.contracts.observation import (
     TransformationRecord,
     UnifiedTrace,
     ValidationReceipt,
+    merged_intervals,
 )
 
 from rag_eval_lightrag_adapter.canonical_provenance import (
@@ -201,17 +202,40 @@ def _object_extent(
     if physical:
         return CanonicalExtent.build(extent_kind="physical_cell_union", units=physical)
     locator = _source_span(item)
+    start, end = locator.text_start, locator.text_end
+    if (
+        start is None
+        and item.object_type in {"paragraph", "block", "heading", "text_span"}
+        and isinstance(item.canonical_value, str)
+        and item.canonical_value
+    ):
+        start, end = 0, len(item.canonical_value)
     unit = ExtentUnit(
         unit_id=item.object_id,
         coordinate_system=locator.coordinate_system,
-        start=locator.text_start,
-        end=locator.text_end,
+        start=start,
+        end=end,
         coordinates={
             "part": locator.part,
             **locator.coordinates,
         },
     )
     return CanonicalExtent.build(extent_kind="canonical_object", units=(unit,))
+
+
+def _text_coverage_incomplete(
+    expected: CanonicalExtent, edges: list[ProvenanceEdge]
+) -> bool:
+    if len(expected.units) != 1 or expected.units[0].start is None:
+        return False
+    unit = expected.units[0]
+    covered = merged_intervals(
+        (part.start, part.end)
+        for edge in edges
+        for part in edge.covered_extent.units
+        if part.start is not None and part.end is not None
+    )
+    return covered != ((unit.start, unit.end),)
 
 
 def _physical_footprint(item: NativeDocxCanonicalObject) -> PhysicalCellFootprint:
@@ -624,6 +648,8 @@ def build_native_observation_snapshot(
     }
     edges: dict[tuple[str, str], ProvenanceEdge] = {}
     diagnostics: list[MappingDiagnostic] = []
+    unresolved_objects: set[str] = set()
+    lineage_missing = any(chunk.native_lineage is None for chunk in runtime_chunks.values())
 
     # Direct native-lineage edges are already verified by the ingestion map's
     # source/content/locator/witness checks.  Table and logical-cell coverage
@@ -652,14 +678,25 @@ def build_native_observation_snapshot(
             footprint: tuple[PhysicalCellFootprint, ...] = ()
             if item.object_type in {"cell", "table_cell"}:
                 footprint = (_physical_footprint(item),)
+            expected = extents[item.object_id]
+            covered = expected
+            coverage = ProvenanceCoverageStatus.COMPLETE
+            if raw_edge.get("coverage") == "partial":
+                ranges = raw_edge.get("covered_ranges") or {}
+                span = normalize_source_span(ranges.get("canonical_text"))
+                if span is None:
+                    unresolved_objects.add(item.object_id)
+                    continue
+                covered = expected.text_slice(*span)
+                coverage = ProvenanceCoverageStatus.PARTIAL
             edge = _edge(
                 chunk_id=chunk_id,
                 item=item,
-                expected_extent=extents[item.object_id],
-                covered_extent=extents[item.object_id],
+                expected_extent=expected,
+                covered_extent=covered,
                 mapping_tier=MappingTier.NATIVE_LINEAGE,
                 runtime_chunk=runtime_chunk,
-                coverage_status=ProvenanceCoverageStatus.COMPLETE,
+                coverage_status=coverage,
                 reason_code="lightrag_native_lineage_verified",
                 physical_footprint=footprint,
             )
@@ -672,6 +709,8 @@ def build_native_observation_snapshot(
             if isinstance(item, dict)
         ]
         for diagnostic_edge in diagnostic_edges:
+            if diagnostic_edge.get("object_id"):
+                unresolved_objects.add(str(diagnostic_edge["object_id"]))
             reason = str(
                 diagnostic_edge.get("reason")
                 or mapping_reason
@@ -715,6 +754,10 @@ def build_native_observation_snapshot(
             for failure in mapping.get(field) or []:
                 if not isinstance(failure, dict):
                     continue
+                if failure.get("object_id"):
+                    unresolved_objects.add(str(failure["object_id"]))
+                else:
+                    lineage_missing = True
                 diagnostics.append(
                     MappingDiagnostic(
                         native_chunk_id=chunk_id,
@@ -733,7 +776,9 @@ def build_native_observation_snapshot(
             mapping_reason
             and not mapping.get("canonical_objects")
             and not diagnostic_edges
+            and not mapping.get("witness_failures")
         ):
+            lineage_missing = True
             diagnostics.append(
                 MappingDiagnostic(
                     native_chunk_id=chunk_id,
@@ -753,18 +798,35 @@ def build_native_observation_snapshot(
         block_id = _record_value(item, "block_id")
         if not isinstance(block_id, str) or not block_id:
             continue
+        parent = objects_by_id.get(block_id)
+        if parent is None or item.canonical_value != parent.canonical_value:
+            unresolved_objects.add(item.object_id)
+            continue
+        if block_id in unresolved_objects:
+            unresolved_objects.add(item.object_id)
         for parent_edge in direct_edges:
             if parent_edge.canonical_object_id != block_id:
                 continue
             chunk = runtime_chunks[parent_edge.native_chunk_id]
+            expected = extents[item.object_id]
+            covered = expected
+            if parent_edge.coverage_status == ProvenanceCoverageStatus.PARTIAL:
+                parent_start = parent_edge.expected_extent.units[0].start
+                part = parent_edge.covered_extent.units[0]
+                if parent_start is None or part.start is None or part.end is None:
+                    unresolved_objects.add(item.object_id)
+                    continue
+                covered = expected.text_slice(
+                    part.start - parent_start, part.end - parent_start
+                )
             edges[(parent_edge.native_chunk_id, item.object_id)] = _edge(
                 chunk_id=parent_edge.native_chunk_id,
                 item=item,
-                expected_extent=extents[item.object_id],
-                covered_extent=extents[item.object_id],
+                expected_extent=expected,
+                covered_extent=covered,
                 mapping_tier=MappingTier.DETERMINISTIC_CROSSWALK,
                 runtime_chunk=chunk,
-                coverage_status=ProvenanceCoverageStatus.COMPLETE,
+                coverage_status=parent_edge.coverage_status,
                 reason_code="canonical_text_span_from_verified_parent",
             )
 
@@ -823,15 +885,18 @@ def build_native_observation_snapshot(
         )
     )
     reverse_records: list[CanonicalMappingRecord] = []
-    lineage_missing = any(
-        chunk.native_lineage is None for chunk in runtime_chunks.values()
-    )
     for item in sorted(document.objects, key=lambda value: value.object_id):
         item_edges = [
             edge for edge in ordered_edges if edge.canonical_object_id == item.object_id
         ]
         expected = extents[item.object_id]
         physical_ids = set(_physical_ids_for_object(item, physical_by_table))
+        # A table envelope can be clipped while every physical cell is proved.
+        unresolved = (
+            lineage_missing
+            or not physical_ids.isdisjoint(unresolved_objects)
+            or (item.object_id in unresolved_objects and not (item_edges and physical_ids))
+        )
         covered_ids = {
             unit.unit_id for edge in item_edges for unit in edge.covered_extent.units
         }
@@ -842,7 +907,7 @@ def build_native_observation_snapshot(
         if item.representation_status != "complete" or not proof_supported:
             status = ReverseMappingStatus.UNSUPPORTED
             native_ids: tuple[str, ...] = ()
-        elif not item_edges and lineage_missing:
+        elif not item_edges and unresolved:
             # A complete text store cannot prove absence when it lacks the
             # native lineage needed to recognize a canonical object.
             status = ReverseMappingStatus.UNSUPPORTED
@@ -850,7 +915,7 @@ def build_native_observation_snapshot(
         elif not item_edges:
             status = ReverseMappingStatus.MISSING
             native_ids = ()
-        elif lineage_missing or (
+        elif unresolved or _text_coverage_incomplete(expected, item_edges) or (
             physical_ids and not physical_ids.issubset(covered_ids)
         ):
             status = ReverseMappingStatus.PARTIAL

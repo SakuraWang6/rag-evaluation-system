@@ -32,7 +32,12 @@ from rag_eval.contracts.observation import (
     ObservationStatus,
     ReverseMappingStatus,
 )
-from rag_eval.evaluation.unified import EvaluationMetricStatus
+from rag_eval.evaluation.unified import (
+    EvaluationMetricStatus,
+    EvaluationProfile,
+    FailureKind,
+    evaluate_unified_trace,
+)
 from rag_eval.evaluation.unified.proofs import stage_proof
 from rag_eval.runs.plans import digest_json
 from rag_eval_lightrag_adapter.adapter import (
@@ -61,7 +66,6 @@ REQUEST = NativeQueryV2(
 SOURCE = b"fixture original"
 SOURCE_SHA = hashlib.sha256(SOURCE).hexdigest()
 CONTENT = "Revenue rose by 25%."
-SPAN = {"start": 0, "end": len(CONTENT)}
 LOCATOR = {"part": "word/document.xml", "body_ordinal": 0}
 BLOCK = "doc-1:block:00001"
 
@@ -110,6 +114,34 @@ def _config(root, options, *, snapshot=None):
     )
 
 
+def _paragraph_chunk(name, content, start, *, lineage, coverage):
+    chunk = {
+        "content": content,
+        "full_doc_id": "native-doc-1",
+        "file_path": name,
+    }
+    if lineage:
+        chunk["source_span"] = {"start": start, "end": start + len(content)}
+        chunk["lineage"] = {
+            "schema_version": "lightrag-native-docx-lineage/1",
+            "source_sha256": SOURCE_SHA,
+            "parsed_content_sha256": _sha(content),
+            "parsed_content_length": len(content),
+            "atoms": [
+                {
+                    "kind": "paragraph",
+                    "source_sha256": SOURCE_SHA,
+                    "source_value": CONTENT,
+                    "source_value_sha256": _sha(CONTENT),
+                    "coverage_status": coverage,
+                    "source_locator": LOCATOR,
+                    "parsed_span": {"start": 0, "end": len(content)},
+                }
+            ],
+        }
+    return chunk
+
+
 @pytest.fixture
 def target(monkeypatch):
     monkeypatch.setattr(
@@ -129,7 +161,7 @@ def target(monkeypatch):
         adapter_module, "package_source_digest", lambda *a, **kw: "sha256:" + "b" * 64
     )
 
-    def create(*, capabilities=CAPABILITIES, lineage=True):
+    def create(*, capabilities=CAPABILITIES, lineage=True, fragments=()):
         adapter = LightRAGAdapter()
         adapter._server = Mock()
         adapter._server.poll.return_value = None
@@ -143,34 +175,21 @@ def target(monkeypatch):
 
         async def upload(name, data, _media_type):
             assert data == SOURCE
-            chunk = {
-                "content": CONTENT,
-                "full_doc_id": "native-doc-1",
-                "file_path": name,
-            }
-            if lineage:
-                chunk["source_span"] = SPAN
-                chunk["lineage"] = {
-                    "schema_version": "lightrag-native-docx-lineage/1",
-                    "source_sha256": SOURCE_SHA,
-                    "parsed_content_sha256": _sha(CONTENT),
-                    "parsed_content_length": len(CONTENT),
-                    "atoms": [
-                        {
-                            "kind": "paragraph",
-                            "source_sha256": SOURCE_SHA,
-                            "source_value": CONTENT,
-                            "source_value_sha256": _sha(CONTENT),
-                            "coverage_status": "complete",
-                            "source_locator": LOCATOR,
-                            "parsed_span": SPAN,
-                        }
-                    ],
-                }
+            chunks = {}
+            offset = 0
+            for rank, text in enumerate(fragments or [CONTENT], start=1):
+                chunks[f"chunk-{rank}"] = _paragraph_chunk(
+                    name,
+                    text,
+                    offset,
+                    lineage=lineage,
+                    coverage="partial" if fragments else "complete",
+                )
+                offset += len(text)
             workspace = adapter._work_dir / "storage" / "eval_index"
             workspace.mkdir()
             (workspace / "kv_store_text_chunks.json").write_text(
-                json.dumps({"chunk-1": chunk})
+                json.dumps(chunks)
             )
             (workspace / "graph.graphml").write_text("unique build")
             return {"track_id": "track-1"}
@@ -183,18 +202,21 @@ def target(monkeypatch):
     return create
 
 
-def _response(adapter):
+def _response(adapter, contents=(CONTENT,)):
     config = adapter._config
-    mapping = adapter._runtime_provenance_by_chunk["chunk-1"]
-    item = {
-        "native_id": "chunk-1",
-        "rank": 1,
-        "content": CONTENT,
-        "score": 0.6,
-        "source_span": mapping.get("source_span"),
-        "source_sha256": SOURCE_SHA,
-        "lineage_sha256": mapping.get("lineage_sha256"),
-    }
+    items = []
+    for rank, content in enumerate(contents, start=1):
+        chunk_id = f"chunk-{rank}"
+        mapping = adapter._runtime_provenance_by_chunk[chunk_id]
+        items.append({
+            "native_id": chunk_id,
+            "rank": rank,
+            "content": content,
+            "score": 0.6,
+            "source_span": mapping.get("source_span"),
+            "source_sha256": SOURCE_SHA,
+            "lineage_sha256": mapping.get("lineage_sha256"),
+        })
     statement = {
         "content": '{"entity": "income", "description": "revenue"}',
         "source_chunk_ids": ["chunk-1"],
@@ -203,7 +225,7 @@ def _response(adapter):
         "content": '{"entity1": "income", "entity2": "increase"}',
         "source_chunk_ids": ["chunk-1"],
     }
-    lines = [json.dumps({"reference_id": "1", "content": CONTENT})]
+    lines = [json.dumps({"reference_id": "1", "content": text}) for text in contents]
     if config.uses_kg:
         lines = [statement["content"], relation["content"], *lines]
     rendered = "\n".join(lines)
@@ -221,10 +243,10 @@ def _response(adapter):
             "user_query": REQUEST.question,
             "answer_cache_hit": False,
             "retrieval_stages": {
-                "raw_retrieval": [dict(item)],
-                "ranked_retrieval": [dict(item)],
-                "selected_chunks": [dict(item)],
-                "final_context": [dict(item)],
+                "raw_retrieval": deepcopy(items),
+                "ranked_retrieval": deepcopy(items),
+                "selected_chunks": deepcopy(items),
+                "final_context": deepcopy(items),
                 "dropped_chunks": [],
             },
             "kg_context": {
@@ -710,6 +732,78 @@ async def test_unknown_graph_or_source_coverage_never_scores_as_a_miss(
         assert observed.completeness == ObservationCompleteness.PARTIAL
         assert observed.diagnostics["unobserved_kg_source_ranks"] == [2]
         assert observed.diagnostics["kg_context"] == kg
+
+
+async def _score_split_paragraph(tmp_path, target, fragments):
+    adapter = target(fragments=fragments)
+    document = _document(tmp_path / "source")
+    prepared = await adapter.prepare(
+        document, _config(tmp_path / "work", {"query_mode": "naive"})
+    )
+    adapter._post_json.return_value = _response(adapter, fragments)
+    result = assert_unified_observation_tck(
+        await adapter.query(prepared, REQUEST),
+        adapter_id="lightrag",
+        system_id="lightrag",
+        case_id=REQUEST.case_id,
+    )
+    adapter._post_json.assert_awaited_once()
+    assert len(result.trace.ranked_retrieval.items) == len(fragments)
+    scored = evaluate_unified_trace(
+        _gold(document),
+        result.trace,
+        profile=EvaluationProfile(
+            candidate_cutoff=20,
+            ranked_cutoffs=(1, 3, 5),
+            ranked_mrr_cutoff=5,
+            context_budget=4096,
+        ),
+    )
+    return result.trace, scored
+
+
+@pytest.mark.parametrize(
+    ("fragments", "status", "lower_bound"),
+    [
+        (("e", "rewritten"), ReverseMappingStatus.UNSUPPORTED, 0),
+        (("Revenue ", "e"), ReverseMappingStatus.PARTIAL, 0.4),
+    ],
+)
+@pytest.mark.asyncio
+async def test_unlocatable_partial_paragraph_does_not_prove_parser_loss(
+    tmp_path, target, fragments, status, lower_bound
+):
+    trace, scored = await _score_split_paragraph(tmp_path, target, fragments)
+    for name in (
+        "ranked_evidence_coverage@5",
+        "ranked_complete_evidence_recall@5",
+        "ranked_complete_evidence_mrr@5",
+    ):
+        assert scored.metric(name).status == EvaluationMetricStatus.UNAVAILABLE
+        assert scored.metric(name).value is None
+    assert scored.failure.kind == FailureKind.UNOBSERVABLE
+    coverage = scored.metric("ranked_evidence_coverage@5")
+    assert (coverage.lower_bound, coverage.upper_bound) == (lower_bound, 1)
+    assert trace.canonical_mapping_records[0].reverse_mapping_status == status
+
+
+@pytest.mark.asyncio
+async def test_verified_paragraph_fragments_complete_gold_only_at_second_rank(
+    tmp_path, target
+):
+    trace, scored = await _score_split_paragraph(
+        tmp_path, target, ("Revenue ", "rose by 25%.")
+    )
+    assert scored.metric("ranked_evidence_coverage@1").value == 0.4
+    assert scored.metric("ranked_complete_evidence_recall@1").value == 0
+    assert scored.metric("ranked_evidence_coverage@5").value == 1
+    assert scored.metric("ranked_complete_evidence_recall@5").value == 1
+    assert scored.metric("ranked_complete_evidence_mrr@5").value == 0.5
+    assert scored.failure is None
+    assert trace.canonical_mapping_records[0].native_chunk_ids == ("chunk-1", "chunk-2")
+    assert [edge.coverage_status.value for edge in trace.provenance_edges] == [
+        "partial", "partial"
+    ]
 
 
 def _fresh():

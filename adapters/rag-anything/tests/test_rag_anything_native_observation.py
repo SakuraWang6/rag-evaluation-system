@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import ClassVar
@@ -31,7 +32,12 @@ from rag_eval.contracts.observation import (
     ObservationStatus,
     ReverseMappingStatus,
 )
-from rag_eval.evaluation.unified.models import EvaluationProfile
+from rag_eval.evaluation.unified.models import (
+    EvaluationMetricStatus,
+    EvaluationProfile,
+    FailureKind,
+    UnifiedEvaluationResult,
+)
 from rag_eval.evaluation.unified.scorer import evaluate_unified_trace
 from rag_eval.runs.plans import digest_json
 from rag_eval_rag_anything_adapter.adapter import (
@@ -85,7 +91,9 @@ def _canonical_record(
     }
 
 
-def _write_native_inputs(tmp_path: Path, *, duplicate: bool = False) -> tuple[
+def _write_native_inputs(
+    tmp_path: Path, *, duplicate: bool = False, second_witness: str = "gamma"
+) -> tuple[
     ResolvedAdapterConfigV2, OriginalDocumentV2, RuntimeIngestionCapture
 ]:
     source = tmp_path / "source"
@@ -110,7 +118,7 @@ def _write_native_inputs(tmp_path: Path, *, duplicate: bool = False) -> tuple[
             document_id="doc-1",
             source_sha256=source_sha256,
             object_id="paragraph-2",
-            witness="gamma",
+            witness=second_witness,
             ordinal=2,
         ),
         _canonical_record(
@@ -426,11 +434,12 @@ async def test_native_query_observation_failure_does_not_change_answer() -> None
     assert rag.lightrag.chunks_vdb.calls == 1
 
 
-@pytest.mark.asyncio
-async def test_adapter_emits_typed_native_trace_and_unions_split_evidence(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    context, document, ingestion = _write_native_inputs(tmp_path)
+async def _observe_paragraphs(
+    monkeypatch: pytest.MonkeyPatch,
+    context: ResolvedAdapterConfigV2,
+    document: OriginalDocumentV2,
+    ingestion: RuntimeIngestionCapture,
+) -> AdapterRunResultV2:
     runtime = ObservedRuntime(ingestion)
 
     async def create(*_args, **_kwargs):
@@ -457,6 +466,16 @@ async def test_adapter_emits_typed_native_trace_and_unions_split_evidence(
     assert observed.trace.raw_retrieval.observation_status == ObservationStatus.OBSERVED
     assert observed.trace.ranked_retrieval.proves_prefix(5)
     assert observed.trace.final_context.observation_status == ObservationStatus.OBSERVED
+    assert runtime.query_calls == 1
+    return observed
+
+
+@pytest.mark.asyncio
+async def test_adapter_emits_typed_native_trace_and_unions_split_evidence(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    context, document, ingestion = _write_native_inputs(tmp_path)
+    observed = await _observe_paragraphs(monkeypatch, context, document, ingestion)
     mapping = {
         item.canonical_object_id: item for item in observed.trace.canonical_mapping_records
     }
@@ -484,8 +503,13 @@ async def test_adapter_emits_typed_native_trace_and_unions_split_evidence(
         edge.native_lineage_sha256 is not None
         for edge in observed.trace.provenance_edges
     )
-    assert runtime.query_calls == 1
+    scored = _score_paragraph(document, observed)
+    assert scored.metric("ranked_complete_evidence_mrr@5").value == 0.5
 
+
+def _score_paragraph(
+    document: OriginalDocumentV2, observed: AdapterRunResultV2
+) -> UnifiedEvaluationResult:
     gold = BenchmarkGoldV2(
         gold_id="gold-1",
         gold_revision_id="gold-revision-1",
@@ -534,7 +558,7 @@ async def test_adapter_emits_typed_native_trace_and_unions_split_evidence(
             ),
         ),
     )
-    scored = evaluate_unified_trace(
+    return evaluate_unified_trace(
         gold,
         observed.trace,
         profile=EvaluationProfile(
@@ -544,8 +568,95 @@ async def test_adapter_emits_typed_native_trace_and_unions_split_evidence(
             context_budget=12000,
         ),
     )
-    metrics = {item.metric_id: item for item in scored.metrics}
-    assert metrics["ranked_complete_evidence_mrr@5"].value == 0.5
+
+
+def _assert_unavailable(scored: UnifiedEvaluationResult) -> None:
+    for metric_id in (
+        "ranked_evidence_coverage@5",
+        "ranked_complete_evidence_recall@5",
+        "ranked_complete_evidence_mrr@5",
+    ):
+        metric = scored.metric(metric_id)
+        assert metric.status == EvaluationMetricStatus.UNAVAILABLE
+        assert metric.value is None
+    assert not scored.core_metrics_available
+    assert scored.failure is not None
+    assert scored.failure.kind == FailureKind.UNOBSERVABLE
+
+
+@pytest.mark.parametrize(
+    "full_documents",
+    [
+        {},
+        {"doc-1": ""},
+        {"doc-1": "prefix alpha beta gamma suffix alpha beta / beta gamma"},
+    ],
+    ids=["missing-stream", "empty-stream", "ambiguous-chunks"],
+)
+@pytest.mark.asyncio
+async def test_complete_chunk_list_without_reliable_alignment_cannot_prove_absence(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, full_documents: dict[str, str]
+) -> None:
+    context, document, ingestion = _write_native_inputs(tmp_path)
+    observed = await _observe_paragraphs(
+        monkeypatch, context, document, replace(ingestion, full_documents=full_documents)
+    )
+    _assert_unavailable(_score_paragraph(document, observed))
+    assert all(
+        mapping.reverse_mapping_status == ReverseMappingStatus.UNSUPPORTED
+        for mapping in observed.trace.canonical_mapping_records
+    )
+
+
+@pytest.mark.asyncio
+async def test_unlocated_chunk_keeps_verified_union_but_cannot_certify_other_ranks(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    context, document, ingestion = _write_native_inputs(tmp_path)
+    extra_chunk = dict(
+        ingestion.chunks["chunk-a"], content="beta", chunk_order_index=2
+    )
+    capture = replace(
+        ingestion,
+        chunks={**ingestion.chunks, "chunk-c": extra_chunk},
+        full_documents={"doc-1": "prefix alpha beta gamma suffix beta"},
+    )
+    observed = await _observe_paragraphs(monkeypatch, context, document, capture)
+    scored = _score_paragraph(document, observed)
+    assert scored.metric("ranked_evidence_coverage@5").value == 1
+    assert scored.metric("ranked_complete_evidence_recall@5").value == 1
+    assert (
+        scored.metric("ranked_evidence_coverage@1").status
+        == EvaluationMetricStatus.UNAVAILABLE
+    )
+    assert scored.failure is None
+
+
+@pytest.mark.asyncio
+async def test_unique_aligned_chunks_can_prove_a_real_parser_miss(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    context, document, ingestion = _write_native_inputs(tmp_path)
+    capture = replace(ingestion, full_documents={"doc-1": "alpha beta / beta gamma"})
+    observed = await _observe_paragraphs(monkeypatch, context, document, capture)
+    scored = _score_paragraph(document, observed)
+    assert scored.metric("ranked_evidence_coverage@5").value == 0
+    assert scored.metric("ranked_complete_evidence_recall@5").value == 0
+    assert scored.metric("ranked_complete_evidence_mrr@5").value == 0
+    assert scored.failure is not None
+    assert scored.failure.kind == FailureKind.PARSER_INDEX_LOSS
+
+
+@pytest.mark.asyncio
+async def test_single_parser_occurrence_cannot_identify_two_source_paragraphs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    context, document, ingestion = _write_native_inputs(
+        tmp_path, second_witness="alpha beta gamma"
+    )
+    observed = await _observe_paragraphs(monkeypatch, context, document, ingestion)
+    _assert_unavailable(_score_paragraph(document, observed))
+    assert not observed.trace.provenance_edges
 
 
 @pytest.mark.asyncio
@@ -553,23 +664,14 @@ async def test_duplicate_parser_text_fails_closed_instead_of_guessing(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     context, document, ingestion = _write_native_inputs(tmp_path, duplicate=True)
-    runtime = ObservedRuntime(ingestion)
-
-    async def create(*_args, **_kwargs):
-        return runtime
-
-    monkeypatch.setattr(OfficialRAGAnythingRuntime, "create", create)
-    adapter = RAGAnythingAdapter()
-    prepared = await _prepare_direct(
-        adapter, context, document, {"query_mode": "naive"}
-    )
-    observed = await adapter.query(prepared, _query())
+    observed = await _observe_paragraphs(monkeypatch, context, document, ingestion)
     record = next(
         item
         for item in observed.trace.canonical_mapping_records
         if item.canonical_object_id == "paragraph-1"
     )
-    assert record.reverse_mapping_status == ReverseMappingStatus.MISSING
+    _assert_unavailable(_score_paragraph(document, observed))
+    assert record.reverse_mapping_status == ReverseMappingStatus.UNSUPPORTED
     assert any(
         item.canonical_object_id == "paragraph-1"
         and item.status == MappingDiagnosticStatus.CORRUPTED

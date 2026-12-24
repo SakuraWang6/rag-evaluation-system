@@ -29,6 +29,7 @@ from rag_eval_lightrag_adapter.canonical_provenance import (
     build_native_docx_provenance_manifest,
 )
 from rag_eval_lightrag_adapter.native_observation import (
+    NativeObservationSnapshot,
     build_native_observation_snapshot,
     build_native_run_result_v2,
 )
@@ -162,7 +163,9 @@ def _runtime_config() -> dict[str, object]:
     }
 
 
-def test_native_snapshot_projects_one_chunk_to_paragraph_and_text_span() -> None:
+def _snapshot_for_paragraph(
+    content: str, *, coverage: str, has_locator: bool = True
+) -> NativeObservationSnapshot:
     document_id = "doc-one-to-many"
     source_sha = _sha("original-docx")
     value = "Repeated evidence"
@@ -188,24 +191,22 @@ def test_native_snapshot_projects_one_chunk_to_paragraph_and_text_span() -> None
     document = _document(
         (block, span), document_id=document_id, source_sha256=source_sha
     )
-    lineage = _lineage(
+    atom = _paragraph_atom(
         source_sha256=source_sha,
-        content=value,
-        atoms=[
-            _paragraph_atom(
-                source_sha256=source_sha,
-                body_ordinal=0,
-                value=value,
-                content=value,
-            )
-        ],
+        body_ordinal=0,
+        value=value,
+        content=content,
     )
+    atom["coverage_status"] = coverage
+    if not has_locator:
+        del atom["source_locator"]
+    lineage = _lineage(source_sha256=source_sha, content=content, atoms=[atom])
     stored = {
         "chunk-1": {
-            "content": value,
+            "content": content,
             "file_path": "source.docx",
             "full_doc_id": "native-doc-1",
-            "source_span": {"start": 0, "end": len(value)},
+            "source_span": {"start": 0, "end": len(content)},
             "lineage": lineage,
         }
     }
@@ -215,7 +216,7 @@ def test_native_snapshot_projects_one_chunk_to_paragraph_and_text_span() -> None
         stored_chunks=stored,
     )
 
-    snapshot = build_native_observation_snapshot(
+    return build_native_observation_snapshot(
         document=document,
         stored_chunks=stored,
         provenance_manifest=manifest,
@@ -224,12 +225,50 @@ def test_native_snapshot_projects_one_chunk_to_paragraph_and_text_span() -> None
         adapter_version=ADAPTER_VERSION,
     )
 
+
+def test_native_snapshot_projects_one_chunk_to_paragraph_and_text_span() -> None:
+    snapshot = _snapshot_for_paragraph("Repeated evidence", coverage="complete")
+    block_id = "doc-one-to-many:block:00001"
+    span_id = "doc-one-to-many:text_span:00001"
     edges = {edge.canonical_object_id: edge for edge in snapshot.provenance_edges}
     assert set(edges) == {block_id, span_id}
     assert edges[block_id].mapping_tier.value == "native_lineage"
     assert edges[span_id].mapping_tier.value == "deterministic_crosswalk"
     assert {edge.native_chunk_id for edge in edges.values()} == {"chunk-1"}
     assert all(edge.coverage_status.value == "complete" for edge in edges.values())
+
+
+def test_proved_fragment_cannot_make_its_text_span_child_complete() -> None:
+    snapshot = _snapshot_for_paragraph("evidence", coverage="partial")
+    assert len(snapshot.provenance_edges) == 2
+    for edge in snapshot.provenance_edges:
+        assert edge.coverage_status.value == "partial"
+        covered, = edge.covered_extent.units
+        assert (covered.start, covered.end) == (9, 17)
+    assert all(
+        record.reverse_mapping_status == ReverseMappingStatus.PARTIAL
+        for record in snapshot.canonical_mapping_records
+    )
+
+
+def test_ambiguous_fragment_cannot_prove_absence_of_its_text_span_child() -> None:
+    snapshot = _snapshot_for_paragraph("e", coverage="partial")
+    assert not snapshot.provenance_edges
+    assert all(
+        record.reverse_mapping_status == ReverseMappingStatus.UNSUPPORTED
+        for record in snapshot.canonical_mapping_records
+    )
+
+
+def test_lost_native_locator_cannot_turn_unidentified_text_into_a_miss() -> None:
+    snapshot = _snapshot_for_paragraph(
+        "Repeated evidence", coverage="complete", has_locator=False
+    )
+    assert not snapshot.provenance_edges
+    assert all(
+        record.reverse_mapping_status == ReverseMappingStatus.UNSUPPORTED
+        for record in snapshot.canonical_mapping_records
+    )
 
 
 def test_split_merged_table_chunks_union_to_complete_logical_evidence() -> None:
@@ -409,8 +448,16 @@ def test_duplicate_text_uses_native_locator_and_bad_witness_fails_closed() -> No
         body_ordinal=1,
         value=value,
     )
+    missing = _object(
+        document_id=document_id,
+        source_sha256=source_sha,
+        object_id=f"{document_id}:block:00003",
+        object_type="block",
+        body_ordinal=2,
+        value="not ingested",
+    )
     document = _document(
-        (first, second), document_id=document_id, source_sha256=source_sha
+        (first, second, missing), document_id=document_id, source_sha256=source_sha
     )
     stored: dict[str, dict[str, object]] = {}
     for ordinal, chunk_id in ((0, "chunk-first"), (1, "chunk-second")):
@@ -459,8 +506,9 @@ def test_duplicate_text_uses_native_locator_and_bad_witness_fails_closed() -> No
         reverse[first.object_id].reverse_mapping_status == ReverseMappingStatus.COMPLETE
     )
     assert (
-        reverse[second.object_id].reverse_mapping_status == ReverseMappingStatus.MISSING
+        reverse[second.object_id].reverse_mapping_status == ReverseMappingStatus.UNSUPPORTED
     )
+    assert reverse[missing.object_id].reverse_mapping_status == ReverseMappingStatus.MISSING
     assert any(
         item.native_chunk_id == "chunk-second" and "witness" in item.reason_code
         for item in snapshot.mapping_diagnostics

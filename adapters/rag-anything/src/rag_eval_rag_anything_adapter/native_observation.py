@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -48,6 +49,7 @@ from rag_eval.contracts.observation import (
     StageTransitionMode,
     UnifiedTrace,
     ValidationReceipt,
+    merged_intervals,
 )
 
 ADAPTER_ID = "rag-anything"
@@ -446,7 +448,7 @@ def _runtime_chunks(
             diagnostics.append(
                 MappingDiagnostic(
                     native_chunk_id=chunk_id,
-                    status=MappingDiagnosticStatus.MISSING,
+                    status=MappingDiagnosticStatus.UNSUPPORTED,
                     mapping_tier_attempted=MappingTier.TEXT_UNIQUE_EXACT,
                     reason_code="native_parser_stream_is_unavailable",
                 )
@@ -481,35 +483,6 @@ def _runtime_chunks(
             ),
         )
     return chunks, intervals, tuple(diagnostics)
-
-
-def _covered_extent(
-    expected: CanonicalExtent, *, start: int, end: int
-) -> CanonicalExtent:
-    unit = expected.units[0]
-    return CanonicalExtent.build(
-        extent_kind=expected.extent_kind,
-        units=(
-            ExtentUnit(
-                unit_id=unit.unit_id,
-                coordinate_system=unit.coordinate_system,
-                start=start,
-                end=end,
-                coordinates=unit.coordinates,
-            ),
-        ),
-    )
-
-
-def _intervals_cover(length: int, intervals: list[tuple[int, int]]) -> bool:
-    cursor = 0
-    for start, end in sorted(intervals):
-        if start > cursor:
-            return False
-        cursor = max(cursor, end)
-        if cursor >= length:
-            return True
-    return cursor >= length
 
 
 def _validation_receipt(
@@ -594,22 +567,36 @@ def build_native_observation_snapshot(
         core_version=core_version,
     )
     full_text = capture.full_documents.get(document.document_id)
+    alignment_complete = bool(full_text) and all(
+        interval is not None for interval in chunk_intervals.values()
+    )
     edges: list[ProvenanceEdge] = []
     mappings: list[CanonicalMappingRecord] = []
     diagnostics = [*catalog_diagnostics, *runtime_diagnostics]
+    source_counts = Counter(item.witness for item in objects if item.supported)
 
     for item in sorted(objects, key=lambda value: value.object_id):
         item_edges: list[ProvenanceEdge] = []
+        ambiguous = False
         if item.supported and item.witness is not None and full_text is not None:
             positions = _occurrences(full_text, item.witness)
-            if len(positions) > 1:
+            source_count = source_counts[item.witness]
+            ambiguous = bool(positions) and (len(positions) > 1 or source_count > 1)
+            if ambiguous:
                 diagnostics.append(
                     MappingDiagnostic(
                         canonical_object_id=item.object_id,
                         status=MappingDiagnosticStatus.CORRUPTED,
                         mapping_tier_attempted=MappingTier.TEXT_UNIQUE_EXACT,
-                        reason_code="ambiguous_exact_witness_in_parser_stream",
-                        diagnostics={"match_count": len(positions)},
+                        reason_code=(
+                            "ambiguous_exact_witness_in_parser_stream"
+                            if len(positions) > 1
+                            else "ambiguous_exact_witness_in_canonical_catalog"
+                        ),
+                        diagnostics={
+                            "match_count": len(positions),
+                            "source_count": source_count,
+                        },
                     )
                 )
             elif len(positions) == 1:
@@ -625,10 +612,8 @@ def build_native_observation_snapshot(
                     relative_start = intersection_start - object_start
                     relative_end = intersection_end - object_start
                     runtime = runtime_chunks[chunk_id]
-                    covered = _covered_extent(
-                        item.expected_extent,
-                        start=relative_start,
-                        end=relative_end,
+                    covered = item.expected_extent.text_slice(
+                        relative_start, relative_end
                     )
                     complete = relative_start == 0 and relative_end == len(item.witness)
                     edge = ProvenanceEdge.build(
@@ -657,7 +642,7 @@ def build_native_observation_snapshot(
                     )
                     item_edges.append(edge)
                     edges.append(edge)
-            else:
+            elif alignment_complete:
                 diagnostics.append(
                     MappingDiagnostic(
                         canonical_object_id=item.object_id,
@@ -667,11 +652,15 @@ def build_native_observation_snapshot(
                     )
                 )
 
-        if not item.supported:
+        if not item.supported or ambiguous:
             reverse_status = ReverseMappingStatus.UNSUPPORTED
             native_ids: tuple[str, ...] = ()
         elif not item_edges:
-            reverse_status = ReverseMappingStatus.MISSING
+            reverse_status = (
+                ReverseMappingStatus.MISSING
+                if alignment_complete
+                else ReverseMappingStatus.UNSUPPORTED
+            )
             native_ids = ()
         else:
             intervals = [
@@ -681,10 +670,10 @@ def build_native_observation_snapshot(
                 )
                 for edge in item_edges
             ]
-            complete = _intervals_cover(len(item.witness or ""), intervals)
+            complete = merged_intervals(intervals) == ((0, len(item.witness or "")),)
             reverse_status = (
                 ReverseMappingStatus.COMPLETE
-                if complete
+                if complete and alignment_complete
                 else ReverseMappingStatus.PARTIAL
             )
             native_ids = tuple(sorted({edge.native_chunk_id for edge in item_edges}))

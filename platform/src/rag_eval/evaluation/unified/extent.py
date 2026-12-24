@@ -11,6 +11,7 @@ from rag_eval.contracts.observation import (
     ExtentUnit,
     PhysicalCellFootprint,
     ProvenanceEdge,
+    merged_intervals,
 )
 
 UnitKey = tuple[str, str, str]
@@ -21,22 +22,12 @@ def _key(unit: ExtentUnit) -> UnitKey:
     return (unit.unit_id, unit.coordinate_system, canonical_json(unit.coordinates))
 
 
-def _merge(intervals: Iterable[tuple[int, int]]) -> Intervals:
-    result: list[list[int]] = []
-    for start, end in sorted(intervals):
-        if not result or start > result[-1][1]:
-            result.append([start, end])
-        else:
-            result[-1][1] = max(result[-1][1], end)
-    return tuple((start, end) for start, end in result)
-
-
 def _ranges_by_unit(units: Iterable[ExtentUnit]) -> dict[UnitKey, Intervals]:
     ranges: dict[UnitKey, list[tuple[int, int]]] = {}
     for unit in units:
         if unit.start is not None and unit.end is not None:
             ranges.setdefault(_key(unit), []).append((unit.start, unit.end))
-    return {key: _merge(value) for key, value in ranges.items()}
+    return {key: merged_intervals(value) for key, value in ranges.items()}
 
 
 def _intersection(left: Intervals, right: Intervals) -> Intervals:

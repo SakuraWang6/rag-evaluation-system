@@ -343,6 +343,14 @@ def _evidence_proof(
             reason=None,
         )
     if record.reverse_mapping_status == ReverseMappingStatus.MISSING:
+        if any(
+            diagnostic.canonical_object_id == object_id
+            and diagnostic.status == MappingDiagnosticStatus.UNSUPPORTED
+            for diagnostic in trace.mapping_diagnostics
+        ):
+            return _unknown_evidence(
+                evidence, object_id, "missing mapping lacks source alignment"
+            )
         catalog_complete = (
             trace.ingestion_catalog.observation_status == ObservationStatus.OBSERVED
             and trace.ingestion_catalog.completeness

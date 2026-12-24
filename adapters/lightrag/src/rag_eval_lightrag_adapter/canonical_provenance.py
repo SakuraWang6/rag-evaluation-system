@@ -1172,12 +1172,37 @@ def _native_cell_candidates(
     return physical or candidates
 
 
+def _verified_fragment(
+    atom: dict[str, Any], item: NativeDocxCanonicalObject, content: str
+) -> tuple[int, int] | None:
+    """Locate a clipped slice only within its already verified source object."""
+    value = item.canonical_value
+    parsed = normalize_source_span(atom.get("parsed_span"))
+    if (
+        atom.get("kind") != "paragraph"
+        or atom.get("coverage_status") != "partial"
+        or not isinstance(value, str)
+        or atom.get("source_value") != value
+        or parsed is None
+        or parsed[1] > len(content)
+    ):
+        return None
+    fragment = content[parsed[0] : parsed[1]]
+    if not fragment.strip() or len(fragment) >= len(value):
+        return None
+    start = value.find(fragment)
+    if start < 0 or start != value.rfind(fragment):
+        return None
+    return start, start + len(fragment)
+
+
 def _native_runtime_edge(
     item: NativeDocxCanonicalObject,
     *,
     atom: dict[str, Any],
     cell: dict[str, Any] | None,
     content_length: int,
+    verified_fragment: tuple[int, int] | None = None,
 ) -> dict[str, Any]:
     source = cell if cell is not None else atom
     raw_parsed_span = source.get("parsed_span")
@@ -1187,6 +1212,13 @@ def _native_runtime_edge(
         covered_ranges = {}
     else:
         covered_ranges = dict(covered_ranges)
+    # Canonical offsets are derived here, never accepted from a parser row.
+    covered_ranges.pop("canonical_text", None)
+    if verified_fragment is not None:
+        covered_ranges["canonical_text"] = {
+            "start": verified_fragment[0],
+            "end": verified_fragment[1],
+        }
     # ``normalize_source_span`` rejects negative starts before the range can
     # be inspected.  Check the raw producer value as well so an invalid
     # negative/end-overflow span gets a diagnostic and can never be mistaken
@@ -1223,11 +1255,12 @@ def _native_runtime_edge(
     # renderer happened to expose.  Partial/unsupported objects (including
     # empty merge continuations and drawing carriers) remain diagnosable via
     # the edge's reason/coverage, but must not publish a runtime witness that
-    # disagrees with the canonical value.  Only a fully verified serialized
-    # span gets the normalized witness digest.
-    canonical_witness_sha256 = item.witness_sha256 if full else None
+    # disagrees with the canonical value. A verified fragment pins the same
+    # object witness, but carries only its proved canonical interval.
+    proved = full or verified_fragment is not None
+    canonical_witness_sha256 = item.witness_sha256 if proved else None
     source_witness_sha256 = (
-        _native_witness_sha256(source.get("source_value")) if full else None
+        _native_witness_sha256(source.get("source_value")) if proved else None
     )
     edge: dict[str, Any] = {
         "object_id": item.object_id,
@@ -1274,6 +1307,8 @@ def _native_runtime_edge(
     elif span_out_of_bounds:
         edge["mapping_status"] = "partial"
         edge["reason"] = "runtime_parsed_span_out_of_bounds"
+    elif verified_fragment is not None:
+        edge["reason"] = "verified_native_text_fragment"
     elif source_status != "complete":
         edge["reason"] = str(source.get("missing_reason") or "runtime_source_partial")
     elif cell is None and atom_status != "complete":
@@ -1282,20 +1317,13 @@ def _native_runtime_edge(
 
 
 def _native_formal_edge(edge: Mapping[str, Any]) -> bool:
-    """Return whether an edge is safe for the run-level proof index.
-
-    Partial/unsupported scopes are useful diagnostics on a runtime item, but
-    putting them in ``canonical_objects`` would make the platform treat them
-    as forward identity projections.  In particular, empty merge
-    continuations and renderer-only drawing carriers must not poison a
-    complete object elsewhere in the stream.  Only a full serialized witness
-    with a complete expected extent enters the formal forward/reverse maps.
-    """
+    """Require a verified complete witness or a verified slice of that witness."""
 
     expected = edge.get("expected_extent")
+    full = edge.get("coverage") == "full" and edge.get("mapping_status") == "complete"
+    text_range = normalize_source_span(edge["covered_ranges"].get("canonical_text"))
     return bool(
-        edge.get("coverage") == "full"
-        and edge.get("mapping_status") in {"complete", "verified"}
+        (full or text_range is not None)
         and isinstance(expected, dict)
         and expected.get("status") in {"complete", "verified"}
         and _is_sha256(edge.get("witness_sha256"))
@@ -1438,6 +1466,11 @@ def _native_lineage_runtime_chunk_mapping(
                         atom=atom_for_edge,
                         cell=None,
                         content_length=len(content),
+                        verified_fragment=(
+                            _verified_fragment(atom, item, content)
+                            if witness_matches and canonical_complete
+                            else None
+                        ),
                     )
                 )
                 seen.add(item.object_id)
@@ -1504,7 +1537,7 @@ def _native_lineage_runtime_chunk_mapping(
         base["unmatched_objects"] = unmatched_objects
     # Keep diagnostic projections visible without exposing them as formal
     # forward edges.  The evaluator's run-level round-trip validator walks
-    # ``canonical_objects``/``edges``; partial entries belong in this
+    # ``canonical_objects``/``edges``; unproved partial entries belong in this
     # explicitly non-proof field instead.
     formal_edges = [edge for edge in edges if _native_formal_edge(edge)]
     diagnostic_edges = [edge for edge in edges if not _native_formal_edge(edge)]
