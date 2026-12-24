@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+from functools import partial
 
 from rag_eval.adapters.observation_tck import assert_unified_observation_tck
 from rag_eval.contracts.native import (
@@ -270,6 +271,170 @@ def test_lost_native_locator_cannot_turn_unidentified_text_into_a_miss() -> None
         record.reverse_mapping_status == ReverseMappingStatus.UNSUPPORTED
         for record in snapshot.canonical_mapping_records
     )
+
+
+def _merged_cells(make_object, *, value, row, index):
+    origin = f"{value}-origin"
+    continuation = f"{value}-continuation"
+    logical = f"{value}-logical"
+    column = 1 + index * 9
+    coordinates = {
+        "row": row,
+        "column": column,
+        "physical_cell_index": index + 1,
+        "grid_span": 1,
+        "v_merge": "restart" if row % 2 else "continue",
+    }
+    records = []
+    if row % 2:
+        # Exercise both explicit derivation and physical-to-logical lookup.
+        records.append(
+            make_object(
+                object_id=logical,
+                object_type="logical_cell",
+                value=value,
+                row=row,
+                column=column,
+                origin_physical_cell_id=origin,
+                derived_from_object_ids=[origin, continuation] if index % 2 else None,
+            )
+        )
+    records.append(
+        make_object(
+            object_id=origin if row % 2 else continuation,
+            object_type="cell",
+            value=value if row % 2 else "",
+            logical_cell_id=logical,
+            merged_cell_origin_physical_id=origin,
+            **coordinates,
+        )
+    )
+    return records, coordinates
+
+
+def sparse_tables(table_count, row_pairs, width):
+    """Non-adjacent grid columns, two native chunks per vertical merge."""
+    source_sha = _sha("sparse-docx")
+    document_id = "sparse"
+    objects = []
+    chunks = {}
+    for table_number in range(table_count):
+        table_id = f"table-{table_number}"
+        make_object = partial(
+            _object,
+            document_id=document_id,
+            source_sha256=source_sha,
+            body_ordinal=table_number,
+            table_id=table_id,
+        )
+        values = [
+            [f"{table_id}-{pair}-{index}" for index in range(width)]
+            for pair in range(row_pairs)
+        ]
+        full_table = "\n".join("\t".join(row) for row in values for _ in range(2))
+        objects.append(
+            make_object(object_id=table_id, object_type="table", value=full_table)
+        )
+        locator = {"part": "word/document.xml", "body_ordinal": table_number}
+        for row in range(1, 2 * row_pairs + 1):
+            strings = values[(row - 1) // 2]
+            content = json.dumps([strings])
+            cells = []
+            for index, value in enumerate(strings):
+                records, coordinates = _merged_cells(
+                    make_object, value=value, row=row, index=index
+                )
+                objects.extend(records)
+                encoded = json.dumps(value)
+                start = content.index(encoded)
+                cells.append(
+                    {
+                        "source_sha256": source_sha,
+                        "source_value": value,
+                        "source_value_sha256": _sha(value),
+                        "coverage_status": "complete",
+                        "source_locator": {**locator, **coordinates},
+                        "parsed_span": {"start": start, "end": start + len(encoded)},
+                    }
+                )
+            atom = {
+                "kind": "table",
+                "source_sha256": source_sha,
+                "source_value": full_table,
+                "source_value_sha256": _sha(" ".join(full_table.split())),
+                "source_locator": locator,
+                "coverage_status": "partial",
+                "missing_reason": "table_row_split",
+                "parsed_span": {"start": 0, "end": len(content)},
+                "covered_ranges": {"rows": [row]},
+                "cells": cells,
+            }
+            chunks[f"{table_id}-row-{row}"] = {
+                "content": content,
+                "file_path": "source.docx",
+                "full_doc_id": "native-doc-1",
+                "lineage": _lineage(
+                    source_sha256=source_sha, content=content, atoms=[atom]
+                ),
+            }
+    return _document(
+        tuple(objects), document_id=document_id, source_sha256=source_sha
+    ), chunks
+
+
+def observe_sparse_tables(document, chunks):
+    manifest = build_native_docx_provenance_manifest(
+        documents={document.document_id: document},
+        document_by_file={"source.docx": document.document_id},
+        stored_chunks=chunks,
+    )
+    return build_native_observation_snapshot(
+        document=document,
+        stored_chunks=chunks,
+        provenance_manifest=manifest,
+        runtime_config=_runtime_config(),
+        system_version="1.4.0",
+        adapter_version=ADAPTER_VERSION,
+    )
+
+
+def test_sparse_tables_keep_exact_merged_cells_and_chunk_membership() -> None:
+    snapshot = observe_sparse_tables(
+        *sparse_tables(table_count=2, row_pairs=3, width=4)
+    )
+    assert len(snapshot.provenance_edges) == 108
+    records = {
+        item.canonical_object_id: item for item in snapshot.canonical_mapping_records
+    }
+    assert len(records) == 74
+    assert all(
+        item.reverse_mapping_status == ReverseMappingStatus.COMPLETE
+        for item in records.values()
+    )
+    assert records["table-1-2-0-logical"].native_chunk_ids == (
+        "table-1-row-5",
+        "table-1-row-6",
+    )
+    assert len(records["table-1"].native_chunk_ids) == 6
+    chunk_id = "table-1-row-6"
+    edges = {
+        edge.canonical_object_id: edge
+        for edge in snapshot.provenance_edges
+        if edge.native_chunk_id == chunk_id
+    }
+    assert len(edges) == 9
+    assert snapshot.provenance_edge_ids_by_chunk[chunk_id] == tuple(
+        edges[key].edge_id for key in sorted(edges)
+    )
+    assert {
+        part.physical_cell_id for part in edges["table-1"].physical_cell_footprint
+    } == {f"table-1-2-{index}-continuation" for index in range(4)}
+    continuation = edges["table-1-2-0-logical"].physical_cell_footprint[0]
+    assert continuation.merge_origin_physical_cell_id == "table-1-2-0-origin"
+    assert snapshot.validation_receipts[-1].details == {
+        "edge_count": 108,
+        "canonical_record_count": 74,
+    }
 
 
 def test_split_merged_table_chunks_union_to_complete_logical_evidence() -> None:

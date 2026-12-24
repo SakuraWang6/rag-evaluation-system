@@ -13,9 +13,10 @@ import json
 import re
 import unicodedata
 from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 MAP_SCHEMA_VERSION = 2
 SUPPORTED_CANONICALIZER = "rag-eval-authoring-canonicalizer/1"
@@ -122,7 +123,7 @@ def _native_witness_matches(
     item: NativeDocxCanonicalObject,
     *,
     content: str | None = None,
-    document: NativeDocxDocumentMap | None = None,
+    document: _NativeSourceIndex | None = None,
 ) -> bool:
     """Require parser and canonical witnesses to agree for one edge.
 
@@ -152,18 +153,15 @@ def _native_witness_matches(
             # This is a known representation transform, but it is accepted
             # only when the continuation points to a catalogued origin and
             # the parser witness equals that origin exactly.
+            origin_id = item.raw_record.get("merged_cell_origin_physical_id")
             if not (
                 canonical_text == ""
                 and item.locator.get("v_merge") == "continue"
                 and document is not None
-                and isinstance(
-                    item.raw_record.get("merged_cell_origin_physical_id"), str
-                )
+                and isinstance(origin_id, str)
                 and any(
-                    origin.object_id
-                    == item.raw_record.get("merged_cell_origin_physical_id")
-                    and origin.canonical_value == parser_text
-                    for origin in document.objects
+                    origin.canonical_value == parser_text
+                    for origin in document.by_id.get(origin_id, ())
                 )
             ):
                 return False
@@ -890,12 +888,36 @@ def load_native_docx_document_map(
     )
 
 
+class _NativeSourceIndex:
+    """Keep all candidates at a coordinate so ambiguity survives indexing."""
+
+    def __init__(self, document: NativeDocxDocumentMap) -> None:
+        self.document_id = document.document_id
+        self.source_sha256 = document.source_sha256
+        self.by_id: dict[str, list[NativeDocxCanonicalObject]] = defaultdict(list)
+        self.by_body: dict[int, list[NativeDocxCanonicalObject]] = defaultdict(list)
+        self.cells: dict[tuple[int, int, int], list[NativeDocxCanonicalObject]] = (
+            defaultdict(list)
+        )
+        for item in document.objects:
+            self.by_id[item.object_id].append(item)
+            body = item.locator.get("body_ordinal")
+            if type(body) is not int:
+                continue
+            self.by_body[body].append(item)
+            row = item.locator.get("row")
+            column = item.locator.get("column")
+            if type(row) is int and type(column) is int:
+                self.cells[body, row, column].append(item)
+
+
 def build_native_docx_provenance_manifest(
     *,
     documents: dict[str, NativeDocxDocumentMap],
     document_by_file: dict[str, str],
     stored_chunks: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
+    indexes = {key: _NativeSourceIndex(document) for key, document in documents.items()}
     runtime_chunks: dict[str, dict[str, Any]] = {}
     object_to_runtime_chunks: dict[str, list[dict[str, Any]]] = {}
     for chunk_id in sorted(stored_chunks):
@@ -904,9 +926,9 @@ def build_native_docx_provenance_manifest(
         document_id = document_by_file.get(file_name)
         if document_id is None or document_id not in documents:
             continue
-        mapping = native_docx_runtime_chunk_mapping(
+        mapping = _indexed_chunk_mapping(
             chunk_id=chunk_id,
-            document=documents[document_id],
+            document=indexes[document_id],
             content=str(record.get("content") or ""),
             source_span=record.get("source_span"),
             lineage=record.get("lineage"),
@@ -1103,13 +1125,16 @@ def _native_kind_matches(atom_kind: str, object_item: NativeDocxCanonicalObject)
 
 
 def _native_candidates_for_atom(
-    atom: dict[str, Any], document: NativeDocxDocumentMap
+    atom: dict[str, Any], document: _NativeSourceIndex
 ) -> list[NativeDocxCanonicalObject]:
     atom_kind = str(atom.get("kind") or "")
     atom_locator = _native_locator_coordinates(atom)
+    body = atom_locator.get("body_ordinal")
+    if type(body) is not int:
+        return []
     candidates = [
         item
-        for item in document.objects
+        for item in document.by_body.get(body, ())
         if _native_kind_matches(atom_kind, item)
         and item.source_sha256 == document.source_sha256
         and _native_coordinate_matches(atom_locator, item.locator)
@@ -1146,7 +1171,7 @@ def _native_cell_candidates(
     cell: dict[str, Any],
     *,
     table_atom: dict[str, Any],
-    document: NativeDocxDocumentMap,
+    document: _NativeSourceIndex,
 ) -> list[NativeDocxCanonicalObject]:
     locator = cell.get("source_locator")
     if not isinstance(locator, dict):
@@ -1154,19 +1179,15 @@ def _native_cell_candidates(
     table_locator = table_atom.get("source_locator")
     if not isinstance(table_locator, dict):
         return []
-    merged_locator = {
-        **table_locator,
-        "row": locator.get("row"),
-        "column": locator.get("column"),
-    }
+    key = (table_locator.get("body_ordinal"), locator.get("row"), locator.get("column"))
+    if any(type(value) is not int for value in key):
+        return []
     candidates = [
         item
-        for item in document.objects
+        for item in document.cells.get(key, ())
         if item.object_type in {"cell", "table_cell", "logical_cell"}
         and item.source_sha256 == document.source_sha256
-        and _native_coordinate_matches(merged_locator, item.locator)
-        and item.locator.get("row") == locator.get("row")
-        and item.locator.get("column") == locator.get("column")
+        and _native_coordinate_matches(table_locator, item.locator)
     ]
     physical = [item for item in candidates if item.object_type in {"cell", "table_cell"}]
     return physical or candidates
@@ -1334,7 +1355,7 @@ def _native_formal_edge(edge: Mapping[str, Any]) -> bool:
 def _native_lineage_runtime_chunk_mapping(
     base: dict[str, Any],
     *,
-    document: NativeDocxDocumentMap,
+    document: _NativeSourceIndex,
     content: str,
     lineage: dict[str, Any],
     source_sha256: str,
@@ -1617,6 +1638,25 @@ def native_docx_runtime_chunk_mapping(
     whole table grid matches exactly and uniquely.
     """
 
+    return _indexed_chunk_mapping(
+        chunk_id=chunk_id,
+        document=_NativeSourceIndex(document),
+        content=content,
+        source_span=source_span,
+        lineage=lineage,
+        source_sha256=source_sha256,
+    )
+
+
+def _indexed_chunk_mapping(
+    *,
+    chunk_id: str,
+    document: _NativeSourceIndex,
+    content: str,
+    source_span: Any,
+    lineage: Any,
+    source_sha256: str | None,
+) -> dict[str, Any]:
     base: dict[str, Any] = {
         "runtime_chunk_id": chunk_id,
         "document_id": document.document_id,

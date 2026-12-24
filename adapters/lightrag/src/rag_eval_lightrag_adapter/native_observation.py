@@ -12,6 +12,7 @@ import hashlib
 import json
 import math
 import unicodedata
+from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -135,46 +136,38 @@ def _source_span(item: NativeDocxCanonicalObject) -> SourceSpan:
     )
 
 
-def _physical_objects_by_table(
+def _physical_memberships(
     document: NativeDocxDocumentMap,
-) -> dict[str, tuple[NativeDocxCanonicalObject, ...]]:
-    values: dict[str, list[NativeDocxCanonicalObject]] = {}
+) -> dict[str, tuple[str, ...]]:
+    """Resolve each structural object's physical IDs once for this document."""
+    tables: dict[str, list[str]] = defaultdict(list)
+    logical_cells: dict[str, list[str]] = defaultdict(list)
+    members: dict[str, tuple[str, ...]] = {}
     for item in document.objects:
         if item.object_type not in {"cell", "table_cell"}:
             continue
+        members[item.object_id] = (item.object_id,)
         table_id = _record_value(item, "table_id") or item.locator.get("table_id")
         if isinstance(table_id, str) and table_id:
-            values.setdefault(table_id, []).append(item)
-    return {
-        key: tuple(sorted(items, key=lambda item: item.object_id))
-        for key, items in values.items()
-    }
-
-
-def _physical_ids_for_object(
-    item: NativeDocxCanonicalObject,
-    physical_by_table: Mapping[str, tuple[NativeDocxCanonicalObject, ...]],
-) -> tuple[str, ...]:
-    if item.object_type in {"cell", "table_cell"}:
-        return (item.object_id,)
-    if item.object_type == "logical_cell":
-        raw = _record_value(item, "derived_from_object_ids")
-        if isinstance(raw, (list, tuple)) and all(
-            isinstance(value, str) and value for value in raw
-        ):
-            return tuple(sorted(set(raw)))
-        return tuple(
-            child.object_id
-            for children in physical_by_table.values()
-            for child in children
-            if _record_value(child, "logical_cell_id") == item.object_id
-        )
-    if item.object_type == "table":
-        table_id = _record_value(item, "table_id") or item.object_id
-        return tuple(
-            child.object_id for child in physical_by_table.get(str(table_id), ())
-        )
-    return ()
+            tables[table_id].append(item.object_id)
+            logical_id = _record_value(item, "logical_cell_id")
+            if isinstance(logical_id, str) and logical_id:
+                logical_cells[logical_id].append(item.object_id)
+    for item in document.objects:
+        if item.object_type == "table":
+            table_id = _record_value(item, "table_id") or item.object_id
+            members[item.object_id] = tuple(sorted(tables.get(str(table_id), ())))
+        elif item.object_type == "logical_cell":
+            raw = _record_value(item, "derived_from_object_ids")
+            if isinstance(raw, (list, tuple)) and all(
+                isinstance(value, str) and value for value in raw
+            ):
+                members[item.object_id] = tuple(sorted(set(raw)))
+            else:
+                members[item.object_id] = tuple(
+                    sorted(logical_cells.get(item.object_id, ()))
+                )
+    return members
 
 
 def _physical_unit(item: NativeDocxCanonicalObject) -> ExtentUnit:
@@ -190,14 +183,13 @@ def _physical_unit(item: NativeDocxCanonicalObject) -> ExtentUnit:
 def _object_extent(
     item: NativeDocxCanonicalObject,
     *,
-    objects_by_id: Mapping[str, NativeDocxCanonicalObject],
-    physical_by_table: Mapping[str, tuple[NativeDocxCanonicalObject, ...]],
+    physical_ids: tuple[str, ...],
+    physical_units: Mapping[str, ExtentUnit],
 ) -> CanonicalExtent:
-    physical_ids = _physical_ids_for_object(item, physical_by_table)
     physical = tuple(
-        _physical_unit(objects_by_id[object_id])
+        physical_units[object_id]
         for object_id in physical_ids
-        if object_id in objects_by_id
+        if object_id in physical_units
     )
     if physical:
         return CanonicalExtent.build(extent_kind="physical_cell_union", units=physical)
@@ -637,16 +629,21 @@ def build_native_observation_snapshot(
     )
 
     objects_by_id = {item.object_id: item for item in document.objects}
-    physical_by_table = _physical_objects_by_table(document)
+    memberships = _physical_memberships(document)
+    physical_units = {
+        item.object_id: _physical_unit(item)
+        for item in document.objects
+        if item.object_type in {"cell", "table_cell"}
+    }
     extents = {
         item.object_id: _object_extent(
             item,
-            objects_by_id=objects_by_id,
-            physical_by_table=physical_by_table,
+            physical_ids=memberships.get(item.object_id, ()),
+            physical_units=physical_units,
         )
         for item in document.objects
     }
-    edges: dict[tuple[str, str], ProvenanceEdge] = {}
+    by_object: dict[str, dict[str, ProvenanceEdge]] = defaultdict(dict)
     diagnostics: list[MappingDiagnostic] = []
     unresolved_objects: set[str] = set()
     lineage_missing = any(chunk.native_lineage is None for chunk in runtime_chunks.values())
@@ -700,7 +697,7 @@ def build_native_observation_snapshot(
                 reason_code="lightrag_native_lineage_verified",
                 physical_footprint=footprint,
             )
-            edges[(chunk_id, item.object_id)] = edge
+            by_object[item.object_id][chunk_id] = edge
 
         mapping_reason = str(mapping.get("reason") or "")
         diagnostic_edges = [
@@ -791,7 +788,6 @@ def build_native_observation_snapshot(
 
     # A verified authored paragraph also proves its deterministic canonical
     # text-span child.  This is structural crosswalk, never text search.
-    direct_edges = tuple(edges.values())
     for item in document.objects:
         if item.object_type != "text_span" or item.representation_status != "complete":
             continue
@@ -804,8 +800,8 @@ def build_native_observation_snapshot(
             continue
         if block_id in unresolved_objects:
             unresolved_objects.add(item.object_id)
-        for parent_edge in direct_edges:
-            if parent_edge.canonical_object_id != block_id:
+        for parent_edge in by_object.get(block_id, {}).values():
+            if parent_edge.mapping_tier != MappingTier.NATIVE_LINEAGE:
                 continue
             chunk = runtime_chunks[parent_edge.native_chunk_id]
             expected = extents[item.object_id]
@@ -819,7 +815,7 @@ def build_native_observation_snapshot(
                 covered = expected.text_slice(
                     part.start - parent_start, part.end - parent_start
                 )
-            edges[(parent_edge.native_chunk_id, item.object_id)] = _edge(
+            by_object[item.object_id][parent_edge.native_chunk_id] = _edge(
                 chunk_id=parent_edge.native_chunk_id,
                 item=item,
                 expected_extent=expected,
@@ -839,36 +835,32 @@ def build_native_observation_snapshot(
             or item.representation_status != "complete"
         ):
             continue
-        expected_ids = set(_physical_ids_for_object(item, physical_by_table))
+        expected_ids = memberships[item.object_id]
         if not expected_ids:
             continue
         expected_extent = extents[item.object_id]
-        for chunk_id, runtime_chunk in runtime_chunks.items():
-            covered_ids = sorted(
-                object_id
-                for native_id, object_id in edges
-                if native_id == chunk_id and object_id in expected_ids
-            )
-            if not covered_ids:
-                continue
-            covered_units = tuple(
-                _physical_unit(objects_by_id[object_id]) for object_id in covered_ids
-            )
+        cells_by_chunk: dict[str, list[str]] = defaultdict(list)
+        for cell_id in expected_ids:
+            if cell_id in physical_units:
+                for chunk_id in by_object.get(cell_id, ()):
+                    cells_by_chunk[chunk_id].append(cell_id)
+        for chunk_id, covered_ids in cells_by_chunk.items():
+            covered_units = tuple(physical_units[cell_id] for cell_id in covered_ids)
             covered_extent = CanonicalExtent.build(
                 extent_kind="physical_cell_union", units=covered_units
             )
-            complete = set(covered_ids) == expected_ids
+            complete = len(covered_ids) == len(expected_ids)
             footprint = tuple(
-                _physical_footprint(objects_by_id[object_id])
-                for object_id in covered_ids
+                by_object[cell_id][chunk_id].physical_cell_footprint[0]
+                for cell_id in covered_ids
             )
-            edges[(chunk_id, item.object_id)] = _edge(
+            by_object[item.object_id][chunk_id] = _edge(
                 chunk_id=chunk_id,
                 item=item,
                 expected_extent=expected_extent,
                 covered_extent=covered_extent,
                 mapping_tier=MappingTier.DETERMINISTIC_CROSSWALK,
-                runtime_chunk=runtime_chunk,
+                runtime_chunk=runtime_chunks[chunk_id],
                 coverage_status=(
                     ProvenanceCoverageStatus.COMPLETE
                     if complete
@@ -880,17 +872,15 @@ def build_native_observation_snapshot(
 
     ordered_edges = tuple(
         sorted(
-            edges.values(),
+            (edge for group in by_object.values() for edge in group.values()),
             key=lambda edge: (edge.native_chunk_id, edge.canonical_object_id),
         )
     )
     reverse_records: list[CanonicalMappingRecord] = []
     for item in sorted(document.objects, key=lambda value: value.object_id):
-        item_edges = [
-            edge for edge in ordered_edges if edge.canonical_object_id == item.object_id
-        ]
+        item_edges = list(by_object.get(item.object_id, {}).values())
         expected = extents[item.object_id]
-        physical_ids = set(_physical_ids_for_object(item, physical_by_table))
+        physical_ids = set(memberships.get(item.object_id, ()))
         # A table envelope can be clipped while every physical cell is proved.
         unresolved = (
             lineage_missing
@@ -948,12 +938,10 @@ def build_native_observation_snapshot(
                 )
             )
 
-    edge_ids_by_chunk = {
-        chunk_id: tuple(
-            edge.edge_id for edge in ordered_edges if edge.native_chunk_id == chunk_id
-        )
-        for chunk_id in runtime_chunks
-    }
+    chunk_edges: dict[str, list[str]] = {key: [] for key in runtime_chunks}
+    for edge in ordered_edges:
+        chunk_edges[edge.native_chunk_id].append(edge.edge_id)
+    edge_ids_by_chunk = {key: tuple(values) for key, values in chunk_edges.items()}
     ingestion_catalog = IngestionCatalogObservation(
         observation_status=ObservationStatus.OBSERVED,
         completeness=ObservationCompleteness.COMPLETE,
