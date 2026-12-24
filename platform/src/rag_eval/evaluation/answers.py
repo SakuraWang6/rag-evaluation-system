@@ -97,18 +97,20 @@ def normalize_text(value: str) -> str:
 # A citation can follow a complete answer. Never search the cited material
 # for an answer, or treat the last colon/copula in an arbitrary sentence as
 # the start of a claim.
-_TEXT_REFERENCE = re.compile(
+_REFERENCE_LABEL = re.compile(
     r"(?:^|(?<=[\s.。,，;；])|[(（\[【]\s*)(?:#{1,6}\s*)?(?:\*\*)?"
     r"(?:sources?|references?|citations?|evidence|参考资料|参考文献|引用|来源|证据)"
-    r"(?:\*\*)?(?:[ \t]*[:：](?:\*\*)?|(?=[ \t]*(?:\n|$)))",
+    r"(?:\*\*)?(?:[ \t]*[:：](?:\*\*)?|(?=[ \t]*(?:\r?\n|$)))",
     re.IGNORECASE,
 )
-_CITATION_NUMBER = re.compile(r"(?:\s*(?:\[\d+\]|【\d+】)){1,16}[.。]?$")
+_INDEX_LIST = r"\d+(?:, ?\d+){0,15}"
+_REFERENCE_INDEX = rf"(?:\[{_INDEX_LIST}\]|【{_INDEX_LIST}】)"
+_CITATION_NUMBER = re.compile(rf"(?:\s*{_REFERENCE_INDEX}){{1,16}}[.。]?$")
 # Only discard references that can be consumed in full. A free-form suffix
 # can contain a second answer, regardless of sentence or line boundaries.
 _REFERENCE_BULLET = re.compile(r"^(?:[-*]|\d+[.)])\s+")
 _REFERENCE_LOCATOR = re.compile(
-    r"(?:\[\d+\]|【\d+】"
+    rf"(?:{_REFERENCE_INDEX}"
     r"|(?:the )?(?:paper|article|report|document|text|abstract)|原文|论文|文档|摘要"
     r"|(?:tables?|fig(?:ure)?s?|sections?|sec|pages?|pp?|appendix|表格?|图|章节?|附录)"
     r"\.?\s*(?:[a-z]?\d+(?:[.-]\d+)*[a-z]?|[a-z]|[一二三四五六七八九十百]+)?)"
@@ -135,7 +137,7 @@ def _references_only(references: str) -> bool:
     found = False
     for raw in references.splitlines():
         line = normalize_text(raw).rstrip(".。")
-        if label := _TEXT_REFERENCE.match(line):
+        if label := _REFERENCE_LABEL.match(line):
             closing = {"(": ")", "[": "]", "【": "】"}.get(line[0])
             line = line[label.end() :].strip()
             if closing:
@@ -153,20 +155,30 @@ def _references_only(references: str) -> bool:
     return found
 
 
+def _claim_before_references(answer: str) -> str | None:
+    """A source heading cannot hide a correction or a competing quantity."""
+    label = _REFERENCE_LABEL.search(answer)
+    if not label:
+        return answer
+    if not _references_only(answer[label.start() :]):
+        return None
+    return answer[: label.start()].rstrip(" ,，;；")
+
+
+_REFERENCE_CONFLICT = AnswerScore(
+    AnswerVerdict.NEEDS_REVIEW, "possible competing claim after a reference"
+)
+
+
 def _score_text(answer: str, accepted: list[str], question: str) -> AnswerScore:
     values = {normalize_text(value) for value in accepted if value.strip()}
     if normalize_text(answer) in values:
         return AnswerScore(AnswerVerdict.PASS, "exact normalized text matched")
 
-    citation = _TEXT_REFERENCE.search(answer)
-    if citation:
-        if not _references_only(answer[citation.start() :]):
-            return AnswerScore(
-                AnswerVerdict.NEEDS_REVIEW,
-                "possible competing claim after a reference",
-            )
-        answer = answer[: citation.start()].rstrip(" ,，;；")
-    body = _CITATION_NUMBER.sub("", normalize_text(answer)).rstrip()
+    claim = _claim_before_references(answer)
+    if claim is None:
+        return _REFERENCE_CONFLICT
+    body = _CITATION_NUMBER.sub("", normalize_text(claim)).rstrip()
     # Strip only an assertion's sentence terminator. A question, a second
     # claim, a qualification or an alternative is not a single assertion.
     for candidate in (body, _asserted_value(body, question)):
@@ -180,16 +192,11 @@ def _score_text(answer: str, accepted: list[str], question: str) -> AnswerScore:
     return AnswerScore(
         AnswerVerdict.NEEDS_REVIEW,
         "no single affirmative answer matching Gold outside citations"
-        if citation
+        if claim != answer
         else "text does not establish a single affirmative Gold answer",
     )
 
 
-_REFERENCE_SECTION = re.compile(
-    r"(?:^|\n)\s{0,3}#{1,6}\s*(?:references?|sources?|citations?|"
-    r"参考资料|参考文献|引用|来源)\b.*$",
-    re.IGNORECASE | re.DOTALL,
-)
 _TRAILING_PUNCTUATION = re.compile(r"^[\s。．.!！?？,，;；:：\)）\]】]*$")
 
 _NUMBER_RE = re.compile(
@@ -549,9 +556,10 @@ def numeric_gold_targets(
 
 
 def _score_numeric(answer: str, gold: BenchmarkAnswerV2, question: str) -> AnswerScore:
-    text = normalize_text(_REFERENCE_SECTION.split(answer, maxsplit=1)[0]).replace(
-        "−", "-"
-    )
+    body = _claim_before_references(answer)
+    if body is None:
+        return _REFERENCE_CONFLICT
+    text = normalize_text(body).replace("−", "-")
     try:
         normalized_unit, expected = numeric_gold_targets(
             gold.canonical, gold.accepted_values, gold.unit

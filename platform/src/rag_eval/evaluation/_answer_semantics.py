@@ -182,7 +182,7 @@ def numeric_scope_conflict(
 # statement, even a correct negation, can be appended to a named answer for credit.
 _SOURCE = (
     r"(?:the |this )?(?:provided |given |available |supplied )?"
-    r"(?:paper|article|report|document|text|context|passage|source|material|information)"
+    r"(?:paper|article|report|document|text|context|passage|excerpt|source|material|information)"
 )
 _IN_SOURCE = rf"(?: (?:in|by|from|based on) {_SOURCE}| by (?:the )?authors?)?"
 _MISSING = (
@@ -191,6 +191,13 @@ _MISSING = (
 )
 _UNSPECIFIED = r"(?:unspecified|unknown|unnamed|unidentified|undisclosed|unstated)"
 _IDENTIFY = r"(?:identify|mention|specify|state|indicate|name|give|list|provide|disclose|reveal|say|tell us)"
+# After "never" the reporting verb itself can carry tense and agreement.
+# Keep that separate from the infinitive required by "does not" or "fails to".
+_NEVER_REPORT = (
+    rf"(?:{_IDENTIFY}|{_MISSING}|identifies|specifies|"
+    r"(?:mention|state|indicate|name|give|list|provide|disclose|reveal|report|say)s|"
+    r"gave|said|(?:tells|told) us)"
+)
 _CANNOT = r"(?:(?:i|we) )?(?:cannot|can['’]t|can not|(?:(?:am|are) )?unable to)"
 _ZH_SOURCE = r"(?:(?:给定的?|提供的?|所给的?|该|这篇|原)?(?:论文|文章|文档|上下文|资料|报告|原文|本文|文中|文献|材料|文本)(?:中|里)?)"
 _ZH_NEGATIVE = r"(?:并)?(?:未(?:能)?|没有|没|不曾)"
@@ -211,11 +218,13 @@ _GENERIC = re.compile(
 _TARGETED = tuple(
     re.compile(pattern)
     for pattern in (
-        rf"{_SOURCE} (?:does not|doesn['’]t|did not|never|fails? to|failed to) {_IDENTIFY} (?P<target>.+)",
+        rf"{_SOURCE} (?:does not|doesn['’]t|did not|didn['’]t|fails? to|failed to) {_IDENTIFY} (?P<target>.+)",
+        rf"{_SOURCE} (?:(?:has|had) )?never {_NEVER_REPORT} (?P<target>.+)",
         rf"{_SOURCE} (?:leaves|left) (?P<target>.+?) {_UNSPECIFIED}",
         rf"{_SOURCE} (?:omits|omitted) (?P<target>.+)",
         rf"{_SOURCE} lacks (?:any )?information (?:on|about) (?P<target>.+)",
         rf"{_SOURCE} (?:gives|provides|contains) no information (?:on|about) (?P<target>.+)",
+        rf"{_SOURCE} (?:gives|provides) no (?:indication of )?(?P<target>.+)",
         (
             rf"(?:(?:{_SOURCE} (?:makes?|made|contains)|there (?:is|was)) )?"
             rf"no mention (?:(?:is |was )?made )?of (?P<target>.+?){_IN_SOURCE}"
@@ -223,7 +232,10 @@ _TARGETED = tuple(
         rf"no information (?:is|was) (?:{_MISSING}|available) (?:on|about) (?P<target>.+?){_IN_SOURCE}",
         rf"no information (?:on|about) (?P<target>.+?) (?:is|was) (?:{_MISSING}|available){_IN_SOURCE}",
         rf"no (?P<target>.+?) (?:(?:is|was|has been) )?{_MISSING}{_IN_SOURCE}",
-        rf"(?P<target>.+?) (?:is not|was not|isn['’]t|wasn['’]t|has not been|is never) {_MISSING}{_IN_SOURCE}",
+        (
+            r"(?P<target>.+?) (?:(?:is|was) (?:not|never)|isn['’]t|wasn['’]t|"
+            rf"(?:has|had) (?:not|never) been) {_MISSING}{_IN_SOURCE}"
+        ),
         rf"(?P<target>.+?) (?:is|was|remains|remained) {_UNSPECIFIED}{_IN_SOURCE}",
         rf"(?:there is )?insufficient information to (?:identify|determine|name) (?P<target>.+?){_IN_SOURCE}",
         rf"it (?:is not|was not|isn['’]t|wasn['’]t) {_MISSING} (?P<target>.+)",
@@ -335,7 +347,9 @@ def _refuses_target(body: str, question: str) -> bool:
     for pattern in _TARGETED:
         if match := pattern.fullmatch(body):
             target = re.sub(
-                r"^(?:关于|有关)|(?:的)?(?:相关)?信息$", "", match["target"]
+                r"^(?:(?:a|an|any) |关于|有关)|(?:的)?(?:相关)?信息$|的姓名$",
+                "",
+                match["target"],
             )
             if matches_target(question, target):
                 return True

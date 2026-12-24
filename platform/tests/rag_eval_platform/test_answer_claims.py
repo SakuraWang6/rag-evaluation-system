@@ -175,6 +175,25 @@ def _check(service, case, reply, expected, **options):
         ("There is no mention of the manufacturer.", "correct"),
         ("No mention of the maker in the article.", "correct"),
         ("No mention is made of the maker in the article.", "correct"),
+        ("The paper never states the manufacturer.", "correct"),
+        ("The source never mentions the maker.", "correct"),
+        ("The paper never names the manufacturer.", "correct"),
+        ("The paper never identified the manufacturer.", "correct"),
+        ("The article never specifies who made the river gauges.", "correct"),
+        ("The paper never specified the manufacturer.", "correct"),
+        ("The article never mentioned the manufacturer.", "correct"),
+        ("The report never gave the manufacturer's name.", "correct"),
+        ("The paper has never said who made the river gauges.", "correct"),
+        ("The manufacturer was never named in the report.", "correct"),
+        ("The manufacturer has never been identified.", "correct"),
+        ("The paper didn't specify the manufacturer.", "correct"),
+        ("The paper does not identify a manufacturer.", "correct"),
+        ("The paper does not name any manufacturer.", "correct"),
+        ("The paper never mentions a manufacturer.", "correct"),
+        ("The article gives no indication of the manufacturer.", "correct"),
+        ("The article gives no manufacturer.", "correct"),
+        ("The manufacturer is never identified in the excerpt.", "correct"),
+        ("本文没有指出制造商的姓名。", "correct"),
         ("The article does not say who the maker is.", "correct"),
         ("The manufacturer's identity is not provided.", "correct"),
         ("The identity of the maker is not disclosed by the authors.", "correct"),
@@ -194,6 +213,16 @@ def _check(service, case, reply, expected, **options):
         ("原文未指明制造商。", "correct"),
         ("论文中缺乏有关生产厂家的信息。", "correct"),
         ("The paper leaves the author unnamed.", "needs_review"),
+        ("The article never named the author.", "needs_review"),
+        ("The paper never named the manufacturer, but it was Acme.", "needs_review"),
+        ("The report never identifies the maker of the boats.", "needs_review"),
+        ("The report never stated a manufacturer for the boats.", "needs_review"),
+        (
+            "The paper never disclosed any manufacturer of other products.",
+            "needs_review",
+        ),
+        ("The manufacturer was never named, except Acme.", "needs_review"),
+        ("The paper never confirmed Acme was the manufacturer.", "needs_review"),
         ("The article fails to identify the maker of the boats.", "needs_review"),
         ("There is no mention of the manufacturer of the boats.", "needs_review"),
         ("The paper makes no mention of the purchase date.", "needs_review"),
@@ -242,6 +271,7 @@ def test_refusal_is_incorrect_for_all_answerable_kinds(
 
 def test_targeted_refusals_and_positive_set_control(service, cases):
     _check(service, cases["basin"], "The testing location was not stated.", "incorrect")
+    _check(service, cases["basin"], "The paper never names the site.", "incorrect")
     for key in ("basin", "sites"):
         _check(
             service,
@@ -299,6 +329,8 @@ def test_an_unrelated_location_is_not_a_refusal_about_the_requested_place():
         "Reedbank Basin. Source: Table 1. However, this is false.",
         "Reedbank Basin.\n### References\n[1] Fig. 2. Correction: Canada.",
         "Reedbank Basin.\nSource: Table 1. Correction: Canada.",
+        "Reedbank Basin [2,3]. Correction: Canada.",
+        "Reedbank Basin [2, Canada].",
         "答案是Reedbank Basin。来源：表1。试验在加拿大进行。",
         "答案是Reedbank Basin。来源：表1。更正：加拿大。",
         "答案是Reedbank Basin（来源：图二），更正为加拿大。",
@@ -327,6 +359,8 @@ def test_citations_negation_and_competing_claims_require_review(service, cases, 
         "The answer is Reedbank Basin (Source: Table 1).",
         "正确答案是Reedbank Basin（来源：表1）。",
         "Reedbank Basin [1].\n## References\n[1] Section 2",
+        "Reedbank Basin [2,3].",
+        "Reedbank Basin [2, 3].\n### Sources\n[2,3] Table 4",
         "Reedbank Basin.\n### References\n[1] Fig. 2.\n[2] Section 3.2.",
         "Reedbank Basin (Source: Table 1, p. 3).",
         "Reedbank Basin [Source: Section 1.2].",
@@ -337,6 +371,60 @@ def test_citations_negation_and_competing_claims_require_review(service, cases, 
 )
 def test_plain_affirmative_answers_with_optional_sources(service, cases, reply):
     _check(service, cases["basin"], reply, "correct")
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "$17 million.\n## Sources\nTable 1.",
+        "$17 million.\n## Sources: Table 1",
+        "$17 million.\r\n## Sources\r\nTable 1.",
+        "$17 million.\n### References\n[1] Table 1.\n[2] Figure 3.",
+        "Operating expenses rose by $17 million (Source: Table 1).",
+        "营业费用增加了1700万美元。来源：表1。",
+        "17 million USD.\n## 来源\n表1",
+        "17 million USD.\nSources: [2,3] Table 4",
+    ],
+)
+def test_numeric_citations_do_not_contribute_values(service, cases, reply):
+    _check(service, cases["expense-increase"], reply, "correct")
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        "## Sources\nCorrection: $77 million.",
+        "## Sources: Table 1. The answer is actually $77 million.",
+        "## Sources\nTable 1.\nCorrection: Non-operating expenses rose by $17 million.",
+        "### References\n[1] Table 1.\nCorrection: Operating expenses fell by $17 million.",
+        "### References\n[1] Table 1.\nCorrection: the answer isn't $17 million.",
+        "### References\n[1] Table 1.\nCorrection: $17 billion.",
+        "### References\n[1] Table 1.\nCorrection: 17 million EUR.",
+        "### References\n[1] Table 1.\n[2] The final value is $19 million.",
+        "## 来源\n表1\n更正：营业费用下降了1700万美元。",
+        "参考文献：表1。更正：非营业费用增加了1700万美元。",
+        "(Source: Table 1). Correction: 17 million EUR.",
+        "Evidence: [2,3] Fig. 4. False.",
+    ],
+)
+def test_numeric_citations_cannot_hide_competing_claims(service, cases, tail):
+    reply = f"17 million USD.\n{tail}"
+    saved = _check(service, cases["expense-increase"], reply, "needs_review")
+    assert "reference" in saved.answer_judgment.reason
+
+
+def test_numeric_citations_cannot_supply_a_missing_or_wrong_answer(service, cases):
+    case = cases["expense-increase"]
+    _check(service, case, "Source: Table 17", "incorrect")
+    _check(service, case, "$19 million.\n## Sources\nTable 17", "incorrect")
+    _check(service, case, "$19 million.\n## Sources\n$17 million.", "needs_review")
+    _check(service, cases["growth-rate"], "25%. Source: Table 3", "correct")
+    _check(
+        service,
+        cases["growth-rate"],
+        "25%.\n### Sources\nTable 3. Correction: 25 percentage points.",
+        "needs_review",
+    )
 
 
 @pytest.mark.parametrize("value", ["Nottingham", "Oregon", "Norway", "No", "U.S."])
