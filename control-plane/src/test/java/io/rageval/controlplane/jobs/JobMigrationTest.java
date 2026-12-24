@@ -54,6 +54,7 @@ class JobMigrationTest {
                 insertV8Plan(statement);
                 assertThat(config.target("9").load().migrate().migrationsExecuted).isOne();
                 assertThat(config.target("10").load().migrate().migrationsExecuted).isOne();
+                assertThat(config.target("11").load().migrate().migrationsExecuted).isOne();
                 assertThat(config.target("latest").load().migrate().migrationsExecuted).isZero();
                 statement.execute("CREATE DATABASE restored");
             }
@@ -72,7 +73,7 @@ class JobMigrationTest {
                            expected->>'seed' FROM suite_plans_archive_v8;
                     """);
             assertThat(restored.getExitCode()).as(restored.getStderr()).isZero();
-            assertThat(restored.getStdout().trim()).isEqualTo("original|1|0|10\nv4|7|2|t|t|t\n0|0\nt\n0|0|17");
+            assertThat(restored.getStdout().trim()).isEqualTo("original|1|0|11\nv4|7|2|t|t|t\n0|0\nt\n0|0|17");
         }
     }
 

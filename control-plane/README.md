@@ -372,6 +372,11 @@ Worker 按操作接收许可。长时间建库可跨多次心跳，正式研究�
 - `POST /api/v1/jobs/{id}/cancel` 和 `/resume` 带 `reason`，并将查询返回的 ETag 放入 `If-Match`。已进入发布阶段禁止取消。过期租约由调度器接管，在途结果未明时进入 `NEEDS_REVIEW`。
 - 审批者向 `POST /api/v1/jobs/{id}/resolve` 提交相同的版本头和 `attempt_id`、`evidence_digest`、`reason`、`disposition`。选择 `RECEIPT` 时 Python 须验明原尝试的受控回执与依据摘要相同。仅在核查证实未发出时才能选择 `NOT_DISPATCHED`，留存旧尝试审计并允许签发新 ID。正常恢复时，在全部待查尝试处理完后显式调用 `/resume`。已取消研究只保全结果并停止。选择 `TERMINATE` 则终止该任务。
 
+[V11 迁移](src/main/resources/db/migration/V11__dispatch_retries.sql) 让 PostgreSQL 分别记录引擎交接和终态停止确认的连续失败次数与到期时间。调度器按到期时间领取，首次领取使用入队时间。两类请求连续失败后分别等待 1、2、4、8 秒，第五次失败暂停自动重试。
+
+- 交接请求失联时先向引擎查询同一租约代次。仍未确认且没有待查题次或发布时才退避。耗尽后任务显示 `INTERRUPTED / HANDOFF_RETRY_EXHAUSTED`，核查后通过 `/resume` 重置交接次数或通过 `/cancel` 结束。交接成功也会清零失败次数。
+- 对已取消或失败任务，每轮最多领取 32 个待停止的 Run。30 秒内其他副本跳过该批请求，超时可接管，迟到的确认不生效。耗尽后 `GET /api/v1/jobs/{id}` 返回 `stop_review_version`。核查后以 `If-Match`、`Idempotency-Key` 和请求体 `{"reason":"…","stop_review_version":10}` 调用 `POST /api/v1/jobs/{id}/retry-stop`，版本值取自该次查询。旧版本返回 409。该操作仅重新请求停止，Job 保持终态。
+
 [V7 迁移](src/main/resources/db/migration/V7__controlled_reviews.sql) 持久化研究取消和执行授权撤销决定。以下写操作也需要幂等键。
 
 - 研究发起人向 `POST /api/v1/studies/{id}/cancel` 提交 `{"reason":"…"}`。在同一事务锁定整批并停止分派。已核验结果保留，在途结果不明或已进入发布的任务隔离待查。`GET /api/v1/studies/{id}` 的 `cancellation` 在待查期间为 `STOPPED_PENDING_REVIEW`，核查结束后为 `STOPPED`。所有者只见汇总。取消不恢复额度，核查结束也不能续跑。

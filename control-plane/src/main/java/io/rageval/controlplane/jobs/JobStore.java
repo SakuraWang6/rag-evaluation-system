@@ -118,6 +118,13 @@ class JobStore {
                 """, Boolean.class, job.id());
     }
 
+    void resetHandoff(Job job) {
+        jdbc.update("""
+                UPDATE eval_jobs SET handoff_failures=0, handoff_due_at=NULL
+                WHERE job_id=? AND handoff_failures>0
+                """, job.id());
+    }
+
     void bind(Job job, String runId) {
         require(job.runId().equals(runId), 409, "RUN_CONFLICT");
         jdbc.update("""

@@ -32,9 +32,12 @@ class JobsController {
     private final JobAdmission admission;
     private final TrustedIdentity identity;
     private final JobReview review;
+    private final TerminalStops stops;
 
-    JobsController(JobStore store, JobAdmission admission, TrustedIdentity identity, JobReview review) {
+    JobsController(JobStore store, JobAdmission admission, TrustedIdentity identity,
+                   JobReview review, TerminalStops stops) {
         this.review = review;
+        this.stops = stops;
         this.store = store;
         this.jdbc = store.jdbc;
         this.admission = admission;
@@ -89,7 +92,7 @@ class JobsController {
         });
     }
 
-    @PostMapping("/{id}/{action:cancel|resume|resolve|publication}")
+    @PostMapping("/{id}/{action:cancel|resume|resolve|publication|retry-stop}")
     ResponseEntity<ObjectNode> change(HttpServletRequest request, @PathVariable UUID id,
                                       @PathVariable String action, @RequestBody JsonNode body) {
         return write(request, id, action, body);
@@ -157,7 +160,12 @@ class JobsController {
                 if (publication || resolve) {
                     review.authorize(job, actor);
                 }
-                require(publication || body.size() == (resolve ? 4 : 1), 422, "INVALID_REQUEST");
+                int fields = switch (action) {
+                    case "resolve" -> 4;
+                    case "retry-stop" -> 2;
+                    default -> 1;
+                };
+                require(publication || body.size() == fields, 422, "INVALID_REQUEST");
                 field(body, "reason");
                 switch (action) {
                     case "cancel" -> {
@@ -167,7 +175,13 @@ class JobsController {
                     }
                     case "resume" -> {
                         require(job.status().equals("INTERRUPTED") && !store.cancelled(job), 409, "CANNOT_RESUME");
+                        store.resetHandoff(job);
                         store.stop(job, "QUEUED", "RESUME_REQUESTED");
+                    }
+                    case "retry-stop" -> {
+                        var version = body.path("stop_review_version");
+                        require(version.isIntegralNumber() && version.canConvertToLong(), 422, "INVALID_REQUEST");
+                        stops.retry(job, version.longValue());
                     }
                     case "resolve" -> review.resolve(job, body);
                     case "publication" -> review.publication(job, body);
@@ -189,8 +203,10 @@ class JobsController {
     }
 
     private ResponseEntity<ObjectNode> reply(Job job, boolean submitted) {
+        var result = view(job);
+        stops.reviewVersion(job).ifPresent(version -> result.put("stop_review_version", version));
         return ResponseEntity.status(submitted ? 202 : 200).location(URI.create("/api/v1/jobs/" + job.id()))
-                .eTag(tag(job)).body(view(job));
+                .eTag(tag(job)).body(result);
     }
 
     private ObjectNode view(Job job) {

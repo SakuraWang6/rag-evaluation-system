@@ -1,0 +1,210 @@
+package io.rageval.controlplane;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.rageval.controlplane.jobs.DispatchReplica;
+import io.rageval.controlplane.jobs.Lease;
+import java.net.URI;
+import java.time.Duration;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import okhttp3.mockwebserver.MockResponse;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.ApplicationContext;
+
+class DispatchFairnessTest extends ManagedTestSupport {
+    @Autowired ApplicationContext application;
+
+    private DispatchReplica replica() {
+        return new DispatchReplica(application, URI.create("http://127.0.0.1:" + server.getPort()));
+    }
+
+    private JsonNode job(UUID id) throws Exception {
+        var response = exchange("GET", JOBS + "/" + id, null, operator());
+        assertThat(response.status()).isEqualTo(200);
+        return response.body();
+    }
+
+    @Test
+    void lostHandoffAndStatusYieldTheOnlySlotToTheNextJobAcrossReplicas() throws Exception {
+        UUID lost = submit(admit("one"));
+        UUID next = submit(admit("A"));
+        respondToRequest((index, request) -> {
+            if (request.getPath().contains(lost.toString())) {
+                return new MockResponse().setResponseCode(503);
+            }
+            return new MockResponse().setBody("{\"run_id\":\"" + runId(next) + "\"}");
+        });
+
+        try (var first = replica(); var restarted = replica()) {
+            first.tick();
+            await().until(() -> "INTERRUPTED".equals(job(lost).path("status").asText()));
+            // Advance past the retry deadline. Fair order must survive a slow restart.
+            jdbc.update("UPDATE eval_jobs SET handoff_due_at=clock_timestamp() WHERE job_id=?", lost);
+            restarted.tick();
+            await().until(() -> requests.stream().filter(r -> "PUT".equals(r.getMethod())).count() == 2);
+            assertThat(requests.stream().filter(r -> "PUT".equals(r.getMethod())).map(r -> r.getPath()))
+                    .containsExactly("/internal/v1/executions/" + lost, "/internal/v1/executions/" + next);
+            assertThat(requests.stream().filter(r -> "GET".equals(r.getMethod())).map(r -> r.getPath()))
+                    .containsExactly("/internal/v1/executions/" + lost);
+        }
+    }
+
+    @Test
+    void repeatedHandoffFailuresRequireAnExplicitResumeWithANewRetryBudget() throws Exception {
+        UUID lost = submit(admit("one"));
+        for (int epoch = 1; epoch <= 5; epoch++) {
+            var lease = await().atMost(Duration.ofSeconds(12))
+                    .until(() -> jobs.claim("replica", 1), Optional::isPresent).orElseThrow();
+            assertThat(lease.jobId()).isEqualTo(lost);
+            assertThat(lease.leaseEpoch()).isEqualTo(epoch);
+            jobs.interrupt(lease, "ENGINE_UNREACHABLE");
+            assertThat(jobs.claim("restarted", 1)).isEmpty();
+        }
+        var paused = job(lost);
+        assertThat(paused.path("status").asText()).isEqualTo("INTERRUPTED");
+        assertThat(paused.path("reason_code").asText()).isEqualTo("HANDOFF_RETRY_EXHAUSTED");
+        assertThat(change(lost, "resume", mapper.createObjectNode()).status()).isEqualTo(200);
+        Lease resumed = jobs.claim("operator-resumed", 1).orElseThrow();
+        assertThat(resumed.leaseEpoch()).isEqualTo(6);
+        jobs.interrupt(resumed, "ENGINE_UNREACHABLE");
+        assertThat(job(lost).path("reason_code").asText()).isEqualTo("ENGINE_UNREACHABLE");
+        assertThat(change(lost, "cancel", mapper.createObjectNode()).status()).isEqualTo(200);
+        assertThat(jobs.claim("late", 1)).isEmpty();
+    }
+
+    @Test
+    void lostHandoffAfterAnAttemptWasIssuedMustNotReleaseAnotherPermit() throws Exception {
+        var plan = python.resolve("model");
+        UUID lost = submit(admit(plan, UUID.randomUUID(), null));
+        Lease lease = jobs.claim("owner", 1).orElseThrow();
+        assertThat(callback(lost, "POST", "heartbeat", mapper.createObjectNode().put("phase", "RUNNING")
+                .put("runtime_digest", EVIDENCE)).status()).isEqualTo(200);
+        var item = mapper.createObjectNode().put("case_id", plan.path("case_ids").get(0).asText())
+                .put("repetition", 1).put("seed", 17).put("binding_digest", EVIDENCE);
+        assertThat(callback(lost, "POST", "attempts", item).body().path("permitted").asBoolean()).isTrue();
+
+        jobs.interrupt(lease, "ENGINE_UNREACHABLE");
+        assertThat(job(lost).path("status").asText()).isEqualTo("NEEDS_REVIEW");
+        assertThat(change(lost, "resume", mapper.createObjectNode()).status()).isEqualTo(409);
+        assertThat(callback(lost, "POST", "attempts", item).status()).isEqualTo(409);
+        assertThat(jobs.claim("replacement", 1)).isEmpty();
+    }
+
+    private UUID cancelBoundRun(ObjectNode plan) throws Exception {
+        UUID id = submit(admit(plan, UUID.randomUUID(), null));
+        var lease = jobs.claim("owner", 1).orElseThrow();
+        assertThat(lease.jobId()).isEqualTo(id);
+        jobs.bind(lease, runId(id));
+        assertThat(change(id, "cancel", mapper.createObjectNode()).status()).isEqualTo(200);
+        return id;
+    }
+
+    @Test
+    void failingFirstPageCannotStarveTheNextStopOnRestart() throws Exception {
+        var plan = python.resolve("one");
+        for (int i = 0; i < 32; i++) {
+            cancelBoundRun(plan);
+        }
+        var next = cancelBoundRun(plan);
+        String path = "/internal/v1/executions/" + next + "/stop";
+        respondToRequest((index, request) -> new MockResponse()
+                .setResponseCode(path.equals(request.getPath()) ? 200 : 503));
+
+        try (var first = replica(); var restarted = replica()) {
+            first.tick();
+            await().until(() -> requests.size() == 32);
+            assertThat(requests).extracting(r -> r.getPath()).doesNotContain(path);
+            restarted.tick();
+            await().until(() -> requests.stream().anyMatch(r -> path.equals(r.getPath())));
+            assertThat(requests).extracting(r -> r.getPath()).containsOnlyOnce(path);
+        }
+        assertThat(job(next).path("status").asText()).isEqualTo("CANCELLED");
+    }
+
+    @Test
+    void exhaustedStopDeliveryRequiresAReviewedGenerationAndCannotReactivateTheJob() throws Exception {
+        UUID cancelled = cancelBoundRun(python.resolve("one"));
+        respondToRequest((index, request) -> new MockResponse().setResponseCode(index <= 5 ? 503 : 200));
+
+        try (var worker = replica()) {
+            await().pollInterval(Duration.ofMillis(100)).atMost(Duration.ofSeconds(30)).until(() -> {
+                worker.tick();
+                return requests.size() >= 5;
+            });
+            var stopped = await().atMost(Duration.ofSeconds(4))
+                    .until(() -> job(cancelled), view -> view.has("stop_review_version"));
+            assertThat(stopped.path("reason_code").asText()).isEqualTo("OPERATOR_CANCELLED");
+            assertThat(requests).hasSize(5);
+            long generation = stopped.required("stop_review_version").longValue();
+            var decision = mapper.createObjectNode().put("stop_review_version", generation - 1);
+            assertThat(change(cancelled, "retry-stop", decision).status()).isEqualTo(409);
+            decision.put("stop_review_version", generation);
+            assertThat(change(cancelled, "retry-stop", decision).status()).isEqualTo(200);
+            assertThat(change(cancelled, "retry-stop", decision).status()).isEqualTo(409);
+            worker.tick();
+            await().until(() -> requests.size() == 6);
+            assertThat(requests).allSatisfy(request -> {
+                assertThat(request.getMethod()).isEqualTo("POST");
+                assertThat(request.getPath()).isEqualTo("/internal/v1/executions/" + cancelled + "/stop");
+            });
+        }
+        assertThat(job(cancelled).path("status").asText()).isEqualTo("CANCELLED");
+        assertThat(jobs.claim("late", 1)).isEmpty();
+    }
+
+    @Test
+    void successfulHandoffStartsAFreshBudgetForLaterLeaseRecovery() throws Exception {
+        var id = submit(admit("one"));
+        for (int epoch = 1; epoch <= 4; epoch++) {
+            var lease = jobs.claim("owner", 1).orElseThrow();
+            jobs.interrupt(lease, "ENGINE_UNREACHABLE");
+            jdbc.update("UPDATE eval_jobs SET handoff_due_at=clock_timestamp() WHERE job_id=?", id);
+        }
+        var recovered = jobs.claim("owner", 1).orElseThrow();
+        jobs.bind(recovered, runId(id));
+        expire(id);
+        jobs.sweep();
+        var takeover = jobs.claim("replacement", 1).orElseThrow();
+        jobs.interrupt(recovered, "STALE");
+        assertThat(jobs.active(takeover)).isTrue();
+        jobs.interrupt(takeover, "ENGINE_UNREACHABLE");
+        assertThat(job(id).path("reason_code").asText()).isEqualTo("ENGINE_UNREACHABLE");
+    }
+
+    @Test
+    void competingStopLeaseCanOnlyBeReclaimedAfterExpiryAndFencesTheOldAck() throws Exception {
+        var id = cancelBoundRun(python.resolve("one"));
+        var releaseOld = new CompletableFuture<Void>();
+        respondToRequest((index, request) -> {
+            if (index == 1) {
+                releaseOld.join();
+            }
+            return new MockResponse().setResponseCode(index == 2 ? 503 : 200);
+        });
+        try (var original = replica(); var replacement = replica()) {
+            original.tick();
+            await().until(() -> requests.size() == 1);
+            replacement.tick();
+            await().during(Duration.ofMillis(250)).until(() -> requests.size() == 1);
+
+            jdbc.update("UPDATE eval_runs SET stop_due_at=now()-interval '1 second' WHERE job_id=?", id);
+            replacement.tick();
+            await().until(() -> requests.size() == 2);
+            releaseOld.complete(null);
+            await().until(() -> {
+                replacement.tick();
+                return requests.size() == 3;
+            });
+            await().during(Duration.ofMillis(250)).until(() -> requests.size() == 3);
+        } finally {
+            releaseOld.complete(null);
+        }
+        assertThat(job(id).path("status").asText()).isEqualTo("CANCELLED");
+    }
+}

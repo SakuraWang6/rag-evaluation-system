@@ -53,6 +53,7 @@ public class JobService {
         }
         var candidates = store.find("""
                 WHERE j.status IN ('QUEUED','INTERRUPTED')
+                  AND coalesce(j.handoff_due_at, j.created_at) <= statement_timestamp()
                   AND j.reason_code IS DISTINCT FROM 'RESOLVED'
                   AND NOT EXISTS (SELECT FROM study_cancellations WHERE study_id=j.study_id)
                   AND NOT EXISTS (SELECT 1 FROM eval_jobs paused
@@ -63,7 +64,7 @@ public class JobService {
                     OR EXISTS (SELECT 1 FROM eval_jobs source
                         WHERE source.job_id = (j.execution_policy #>> '{index_snapshot,source_job_id}')::uuid
                         AND source.registration_id = j.registration_id AND source.status = 'COMPLETED'))
-                ORDER BY j.created_at, j.job_id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
+                ORDER BY coalesce(j.handoff_due_at, j.created_at), j.job_id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
                 """);
         if (candidates.isEmpty()) {
             return Optional.empty();
@@ -151,6 +152,9 @@ public class JobService {
             job.requireCurrent(lease.planDigest(), lease.leaseEpoch());
             store.checkGrant(job);
             store.bind(job, runId);
+            if (job.epoch() > 1) {
+                store.resetHandoff(job);
+            }
             return null;
         });
     }
@@ -176,13 +180,37 @@ public class JobService {
 
     private void finishLease(Lease lease, String status, String reason) {
         Job job = store.lock(lease.jobId());
-        if (job.current() && job.epoch() == lease.leaseEpoch() && job.planDigest().equals(lease.planDigest())) {
-            if (store.authorized(job.registrationId(), job.grantId())) {
-                store.stop(job, status, reason);
-            } else {
-                store.stop(job, "NEEDS_REVIEW", "GRANT_REVOKED");
-            }
+        if (!job.current() || job.epoch() != lease.leaseEpoch() || !job.planDigest().equals(lease.planDigest())) {
+            return;
         }
+        if (!store.authorized(job.registrationId(), job.grantId())) {
+            store.stop(job, "NEEDS_REVIEW", "GRANT_REVOKED");
+        } else if (status.equals("INTERRUPTED")) {
+            handoffFailed(job, reason);
+        } else {
+            store.stop(job, status, reason);
+        }
+    }
+
+    private void handoffFailed(Job job, String reason) {
+        // A PUT can reach Python before both the reply and the status lookup are lost.
+        if (store.publicationStarted(job)) {
+            store.stop(job, "NEEDS_REVIEW", "PUBLICATION_REVIEW");
+            return;
+        }
+        if (jdbc.queryForObject("""
+                SELECT EXISTS (SELECT FROM eval_case_checkpoints c JOIN eval_runs r USING(run_pk)
+                    WHERE r.job_id=? AND c.status IN ('IN_FLIGHT','UNKNOWN'))
+                """, Boolean.class, job.id())) {
+            store.stop(job, "NEEDS_REVIEW", "UNKNOWN_ATTEMPT");
+            return;
+        }
+        boolean exhausted = jdbc.queryForObject("""
+                UPDATE eval_jobs SET handoff_failures=handoff_failures+1,
+                    handoff_due_at=dispatch_retry_due(handoff_failures+1)
+                WHERE job_id=? RETURNING NOT isfinite(handoff_due_at)
+                """, Boolean.class, job.id());
+        store.stop(job, "INTERRUPTED", exhausted ? "HANDOFF_RETRY_EXHAUSTED" : reason);
     }
 
     public boolean verifyGateway(ExecutionPermit permit) {
