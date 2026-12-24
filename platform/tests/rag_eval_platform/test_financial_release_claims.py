@@ -631,11 +631,13 @@ def _resolved_amount(
     )
     candidate = authoring.workflow.create_question(
         authoring.get(dataset_id),
+        editor="authoring-author",
         target_id=target.target_id,
         question=question,
     )
     resolved = authoring.workflow.resolve_answer_evidence(
         authoring.get(dataset_id),
+        editor="authoring-author",
         candidate_id=candidate.candidate_id,
         resolution=AnswerEvidenceCandidate(
             answer_kind="numeric",

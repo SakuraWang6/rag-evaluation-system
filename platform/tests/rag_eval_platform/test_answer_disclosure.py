@@ -295,11 +295,13 @@ def test_approval_rejects_divergent_formal_payload(tmp_path, edited):
     workflow = authoring.workflow
     draft_question = workflow.create_question(
         authoring.get(did),
+        editor="authoring-author",
         target_id=candidate.target_id,
         question="财报所列的实际营收规模为多少？",
     )
     other = workflow.resolve_answer_evidence(
         authoring.get(did),
+        editor="authoring-author",
         candidate_id=draft_question.candidate_id,
         resolution=candidate.answer_evidence,
     )

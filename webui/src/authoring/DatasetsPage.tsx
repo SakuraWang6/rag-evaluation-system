@@ -76,6 +76,14 @@ import { PageHeader } from '../components/AppShell'
 
 const TARGET_WINDOW_SIZE = 80
 
+function manualResolution(answer: string, sourceIds: string[]): AuthoringResolution {
+  return {
+    answer_kind: 'text',
+    canonical_answer: answer,
+    evidence: sourceIds.map(source_object_id => ({ source_object_id, required_group: 'group-1' })),
+  }
+}
+
 // Let React paint the reader shell before waiting on a potentially large
 // source-faithful document projection.  The request itself is already in
 // flight, so this costs no document-load time while keeping the click alive.
@@ -1383,20 +1391,53 @@ function DocumentAuthoring({ onRegistered, onChanged, onDirtyChange, onJobActive
     } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
     finally { setBusy(false) }
   }
+  const saveManualAnswer = async (id: string, candidate: AuthoringCandidate, answer: string, editor: string) => {
+    const primaryIds = targetById.get(candidate.target_id)?.primary_object_ids ?? []
+    const resolved = await api.resolveAuthoringCandidate(
+      id, candidate.candidate_id, candidate.version, manualResolution(answer, primaryIds), editor,
+    )
+    setCandidates(current => current.map(item => item.candidate_id === candidate.candidate_id ? resolved : item))
+    setAnswerDrafts(current => ({ ...current, [candidate.candidate_id]: '' }))
+  }
+
   const resolveManual = async (candidate: AuthoringCandidate) => {
     const draft = answerDrafts[candidate.candidate_id]?.trim()
-    if (!dataset || !draft) return
-    setBusy(true); setError('')
-    try { const primaryIds = targetById.get(candidate.target_id)?.primary_object_ids ?? []; const resolved = await api.resolveAuthoringCandidate(dataset.authoring_dataset_id, candidate.candidate_id, candidate.version, { answer_kind: 'text', canonical_answer: draft, evidence: primaryIds.map((source_object_id) => ({ source_object_id, required_group: 'group-1' })) }); setCandidates((current) => current.map((item) => item.candidate_id === candidate.candidate_id ? resolved : item)); setAnswerDrafts((current) => ({ ...current, [candidate.candidate_id]: '' })); setMessage(t('product.authoring.answerProposalReady')) }
-    catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
-    finally { setBusy(false) }
+    const editor = reviewer.trim()
+    if (!dataset || !draft || !editor) return
+    setBusy(true)
+    setError('')
+    try {
+      await saveManualAnswer(dataset.authoring_dataset_id, candidate, draft, editor)
+      setMessage(t('product.authoring.answerProposalReady'))
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setBusy(false)
+    }
   }
   const createManual = async (target: AuthoringTarget) => {
-    if (!dataset || !manualQuestion.trim()) return
-    setBusy(true); setError('')
-    try { let candidate = await api.createAuthoringQuestion(dataset.authoring_dataset_id, target.target_id, manualQuestion.trim()); if (manualCandidateAnswer.trim()) candidate = await api.resolveAuthoringCandidate(dataset.authoring_dataset_id, candidate.candidate_id, candidate.version, { answer_kind: 'text', canonical_answer: manualCandidateAnswer.trim(), evidence: target.primary_object_ids.map((source_object_id) => ({ source_object_id, required_group: 'group-1' })) }); setCandidates((current) => [...current, candidate]); setManualQuestion(''); setManualCandidateAnswer(''); setMessage(t('product.authoring.questionProposalReady')) }
-    catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
-    finally { setBusy(false) }
+    const editor = reviewer.trim()
+    const question = manualQuestion.trim()
+    const answer = manualCandidateAnswer.trim()
+    if (!dataset || !question || !editor) return
+    setBusy(true)
+    setError('')
+    try {
+      const id = dataset.authoring_dataset_id
+      const draft = await api.createAuthoringQuestion(id, target.target_id, question, editor)
+      setCandidates(current => [...current, draft])
+      setManualQuestion('')
+      setManualCandidateAnswer('')
+      if (answer) {
+        setAnswerDrafts(current => ({ ...current, [draft.candidate_id]: answer }))
+        await saveManualAnswer(id, draft, answer, editor)
+      }
+      setMessage(t('product.authoring.questionProposalReady'))
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setBusy(false)
+    }
   }
   const review = async (candidate: AuthoringCandidate, decision: 'accept' | 'reject', qualityDecision?: HumanQualityDecision) => {
     if (!dataset || !canSubmitAuthoringReview(dataset.authoring_dataset_id, reviewer)) return
@@ -1626,6 +1667,7 @@ function DocumentAuthoring({ onRegistered, onChanged, onDirtyChange, onJobActive
     </section>}
     {manualTarget && <DisclosureSection title={t('product.authoring.manualQuestionTitle')}>
       <div className="manual-question-form">
+        <label className="reviewer-field"><span>{t('product.authoring.editor')}</span><input value={reviewer} onChange={(event) => setReviewer(event.target.value)} disabled={busy} /></label>
         <label className="target-search"><span>{t('product.authoring.manualQuestionTarget')}</span><div><Search size={14} /><input value={manualTargetSearch} onChange={(event) => setManualTargetSearch(event.target.value)} placeholder={t('product.authoring.searchTargetsPlaceholder')} disabled={busy || generationJobActive} /></div><small>{t('product.authoring.targetWindow', { shown: manualTargetMatches.length, total: usableTargets.length })}</small></label>
         <div className="target-window-shell">
           <select className="target-window" size={Math.min(6, Math.max(2, manualTargetWindow.length))} value={manualTargetWindow.some((target) => target.target_id === manualTarget.target_id) ? manualTarget.target_id : ''} onChange={(event) => setManualTargetId(event.target.value)} disabled={busy || generationJobActive}>{manualTargetWindow.map((target) => { const summary = sourceSummary(target); return <option key={target.target_id} value={target.target_id}>{targetLabel(target.capability)} · {summary.title}</option> })}</select>
@@ -1635,7 +1677,7 @@ function DocumentAuthoring({ onRegistered, onChanged, onDirtyChange, onJobActive
         {expandedSourceIds[manualTarget.target_id] && <AuthoringSourcePreview preview={targetPreviews[manualTarget.target_id]} loading={previewLoadingIds[manualTarget.target_id]} />}
         <label><span>{t('product.authoring.question')}</span><textarea value={manualQuestion} rows={2} onChange={(event) => setManualQuestion(event.target.value)} placeholder={t('product.authoring.manualQuestionPlaceholder')} /></label>
         <label><span>{t('product.authoring.proposedAnswer')}</span><textarea value={manualCandidateAnswer} rows={2} onChange={(event) => setManualCandidateAnswer(event.target.value)} placeholder={t('product.authoring.manualAnswerPlaceholder')} /></label>
-        <div className="authoring-actions"><Button disabled={busy || generationJobActive || !manualQuestion.trim()} onClick={() => void createManual(manualTarget)}>{t('product.authoring.addManualQuestion')}</Button></div>
+        <div className="authoring-actions"><Button disabled={busy || generationJobActive || !reviewer.trim() || !manualQuestion.trim()} onClick={() => void createManual(manualTarget)}>{t('product.authoring.addManualQuestion')}</Button></div>
       </div>
     </DisclosureSection>}
     {candidates.length > 0 && <section className="candidate-review-section">
@@ -1654,7 +1696,7 @@ function DocumentAuthoring({ onRegistered, onChanged, onDirtyChange, onJobActive
           <div className="candidate-card__header"><span>{t('product.authoring.candidateNumber', { index: index + 1 })}</span><span className="candidate-card__state">{stateLabel(candidate.state)}</span><span>{gateSummary(candidate)}</span></div>
           <div className="candidate-card__fields">
             <label><span>{t('product.authoring.question')}</span><textarea readOnly={candidateTerminal} value={edits[candidate.candidate_id] ?? candidate.question} onChange={(event) => { invalidateVerification(candidate.candidate_id); setEdits((current) => ({ ...current, [candidate.candidate_id]: event.target.value })) }} rows={2} /></label>
-            {candidate.answer_evidence ? resolution?.answer_kind === 'abstain' ? <section className="candidate-card__missing"><b>{t('product.authoring.abstainAnswer')}</b><p>{resolution.negative_rationale || t('product.authoring.abstainRationaleMissing')}</p></section> : <label><span>{t('product.authoring.proposedAnswer')}</span><textarea readOnly={candidateTerminal} value={answerEdits[candidate.candidate_id] ?? answer} onChange={(event) => { invalidateVerification(candidate.candidate_id); setAnswerEdits((current) => ({ ...current, [candidate.candidate_id]: event.target.value })) }} rows={2} /></label> : <section className="candidate-card__missing"><b>{t('product.authoring.answerPending')}</b><div className="candidate-answer-inline"><Button variant="quiet" onClick={() => void generateAnswer(candidate)} disabled={busy || candidateTerminal}>{t('product.authoring.generateAnswer')}</Button><input readOnly={candidateTerminal} value={answerDrafts[candidate.candidate_id] ?? ''} onChange={(event) => setAnswerDrafts((current) => ({ ...current, [candidate.candidate_id]: event.target.value }))} placeholder={t('product.authoring.answerPlaceholder')} /><Button onClick={() => void resolveManual(candidate)} disabled={busy || candidateTerminal || !(answerDrafts[candidate.candidate_id] ?? '').trim()}>{t('product.authoring.saveAnswer')}</Button></div></section>}
+            {candidate.answer_evidence ? resolution?.answer_kind === 'abstain' ? <section className="candidate-card__missing"><b>{t('product.authoring.abstainAnswer')}</b><p>{resolution.negative_rationale || t('product.authoring.abstainRationaleMissing')}</p></section> : <label><span>{t('product.authoring.proposedAnswer')}</span><textarea readOnly={candidateTerminal} value={answerEdits[candidate.candidate_id] ?? answer} onChange={(event) => { invalidateVerification(candidate.candidate_id); setAnswerEdits((current) => ({ ...current, [candidate.candidate_id]: event.target.value })) }} rows={2} /></label> : <section className="candidate-card__missing"><b>{t('product.authoring.answerPending')}</b><div className="candidate-answer-inline"><Button variant="quiet" onClick={() => void generateAnswer(candidate)} disabled={busy || candidateTerminal}>{t('product.authoring.generateAnswer')}</Button><input readOnly={candidateTerminal} value={answerDrafts[candidate.candidate_id] ?? ''} onChange={(event) => setAnswerDrafts((current) => ({ ...current, [candidate.candidate_id]: event.target.value }))} placeholder={t('product.authoring.answerPlaceholder')} /><Button onClick={() => void resolveManual(candidate)} disabled={busy || candidateTerminal || !reviewer.trim() || !(answerDrafts[candidate.candidate_id] ?? '').trim()}>{t('product.authoring.saveAnswer')}</Button></div></section>}
           </div>
           {candidate.gates.length > 0 && <details className="candidate-gates"><summary>{t('product.authoring.gateDetails')} · {gateSummary(candidate)}</summary>{candidate.gates.map((gate) => <article key={gate.gate_id} className={`candidate-gate candidate-gate--${gate.status.toLocaleLowerCase()}`}><span>{gateStatusLabel(gate.status)}</span><div><b>{gateLabel(gate.gate_id)}</b><details><summary>{t('product.authoring.gateTechnicalDetails')}</summary><p>{gate.message}</p><code>{gate.gate_id}</code>{gate.details && Object.keys(gate.details).length > 0 && <code>{JSON.stringify(gate.details)}</code>}</details></div></article>)}</details>}
           {resolution && <details className="gold-editor"><summary>{t('product.authoring.goldEditorTitle')}</summary><fieldset disabled={candidateTerminal}><div className="gold-editor__grid"><label><span>{t('product.authoring.answerKind')}</span><select value={resolution.answer_kind} onChange={(event) => changeAnswerKind(candidate, event.target.value as AuthoringResolution['answer_kind'])}>{answerKindOptions.map((item) => <option value={item.value} key={item.value}>{item.label}</option>)}</select></label><label><span>{t('product.authoring.acceptedValues')}</span><textarea rows={2} value={(resolution.accepted_values ?? []).join('\n')} placeholder={t('product.authoring.onePerLine')} onChange={(event) => updateResolution(candidate, { accepted_values: event.target.value.split('\n').map((value) => value.trim()).filter(Boolean) })} /></label></div><div className="gold-evidence-editor"><header><b>{t('product.authoring.evidenceGroups')}</b><Button variant="quiet" onClick={() => updateResolution(candidate, { evidence: [...(resolution.evidence ?? []), { source_object_id: '', required_group: `group-${(resolution.evidence?.length ?? 0) + 1}`, near_miss_object_ids: [] }] })}><Plus size={13} />{t('product.authoring.addEvidence')}</Button></header>{(resolution.evidence ?? []).map((evidence, evidenceIndex) => <div className="gold-evidence-editor__row" key={`${candidate.candidate_id}-evidence-${evidenceIndex}`}><label><span>{t('product.authoring.evidenceObjectId')}</span><input value={evidence.source_object_id} onChange={(event) => updateResolution(candidate, { evidence: (resolution.evidence ?? []).map((item, itemIndex) => itemIndex === evidenceIndex ? { ...item, source_object_id: event.target.value } : item) })} /></label><label><span>{t('product.authoring.requiredGroup')}</span><input value={evidence.required_group ?? 'group-1'} onChange={(event) => updateResolution(candidate, { evidence: (resolution.evidence ?? []).map((item, itemIndex) => itemIndex === evidenceIndex ? { ...item, required_group: event.target.value } : item) })} /></label><label><span>{t('product.authoring.nearMissIds')}</span><input value={(evidence.near_miss_object_ids ?? []).join(', ')} onChange={(event) => updateResolution(candidate, { evidence: (resolution.evidence ?? []).map((item, itemIndex) => itemIndex === evidenceIndex ? { ...item, near_miss_object_ids: event.target.value.split(',').map((value) => value.trim()).filter(Boolean) } : item) })} /></label><Button variant="quiet" className="button--danger" aria-label={t('product.authoring.removeEvidence')} onClick={() => updateResolution(candidate, { evidence: (resolution.evidence ?? []).filter((_, itemIndex) => itemIndex !== evidenceIndex) })}><Trash2 size={13} /></Button></div>)}</div><div className="gold-editor__grid"><label><span>{t('product.authoring.negativeScopeIds')}</span><textarea rows={2} value={(resolution.negative_scope_object_ids ?? []).join('\n')} placeholder={t('product.authoring.onePerLine')} onChange={(event) => updateResolution(candidate, { negative_scope_object_ids: event.target.value.split('\n').map((value) => value.trim()).filter(Boolean) })} /></label><label><span>{t('product.authoring.negativeRationale')}</span><textarea rows={2} value={resolution.negative_rationale ?? ''} onChange={(event) => updateResolution(candidate, { negative_rationale: event.target.value || null })} /></label></div></fieldset></details>}

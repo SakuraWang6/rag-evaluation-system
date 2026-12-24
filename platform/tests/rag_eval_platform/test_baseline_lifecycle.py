@@ -331,12 +331,14 @@ def _merged_release(service: PlatformService) -> str:
     )
     candidate = authoring.workflow.create_question(
         authoring.get(dataset.authoring_dataset_id),
+        editor="authoring-author",
         target_id=target.target_id,
         question="Which region contains both Ningbo and Hangzhou?",
         language="en",
     )
     authoring.workflow.resolve_answer_evidence(
         authoring.get(dataset.authoring_dataset_id),
+        editor="authoring-author",
         candidate_id=candidate.candidate_id,
         resolution=AnswerEvidenceCandidate(
             answer_kind="text",

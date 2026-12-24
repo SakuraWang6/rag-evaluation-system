@@ -192,6 +192,7 @@ def test_authoring_and_release_links_gate_completed_coverage_and_invalidation(tm
     )
     candidate = authoring.workflow.create_question(
         authoring.get(dataset.authoring_dataset_id),
+        editor="authoring-author",
         target_id=target.target_id,
         question="延迟指标对应的数值是多少？",
     )
@@ -215,6 +216,7 @@ def test_authoring_and_release_links_gate_completed_coverage_and_invalidation(tm
     )
     authoring.workflow.resolve_answer_evidence(
         authoring.get(dataset.authoring_dataset_id),
+        editor="authoring-author",
         candidate_id=candidate.candidate_id,
         resolution=AnswerEvidenceCandidate(
             answer_kind="text",

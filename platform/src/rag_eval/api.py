@@ -1415,7 +1415,13 @@ def create_app(
     async def create_authoring_question(authoring_dataset_id: str, request: AuthoringQuestionRequest) -> dict[str, Any]:
         authoring = require_authoring()
         try:
-            candidate = authoring.workflow.create_question(authoring.get(authoring_dataset_id), target_id=request.target_id, question=request.question, language=request.language)
+            candidate = authoring.workflow.create_question(
+                authoring.get(authoring_dataset_id),
+                target_id=request.target_id,
+                question=request.question,
+                language=request.language,
+                editor=request.editor,
+            )
             return candidate.model_dump(mode="json")
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail="authoring dataset not found") from exc
@@ -1568,6 +1574,7 @@ def create_app(
                 authoring.get(authoring_dataset_id),
                 candidate_id=candidate_id,
                 resolution=request.resolution,
+                editor=request.editor,
                 expected_candidate_version=request.expected_candidate_version,
             )
             return candidate.model_dump(mode="json")

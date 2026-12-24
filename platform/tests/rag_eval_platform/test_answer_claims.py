@@ -49,11 +49,13 @@ def _formula_case(home, label, expression):
     )
     candidate = authoring.workflow.create_question(
         authoring.get(did),
+        editor="authoring-author",
         target_id=target.target_id,
         question=f"表格中的{label}指标对应的公式是什么？",
     )
     authoring.workflow.resolve_answer_evidence(
         authoring.get(did),
+        editor="authoring-author",
         candidate_id=candidate.candidate_id,
         resolution=AnswerEvidenceCandidate(
             answer_kind="formula",

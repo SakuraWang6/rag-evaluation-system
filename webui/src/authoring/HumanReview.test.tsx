@@ -78,7 +78,10 @@ function field(label: string) {
 }
 
 async function fill(label: string, value: string) {
-  const control = field(label)
+  await inputValue(field(label), value)
+}
+
+async function inputValue(control: HTMLTextAreaElement | HTMLInputElement | HTMLSelectElement, value: string) {
   await act(async () => {
     const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(control), 'value')?.set
     setter?.call(control, value)
@@ -388,4 +391,63 @@ it('shows a late assessment after the last quality poll without a manual reload'
   } finally {
     vi.useRealTimers()
   }
+})
+
+
+it('records the selected identity on both manual proposals and independent answer updates', async () => {
+  const writes: unknown[] = []
+  vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input)).pathname
+    if (init?.method === 'POST') {
+      writes.push(JSON.parse(String(init.body)))
+      return Response.json({ ...candidate, candidate_id: path.includes('/candidate-a/') ? 'candidate-a' : 'new' })
+    }
+    if (path.endsWith('-jobs')) return Response.json([])
+    if (path.endsWith('/targets')) return Response.json([target])
+    if (path.endsWith('/candidates')) return Response.json([{ ...candidate, answer_evidence: null, state: 'draft' }])
+    throw new Error('Unexpected request ' + path)
+  })
+  await renderPage()
+  await click('继续编辑')
+  await fill('审核人', '  person-a  ')
+  const form = mount.querySelector('.manual-question-form')!
+  await act(async () => form.closest('details')!.querySelector('summary')!.click())
+  const [question, answer] = form.querySelectorAll('textarea')
+  await inputValue(question, '交付日期是什么时候？')
+  await inputValue(answer, '星期三')
+  await click('加入审核队列')
+  expect(writes).toEqual([
+    expect.objectContaining({ editor: 'person-a', question: '交付日期是什么时候？' }),
+    expect.objectContaining({ editor: 'person-a', resolution: expect.objectContaining({ canonical_answer: '星期三' }) }),
+  ])
+  await fill('审核人', '')
+  await inputValue(mount.querySelector<HTMLTextAreaElement>('[placeholder="根据已冻结原文独立填写答案"]')!, '杭州')
+  expect(button('保存答案').disabled).toBe(true)
+  await fill('审核人', 'person-b')
+  await click('保存答案')
+  expect(writes[2]).toEqual(expect.objectContaining({ editor: 'person-b', expected_candidate_version: 3 }))
+})
+
+it('keeps the created question and unsaved answer when a two-step manual submission fails', async () => {
+  const endpoints: string[] = []
+  vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input)).pathname
+    if (path.endsWith('-jobs')) return Response.json([])
+    if (path.endsWith('/targets')) return Response.json([target])
+    if (init?.method !== 'POST') return Response.json([])
+    endpoints.push(path.split('/').pop()!)
+    if (path.endsWith('/candidates')) return Response.json({ ...candidate, state: 'draft', answer_evidence: null })
+    if (endpoints.length === 2) return Response.json({ detail: 'Save interrupted' }, { status: 503 })
+    return Response.json(candidate)
+  })
+  await renderPage()
+  await click('继续编辑')
+  const [question, answer] = mount.querySelectorAll<HTMLTextAreaElement>('.manual-question-form textarea')
+  await inputValue(question, candidate.question)
+  await inputValue(answer, '杭州')
+  await click('加入审核队列')
+  expect(question.value).toBe('')
+  expect(mount.querySelector<HTMLTextAreaElement>('[placeholder="根据已冻结原文独立填写答案"]')?.value).toBe('杭州')
+  await click('保存答案')
+  expect(endpoints).toEqual(['candidates', 'resolve', 'resolve'])
 })

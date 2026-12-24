@@ -67,12 +67,14 @@ def seed(root: Path, size: int):
         identifier = f"candidate-{index:04d}"
         candidate = workflow.create_question(
             service.get(dataset_id),
+            editor="load-generator",
             candidate_id=identifier,
             target_id=target.target_id,
             question=f"核验 Q{index:04d} 时，{question}",
         )
         workflow.resolve_answer_evidence(
             service.get(dataset_id),
+            editor="load-generator",
             candidate_id=identifier,
             expected_candidate_version=candidate.version,
             resolution=AnswerEvidenceCandidate(

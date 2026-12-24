@@ -46,7 +46,7 @@ def _propose(
 ):
     root = f"/api/v1/authoring/datasets/{dataset_id}/candidates"
     created = client.post(
-        root, json={"target_id": target.target_id, "question": question}
+        root, json={"editor": "writer", "target_id": target.target_id, "question": question}
     )
     assert created.status_code == 201, created.text
     candidate = created.json()["candidate_id"]
@@ -54,6 +54,7 @@ def _propose(
     resolved = client.post(
         f"{url}/resolve",
         json={
+            "editor": "writer",
             "expected_candidate_version": 1,
             "resolution": {
                 "answer_kind": "text",
@@ -440,3 +441,109 @@ def test_published_archive_listing_and_deletion_leave_release_intact(
     with pytest.raises(FormalDatasetError, match="rebuild.*authoring workspace"):
         formal.rebuild(release_id)
     assert not workspace.exists()
+
+
+def test_manual_case_and_revised_gold_have_independent_editors(tmp_path: Path) -> None:
+    platform, client, dataset_id, target = _start(tmp_path)
+    root = f"/api/v1/authoring/datasets/{dataset_id}/candidates"
+    question = {"target_id": target.target_id, "question": "延迟指标对应的数值是多少？"}
+    created = client.post(root, json={**question, "editor": "  writer  "})
+    assert created.status_code == 201, created.text
+    candidate = created.json()["candidate_id"]
+    url = f"{root}/{candidate}"
+    answer = {
+        "answer_kind": "text",
+        "canonical_answer": "42 ms",
+        "evidence": [{"source_object_id": target.primary_object_ids[0]}],
+    }
+    authoring = platform.authoring
+    dataset = authoring.get(dataset_id)
+    version = created.json()["version"]
+    for editor, values in [("first", []), ("second", ["42 milliseconds"])]:
+        result = client.post(
+            f"{url}/resolve",
+            json={
+                "expected_candidate_version": version,
+                "editor": f" {editor} ",
+                "resolution": {**answer, "accepted_values": values},
+            },
+        )
+        assert result.status_code == 200, result.text
+        version = result.json()["version"]
+        decision = verified_quality_decision(authoring, dataset, candidate)
+        review = {
+            "expected_candidate_version": version,
+            "decision": "accept",
+            "quality_decision": decision.model_dump(mode="json"),
+        }
+        for identity in ["writer", editor]:
+            denied = client.post(f"{url}/review", json={**review, "reviewer": identity})
+            assert denied.status_code == 400, denied.text
+            assert "author cannot approve" in denied.text
+    accepted = client.post(f"{url}/review", json={**review, "reviewer": "curator"})
+    assert accepted.status_code == 200, accepted.text
+    path, payload = _confirmed(client, dataset_id)
+    assert client.post(path, json=payload).status_code == 201
+    ledger = authoring.workflow.ledger
+    case_id = ledger.case_id_for_candidate(candidate)
+    assert ledger.current_case(dataset_id, case_id).actor == "writer"
+    assert ledger.current_gold(dataset_id, ledger.gold_id_for_case(case_id)).actor == "second"
+
+
+def test_manual_resolution_cannot_claim_a_model_as_provenance(tmp_path: Path) -> None:
+    platform, client, dataset_id, target = _start(tmp_path)
+    root = f"/api/v1/authoring/datasets/{dataset_id}/candidates"
+    question = {"target_id": target.target_id, "question": "延迟是多少毫秒？"}
+    assert client.post(root, json=question).status_code == 422
+    assert client.post(root, json={**question, "editor": "  "}).status_code == 422
+    created = client.post(root, json={**question, "editor": "writer"}).json()
+    url = f"{root}/{created['candidate_id']}"
+    request = {
+        "expected_candidate_version": created["version"],
+        "resolution": {
+            "answer_kind": "text",
+            "canonical_answer": "42 ms",
+            "evidence": [{"source_object_id": target.primary_object_ids[0]}],
+            "resolution_method": "ollama",
+            "provider_metadata": {"actor": "other"},
+        },
+    }
+    assert client.post(f"{url}/resolve", json=request).status_code == 422
+    response = client.post(f"{url}/resolve", json={**request, "editor": "editor"})
+    assert response.status_code == 422, response.text
+    changed = client.post(
+        f"{url}/review",
+        json={
+            "decision": "edit",
+            "reviewer": "other",
+            "expected_candidate_version": created["version"],
+            "edited_resolution": request["resolution"],
+        },
+    )
+    assert changed.status_code == 400, changed.text
+    assert client.get(url).json() == created
+
+
+@pytest.mark.parametrize("folder", ["cases", "gold"])
+def test_missing_authorship_cannot_be_recreated_from_candidate(
+    tmp_path: Path, folder: str
+) -> None:
+    platform, client, dataset_id, target = _start(tmp_path)
+    review, request = _propose(platform, client, dataset_id, target)
+    url = review.removesuffix("/review")
+    before = client.get(url).json()
+    workspace = platform.authoring.store.workspace(dataset_id)
+    records = workspace / "ledger" / folder
+    records.rename(tmp_path / "lost")
+    edited = client.post(
+        review,
+        json={
+            "expected_candidate_version": request["expected_candidate_version"],
+            "decision": "edit",
+            "edited_question": "延迟指标以毫秒计的数值是多少？",
+            "reviewer": "other",
+        },
+    )
+    assert edited.status_code == 400, edited.text
+    assert client.get(url).json() == before
+    assert not list(records.rglob("*.json"))

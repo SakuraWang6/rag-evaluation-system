@@ -725,6 +725,7 @@
   "product.authoring.verificationReasonPlaceholder": "Explain how you checked the question, answer, evidence, and alternatives",
   "product.authoring.verifiedDimensions": "Verified {{count}} / {{total}} items",
   "product.authoring.equivalentMustBeGold": "Equivalent independent evidence remains outside Gold. Add it and save first.",
+  "product.authoring.editor": "Editor",
   "product.authoring.reviewer": "Reviewer",
   "product.authoring.independentReviewer": "Anyone who edited this question, answer or evidence cannot approve this revision. Ask another reviewer to verify it.",
   "product.authoring.reviewConflict": "The question or its evidence changed during review. Load the latest checks and verify again.",

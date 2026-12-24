@@ -180,7 +180,7 @@ def test_remote_auth_failure_is_explicit_without_rule_fallback(
     if action == "resolve/generate":
         saved = client.post(
             candidates,
-            json={"target_id": target.target_id, "question": "表中延迟是多少？"},
+            json={"editor": "writer", "target_id": target.target_id, "question": "表中延迟是多少？"},
         )
         assert saved.status_code == 201, saved.text
         url = f"{candidates}/{saved.json()['candidate_id']}/{action}"
@@ -210,12 +210,12 @@ def test_outdated_candidate_is_rejected_before_model_io(tmp_path, upstream):
     client, root, target, _ = _compatible(tmp_path, upstream)
     saved = client.post(
         f"{root}/candidates",
-        json={"target_id": target.target_id, "question": "表中延迟是多少？"},
+        json={"editor": "writer", "target_id": target.target_id, "question": "表中延迟是多少？"},
     )
     url = f"{root}/candidates/{saved.json()['candidate_id']}"
     resolved = client.post(
         f"{url}/resolve",
-        json={"resolution": _answer(target), "expected_candidate_version": 1},
+        json={"editor": "writer", "resolution": _answer(target), "expected_candidate_version": 1},
     )
     assert resolved.status_code == 200, resolved.text
     upstream.responses.append(_chat(_answer(target)))
@@ -231,7 +231,7 @@ def test_provider_reply_cannot_overwrite_a_newer_resolution(tmp_path, upstream):
     client, root, target, _ = _compatible(tmp_path, upstream)
     created = client.post(
         f"{root}/candidates",
-        json={"target_id": target.target_id, "question": "表中延迟是多少？"},
+        json={"editor": "writer", "target_id": target.target_id, "question": "表中延迟是多少？"},
     )
     url = f"{root}/candidates/{created.json()['candidate_id']}"
     upstream.responses.append(_chat(_answer(target)))
@@ -246,7 +246,7 @@ def test_provider_reply_cannot_overwrite_a_newer_resolution(tmp_path, upstream):
             assert upstream.handling.wait(5)
             saved = client.post(
                 f"{url}/resolve",
-                json={"resolution": _answer(target), "expected_candidate_version": 1},
+                json={"editor": "writer", "resolution": _answer(target), "expected_candidate_version": 1},
             )
             assert saved.status_code == 200, saved.text
         finally:
@@ -380,12 +380,13 @@ def test_question_reply_cannot_create_a_candidate_after_archive(tmp_path, upstre
 
 def _resolved(client, root, target, question, answer="42 ms"):
     created = client.post(
-        f"{root}/candidates", json={"target_id": target.target_id, "question": question}
+        f"{root}/candidates", json={"editor": "writer", "target_id": target.target_id, "question": question}
     )
     url = f"{root}/candidates/{created.json()['candidate_id']}"
     response = client.post(
         f"{url}/resolve",
         json={
+            "editor": "writer",
             "resolution": {**_answer(target), "canonical_answer": answer},
             "expected_candidate_version": 1,
         },
@@ -450,6 +451,7 @@ def test_quality_result_requires_the_same_subject_and_peer_revisions(
                 update = client.post(
                     f"{root}/candidates/{edited['candidate_id']}/resolve",
                     json={
+                        "editor": "writer",
                         "resolution": _answer(target),
                         "expected_candidate_version": edited["version"],
                     },

@@ -776,11 +776,13 @@ def test_rule_targets_manual_candidate_review_and_native_release(tmp_path: Path)
     )
     candidate = service.authoring.workflow.create_question(
         service.authoring.get(dataset.authoring_dataset_id),
+        editor="authoring-author",
         target_id=table_target.target_id,
         question="延迟指标对应的数值是多少？",
     )
     resolved = service.authoring.workflow.resolve_answer_evidence(
         service.authoring.get(dataset.authoring_dataset_id),
+        editor="authoring-author",
         candidate_id=candidate.candidate_id,
         resolution=AnswerEvidenceCandidate(
             answer_kind="text",
@@ -828,12 +830,14 @@ def test_positive_target_cannot_be_resolved_as_an_abstention(tmp_path: Path) -> 
     )
     candidate = authoring.workflow.create_question(
         authoring.get(dataset.authoring_dataset_id),
+        editor="authoring-author",
         target_id=target.target_id,
         question="延迟指标对应的数值是多少？",
     )
 
     resolved = authoring.workflow.resolve_answer_evidence(
         authoring.get(dataset.authoring_dataset_id),
+        editor="authoring-author",
         candidate_id=candidate.candidate_id,
         resolution=AnswerEvidenceCandidate(
             answer_kind="abstain",
@@ -886,11 +890,13 @@ def test_runtime_evidence_representability_remains_a_review_diagnostic(
     assert profile.runtime_chunk_count == 1
     candidate = authoring.workflow.create_question(
         authoring.get(dataset.authoring_dataset_id),
+        editor="authoring-author",
         target_id=target.target_id,
         question="延迟指标对应的数值是多少？",
     )
     resolved = authoring.workflow.resolve_answer_evidence(
         authoring.get(dataset.authoring_dataset_id),
+        editor="authoring-author",
         candidate_id=candidate.candidate_id,
         resolution=AnswerEvidenceCandidate(
             answer_kind="text",
@@ -987,6 +993,7 @@ def test_gold_prohibited_negative_cell_scope_is_rejected_before_generation(
     with pytest.raises(AuthoringWorkflowError, match="not generation-eligible"):
         authoring.workflow.create_question(
             authoring.get(dataset.authoring_dataset_id),
+            editor="authoring-author",
             target_id=target.target_id,
             question="该表是否提供了未列出的延迟版本？",
         )
@@ -996,8 +1003,8 @@ def test_failed_leakage_candidate_cannot_be_accepted_and_edit_versions_candidate
     authoring = AuthoringService(tmp_path / "authoring")
     dataset = authoring.analyze(authoring.upload_docx(filename="private.docx", payload=mini_docx()).authoring_dataset_id)
     target = next(item for item in authoring.workflow.discover_targets(dataset, provider=DiscoveryMethod.RULE) if item.capability == "table_lookup" and item.generation_eligible)
-    candidate = authoring.workflow.create_question(authoring.get(dataset.authoring_dataset_id), target_id=target.target_id, question="42 ms 是延迟指标的数值吗？")
-    failed = authoring.workflow.resolve_answer_evidence(authoring.get(dataset.authoring_dataset_id), candidate_id=candidate.candidate_id, resolution=AnswerEvidenceCandidate(answer_kind="text", canonical_answer="42 ms", evidence=[CandidateEvidence(source_object_id=target.primary_object_ids[0])]))
+    candidate = authoring.workflow.create_question(authoring.get(dataset.authoring_dataset_id), editor="authoring-author", target_id=target.target_id, question="42 ms 是延迟指标的数值吗？")
+    failed = authoring.workflow.resolve_answer_evidence(authoring.get(dataset.authoring_dataset_id), editor="authoring-author", candidate_id=candidate.candidate_id, resolution=AnswerEvidenceCandidate(answer_kind="text", canonical_answer="42 ms", evidence=[CandidateEvidence(source_object_id=target.primary_object_ids[0])]))
     assert failed.state == CandidateState.BLOCKED
     assert any(gate.gate_id == "answer_leakage" and gate.status == "FAIL" for gate in failed.gates)
     with pytest.raises(AuthoringWorkflowError, match="gate-reviewed"):
@@ -1020,10 +1027,11 @@ def test_rejected_candidate_does_not_block_regenerating_the_same_question(tmp_pa
     )
     question = "延迟指标对应的数值是多少？"
     first = authoring.workflow.create_question(
-        authoring.get(dataset.authoring_dataset_id), target_id=target.target_id, question=question
+        authoring.get(dataset.authoring_dataset_id), editor="authoring-author", target_id=target.target_id, question=question
     )
     first = authoring.workflow.resolve_answer_evidence(
         authoring.get(dataset.authoring_dataset_id),
+        editor="authoring-author",
         candidate_id=first.candidate_id,
         resolution=AnswerEvidenceCandidate(
             answer_kind="text",
@@ -1041,10 +1049,11 @@ def test_rejected_candidate_does_not_block_regenerating_the_same_question(tmp_pa
     assert rejected.state == CandidateState.REJECTED
 
     regenerated = authoring.workflow.create_question(
-        authoring.get(dataset.authoring_dataset_id), target_id=target.target_id, question=question
+        authoring.get(dataset.authoring_dataset_id), editor="authoring-author", target_id=target.target_id, question=question
     )
     regenerated = authoring.workflow.resolve_answer_evidence(
         authoring.get(dataset.authoring_dataset_id),
+        editor="authoring-author",
         candidate_id=regenerated.candidate_id,
         resolution=AnswerEvidenceCandidate(
             answer_kind="text",
@@ -1064,10 +1073,11 @@ def test_rejected_candidate_does_not_block_regenerating_the_same_question(tmp_pa
         regenerated.model_copy(update={"state": CandidateState.BLOCKED}),
     )
     retried = authoring.workflow.create_question(
-        authoring.get(dataset.authoring_dataset_id), target_id=target.target_id, question=question
+        authoring.get(dataset.authoring_dataset_id), editor="authoring-author", target_id=target.target_id, question=question
     )
     retried = authoring.workflow.resolve_answer_evidence(
         authoring.get(dataset.authoring_dataset_id),
+        editor="authoring-author",
         candidate_id=retried.candidate_id,
         resolution=AnswerEvidenceCandidate(
             answer_kind="text",
@@ -1092,12 +1102,14 @@ def test_non_ascii_evidence_group_is_serialized_with_a_safe_ledger_clause_id(tmp
     )
     candidate = authoring.workflow.create_question(
         authoring.get(dataset.authoring_dataset_id),
+        editor="authoring-author",
         target_id=target.target_id,
         question="延迟指标对应的数值是多少？",
     )
 
     resolved = authoring.workflow.resolve_answer_evidence(
         authoring.get(dataset.authoring_dataset_id),
+        editor="authoring-author",
         candidate_id=candidate.candidate_id,
         resolution=AnswerEvidenceCandidate(
             answer_kind="text",
@@ -1476,13 +1488,14 @@ def test_authoring_api_publishes_and_removes_formal_catalog_version_without_eras
     )
     created = client.post(
         f"/api/v1/authoring/datasets/{dataset_id}/candidates",
-        json={"target_id": target["target_id"], "question": "延迟指标对应的数值是多少？"},
+        json={"editor": "writer", "target_id": target["target_id"], "question": "延迟指标对应的数值是多少？"},
     )
     assert created.status_code == 201
     candidate_id = created.json()["candidate_id"]
     resolved = client.post(
         f"/api/v1/authoring/datasets/{dataset_id}/candidates/{candidate_id}/resolve",
         json={
+            "editor": "writer",
             "expected_candidate_version": 1,
             "resolution": {
                 "answer_kind": "text",
@@ -1551,6 +1564,7 @@ def test_authoring_api_publishes_and_removes_formal_catalog_version_without_eras
     frozen_mutation = client.post(
         f"/api/v1/authoring/datasets/{dataset_id}/candidates/{candidate_id}/resolve",
         json={
+            "editor": "writer",
             "expected_candidate_version": resolved.json()["version"],
             "resolution": {
                 "answer_kind": "text",

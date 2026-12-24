@@ -837,6 +837,7 @@ class AuthoringWorkflow:
         *,
         target_id: str,
         question: str,
+        editor: str,
         language: str = "zh-CN",
         method: DiscoveryMethod = DiscoveryMethod.MANUAL,
         provider_metadata_value: dict[str, Any] | None = None,
@@ -858,7 +859,7 @@ class AuthoringWorkflow:
                     raise AuthoringWorkflowError(
                         "deterministic candidate ID belongs to a different target"
                     )
-                self._ensure_ledger_candidate(current, existing)
+                self._check_candidate_revisions(current, existing)
                 return existing
             primary = target.primary_object_ids or target.source_object_ids
             references = primary if citations is None else citations
@@ -876,7 +877,7 @@ class AuthoringWorkflow:
                 provider_metadata=provider_metadata_value or {},
             )
             self._save_candidate(current, candidate)
-            self._create_ledger_case(current, candidate)
+            self._create_ledger_case(current, candidate, editor.strip())
             self._advance_state(current, AuthoringState.CANDIDATES_READY)
             return candidate
 
@@ -973,6 +974,7 @@ class AuthoringWorkflow:
             dataset,
             target_id=target_id,
             question=question,
+            editor=f"generator:{method.value}",
             method=method,
             provider_metadata_value=metadata,
             candidate_id=candidate_id,
@@ -1025,6 +1027,7 @@ class AuthoringWorkflow:
         *,
         candidate_id: str,
         resolution: AnswerEvidenceCandidate,
+        editor: str,
         expected_candidate_version: int | None = None,
     ) -> QuestionCandidate:
         """CAS-update one candidate with a source-grounded answer/evidence proposal."""
@@ -1032,6 +1035,7 @@ class AuthoringWorkflow:
         with self.store.decision(dataset.authoring_dataset_id):
             return self._resolve_answer_evidence_locked(
                 dataset,
+                editor=editor.strip(),
                 candidate_id=candidate_id,
                 resolution=resolution,
                 expected_candidate_version=expected_candidate_version,
@@ -1043,6 +1047,7 @@ class AuthoringWorkflow:
         *,
         candidate_id: str,
         resolution: AnswerEvidenceCandidate,
+        editor: str,
         expected_candidate_version: int | None,
     ) -> QuestionCandidate:
         """Attach a separately supplied/manual source-grounded answer/evidence pass."""
@@ -1052,7 +1057,7 @@ class AuthoringWorkflow:
         candidate = self.get_candidate(dataset, candidate_id)
         self._require_expected_candidate_version(candidate, expected_candidate_version)
         self._require_generation_eligible_target(dataset, candidate.target_id)
-        self._ensure_ledger_candidate(dataset, candidate)
+        self._check_candidate_revisions(dataset, candidate)
         if candidate.state in {CandidateState.APPROVED, CandidateState.REJECTED}:
             raise AuthoringWorkflowError("reviewed candidates cannot be re-resolved")
         cleaned_values = _clean_accepted_values(
@@ -1077,7 +1082,7 @@ class AuthoringWorkflow:
         # The append-only ledger is the formal authority.  Validate/commit its
         # transition before replacing the mutable candidate projection so a
         # rejected ledger transition cannot resurrect candidate content.
-        self._record_ledger_resolution(dataset, candidate, resolved)
+        self._record_ledger_resolution(dataset, resolved, editor)
         self._save_candidate(dataset, resolved)
         self.assess_candidate_structurally(
             dataset, candidate_id=resolved.candidate_id
@@ -1172,6 +1177,7 @@ class AuthoringWorkflow:
             )
         return self.resolve_answer_evidence(
             dataset,
+            editor=f"generator:{resolution.resolution_method.value}",
             candidate_id=candidate_id,
             resolution=resolution,
             expected_candidate_version=(
@@ -2605,13 +2611,13 @@ class AuthoringWorkflow:
         self._require_editable(dataset)
         candidate = self.get_candidate(dataset, candidate_id)
         self._require_expected_candidate_version(candidate, expected_candidate_version)
-        self._ensure_ledger_candidate(dataset, candidate)
+        self._check_candidate_revisions(dataset, candidate)
         if decision not in {"accept", "edit", "reject"}:
             raise AuthoringWorkflowError("review decision must be accept, edit, or reject")
         if not reviewer.strip():
             raise AuthoringWorkflowError("reviewer is required")
         reviewer_identity = reviewer.strip()
-        case_id = f"case-{candidate.candidate_id.removeprefix('candidate-')}"
+        case_id = self.ledger.case_id_for_candidate(candidate.candidate_id)
         digest = _json_digest({
             "candidate": candidate_id,
             "version": expected_candidate_version,
@@ -2680,6 +2686,14 @@ class AuthoringWorkflow:
             if edited_question is not None and not edited_question.strip():
                 raise AuthoringWorkflowError("edited question cannot be empty")
             if edited_resolution is not None:
+                previous = candidate.answer_evidence
+                method = previous.resolution_method if previous else DiscoveryMethod.MANUAL
+                metadata = previous.provider_metadata if previous else {}
+                if (
+                    edited_resolution.resolution_method != method
+                    or edited_resolution.provider_metadata != metadata
+                ):
+                    raise AuthoringWorkflowError("edits cannot change proposal provenance")
                 self._validate_resolution(dataset, edited_resolution)
             fields = []
             if edited_question is not None:
@@ -3647,44 +3661,48 @@ class AuthoringWorkflow:
                 raise AuthoringWorkflowError("representability profile belongs to a different frozen source")
         return profiles
 
-    def _ensure_ledger_candidate(self, dataset: AuthoringDataset, candidate: QuestionCandidate) -> None:
-        """Lazily project pre-ledger candidate views without overwriting them."""
-
-        self.ledger.ensure_dataset(dataset)
+    def _check_candidate_revisions(
+        self, dataset: AuthoringDataset, candidate: QuestionCandidate
+    ) -> None:
+        """A mutable candidate cannot replace missing authoritative revisions."""
+        dataset_id = dataset.authoring_dataset_id
         case_id = self.ledger.case_id_for_candidate(candidate.candidate_id)
-        if not self.ledger.case_history(dataset.authoring_dataset_id, case_id):
-            self.ledger.project_existing_candidate(dataset, candidate)
+        self.ledger.current_case(dataset_id, case_id)
+        if candidate.answer_evidence is not None:
+            self.ledger.current_gold(dataset_id, self.ledger.gold_id_for_case(case_id))
 
-    def _create_ledger_case(self, dataset: AuthoringDataset, candidate: QuestionCandidate) -> None:
+    def _create_ledger_case(
+        self, dataset: AuthoringDataset, candidate: QuestionCandidate, editor: str
+    ) -> None:
         self.ledger.ensure_dataset(dataset)
         case_id = self.ledger.case_id_for_candidate(candidate.candidate_id)
         draft = self.ledger.case_draft_from_candidate(
             dataset,
             candidate,
             case_id=case_id,
-            origin=self.ledger.origin_from_candidate(candidate),
+            origin=self.ledger.proposal_origin(
+                dataset, candidate.generation_method, candidate.provider_metadata
+            ),
         )
         self.ledger.create_case(
             dataset,
             draft=draft,
-            actor=self.ledger.actor_from_candidate(candidate),
+            actor=editor,
             reason="create Case draft from DOCX Authoring question",
         )
 
     def _record_ledger_resolution(
         self,
         dataset: AuthoringDataset,
-        original: QuestionCandidate,
         resolved: QuestionCandidate,
+        editor: str,
     ) -> None:
         """Create/revise independent Gold and propose it only after gates pass."""
 
         if resolved.answer_evidence is None:
             raise AuthoringWorkflowError("resolved candidate is missing answer/evidence")
-        self._ensure_ledger_candidate(dataset, original)
         case_id = self.ledger.case_id_for_candidate(resolved.candidate_id)
         case = self.ledger.current_case(dataset.authoring_dataset_id, case_id)
-        actor = self.ledger.actor_from_candidate(resolved)
         if resolved.state == CandidateState.REVIEW_REQUIRED and case.lifecycle in {
             LifecycleState.DRAFT,
             LifecycleState.REJECTED,
@@ -3697,23 +3715,13 @@ class AuthoringWorkflow:
             )
         gold_id = self.ledger.gold_id_for_case(case_id)
         payload = self.ledger.gold_payload_from_candidate(resolved.answer_evidence)
-        origin_candidate = resolved.model_copy(
-            update={
-                "generation_method": resolved.answer_evidence.resolution_method,
-                "provider_metadata": resolved.answer_evidence.provider_metadata,
-            }
-        )
-        origin = self.ledger.origin_from_candidate(origin_candidate)
-        origin = origin.model_copy(
-            update={"source_document_ids": (dataset.document_id,) if dataset.document_id else ()}
-        )
         history = self.ledger.gold_history(dataset.authoring_dataset_id, gold_id)
         if history:
             gold = self.ledger.revise_gold(
                 dataset,
                 gold_id=gold_id,
                 payload=payload,
-                actor=history[-1].actor,
+                actor=editor if payload != history[-1].payload else history[-1].actor,
                 reason="create a new Gold revision from answer/evidence resolution",
                 case_revision=case,
             )
@@ -3723,8 +3731,12 @@ class AuthoringWorkflow:
                 gold_id=gold_id,
                 case_revision=case,
                 payload=payload,
-                origin=origin,
-                actor=actor,
+                origin=self.ledger.proposal_origin(
+                    dataset,
+                    resolved.answer_evidence.resolution_method,
+                    resolved.answer_evidence.provider_metadata,
+                ),
+                actor=editor,
                 reason="create independent Gold draft from answer/evidence resolution",
             )
         if resolved.state == CandidateState.REVIEW_REQUIRED and gold.lifecycle == LifecycleState.DRAFT:
@@ -3744,7 +3756,6 @@ class AuthoringWorkflow:
         note: str,
         quality_decision: HumanQualityDecisionInput,
     ) -> CandidateQualityAssessment:
-        self._ensure_ledger_candidate(dataset, candidate)
         case_id = self.ledger.case_id_for_candidate(candidate.candidate_id)
         gold_id = self.ledger.gold_id_for_case(case_id)
         case = self.ledger.current_case(dataset.authoring_dataset_id, case_id)
@@ -3874,7 +3885,6 @@ class AuthoringWorkflow:
         return quality_assessment
 
     def _formal_reject(self, dataset: AuthoringDataset, candidate: QuestionCandidate, *, reviewer: str, note: str) -> None:
-        self._ensure_ledger_candidate(dataset, candidate)
         case_id = self.ledger.case_id_for_candidate(candidate.candidate_id)
         case = self.ledger.current_case(dataset.authoring_dataset_id, case_id)
         try:
@@ -3924,7 +3934,6 @@ class AuthoringWorkflow:
         reviewer: str,
         note: str,
     ) -> None:
-        self._ensure_ledger_candidate(dataset, previous)
         case_id = self.ledger.case_id_for_candidate(previous.candidate_id)
         case = self.ledger.current_case(dataset.authoring_dataset_id, case_id)
         try:
@@ -3973,27 +3982,16 @@ class AuthoringWorkflow:
                         case_revision=new_case,
                     )
                 else:
-                    origin_candidate = updated.model_copy(
-                        update={
-                            "generation_method": updated.answer_evidence.resolution_method,
-                            "provider_metadata": updated.answer_evidence.provider_metadata,
-                        }
-                    )
-                    origin = self.ledger.origin_from_candidate(
-                        origin_candidate
-                    ).model_copy(
-                        update={
-                            "source_document_ids": (dataset.document_id,)
-                            if dataset.document_id
-                            else ()
-                        }
-                    )
                     gold = self.ledger.create_gold(
                         dataset,
                         gold_id=gold_id,
                         case_revision=new_case,
                         payload=payload,
-                        origin=origin,
+                        origin=self.ledger.proposal_origin(
+                            dataset,
+                            updated.answer_evidence.resolution_method,
+                            updated.answer_evidence.provider_metadata,
+                        ),
                         actor=reviewer,
                         reason="create Gold revision after Case edit",
                     )

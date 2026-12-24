@@ -23,7 +23,6 @@ from rag_eval.authoring.models import (
     AnswerEvidenceCandidate,
     ApprovedCase,
     AuthoringDataset,
-    CandidateState,
     DiscoveryMethod,
     QuestionCandidate,
 )
@@ -971,38 +970,6 @@ class AuthoringLedger:
     def list_events(self, dataset_id: str) -> list[LedgerEvent]:
         return list(self.store.models(self._root(dataset_id) / "events", LedgerEvent))
 
-    def project_existing_candidate(self, dataset: AuthoringDataset, candidate: QuestionCandidate) -> tuple[CaseRevision, GoldRevision | None]:
-        """One-time, non-destructive projection of existing Authoring files into the ledger."""
-
-        self.ensure_dataset(dataset)
-        case_id = self.case_id_for_candidate(candidate.candidate_id)
-        existing = self.case_history(dataset.authoring_dataset_id, case_id)
-        if existing:
-            gold_id = self.gold_id_for_case(case_id)
-            return existing[-1], self.current_gold(dataset.authoring_dataset_id, gold_id) if self.gold_history(dataset.authoring_dataset_id, gold_id) else None
-        origin = self.origin_from_candidate(candidate).model_copy(
-            update={"source_document_ids": (dataset.document_id,) if dataset.document_id else ()}
-        )
-        draft = self.case_draft_from_candidate(dataset, candidate, case_id=case_id, origin=origin)
-        lifecycle = self._legacy_lifecycle(candidate.state)
-        case = self.create_case(dataset, draft=draft, actor="existing-authoring-projection", reason="project existing QuestionCandidate as compatibility view")
-        if lifecycle != LifecycleState.DRAFT:
-            case = self._append_case_revision(dataset, case, draft=draft, actor="existing-authoring-projection", reason="preserve existing candidate state", lifecycle=lifecycle)
-        gold: GoldRevision | None = None
-        if candidate.answer_evidence is not None:
-            gold = self.create_gold(
-                dataset,
-                gold_id=self.gold_id_for_case(case_id),
-                case_revision=case,
-                payload=self.gold_payload_from_candidate(candidate.answer_evidence),
-                origin=origin,
-                actor="existing-authoring-projection",
-                reason="project existing answer/evidence as independent Gold",
-            )
-            if lifecycle != LifecycleState.DRAFT:
-                gold = self._append_gold_revision(dataset, gold, payload=gold.payload, actor="existing-authoring-projection", reason="preserve existing candidate state", lifecycle=lifecycle)
-        return case, gold
-
     @staticmethod
     def case_id_for_candidate(candidate_id: str) -> str:
         return f"case-{candidate_id.removeprefix('candidate-')}"
@@ -1012,25 +979,22 @@ class AuthoringLedger:
         return f"gold-{case_id.removeprefix('case-')}"
 
     @staticmethod
-    def actor_from_candidate(candidate: QuestionCandidate) -> str:
-        actor = candidate.provider_metadata.get("actor")
-        return actor.strip() if isinstance(actor, str) and actor.strip() else "authoring-author"
-
-    @staticmethod
-    def origin_from_candidate(candidate: QuestionCandidate) -> AuthoringOrigin:
+    def proposal_origin(
+        dataset: AuthoringDataset, method: DiscoveryMethod, metadata: dict[str, Any]
+    ) -> AuthoringOrigin:
         mapping = {
             DiscoveryMethod.MANUAL: (OriginKind.HUMAN, TrustLevel.HUMAN_ASSERTED),
             DiscoveryMethod.RULE: (OriginKind.TEMPLATE_ASSISTED, TrustLevel.REVIEW_REQUIRED),
             DiscoveryMethod.OLLAMA: (OriginKind.SYNTHETIC, TrustLevel.SYNTHETIC_UNVERIFIED),
             DiscoveryMethod.REMOTE: (OriginKind.SEMI_SYNTHETIC, TrustLevel.SYNTHETIC_UNVERIFIED),
         }
-        kind, trust = mapping[candidate.generation_method]
-        metadata = candidate.provider_metadata
+        kind, trust = mapping[method]
         config = metadata.get("configuration_digest")
         return AuthoringOrigin(
             kind=kind,
             trust_level=trust,
-            generator_identity=str(metadata.get("provider", candidate.generation_method.value)),
+            source_document_ids=(dataset.document_id,) if dataset.document_id else (),
+            generator_identity=str(metadata.get("provider", method.value)),
             generator_version=str(metadata["provider_version"]) if metadata.get("provider_version") is not None else None,
             configuration_digest=config if isinstance(config, str) and len(config) == 64 else None,
             seed=metadata.get("seed") if isinstance(metadata.get("seed"), int) else None,
@@ -1039,7 +1003,6 @@ class AuthoringLedger:
 
     @staticmethod
     def case_draft_from_candidate(dataset: AuthoringDataset, candidate: QuestionCandidate, *, case_id: str, origin: AuthoringOrigin) -> CaseDraft:
-        source_document_ids = (dataset.document_id,) if dataset.document_id else ()
         return CaseDraft(
             case_id=case_id,
             target_id=candidate.target_id,
@@ -1049,7 +1012,7 @@ class AuthoringLedger:
             canonical_contract_digest=dataset.canonical_contract_digest,
             canonical_compatibility_digest=candidate.canonical_digest,
             source_object_ids=tuple(candidate.source_object_ids),
-            origin=origin.model_copy(update={"source_document_ids": source_document_ids}),
+            origin=origin,
             legacy_candidate_id=candidate.candidate_id,
         )
 
@@ -1117,17 +1080,6 @@ class AuthoringLedger:
             negative_scope_object_ids=negative,
             negative_rationale=value.negative_rationale,
         )
-
-    @staticmethod
-    def _legacy_lifecycle(state: CandidateState) -> LifecycleState:
-        return {
-            CandidateState.DRAFT: LifecycleState.DRAFT,
-            CandidateState.ANSWER_RESOLVED: LifecycleState.PROPOSED,
-            CandidateState.REVIEW_REQUIRED: LifecycleState.PROPOSED,
-            CandidateState.APPROVED: LifecycleState.APPROVED,
-            CandidateState.REJECTED: LifecycleState.REJECTED,
-            CandidateState.BLOCKED: LifecycleState.DRAFT,
-        }[state]
 
     def _append_case_revision(self, dataset: AuthoringDataset, current: CaseRevision, *, draft: CaseDraft, actor: str, reason: str, lifecycle: LifecycleState) -> CaseRevision:
         revision = current.revision + 1

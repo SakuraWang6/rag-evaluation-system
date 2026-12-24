@@ -356,11 +356,13 @@ def test_docx_authoring_freezes_the_native_benchmark_ledger(tmp_path: Path) -> N
     )
     candidate = service.workflow.create_question(
         service.get(dataset.authoring_dataset_id),
+        editor="authoring-author",
         target_id=target.target_id,
         question="延迟指标对应的数值是多少？",
     )
     resolved = service.workflow.resolve_answer_evidence(
         service.get(dataset.authoring_dataset_id),
+        editor="authoring-author",
         candidate_id=candidate.candidate_id,
         resolution=AnswerEvidenceCandidate(
             answer_kind="text",

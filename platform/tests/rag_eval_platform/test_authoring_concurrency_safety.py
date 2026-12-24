@@ -78,13 +78,14 @@ def test_candidate_resolution_and_review_require_fresh_http_version(
     client = TestClient(create_app(service, start_supervisor=False))
     created = client.post(
         f"/api/v1/authoring/datasets/{dataset.authoring_dataset_id}/candidates",
-        json={"target_id": target.target_id, "question": "延迟指标是多少？"},
+        json={"editor": "writer", "target_id": target.target_id, "question": "延迟指标是多少？"},
     ).json()
     path = (
         f"/api/v1/authoring/datasets/{dataset.authoring_dataset_id}"
         f"/candidates/{created['candidate_id']}"
     )
     body = {
+        "editor": "writer",
         "expected_candidate_version": created["version"],
         "resolution": _resolution(target).model_dump(mode="json"),
     }
@@ -125,10 +126,11 @@ def test_active_authoring_jobs_return_http_conflict_for_duplicate_create_and_ret
         if item.generation_eligible
     )
     candidate = authoring.workflow.create_question(
-        dataset, target_id=target.target_id, question="延迟指标是多少？"
+        dataset, editor="authoring-author", target_id=target.target_id, question="延迟指标是多少？"
     )
     candidate = authoring.workflow.resolve_answer_evidence(
         dataset,
+        editor="authoring-author",
         candidate_id=candidate.candidate_id,
         expected_candidate_version=candidate.version,
         resolution=_resolution(target),
@@ -190,10 +192,11 @@ def test_rejected_candidate_cannot_be_half_written_back_to_life(
         if item.generation_eligible
     )
     candidate = authoring.workflow.create_question(
-        dataset, target_id=target.target_id, question="延迟指标是多少？"
+        dataset, editor="authoring-author", target_id=target.target_id, question="延迟指标是多少？"
     )
     candidate = authoring.workflow.resolve_answer_evidence(
         dataset,
+        editor="authoring-author",
         candidate_id=candidate.candidate_id,
         expected_candidate_version=candidate.version,
         resolution=_resolution(target),
@@ -296,12 +299,14 @@ def test_generation_restart_recovers_persisted_candidate_without_provider_call(
     assert candidate_id is not None
     candidate = authoring.workflow.create_question(
         dataset,
+        editor="authoring-author",
         target_id=target.target_id,
         question="延迟指标是多少？",
         candidate_id=candidate_id,
     )
     authoring.workflow.resolve_answer_evidence(
         dataset,
+        editor="authoring-author",
         candidate_id=candidate.candidate_id,
         expected_candidate_version=candidate.version,
         resolution=_resolution(target),
@@ -368,11 +373,13 @@ def test_quality_restart_fails_running_item_without_replaying_provider(
     authoring, dataset, targets = _authoring_with_targets(tmp_path)
     candidate = authoring.workflow.create_question(
         dataset,
+        editor="authoring-author",
         target_id=targets[0].target_id,
         question="受控延迟是多少？",
     )
     candidate = authoring.workflow.resolve_answer_evidence(
         dataset,
+        editor="authoring-author",
         candidate_id=candidate.candidate_id,
         expected_candidate_version=candidate.version,
         resolution=_resolution(targets[0]),
@@ -423,10 +430,11 @@ def test_blocked_cross_target_exact_question_is_a_hard_duplicate(
     assert len(targets) >= 2
     question = "文档表格中对应的内容是什么？"
     first = authoring.workflow.create_question(
-        dataset, target_id=targets[0].target_id, question=question
+        dataset, editor="authoring-author", target_id=targets[0].target_id, question=question
     )
     first = authoring.workflow.resolve_answer_evidence(
         dataset,
+        editor="authoring-author",
         candidate_id=first.candidate_id,
         expected_candidate_version=first.version,
         resolution=_resolution(targets[0], "第一项答案"),
@@ -435,10 +443,11 @@ def test_blocked_cross_target_exact_question_is_a_hard_duplicate(
         dataset, first.model_copy(update={"state": CandidateState.BLOCKED})
     )
     second = authoring.workflow.create_question(
-        dataset, target_id=targets[1].target_id, question=question
+        dataset, editor="authoring-author", target_id=targets[1].target_id, question=question
     )
     second = authoring.workflow.resolve_answer_evidence(
         dataset,
+        editor="authoring-author",
         candidate_id=second.candidate_id,
         expected_candidate_version=second.version,
         resolution=_resolution(targets[1], "第二项答案"),

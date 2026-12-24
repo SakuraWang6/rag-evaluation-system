@@ -61,11 +61,13 @@ def _resolved_candidate(tmp_path: Path):
     )
     candidate = authoring.workflow.create_question(
         authoring.get(dataset.authoring_dataset_id),
+        editor="authoring-author",
         target_id=target.target_id,
         question="延迟指标对应的数值是多少？",
     )
     candidate = authoring.workflow.resolve_answer_evidence(
         authoring.get(dataset.authoring_dataset_id),
+        editor="authoring-author",
         candidate_id=candidate.candidate_id,
         resolution=AnswerEvidenceCandidate(
             answer_kind="text",
@@ -108,6 +110,7 @@ def test_authoring_rejects_canonical_values_that_do_not_match_answer_kind(
     with pytest.raises(AuthoringWorkflowError, match="non-empty list"):
         authoring.workflow.resolve_answer_evidence(
             authoring.get(dataset.authoring_dataset_id),
+            editor="authoring-author",
             candidate_id=candidate.candidate_id,
             expected_candidate_version=candidate.version,
             resolution=AnswerEvidenceCandidate(
@@ -120,6 +123,7 @@ def test_authoring_rejects_canonical_values_that_do_not_match_answer_kind(
     with pytest.raises(AuthoringWorkflowError, match="scalar canonical answer"):
         authoring.workflow.resolve_answer_evidence(
             authoring.get(dataset.authoring_dataset_id),
+            editor="authoring-author",
             candidate_id=candidate.candidate_id,
             expected_candidate_version=candidate.version,
             resolution=AnswerEvidenceCandidate(
@@ -641,11 +645,13 @@ def test_structural_quality_refresh_replaces_only_stale_policy_result_and_is_ide
     )
     candidate = authoring.workflow.create_question(
         authoring.get(dataset.authoring_dataset_id),
+        editor="authoring-author",
         target_id=target.target_id,
         question="延迟指标对应的数值是多少？",
     )
     candidate = authoring.workflow.resolve_answer_evidence(
         authoring.get(dataset.authoring_dataset_id),
+        editor="authoring-author",
         candidate_id=candidate.candidate_id,
         resolution=AnswerEvidenceCandidate(
             answer_kind="text",
@@ -801,11 +807,13 @@ def test_positive_target_abstention_is_blocked_by_hrq_p0_03(
     authoring, dataset, target, _candidate = _resolved_candidate(tmp_path)
     candidate = authoring.workflow.create_question(
         authoring.get(dataset.authoring_dataset_id),
+        editor="authoring-author",
         target_id=target.target_id,
         question="表格给出的受控时延是多少？",
     )
     candidate = authoring.workflow.resolve_answer_evidence(
         authoring.get(dataset.authoring_dataset_id),
+        editor="authoring-author",
         candidate_id=candidate.candidate_id,
         resolution=AnswerEvidenceCandidate(
             answer_kind="abstain",
@@ -837,11 +845,13 @@ def test_caption_cannot_replace_table_primary_evidence_hrq_p0_04(
     )
     candidate = authoring.workflow.create_question(
         authoring.get(dataset.authoring_dataset_id),
+        editor="authoring-author",
         target_id=target.target_id,
         question="该表格记录的性能数值是什么？",
     )
     candidate = authoring.workflow.resolve_answer_evidence(
         authoring.get(dataset.authoring_dataset_id),
+        editor="authoring-author",
         candidate_id=candidate.candidate_id,
         resolution=AnswerEvidenceCandidate(
             answer_kind="text",
@@ -874,11 +884,13 @@ def test_duplicate_gate_distinguishes_normalized_duplicate_from_semantic_review(
     authoring, dataset, target, _candidate = _resolved_candidate(tmp_path)
     duplicate = authoring.workflow.create_question(
         authoring.get(dataset.authoring_dataset_id),
+        editor="authoring-author",
         target_id=target.target_id,
         question="延迟指标 对应的数值是多少?",
     )
     duplicate = authoring.workflow.resolve_answer_evidence(
         authoring.get(dataset.authoring_dataset_id),
+        editor="authoring-author",
         candidate_id=duplicate.candidate_id,
         resolution=AnswerEvidenceCandidate(
             answer_kind="text",
@@ -1339,7 +1351,7 @@ def test_resolving_an_edited_draft_keeps_its_editor_on_the_proposed_case(
     authoring, dataset, target, seed = _resolved_candidate(tmp_path)
     workflow = authoring.workflow
     draft = workflow.create_question(
-        dataset, target_id=target.target_id, question="需要补充核对的草稿"
+        dataset, editor="authoring-author", target_id=target.target_id, question="需要补充核对的草稿"
     )
     workflow.review(
         dataset,
@@ -1349,7 +1361,7 @@ def test_resolving_an_edited_draft_keeps_its_editor_on_the_proposed_case(
         edited_question="表中指标延迟以毫秒计的值是多少？",
     )
     workflow.resolve_answer_evidence(
-        dataset, candidate_id=draft.candidate_id, resolution=seed.answer_evidence
+        dataset, editor="authoring-author", candidate_id=draft.candidate_id, resolution=seed.answer_evidence
     )
     with pytest.raises(AuthoringWorkflowError, match="author cannot approve"):
         workflow.review(
@@ -1380,7 +1392,7 @@ def test_resubmitting_the_same_answer_cannot_erase_the_gold_editor(
         edited_resolution=resolution,
     )
     workflow.resolve_answer_evidence(
-        dataset, candidate_id=identifier, resolution=resolution
+        dataset, editor="authoring-author", candidate_id=identifier, resolution=resolution
     )
     with pytest.raises(AuthoringWorkflowError, match="author cannot approve"):
         workflow.review(

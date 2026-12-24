@@ -156,7 +156,11 @@ class AuthoringDiscoveryRequest(APIModel):
     timeout_seconds: float = Field(default=120.0, gt=0, le=3600)
 
 
-class AuthoringQuestionRequest(APIModel):
+class AuthoringManualRequest(APIModel):
+    editor: str = Field(pattern=r"\S")
+
+
+class AuthoringQuestionRequest(AuthoringManualRequest):
     target_id: str
     question: str
     language: str = "zh-CN"
@@ -192,9 +196,18 @@ class AuthoringGenerationRetryRequest(APIModel):
     remote_consent: bool = Field(default=False, strict=True)
 
 
-class AuthoringResolutionRequest(APIModel):
+class AuthoringResolutionRequest(AuthoringManualRequest):
     expected_candidate_version: int = Field(ge=1)
     resolution: AnswerEvidenceCandidate
+
+    @model_validator(mode="after")
+    def manual_provenance(self) -> AuthoringResolutionRequest:
+        if (
+            self.resolution.resolution_method != DiscoveryMethod.MANUAL
+            or self.resolution.provider_metadata
+        ):
+            raise ValueError("manual resolution cannot supply provider provenance")
+        return self
 
 
 class AuthoringResolutionGenerationRequest(APIModel):
