@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-import sqlite3
 from collections.abc import Iterator
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from rag_eval.authoring.storage import AuthoringWorkspaceStore
 from rag_eval.datasets.formal import FormalDatasetError, FormalDatasetReleaseService
+from rag_eval.storage.atomic import exclusive_writer
 
 
 @contextmanager
@@ -42,12 +42,7 @@ def staged_import(
 def publication_lock(target: FormalDatasetReleaseService) -> Iterator[None]:
     """Serialize destination checks and installs across independent CLIs."""
     path = target.releases.root / ".public-import.lock"
-    with (
-        target.authoring_store.mutation_lock,
-        closing(sqlite3.connect(path, timeout=30)) as lock,
-        lock,
-    ):
-        lock.execute("BEGIN IMMEDIATE")
+    with target.authoring_store.mutation_lock, exclusive_writer(path):
         yield
 
 

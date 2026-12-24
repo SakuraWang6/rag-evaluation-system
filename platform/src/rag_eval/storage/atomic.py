@@ -4,9 +4,39 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import tempfile
+import threading
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
+
+_local = threading.local()
+
+
+@contextmanager
+def exclusive_writer(path: Path) -> Iterator[None]:
+    """Serialize synchronous writers across threads and processes.
+
+    Use a dedicated SQLite file independent of the data being replaced. Nested
+    writes on the same thread share the outer reservation. Do not span awaits.
+    """
+    path = path.resolve()
+    key = (os.getpid(), path)
+    held = vars(_local).setdefault("held", set())
+    if key in held:
+        yield
+        return
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(path, timeout=30)) as lock, lock:
+        lock.execute("BEGIN IMMEDIATE")
+        held.add(key)
+        try:
+            yield
+        finally:
+            held.remove(key)
 
 
 def atomic_write_json(path: Path, payload: Any) -> None:
