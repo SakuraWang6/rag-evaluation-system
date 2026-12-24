@@ -67,6 +67,7 @@ from rag_eval.contracts.canonical import (
     CanonicalRelation,
     RepresentationStatus,
 )
+from rag_eval.evaluation.answers import numeric_gold_targets
 from rag_eval.storage.atomic import atomic_write_bytes, atomic_write_json
 from rag_eval.storage.ids import safe_id
 
@@ -1284,16 +1285,28 @@ class FormalDatasetValidator:
 
     def _ambiguity(self, gold: list[GoldRevision]) -> ValidationFinding:
         errors: list[str] = []
+        affected: set[str] = set()
         warns: list[str] = []
         for item in gold:
-            values = [value.casefold() for value in item.payload.answer.accepted_values]
+            answer = item.payload.answer
+            if answer.kind == "numeric":
+                try:
+                    numeric_gold_targets(answer.canonical, answer.accepted_values, answer.unit)
+                except ValueError as error:
+                    errors.append(f"Gold {item.gold_id} {error}")
+                    affected.add(item.gold_id)
+            values = [value.casefold() for value in answer.accepted_values]
             if len(values) != len(set(values)):
                 errors.append(f"Gold {item.gold_id} has duplicate accepted answers")
+                affected.add(item.gold_id)
             conflicting = [evidence for evidence in item.payload.evidence if evidence.role == EvidenceRole.CONFLICTING]
             if any(not evidence.rationale for evidence in conflicting):
                 warns.append(item.gold_id)
         if errors:
-            return self._fail_or_pass("gold.ambiguity", RuleSeverity.ERROR, errors, "Gold answer values are unambiguous")
+            return self._fail_or_pass(
+                "gold.ambiguity", RuleSeverity.ERROR, errors,
+                "Gold answer values are unambiguous", affected=tuple(sorted(affected)),
+            )
         if warns:
             return self._fail("gold.ambiguity", RuleSeverity.WARN, "Conflicting evidence lacks an adjudication rationale", affected=tuple(sorted(warns)))
         return self._pass("gold.ambiguity", RuleSeverity.ERROR, "Gold answer values are unambiguous")

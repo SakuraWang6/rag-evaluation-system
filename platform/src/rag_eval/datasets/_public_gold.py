@@ -16,12 +16,14 @@ from rag_eval.authoring.ledger import (
     MsesPath,
 )
 from rag_eval.contracts.canonical import CanonicalObject, canonical_json
+from rag_eval.contracts.currency import compatible_currencies
 from rag_eval.datasets._derivation import (
     POINT_UNITS,
     DimensionConflict,
     NumericLiteral,
     NumericWitness,
-    compatible_currencies,
+    annotation_scale,
+    annotation_unit,
     currency_markers,
     currency_name,
     normalize_quantity,
@@ -322,15 +324,30 @@ _NUMBER = re.compile(
 )
 
 
-_SCALES = {"ones", "percent", "thousand", "million", "billion", "trillion"}
-# A small closed vocabulary is intentional. A free-form suffix can contain
-# the entire predicate ("years show operating expenses"), not just a noun.
+_SCALES = {
+    "ones",
+    "percent",
+    "thousand",
+    "million",
+    "billion",
+    "trillion",
+    "万",
+    "千万",
+    "亿",
+}
+# Require a complete noun phrase followed by a clause boundary. A recognized
+# noun can also be a modifier ("employee benefit plans", "store openings").
+# Unknown continuations keep only the integer, never a guessed prefix.
 _COUNT_NOUN = re.compile(
     r"\b(?:how many|number of) "
     r"((?:(?:fiscal|calendar|financial|reporting) )?"
     r"(?:years?|quarters?|months?|weeks?|days?|periods?)"
+    r"|(?:(?:employee )?(?:benefit|pension|retirement|health) )?plans?"
     r"|employees?|branches|stores?|customers?|subsidiaries|companies|countries|segments?)\b"
-    r"(?![-/]| (?:and|or)\b)"
+    r"(?=[?.!]*$| (?:are|is|were|was|has|have|had|did|does|do|will|can|"
+    r"in|on|at|for|from|between|with|that|which|during|before|after|"
+    r"appears?|shows?|shown|includes?|included|represented|listed|reported|"
+    r"work|exist|participate|cover|provide|remain|qualify|receive|offer)\b)"
 )
 
 
@@ -417,7 +434,14 @@ def _answer_units(
     number: NumericLiteral, unit: str, scale: str, currency: str, mapped: _Objects
 ) -> tuple[str, str]:
     """Resolve explicit point denominations before applying ordinary amount scales."""
-    unit = point_unit(unit) or unit
+    unit, magnitude = annotation_unit(unit, mapped)
+    currency, currency_scale = annotation_unit(currency, mapped)
+    # A full unit such as 万元 supplies its own scale exactly once.
+    for declared_scale in (magnitude, currency_scale):
+        if declared_scale:
+            if scale not in {"", "ones", declared_scale}:
+                raise DimensionConflict("conflicting_annotations", mapped)
+            scale = declared_scale
     if denomination := point_unit(scale):
         if unit and unit != denomination:
             raise DimensionConflict("conflicting_annotations", mapped)
@@ -472,13 +496,16 @@ def _tatqa(q: dict[str, Any], record: dict[str, Any], objects: _Objects) -> Gold
     mapped = _tatqa_evidence(q, record, objects)
     evidence = list(mapped.values())
     declared = bool((unit or "").strip() or (scale or "").strip())
-    quantities = [numeric_literal(s, declared=declared, paths=mapped) for s in spans]
+    quantities = [
+        numeric_literal(s, declared=declared, paths=mapped, question=q["question"])
+        for s in spans
+    ]
     number = quantities[0] if len(spans) == 1 else None
     if kind in ("arithmetic", "count") and not number:
         raise ImportIssue("invalid_gold")
     if number:
         unit = (unit or "").strip() or number.unit
-        scale = (scale or "").strip().casefold() or number.scale
+        scale = annotation_scale(scale or "") or number.scale
         aliases = ()
         if kind == "count":
             aliases = _count_aliases(q, number, unit, scale)

@@ -56,12 +56,12 @@ def score_answer(answer: str | None, gold: BenchmarkAnswerV2) -> AnswerScore:
     question = normalize_text(gold.scoring_question or "")
     if gold.kind == BenchmarkAnswerKindV2.ABSTAIN:
         return score_abstention(normalize_text(text), question)
+    if gold.kind == BenchmarkAnswerKindV2.NUMERIC:
+        return _score_numeric(text, gold, question)
 
     accepted = _accepted_values(gold)
     if gold.kind == BenchmarkAnswerKindV2.TEXT:
         return _score_text(text, accepted)
-    if gold.kind == BenchmarkAnswerKindV2.NUMERIC:
-        return _score_numeric(text, accepted, gold.unit, gold.tolerance, question)
     if gold.kind == BenchmarkAnswerKindV2.FORMULA:
         return _score_formula(text, accepted)
     if gold.kind == BenchmarkAnswerKindV2.SET:
@@ -225,41 +225,6 @@ _MOVEMENT = (
 )
 _COUNT_INTRO = re.compile(rf"{_EQUALITY}(?:\s*exactly)?$")
 _VALUE_INTRO = re.compile(rf"(?:{_EQUALITY}|{_MOVEMENT})(?:\s*exactly)?$")
-_CURRENCIES = {
-    "$": "usd",
-    "us$": "usd",
-    **currency.DOLLAR_CODES,
-    "a$": "aud",
-    "au$": "aud",
-    "c$": "cad",
-    "ca$": "cad",
-    "hk$": "hkd",
-    "€": "eur",
-    "£": "gbp",
-    "¥": "jpy",
-    "￥": "jpy",
-    "usd": "usd",
-    "eur": "eur",
-    "euro": "eur",
-    "euros": "eur",
-    "gbp": "gbp",
-    "cny": "cny",
-    "jpy": "jpy",
-    "cad": "cad",
-    "aud": "aud",
-    "hkd": "hkd",
-    "inr": "inr",
-    "chf": "chf",
-    "usdt": "usdt",
-    "nzd": "nzd",
-    "sgd": "sgd",
-    "twd": "twd",
-    "美元": "usd",
-    "欧元": "eur",
-    "英镑": "gbp",
-    "人民币": "cny",
-    "日元": "jpy",
-}
 _SCALES = {
     "thousand": 1000,
     "million": 10**6,
@@ -276,19 +241,21 @@ _SCALES = {
     "百万": 10**6,
     "千万": 10**7,
     "亿": 10**8,
+    "十亿": 10**9,
+    "万亿": 10**12,
 }
 # A code-shaped continuation must be consumed as a whole. A $ prefix does
 # not make "$17 USDC" or "$17 USD_extra" evidence for USD.
 _CURRENCY = (
-    rf"(?:(?:us|a|au|c|ca|hk)?\$|[€£¥]|{currency.DOLLAR_PATTERN}(?![a-z0-9_])|"
-    r"usd[a-z0-9_]*|(?:euros?|eur|gbp|cny|jpy|cad|aud|hkd|inr|chf|nzd|sgd|twd)(?![a-z_]))"
+    rf"(?:(?:us|a|au|c|ca|hk|nz)?\$|[€£¥]|{currency.CJK_PATTERN}|"
+    rf"{currency.NAME_PATTERN}(?![a-z0-9_])|usd[a-z0-9_]*|{currency.CODE_PATTERN}(?![a-z_]))"
 )
 _PREFIX = re.compile(rf"(?:(?<![a-z_])({_CURRENCY})|([+-]))\s*$")
 _SUFFIX = re.compile(
     rf"\s*(?:(thousands?|millions?|billions?|trillions?|mn|bn|tn|[kmb])(?![a-z_])\s*)?"
     rf"({_CURRENCY})?"
 )
-_CJK_MONEY = re.compile(r"\s*(百万|千万|千|万|亿)?\s*(美元|欧元|英镑|人民币|日元)")
+_CJK_MONEY = re.compile(rf"\s*(万亿|十亿|百万|千万|千|万|亿)\s*({_CURRENCY})?")
 _PERCENT = re.compile(r"\s*(?:%|percent(?:age)?(?![a-z_])|per\s+cent(?![a-z_]))")
 _PERCENT_UNITS = {"%", "percent", "percentage", "per cent"}
 _POINT_UNITS = {"percentage points", "basis points"}
@@ -449,7 +416,7 @@ def _amount(
         if per_share and per_share.end() == len(unit)
         else unit.split()
     )
-    base = _CURRENCIES.get(declared[-1]) if declared else None
+    base = currency.ALIASES.get(declared[-1]) if declared else None
     if re.search(r"\bdollars?\b", left) and base != "usd":
         return None
     share_prefix = _share_context(left)
@@ -459,7 +426,9 @@ def _amount(
     ):
         if currency_token:
             markers.append(currency_token)
-        if not markers or any(_CURRENCIES.get(code) != base for code in markers):
+        if not markers or not currency.compatible_currencies(
+            {base, *(currency.ALIASES.get(code, code) for code in markers)}
+        ):
             return None
         tail = right[suffix.end() :].lstrip()
         share_suffix = _PER_SHARE.match(tail)
@@ -516,34 +485,77 @@ def _amount(
     return None
 
 
-def _score_numeric(
-    answer: str,
-    accepted: list[str],
+def numeric_gold_targets(
+    canonical: str | tuple[str, ...] | None,
+    accepted_values: tuple[str, ...],
     unit: str | None,
-    tolerance: Decimal | None,
-    question: str,
-) -> AnswerScore:
+) -> tuple[str, frozenset[Decimal]]:
+    """Resolve each registered quantity once, in the declared tolerance unit.
+
+    A bare Gold number is stored in that unit. A spelled-out quantity must
+    parse completely by the same rules used for a reply. Equivalent spellings
+    collapse to one target, while explicitly registered alternatives remain.
+    """
+    if not isinstance(canonical, str) or not canonical.strip():
+        raise ValueError("canonical must be a single numeric quantity")
+    normalized_unit = re.sub(
+        rf"\b{currency.NAME_PATTERN}\b",
+        lambda token: currency.ALIASES[token[0]],
+        normalize_text(unit or ""),
+    )
+    if (money := _CJK_MONEY.fullmatch(normalized_unit)) and money[2]:
+        normalized_unit = f"{money[1]} {money[2]}"
+    accepted = [canonical, *accepted_values]
+    targets = set()
+    with localcontext() as context:
+        context.prec = 160
+        for index, literal in enumerate(accepted):
+            field = "canonical" if not index else f"accepted_values[{index - 1}]"
+            text = normalize_text(literal).replace("−", "-")
+            matches = list(_NUMBER_RE.finditer(text))
+            if len(matches) != 1 or len(matches[0][1]) > 128:
+                raise ValueError(f"{field} must contain one supported number")
+            (match,) = matches
+            if match[0] == text and normalized_unit != "count":
+                targets.add(Decimal(match[1].replace(",", "")))
+                continue
+            claim = _amount(text, match, normalized_unit, accepted, "")
+            if (
+                not claim
+                or claim.before.strip() not in {"", "百分之"}
+                or claim.after.strip()
+                or _UNCERTAIN_AMOUNT.search(text)
+                or (
+                    normalized_unit == "count"
+                    and (match.start() or _has_extra_unit(text[match.end() :]))
+                )
+            ):
+                raise ValueError(
+                    f"{field} is ambiguous or conflicts with the declared unit"
+                )
+            targets.add(claim.value)
+    return normalized_unit, frozenset(targets)
+
+
+def _score_numeric(answer: str, gold: BenchmarkAnswerV2, question: str) -> AnswerScore:
     text = normalize_text(_REFERENCE_SECTION.split(answer, maxsplit=1)[0]).replace(
         "−", "-"
     )
-    expected = [
-        Decimal(found[1].replace(",", ""))
-        for value in accepted
-        for found in _NUMBER_RE.finditer(normalize_text(value))
-    ]
+    try:
+        normalized_unit, expected = numeric_gold_targets(
+            gold.canonical, gold.accepted_values, gold.unit
+        )
+    except ValueError as error:
+        return AnswerScore(AnswerVerdict.NEEDS_REVIEW, f"invalid numeric Gold: {error}")
     matches = list(_NUMBER_RE.finditer(text))
-    if not expected or not matches:
+    if not matches:
         return AnswerScore(AnswerVerdict.FAIL, "numeric answer has no parseable value")
     if len(matches) > 32 or any(len(m[1]) > 128 for m in matches):
         return AnswerScore(
             AnswerVerdict.NEEDS_REVIEW, "numeric expression exceeds supported precision"
         )
-    normalized_unit = re.sub(
-        rf"\b{currency.DOLLAR_PATTERN}\b",
-        lambda token: currency.DOLLAR_CODES[token[0]],
-        normalize_text(unit or ""),
-    )
-    allowed = Decimal(0) if normalized_unit == "count" else tolerance or Decimal(0)
+    accepted = _accepted_values(gold)
+    allowed = Decimal(0) if normalized_unit == "count" else gold.tolerance or Decimal(0)
     with localcontext() as context:
         context.prec = 160
         claims = [

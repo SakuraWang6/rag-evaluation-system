@@ -31,7 +31,7 @@ class AnswerScore:
 # Parse the most specific metric as one phrase. Matching "income" anywhere
 # would, for example, conflate operating income and net income.
 _METRICS = {
-    "operating_expenses": r"operating expenses?|opex|营业费用|运营费用|营运费用|营业支出|运营支出",
+    "operating_expenses": r"operating expenses?|opex|营业费用|运营费用|营运费用|营业支出|运营支出|经营费用|经营支出",
     "operating_cost": r"operating costs?|营业成本|运营成本",
     "operating_margin": r"operating (?:profit )?margin|营业利润率|经营利润率",
     "operating_profit": r"operating (?:profit|income)|营业利润|经营利润",
@@ -40,7 +40,8 @@ _METRICS = {
     "gross_profit": r"gross profit|毛利润?",
     "net_profit": r"net (?:income|profit)|净利润|净收益",
     "net_revenue": r"net revenues?|净收入",
-    "revenue": r"(?:operating )?revenues?|营收|营业收入|收入",
+    "operating_revenue": r"operating revenues?|营业收入",
+    "revenue": r"revenues?|营收|收入",
     "sales": r"sales|销售额|销售收入",
     "cash_reserves": r"cash reserves?|现金储备",
     "reserves": r"reserves?|储备",
@@ -63,8 +64,13 @@ _METRICS = {
     "share_price": r"share (?:price|value)|股价",
     "price": r"price|价格",
 }
+# A qualifier belongs to the metric, even when a dash would otherwise expose
+# the opposite metric as a substring. Prefer a known compound (e.g. net income)
+# over decomposing it into a qualifier and a generic noun.
 _METRIC = re.compile(
-    r"(?<![a-z])(?:"
+    r"(?<![a-z-])(?P<qualifiers>(?:non[ -]?|非|"
+    r"(?:adjusted|unadjusted|recurring|current|deferred|taxable|gross|net|"
+    r"short[ -]term|long[ -]term|domestic|foreign|other) ){0,4}?)(?:"
     + "|".join(f"(?P<{key}>{pattern})" for key, pattern in _METRICS.items())
     + r")(?![a-z])"
 )
@@ -92,8 +98,22 @@ _METRIC_SUBJECT = re.compile(
 )
 
 
+def _metric_text(text: str) -> str:
+    return re.sub(r"\s*[-‐‑‒–—]\s*", "-", text).replace("营业外", "非营业")
+
+
+def _metric_keys(text: str) -> set[tuple[str, str]]:
+    return {
+        (
+            match["qualifiers"].replace("非", "non").replace("-", "").replace(" ", ""),
+            match.lastgroup,
+        )
+        for match in _METRIC.finditer(_metric_text(text))
+    }
+
+
 def is_metric_subject(subject: str) -> bool:
-    return _METRIC_SUBJECT.fullmatch(subject) is not None
+    return _METRIC_SUBJECT.fullmatch(_metric_text(subject)) is not None
 
 
 def _directions(text: str) -> list[str]:
@@ -110,7 +130,7 @@ def numeric_scope_conflict(
     question: str, claim: str, *, missing_denominator: bool
 ) -> AnswerScore | None:
     """Check only assertions volunteered in the reply, after unit validation."""
-    stated = {m.lastgroup for m in _METRIC.finditer(claim)}
+    stated = _metric_keys(claim)
     direction = _directions(claim)
     if stated and missing_denominator:
         return AnswerScore(
@@ -123,7 +143,7 @@ def numeric_scope_conflict(
         )
     if not stated and not direction and not _CHANGE.search(claim):
         return None
-    requested = {m.lastgroup for m in _METRIC.finditer(question)}
+    requested = _metric_keys(question)
     expected = _directions(question)
     if (
         len(direction) > 1
