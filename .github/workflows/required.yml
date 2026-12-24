@@ -93,7 +93,7 @@ jobs:
         with:
           version: ${{ env.UV_VERSION }}
           enable-cache: true
-          cache-suffix: ${{ github.job }}
+          cache-suffix: adapter-dependencies
       - name: Validate exact all-green Adapter contract
         run: >-
           uv run --project adapters/lightrag --frozen
@@ -166,7 +166,9 @@ jobs:
         with:
           version: ${{ env.UV_VERSION }}
           enable-cache: true
-          cache-suffix: ${{ github.job }}
+          # Reuse the large adapter wheels. Only adapter-baseline writes this cache.
+          cache-suffix: adapter-dependencies
+          save-cache: false
       - name: Build and check isolated platform and Worker wheels
         run: bash ci/package_smoke.sh dist
       - name: Upload Python distributions
