@@ -186,6 +186,20 @@ class ReportTransportTest {
                 reasons.put("answer_unavailable", planned);
                 arm.put("unavailable", planned).put("failed", planned);
                 ReportProjection.check(scope, result);
+
+                // Add one failed refusal. None of the answerable trials have
+                // traces, so the failure cannot explain away a supported vote.
+                missing.remove("execution_failed");
+                missing.put("no_trace", planned);
+                arm.put("queries", planned + 1).put("unanswerable", 1).put("unavailable", 1).put("failed", 1);
+                reasons.put("answer_unavailable", 1).put("context_unobserved", planned - 1);
+                support.withObject("/counts").put("supported", 1).put("not_reviewed", planned);
+                coverage.put("eligible", 1).put("judged", 1).put("supported_rate", 1.0);
+                assertThatThrownBy(() -> ReportProjection.check(scope, result)).hasMessage("ARTIFACT_INVALID");
+                reasons.put("context_unobserved", planned);
+                support.withObject("/counts").put("supported", 0).put("not_reviewed", planned + 1);
+                coverage.put("eligible", 0).put("judged", 0).putNull("supported_rate");
+                ReportProjection.check(scope, result);
                 arm.setAll(original);
                 arm.put("evidence_observation_rate", 0.5);
                 assertThatThrownBy(() -> ReportProjection.check(scope, result)).hasMessage("ARTIFACT_INVALID");

@@ -223,8 +223,11 @@ final class ReportProjection {
         long noContext = reasons.path("context_unobserved").asLong();
         long failedAnswerable = evidenceReasons.path("execution_failed").asLong();
         long noTrace = evidenceReasons.path("no_trace").asLong();
-        require(failedAnswerable <= failed && failed <= noAnswer && noAnswer == count(arm, "unavailable")
-                && failedAnswerable + noTrace <= noAnswer + noContext, 409, "ARTIFACT_INVALID");
+        // Failed refusal trials use a missing answer too. They cannot account
+        // for an unrelated answerable trial that has no generation trace.
+        require(failedAnswerable <= failed && failed - failedAnswerable <= count(arm, "unanswerable")
+                && failed <= noAnswer && noAnswer == count(arm, "unavailable")
+                && failed + noTrace <= noAnswer + noContext, 409, "ARTIFACT_INVALID");
         rate(coverage.path("supported_rate"), supported, judged);
     }
 
