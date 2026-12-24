@@ -414,6 +414,12 @@ Only established scalar multiplication admits equivalent multiplication
 signs. Inspect uncertain claims in the review queue. See the
 [answer examples](../tests/rag_eval_platform/test_answer_claims.py).
 
+In TeX, group every multi-token subscript and exponent. For instance,
+`x_{12}` puts both digits in the subscript. In `x_12` only the first digit
+is attached to the base. Single-token braces are optional. Preserve
+parentheses around a compound denominator when transcribing a fraction.
+Ambiguous grouping goes to review in either direction.
+
 ### Resolve late family conflicts
 
 A custodian may discover a common source after two families have already

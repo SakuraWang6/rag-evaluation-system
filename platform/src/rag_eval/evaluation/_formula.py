@@ -10,8 +10,13 @@ from rag_eval.evaluation._answer_semantics import AnswerScore, AnswerVerdict
 # Normalize presentation only. NFKC would turn superscripts into ordinary
 # digits, and case folding would merge variables such as W and w.
 _FORMULA_WRAPPERS = (("$$", "$$"), ("$", "$"), (r"\(", r"\)"), (r"\[", r"\]"))
-_FORMULA_ATOM = re.compile(r"(?:[^\W\d_]\w*|\d+(?:\.\d+)?)")
-_FRACTION = re.compile(r"\\frac\s*\{([^{}]+)\}\s*\{([^{}]+)\}")
+_SCRIPT = re.compile(r"(?<!\\) *([_^]) *(?:\{ *((?:[^\W_] *)+)\}|([^\W_]))")
+# Only a single base and its explicit scripts form an indivisible denominator.
+# With 1/(x_12), dropping parentheses could move the baseline 2 outside it.
+_FORMULA_ATOM = re.compile(r"(?:[^\W\d_](?:[_^](?:[^\W_]|\{[^\W_]+\}))*|\d+(?:\.\d+)?)")
+# Allow simple script groups in a fraction without deleting their delimiters.
+_OPERAND = r"((?:[^{}]|\{[^\W_]+\})+)"
+_FRACTION = re.compile(rf"\\frac\s*\{{{_OPERAND}\}}\s*\{{{_OPERAND}\}}")
 _VECTOR_COMMAND = r"\\(?:mathbf|boldsymbol|bm|overrightarrow)"
 _VECTOR = rf"(?:[^\W\d_]⃗|{_VECTOR_COMMAND}\{{[^\W\d_]\}})"
 _VECTOR_PRODUCT = re.compile(rf"\(({_VECTOR}[×⋅]{_VECTOR})\)")
@@ -69,6 +74,12 @@ _PLAIN_SIDE = re.compile(r"[A-Za-zΑ-Ωα-ω0-9_+*/^().×⋅-]+")
 _NUMERIC_SIDE = re.compile(r"[0-9+*/^().×⋅-]+")
 
 
+def _script(match: re.Match[str]) -> str:
+    # Bare TeX scripts bind one token. In x_12 the 2 is on the baseline.
+    body = (match[2] or match[3]).replace(" ", "")
+    return match[1] + (body if len(body) == 1 else "{" + body + "}")
+
+
 def canonical_formula(value: str) -> str:
     formula = unicodedata.normalize("NFC", value).strip()
     for opening, closing in _FORMULA_WRAPPERS:
@@ -92,12 +103,12 @@ def canonical_formula(value: str) -> str:
         rf"({_VECTOR_COMMAND})\s*\{{\s*([^\W\d_])\s*\}}", r"\1{\2}", formula
     )
     formula = formula.replace("−", "-")
-    formula = re.sub(r"\\mathrm\{eta\}|(?<!\w)eta(?![a-zA-Z0-9])", "η", formula)
-    formula = re.sub(r"_\s*\{\s*([a-zA-Z0-9]+)\s*\}(?!\w)", r"_\1", formula)
-    formula = re.sub(r"\^\s*\{\s*([a-zA-Z0-9])\s*\}(?!\w)", r"^\1", formula)
+    # Recognize the spelled-out efficiency label only as the full left side.
+    # Inside an expression, the three letters in x_{eta} are distinct from η.
+    formula = re.sub(r"^(?:\\mathrm\{eta\}|eta)(?=\s*=)", "η", formula)
     # Remove spacing around operators without joining distinct identifiers
     # or fusing a factorial followed by equality into an inequality.
-    formula = re.sub(r"\s+", " ", formula)
+    formula = _SCRIPT.sub(_script, re.sub(r"\s+", " ", formula))
     formula = re.sub(r"(?<=[\w⃗)\]}]) (?=[=+*/^(),×⋅-])", "", formula)
     formula = re.sub(r"(?<=[=+*/^(),×⋅-]) (?=[\w(\\])", "", formula)
     # Parentheses on an individual vector or on a complete product side
