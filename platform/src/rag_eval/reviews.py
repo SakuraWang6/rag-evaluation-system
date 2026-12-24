@@ -11,12 +11,14 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
+from collections.abc import Callable
 from datetime import UTC, datetime
 from enum import StrEnum
 from math import isfinite
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Generic, TypeVar
 
+from filelock import FileLock, Timeout
 from pydantic import BaseModel, ConfigDict, Field
 
 from rag_eval.contracts.benchmark import BenchmarkAnswerKindV2
@@ -195,8 +197,20 @@ class SemanticReviewRunStatus(ReviewModel):
         return self.model_dump(mode="json")
 
 
-class CaseReviewStore:
-    """Small append-only review ledger separate from immutable run files."""
+class ReviewConflict(ValueError):
+    """The requested adjudication could not be committed."""
+
+
+_Record = TypeVar("_Record", CaseReviewRecord, AnswerSupportReviewRecord)
+_Verdict = TypeVar("_Verdict", CaseReviewVerdict, AnswerSupportVerdict)
+
+
+class _ReviewStore(Generic[_Record, _Verdict]):
+    """One revision stream per axis, run, case and repetition."""
+
+    record_type: type[_Record]
+    decision_type: type[CaseReviewDecision | AnswerSupportReviewDecision]
+    human_label: str
 
     def __init__(self, root: Path) -> None:
         self.root = root
@@ -209,18 +223,26 @@ class CaseReviewStore:
         repetition: int,
         *,
         artifact_case_digest: str,
-    ) -> CaseReviewRecord:
+    ) -> _Record:
         path = self._path(run_id, case_id, repetition)
-        if not path.is_file():
-            return CaseReviewRecord(
+        try:
+            content = path.read_bytes()
+        except FileNotFoundError:
+            return self.record_type(
                 run_id=run_id,
                 case_id=case_id,
                 repetition=repetition,
                 artifact_case_digest=artifact_case_digest,
             )
-        record = CaseReviewRecord.model_validate_json(path.read_text(encoding="utf-8"))
-        if record.artifact_case_digest != artifact_case_digest:
-            raise ValueError("review overlay is bound to another Artifact case")
+        record = self.record_type.model_validate_json(content)
+        if (
+            record.artifact_case_digest != artifact_case_digest
+            or (record.run_id, record.case_id, record.repetition)
+            != (run_id, case_id, repetition)
+        ):
+            raise ReviewConflict("review overlay is bound to another Artifact case")
+        if any(item.revision != i for i, item in enumerate(record.decisions, 1)):
+            raise ReviewConflict("invalid review history")
         return record
 
     def append(
@@ -230,36 +252,47 @@ class CaseReviewStore:
         case_id: str,
         repetition: int,
         artifact_case_digest: str,
-        verdict: CaseReviewVerdict,
+        verdict: _Verdict,
         source: CaseReviewSource,
         reviewer: str,
         note: str = "",
         model: str | None = None,
         prompt_digest: str | None = None,
-    ) -> CaseReviewRecord:
-        record = self.get(
-            run_id,
-            case_id,
-            repetition,
-            artifact_case_digest=artifact_case_digest,
-        )
-        if source == CaseReviewSource.LLM and record.latest_human is not None:
-            raise ValueError(
-                "a human adjudication already exists; automated review cannot replace it"
+    ) -> _Record:
+        path = self._path(run_id, case_id, repetition)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Atomic publication replaces the JSON inode. Lock a stable sibling
+        # across the read, precedence check, revision assignment and replace.
+        # Provider calls happen before this short cross-process critical section.
+        try:
+            lock = FileLock(path.with_suffix(".lock")).acquire(timeout=10, poll_interval=0.01)
+        except Timeout:
+            raise ReviewConflict("review ledger is busy, retry the submission") from None
+        with lock:
+            record = self.get(
+                run_id, case_id, repetition, artifact_case_digest=artifact_case_digest
             )
-        decision = CaseReviewDecision(
-            revision=len(record.decisions) + 1,
-            verdict=verdict,
-            source=source,
-            reviewer=reviewer.strip() or "local-reviewer",
-            note=note.strip(),
-            created_at=datetime.now(UTC),
-            model=model,
-            prompt_digest=prompt_digest,
-        )
-        updated = record.model_copy(update={"decisions": [*record.decisions, decision]})
-        atomic_write_json(self._path(run_id, case_id, repetition), updated.model_dump(mode="json"))
-        return updated
+            if source == CaseReviewSource.LLM:
+                if record.latest_human is not None:
+                    raise ReviewConflict(
+                        f"a human {self.human_label} already exists"
+                    )
+                if record.latest is not None:
+                    # Two proposals may have been computed concurrently.
+                    return record
+            decision = self.decision_type(
+                revision=len(record.decisions) + 1,
+                verdict=verdict,
+                source=source,
+                reviewer=reviewer.strip() or "local-reviewer",
+                note=note.strip(),
+                created_at=datetime.now(UTC),
+                model=model,
+                prompt_digest=prompt_digest,
+            )
+            updated = record.model_copy(update={"decisions": [*record.decisions, decision]})
+            atomic_write_json(path, updated.model_dump(mode="json"))
+            return updated
 
     def review_run_status(self, run_id: str) -> SemanticReviewRunStatus:
         path = self._review_run_path(run_id)
@@ -304,113 +337,20 @@ class CaseReviewStore:
         return self.root / "_runs" / f"{safe_id(run_id)}.json"
 
 
-class AnswerSupportReviewStore:
+class CaseReviewStore(_ReviewStore[CaseReviewRecord, CaseReviewVerdict]):
+    """Small append-only review ledger separate from immutable run files."""
+
+    record_type = CaseReviewRecord
+    decision_type = CaseReviewDecision
+    human_label = "adjudication"
+
+
+class AnswerSupportReviewStore(_ReviewStore[AnswerSupportReviewRecord, AnswerSupportVerdict]):
     """Append-only support-review ledger kept apart from answer correctness."""
 
-    def __init__(self, root: Path) -> None:
-        self.root = root
-        self.root.mkdir(parents=True, exist_ok=True)
-
-    def get(
-        self,
-        run_id: str,
-        case_id: str,
-        repetition: int,
-        *,
-        artifact_case_digest: str,
-    ) -> AnswerSupportReviewRecord:
-        path = self._path(run_id, case_id, repetition)
-        if not path.is_file():
-            return AnswerSupportReviewRecord(
-                run_id=run_id,
-                case_id=case_id,
-                repetition=repetition,
-                artifact_case_digest=artifact_case_digest,
-            )
-        record = AnswerSupportReviewRecord.model_validate_json(
-            path.read_text(encoding="utf-8")
-        )
-        if record.artifact_case_digest != artifact_case_digest:
-            raise ValueError("support-review overlay is bound to another Artifact case")
-        return record
-
-    def append(
-        self,
-        *,
-        run_id: str,
-        case_id: str,
-        repetition: int,
-        artifact_case_digest: str,
-        verdict: AnswerSupportVerdict,
-        source: CaseReviewSource,
-        reviewer: str,
-        note: str = "",
-        model: str | None = None,
-        prompt_digest: str | None = None,
-    ) -> AnswerSupportReviewRecord:
-        record = self.get(
-            run_id,
-            case_id,
-            repetition,
-            artifact_case_digest=artifact_case_digest,
-        )
-        if source == CaseReviewSource.LLM and record.latest_human is not None:
-            raise ValueError(
-                "a human support adjudication already exists; automated review cannot replace it"
-            )
-        decision = AnswerSupportReviewDecision(
-            revision=len(record.decisions) + 1,
-            verdict=verdict,
-            source=source,
-            reviewer=reviewer.strip() or "local-reviewer",
-            note=note.strip(),
-            created_at=datetime.now(UTC),
-            model=model,
-            prompt_digest=prompt_digest,
-        )
-        updated = record.model_copy(update={"decisions": [*record.decisions, decision]})
-        atomic_write_json(self._path(run_id, case_id, repetition), updated.model_dump(mode="json"))
-        return updated
-
-    def review_run_status(self, run_id: str) -> SemanticReviewRunStatus:
-        path = self._review_run_path(run_id)
-        if not path.is_file():
-            return SemanticReviewRunStatus(run_id=run_id)
-        return SemanticReviewRunStatus.model_validate_json(path.read_text(encoding="utf-8"))
-
-    def save_review_run_status(
-        self, status: SemanticReviewRunStatus
-    ) -> SemanticReviewRunStatus:
-        atomic_write_json(
-            self._review_run_path(status.run_id), status.model_dump(mode="json")
-        )
-        return status
-
-    def review_run_statuses(self) -> list[SemanticReviewRunStatus]:
-        root = self.root / "_runs"
-        if not root.is_dir():
-            return []
-        values: list[SemanticReviewRunStatus] = []
-        for path in sorted(root.glob("*.json")):
-            try:
-                values.append(
-                    SemanticReviewRunStatus.model_validate_json(
-                        path.read_text(encoding="utf-8")
-                    )
-                )
-            except (OSError, ValueError):
-                continue
-        return values
-
-    def _path(self, run_id: str, case_id: str, repetition: int) -> Path:
-        return (
-            self.root
-            / safe_id(run_id)
-            / f"rep-{repetition:04d}-{safe_id(case_id)}.json"
-        )
-
-    def _review_run_path(self, run_id: str) -> Path:
-        return self.root / "_runs" / f"{safe_id(run_id)}.json"
+    record_type = AnswerSupportReviewRecord
+    decision_type = AnswerSupportReviewDecision
+    human_label = "support adjudication"
 
 
 def case_review_overlay_api_view(
@@ -615,7 +555,7 @@ class SemanticAnswerReviewer:
     def __init__(
         self,
         store: CaseReviewStore,
-        llm: "LLMConfigurationService | None",
+        llm: LLMConfigurationService | None,
         *,
         timeout_seconds: float = 120.0,
     ) -> None:
@@ -827,7 +767,7 @@ class SemanticAnswerSupportReviewer:
     def __init__(
         self,
         store: AnswerSupportReviewStore,
-        llm: "LLMConfigurationService | None",
+        llm: LLMConfigurationService | None,
         *,
         timeout_seconds: float = 120.0,
     ) -> None:
@@ -1269,7 +1209,7 @@ class SemanticReviewCoordinator:
                 )
                 error_delta = 0
                 error_detail = None
-            except SemanticReviewError as exc:
+            except (SemanticReviewError, ReviewConflict) as exc:
                 # A semantic-review error must not fail or relabel the Run.
                 # Retain the deterministic needs-review state for a human.
                 adjudicated_delta = 0

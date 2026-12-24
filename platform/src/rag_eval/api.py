@@ -90,6 +90,7 @@ from rag_eval.products import (
 )
 from rag_eval.reviews import (
     CaseReviewSource,
+    ReviewConflict,
     SemanticReviewError,
     case_review_overlay_api_view,
     run_review_summary_api_view,
@@ -2163,6 +2164,8 @@ def create_app(
                 )
             )
             return record.api_view()
+        except ReviewConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except (OSError, ValueError) as exc:
             raise HTTPException(status_code=404, detail="case not found") from exc
 
@@ -2191,6 +2194,8 @@ def create_app(
                 )
             )
             return record.api_view()
+        except ReviewConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except (OSError, ValueError) as exc:
             raise HTTPException(status_code=404, detail="case not found") from exc
         except SemanticReviewError as exc:
@@ -2229,6 +2234,8 @@ def create_app(
                 )
             )
             return record.api_view()
+        except ReviewConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except (OSError, ValueError) as exc:
             raise HTTPException(status_code=404, detail="case not found") from exc
 
@@ -2260,6 +2267,8 @@ def create_app(
                 )
             )
             return record.api_view()
+        except ReviewConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except (OSError, ValueError) as exc:
             raise HTTPException(status_code=404, detail="case not found") from exc
         except SemanticReviewError as exc:
