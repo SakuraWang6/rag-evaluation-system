@@ -220,10 +220,13 @@ class JobStore {
                     WHERE run_pk = (SELECT run_pk FROM eval_runs WHERE job_id = ?) AND status = 'IN_FLIGHT'
                     """, reason, job.id());
         }
+        // A confirmed interruption rejoins at the current time. Preserve an existing retry deadline.
+        boolean requeue = job.leased() && status.equals("INTERRUPTED");
         jdbc.update("""
                 UPDATE eval_jobs SET status = ?, reason_code = ?, lease_owner = NULL, lease_until = NULL,
+                    handoff_due_at = CASE WHEN ? THEN coalesce(handoff_due_at, clock_timestamp()) ELSE handoff_due_at END,
                     version = version + 1, updated_at = now() WHERE job_id = ?
-                """, status, reason, job.id());
+                """, status, reason, requeue, job.id());
         event(job, status);
         audit("control-plane", job.id(), status, "ALLOW", reason, null, null);
     }

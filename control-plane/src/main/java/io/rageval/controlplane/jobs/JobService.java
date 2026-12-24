@@ -59,6 +59,14 @@ public class JobService {
                   AND NOT EXISTS (SELECT 1 FROM eval_jobs paused
                       WHERE paused.registration_id = j.registration_id
                         AND (paused.status = 'NEEDS_REVIEW' OR paused.reason_code = 'RESOLVED'))
+                  -- Reconcile this registration's interrupted attempts and publications before fresh work.
+                  AND NOT EXISTS (SELECT FROM eval_jobs recovery JOIN eval_runs r USING (job_id)
+                      WHERE j.status = 'QUEUED' AND recovery.registration_id = j.registration_id
+                        AND recovery.status = 'INTERRUPTED'
+                        AND (EXISTS (SELECT FROM eval_case_checkpoints c
+                              WHERE c.run_pk = r.run_pk AND c.status IN ('IN_FLIGHT','UNKNOWN'))
+                          OR EXISTS (SELECT FROM run_events e
+                              WHERE e.job_id = recovery.job_id AND e.event_type = 'PUBLISHING')))
                   AND (j.execution_policy #>> '{index_snapshot,source_job_id}' IS NULL
                     OR j.execution_policy #>> '{index_snapshot,source_job_id}' = j.job_id::text
                     OR EXISTS (SELECT 1 FROM eval_jobs source

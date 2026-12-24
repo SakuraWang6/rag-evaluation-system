@@ -101,6 +101,14 @@ abstract class ManagedTestSupport extends GatewayTestSupport {
     }
 
     UUID admit(ObjectNode plan, UUID arm, ObjectNode shared, int concurrency) {
+        return admit(plan, arm, shared, concurrency, study, registration);
+    }
+
+    UUID admitInAnotherStudy(String experiment) throws Exception {
+        return admit(python.resolve(experiment), randomUUID(), null, 1, randomUUID(), randomUUID());
+    }
+
+    private UUID admit(ObjectNode plan, UUID arm, ObjectNode shared, int concurrency, UUID study, UUID registration) {
         String name = plan.required("experiment_id").asText();
         UUID admission = randomUUID();
         var policy = mapper.createObjectNode().put("concurrency", concurrency)
