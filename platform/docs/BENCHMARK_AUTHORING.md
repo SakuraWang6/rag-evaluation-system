@@ -433,23 +433,29 @@ must point to a new file.
 new plans and reusing a queued or saved plan. An archival receipt confirms
 only the historical digest and review status. It carries no executable
 member references. The `kind` field distinguishes
-a `family_link` from a `development_contact`. A conflict contains only the
-witnesses needed to connect the families. Independent paths require separate
-decisions. A reviewed `false_link` dismisses only that path or contact.
-Explicitly reported development exposure is recorded for each independent
-source before deciding whether the batch can be admitted. This includes
-otherwise usable sources alongside a damaged or disputed record. Submitting
-the same contact while it is pending is idempotent. An explicit report after
-a dismissal opens a new incident linked to the previous decision. When a
-reported document supplies a disputed alias, dismissing the alias does not
-erase exposure of the independently identifiable document. Removing the
-alias or renaming the document cannot make its content eligible for holdout.
-A confirmed development contact permanently
-blocks use of the affected holdout. Other overlapping incidents and
-independent aliases retain their own history. Replaying an
-identical decision is safe. Changing one in place is forbidden. Correct
-the underlying source before submitting the dismissed evidence again.
-Never recreate a pool to work around a restriction.
+a `family_link` from a `development_contact`. Review each path and each
+affected sealed family separately. A `false_link` decision dismisses only
+the named incident. A confirmed contact permanently blocks use of the
+affected holdout. Replaying the same decision is safe. Changing it in
+place is forbidden. Correct the source before resubmitting a dismissed
+link. Never recreate a pool to work around a restriction.
+
+Suppose a curator reports development contact with C. A previous sealed
+document B names C as an alias, while C names sealed document A and an
+unregistered D. The registry isolates the link between A and B and
+records contact with each affected family. Dismissing the link alone
+leaves both contact reviews open. Even if both reviews later clear A
+and B, C, a renamed copy of C and its independent alias D remain exposed.
+If an already registered document supplies two aliases, the uncontested
+one continues to follow its original family and pool. The registry checks
+that branch against its pinned import on subsequent use. See the
+[cross-family cases](../tests/rag_eval_platform/test_exposure_paths.py).
+
+Explicit reports cover independent sources even alongside damaged or
+disputed records. Reporting the same pending contact again is idempotent.
+A fresh report of the same underlying contact after dismissal opens a
+new incident linked to that decision. A separate link observed while a
+decision is pending can require further review.
 
 Use `--record-development-contact` for an actual exposure. A report that
 touches an already sealed family returns a nonzero status and creates a
@@ -527,9 +533,17 @@ home, including the checkpoint, private curation directory, development
 catalog, plan batches and run records. Preserve the matching control-plane
 database and its consumption records separately.
 
-A missing, foreign or stale registry fails closed. Neither listing conflicts
-nor resubmitting the original import repairs lost history. Preserve the
-damaged copy. The custodian must reconcile the backup against the independent
+A missing generation or a mismatched pair blocks use. On each open the
+registry also checks the surviving publication records. Every managed
+batch must reference its exact suite key, revision and manifest digest.
+A matching public projection in the private and standalone catalogs must
+belong to a registered development suite and family. These checks detect
+a matching pair restored from before one of those publications. See the
+[restore tests](../tests/rag_eval_platform/test_registry_restore.py).
+
+Neither listing conflicts nor resubmitting the original import repairs
+lost history. Preserve the damaged copy. The custodian must reconcile
+the backup against the independent
 audit trail, including subsequent exposure reports, reviews, family and
 pool assignments and consumed allowances. Restore the matching files together,
 check `suite-conflicts`, and verify the original manifest digests and pool

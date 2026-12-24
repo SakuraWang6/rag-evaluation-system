@@ -18,7 +18,7 @@ from tests.rag_eval_platform.test_comparison_eligibility import (
 from tests.rag_eval_platform.test_family_conflicts import _decision, _review, _source
 from tests.rag_eval_platform.test_managed_planning import SECRET, config, plans
 from tests.rag_eval_platform.test_suite_history import _admissions, _bridge, _open
-from tests.rag_eval_platform.test_suites import _import, _paper, _request
+from tests.rag_eval_platform.test_suites import _import, _paper, _request, _table
 
 custodian = test_managed_planning.custodian
 
@@ -284,6 +284,131 @@ def test_reported_bridge_keeps_its_own_exposure_without_its_aliases(
             reopened.freeze(_request(doc, "leak"))
     (dev,) = reopened.freeze(_request(clean, "three", split="dev"))
     assert dev.members[0].family_key != reopened.verify("one", 1).members[0].family_key
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "new-alias",
+        "frozen-alias",
+        "observed",
+        "indirect",
+        "prior-indirect",
+        "chain",
+        "reverse",
+    ],
+)
+def test_dismissing_contact_with_one_sealed_family_keeps_the_exposed_document(
+    tmp_path, case
+):
+    store = _open(tmp_path)
+    two = _paper("two", "Dunes.")
+    three = _paper("three", "Ferns.")
+    alias = dict(three, family_aliases=["two"])
+    bridge = _bridge("via", ("two", "three"))
+    sealed = dict(two, family_aliases=["three"]) if case == "frozen-alias" else two
+    (original,) = store.freeze(_request(_import(store, sealed), "sealed"))
+    before = _admissions(store)["holdout_pools"]
+    if case == "observed":
+        store.observe_rejected(_import(store, alias))
+    if case == "prior-indirect":
+        store.observe_rejected(_import(store, bridge, excluded=1))
+    docs = {
+        "new-alias": [alias],
+        "indirect": [three, bridge, _bridge("branch", ("three", "four"))],
+        "reverse": [three, dict(two, family_aliases=["three"])],
+        "chain": [
+            three,
+            _bridge("via", ("two", "mid")),
+            _bridge("end", ("three", "mid")),
+        ],
+    }.get(case, [three])
+    report = _import(store, *docs, excluded=sum(not d["qas"] for d in docs))
+    with pytest.raises(ValueError):
+        store.record_development_contact(report)
+    with pytest.raises(ValueError, match="pending"):
+        store.verify("sealed", 1)
+    for issue in store.family_conflicts():
+        assert issue["kind"] == "development_contact"
+        store.review_conflict(_decision(issue["conflict_digest"]))
+    reopened = _open(tmp_path)
+    assert reopened.verify("sealed", 1) == original
+    assert _admissions(reopened)["holdout_pools"] == before
+    exposures = [three, _paper("renamed", "Ferns.")]
+    if case == "indirect":
+        exposures.append(_paper("four", "Rocks."))
+    for doc in exposures:
+        with pytest.raises(ValueError, match="development contact"):
+            reopened.freeze(_request(_import(reopened, doc), "leak"))
+    (dev,) = reopened.freeze(_request(_import(reopened, three), "dev", split="dev"))
+    assert dev.members[0].family_key != original.members[0].family_key
+
+
+@pytest.mark.parametrize("split", ["dev", "sealed_test"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_cross_dataset_overlap_does_not_swallow_a_sibling_contact(
+    tmp_path, split, reverse
+):
+    store = _open(tmp_path)
+    shared = (
+        "Measured tidal water levels and rainfall totals were recorded for every month."
+    )
+    table = _table("city", "report", "Qingdao", excerpt=shared)
+    store.freeze(_request(_import(store, table), "finance", split=split))
+    three = _paper("three", "Ferns.")
+    docs = [_paper("one", shared), three]
+    if reverse:
+        docs.reverse()
+    with pytest.raises(ValueError):
+        store.record_development_contact(_import(store, *docs))
+    reopened = _open(tmp_path)
+    with pytest.raises(ValueError, match="development contact"):
+        reopened.freeze(_request(_import(reopened, three), "leak"))
+    reopened.freeze(_request(_import(reopened, three), "dev", split="dev"))
+
+
+def test_independent_contact_in_a_batch_with_another_registered_bridge(tmp_path):
+    store = _initial_splits(tmp_path)
+    three = _paper("three", "Ferns.")
+    alias = dict(three, family_aliases=["two"])
+    with pytest.raises(ValueError):
+        store.record_development_contact(_import(store, _bridge(), alias, excluded=1))
+    for issue in store.family_conflicts():
+        store.review_conflict(_decision(issue["conflict_digest"]))
+    reopened = _open(tmp_path)
+    reopened.verify("one", 1)
+    reopened.verify("two", 1)
+    with pytest.raises(ValueError, match="development contact"):
+        reopened.freeze(_request(_import(reopened, three), "leak"))
+
+
+def test_separate_link_observed_while_contact_is_pending_needs_its_own_review(tmp_path):
+    store = _open(tmp_path)
+    two = _paper("two", "Dunes.")
+    three = _paper("three", "Ferns.")
+    store.freeze(_request(_import(store, two), "sealed"))
+    with pytest.raises(ValueError):
+        store.record_development_contact(
+            _import(store, dict(three, family_aliases=["two"]))
+        )
+    (first,) = store.family_conflicts()
+    with pytest.raises(ValueError):
+        store.observe_rejected(
+            _import(store, _bridge("another", ("three", "two")), excluded=1)
+        )
+    store.review_conflict(_decision(first["conflict_digest"]))
+    reopened = _open(tmp_path)
+    with pytest.raises(ValueError, match="pending"):
+        reopened.verify("sealed", 1)
+    with pytest.raises(ValueError):
+        reopened.freeze(_request(_import(reopened, three), "early"))
+    (pending,) = [
+        item for item in reopened.family_conflicts() if item["status"] == "pending"
+    ]
+    reopened.review_conflict(_decision(pending["conflict_digest"]))
+    reopened.verify("sealed", 1)
+    with pytest.raises(ValueError, match="development contact"):
+        reopened.freeze(_request(_import(reopened, three), "leak"))
 
 
 def test_unreported_bridge_does_not_automatically_imply_exposure(tmp_path):

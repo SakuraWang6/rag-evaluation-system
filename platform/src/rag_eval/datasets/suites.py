@@ -22,6 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, computed_field
 from rag_eval.contracts.canonical import CanonicalObjectType, canonical_json
 from rag_eval.datasets import registry_checkpoint
 from rag_eval.datasets.families import (
+    AliasEdge,
     FamilyAssignments,
     FamilyEvidence,
     assign_families,
@@ -32,9 +33,11 @@ from rag_eval.datasets.family_reviews import (
     FamilyReview,
     conflicts,
     decide,
+    detached_aliases,
     inspect_links,
     install_review_guards,
     observed_links,
+    released_contact_sources,
     require_clear,
 )
 from rag_eval.datasets.public_import import (
@@ -296,6 +299,26 @@ def _bind(
     )
 
 
+def _bind_contacts(
+    db: sqlite3.Connection,
+    evidence: frozenset[FamilyEvidence],
+    prior: dict[FamilyEvidence, str],
+    retained: tuple[FamilyEvidence, ...],
+    detached: frozenset[AliasEdge],
+) -> None:
+    if not evidence:
+        return
+    contacts = assign_families(evidence, prior, retained, detached=detached)
+    history = _lineage(db)
+    by_family: dict[str, list[FamilyEvidence]] = {}
+    for item in sorted(evidence, key=lambda e: e.grouping_digest):
+        family = contacts[item]
+        if family not in history or history[family][0] == "dev":
+            by_family.setdefault(family, []).append(item)
+    for family, items in by_family.items():
+        _bind(db, family, "dev", None, tuple(items))
+
+
 def _pool(
     db: sqlite3.Connection, request: SuiteRequest, families: set[str]
 ) -> str | None:
@@ -480,6 +503,7 @@ class BenchmarkSuiteStore:
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         if self.path.parent.is_symlink() or self.path.parent.stat().st_mode & 0o077:
             raise ValueError("curation storage must be a private directory")
+        self._paths = service.paths
         self.checkpoint = registry_checkpoint.checkpoint_path(service.paths)
         fresh = not self.path.exists()
         if fresh and registry_checkpoint.has_history(service.paths):
@@ -528,30 +552,29 @@ class BenchmarkSuiteStore:
                 cache[digest] = load_pinned_import(self.formal, digest)
             return cache[digest]
 
+        incidents = conflicts(db)
         retained = (
             *self._history(db, results, load, index),
-            *observed_links(db, self.formal, load),
+            *observed_links(db, self.formal, load, incidents),
         )
+        detached = detached_aliases(incidents)
         if admission:
             # No admission writes have occurred. A new overlap must survive
             # rejection even though the entire publication rolls back.
             inspection = inspect_links(
-                db, self.formal, results, prior, retained, report_contact=report_contact
+                db,
+                self.formal,
+                results,
+                prior,
+                retained,
+                report_contact=report_contact,
+                incidents=incidents,
+                detached=detached,
             )
-            if inspection.contacts:
-                # Exposure is an independently reported fact, even if a
-                # sibling is damaged or is awaiting a custodian's decision.
-                contacts = assign_families(inspection.contacts, prior, retained)
-                history = _lineage(db)
-                by_family: dict[str, list[FamilyEvidence]] = {}
-                for item in sorted(
-                    inspection.contacts, key=lambda e: e.grouping_digest
-                ):
-                    family = contacts[item]
-                    if family not in history or history[family][0] == "dev":
-                        by_family.setdefault(family, []).append(item)
-                for family, items in by_family.items():
-                    _bind(db, family, "dev", None, tuple(items))
+            # Exposure is an independent fact even if a sibling is rejected.
+            _bind_contacts(
+                db, inspection.contacts, prior, retained, inspection.detached
+            )
             if inspection.rejection:
                 raise ValueError(inspection.rejection)
             unresolved = {
@@ -571,6 +594,7 @@ class BenchmarkSuiteStore:
             ((family, item) for item, family in prior.items()),
             ((r.metadata, doc) for r in results for doc in r.excluded_sources),
             retained=retained,
+            detached=detached,
         )
 
     def _history(
@@ -674,7 +698,7 @@ class BenchmarkSuiteStore:
 
     def _connect(self, *, initialize: bool = False) -> sqlite3.Connection:
         return registry_checkpoint.connect(
-            self.path, self.checkpoint, initialize=initialize
+            self.path, self.checkpoint, paths=self._paths, initialize=initialize
         )
 
     def _verified(
@@ -994,6 +1018,30 @@ class BenchmarkSuiteStore:
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             decision = decide(db, self.formal, review)
+            # If the link to a sealed family was false, keep the source's
+            # own contact in the same transaction as the custodian decision.
+            if (
+                db.total_changes
+                and decision.status == "false_link"
+                and decision.finding.alias_edges
+                and not decision.finding.isolated
+            ):
+
+                def load(digest: str) -> PublicImportResult:
+                    return load_pinned_import(self.formal, digest)
+
+                prior = _registered(db)
+                incidents = conflicts(db)
+                retained = (
+                    *self._history(db, (), load, None),
+                    *observed_links(db, self.formal, load, incidents),
+                )
+                exposed = released_contact_sources(
+                    db, self.formal, decision, prior, retained, incidents
+                )
+                _bind_contacts(
+                    db, exposed, prior, retained, detached_aliases(incidents)
+                )
             registry_checkpoint.advance(db, 0)
             return decision.summary()
 

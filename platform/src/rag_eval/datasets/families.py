@@ -22,6 +22,9 @@ if TYPE_CHECKING:
     )
 
 
+AliasEdge = tuple[str, str]  # grouping digest, specifically asserted identifier
+
+
 def _words(text: str) -> str:
     return " ".join(
         re.findall(r"[^\W_]+", unicodedata.normalize("NFKC", text).casefold())
@@ -64,6 +67,9 @@ class FamilyEvidence(BaseModel):
     synthetic: StrictBool
     primary: str
     identifiers: tuple[str, ...]
+    # Only asserted aliases can be detached. Source IDs, report IDs,
+    # paragraph UIDs and content fingerprints are intrinsic observations.
+    aliases: tuple[str, ...] | None = None
     title: str
     paragraphs: tuple[str, ...]
 
@@ -84,9 +90,7 @@ class FamilyEvidence(BaseModel):
         family = doc.family_id if known else doc.source_id
         primary = _identity(family)
         identifiers = {
-            f"{dataset}:{key}"
-            for key in map(_identity, (family, doc.source_id, *doc.aliases))
-            if key
+            f"{dataset}:{key}" for key in map(_identity, (family, doc.source_id)) if key
         }
         if dataset == "tatqa":
             # Shared upstream paragraph UIDs link even short or revised excerpts.
@@ -96,6 +100,7 @@ class FamilyEvidence(BaseModel):
                 for uid in doc.paragraph_uids
                 if uid.strip()
             )
+        aliases = {f"{dataset}:{key}" for key in map(_identity, doc.aliases) if key}
         lines = (doc.observed_content if observation_only else doc.content).splitlines()
         if (
             dataset == "qasper"
@@ -121,6 +126,7 @@ class FamilyEvidence(BaseModel):
             synthetic=metadata.synthetic,
             primary=f"{dataset}:{primary}",
             identifiers=tuple(sorted(identifiers)),
+            aliases=tuple(sorted(aliases - identifiers)) or None,
             title=_identity(doc.title) if dataset == "qasper" else "",
             paragraphs=paragraphs,
         )
@@ -141,8 +147,19 @@ class FamilyEvidence(BaseModel):
             terms.extend(paragraph.removeprefix("| ").split())
         return terms
 
-    def fingerprints(self) -> Iterable[str]:
+    def alias_edges(self, detached: frozenset[AliasEdge]) -> Iterable[AliasEdge]:
+        if self.aliases:
+            digest = self.grouping_digest
+            for alias in self.aliases:
+                if (digest, alias) not in detached:
+                    yield digest, alias
+
+    def fingerprints(self, detached: frozenset[AliasEdge]) -> Iterable[str]:
         yield from self.identifiers
+        if detached:
+            yield from (alias for _, alias in self.alias_edges(detached))
+        else:
+            yield from self.aliases or ()
         if self.title:
             yield "title:" + self.title
         if self.paragraphs:
@@ -163,6 +180,7 @@ def family_components(
     evidence: Iterable[FamilyEvidence],
     *,
     boundaries: Iterable[FamilyEvidence] = (),
+    detached: frozenset[AliasEdge] = frozenset(),
 ) -> Iterable[list[FamilyEvidence]]:
     """Group stable evidence, reporting contact with disputed links without merging through them.
 
@@ -191,7 +209,7 @@ def family_components(
             parents[root(left)] = root(right)
 
     for i, item in enumerate(nodes):
-        for key in item.fingerprints():
+        for key in item.fingerprints(detached):
             if key in keys:
                 connect(i, keys[key])
             elif i < ordinary:
@@ -237,6 +255,7 @@ def group_documents(
     excluded_sources: Iterable[tuple[PublicSourceMetadata, ProjectedSource]],
     *,
     retained: Iterable[FamilyEvidence] = (),
+    detached: frozenset[AliasEdge] = frozenset(),
 ) -> FamilyAssignments:
     """Assign one family to each component without rewriting frozen identities."""
     prior = {item: family for family, item in history}
@@ -249,7 +268,7 @@ def group_documents(
         for metadata, doc in excluded_sources
     )
     current = tuple(dict.fromkeys((*incoming.values(), *excluded)))
-    by_evidence = assign_families(current, prior, retained)
+    by_evidence = assign_families(current, prior, retained, detached=detached)
     evidence: dict[str, list[FamilyEvidence]] = defaultdict(list)
     for item in current:
         evidence[by_evidence[item]].append(item)
@@ -263,10 +282,12 @@ def assign_families(
     current: Iterable[FamilyEvidence],
     prior: dict[FamilyEvidence, str],
     retained: Iterable[FamilyEvidence],
+    *,
+    detached: frozenset[AliasEdge] = frozenset(),
 ) -> dict[FamilyEvidence, str]:
     """Use one identity rule for verified contacts and publishable members."""
     by_evidence: dict[FamilyEvidence, str] = {}
-    for cluster in family_components((*prior, *retained, *current)):
+    for cluster in family_components((*prior, *retained, *current), detached=detached):
         # Material provenance belongs to the whole family. Reformatting a
         # file or combining sources into another batch cannot change it.
         if len({(item.dataset, item.synthetic) for item in cluster}) != 1:

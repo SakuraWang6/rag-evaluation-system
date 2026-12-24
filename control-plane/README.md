@@ -90,8 +90,8 @@ SPRING_PROFILES_ACTIVE=isrc ./mvnw spring-boot:run
 - 迁移在事务内以 `NOWAIT` 独占锁检查队列。并发写入造成锁冲突或仍有未收尾任务时拒绝升级并回滚。唯一例外是已无租约、所在登记授权已撤销或过期而无法恢复的封存 `NEEDS_REVIEW` 记录。它们保留原状态供核查，数据库禁止恢复执行。
 - PostgreSQL 将旧计划归档为只读的 `suite_plans_archive_v8`。新发布写入 `suite_plan_batches` 和 `suite_plans`。新登记须在 `registration_suites` 中以 `(suite_id, batch_id)` 外键绑定已发布批次。旧登记缺少可信批次证据，保留空值，仍可驳回、撤权和审计，禁止推定批次、补发授权或重新入队。套件、成员、额度池、既有占位和审计历史保留。
 - V10 从登记快照和保管员发布的计划共同生成获批矩阵。启动时一次写入整批准入记录和作业。数据库按集合复核授权、执行策略、成员和共享索引来源。缺项、重复或坐标不符会回滚整批。每个作业保留独立的初始事件。
-- Python 只接受当前来源投影 `public-docx-projection/5`、显式布尔值 `synthetic` 及 `benchmark-suite/2`。套件登记库校验 SQLite `user_version=4`，并核对独立的 `product/curation-checkpoint.sqlite3`。缺失、替换或单独恢复旧库都会阻断后续使用。请[成套备份和恢复](../platform/docs/BENCHMARK_AUTHORING.md#restore-a-custody-home)，整套回滚还需核对独立审计记录。旧材料保留原件供核查。从经复核的完整输入重新生成，补齐历史开发接触记录后再划分。用 `import-public --managed --record-development-contact` 记录既往接触，不能靠清空登记库或丢弃别名解除隔离。
-- 发现晚到的同源证据后，保管员可在原受控目录使用 `suite-conflicts --managed` 核对未决项，按[冲突裁决流程](../platform/docs/BENCHMARK_AUTHORING.md#resolve-late-family-conflicts)记录核实结论。未裁决和已确认同源都不能继续使用。`verify-suite KEY REV --managed --history-only` 只查历史摘要。
+- Python 只接受当前来源投影 `public-docx-projection/5`、显式布尔值 `synthetic` 及 `benchmark-suite/2`。套件登记库校验 SQLite `user_version=4`，并核对独立的 `product/curation-checkpoint.sqlite3`。校验记录缺失或两库代次不一致时会阻断使用。即使两库代次一致，已有托管批次的套件摘要或已发布的开发副本与登记不符，也会停止准入。请[成套备份和恢复](../platform/docs/BENCHMARK_AUTHORING.md#restore-a-custody-home)，整套回滚还需核对独立审计记录。旧材料保留原件供核查。从经复核的完整输入重新生成，补齐历史开发接触记录后再划分。用 `import-public --managed --record-development-contact` 记录既往接触，不能靠清空登记库或丢弃别名解除隔离。
+- 发现晚到的同源证据后，保管员可在原受控目录使用 `suite-conflicts --managed` 核对未决项，按[冲突裁决流程](../platform/docs/BENCHMARK_AUTHORING.md#resolve-late-family-conflicts)记录核实结论。未裁决和已确认同源都不能继续使用。多个封存家族要各自核查接触记录。解除一条错误别名关联后，独立接触过的原文、同文改名和其余有效别名仍受约束。`verify-suite KEY REV --managed --history-only` 只查历史摘要。
 - 系统身份覆盖完整配置，包括 `retrieval_supported` 和 `offline_bindings`。更换连接配置时用新的 `connection_id` 重新部署。评分器源码、部署摘要、种子或重复次数改变后重新生成整批计划，新实验 ID 与原记录分开。新封存研究须重新登记和独立审批，不能沿用旧授权。
 
 ### 启动托管服务
