@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.net.InetAddress;
 import java.util.Optional;
 import okhttp3.mockwebserver.MockWebServer;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
 import org.springframework.context.annotation.Bean;
@@ -17,8 +18,12 @@ import org.testcontainers.containers.PostgreSQLContainer;
 class GatewayTestInfrastructure {
     @Bean
     @ServiceConnection
-    PostgreSQLContainer<?> postgres() {
-        return new PostgreSQLContainer<>("postgres:18-alpine");
+    PostgreSQLContainer<?> postgres(@Value("${test.count-statements:false}") boolean countStatements) {
+        var db = new PostgreSQLContainer<>("postgres:18-alpine");
+        if (countStatements) {
+            db.withCommand("postgres", "-c", "fsync=off", "-c", "shared_preload_libraries=pg_stat_statements");
+        }
+        return db;
     }
 
     @Bean

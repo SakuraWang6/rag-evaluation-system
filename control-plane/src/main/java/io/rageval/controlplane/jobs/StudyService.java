@@ -210,27 +210,7 @@ class StudyService {
         if (cancelled(study)) {
             return progress(study, owner);
         }
-        var jobs = store.find("WHERE j.study_id=? ORDER BY j.job_id FOR UPDATE OF j", study);
-        require(!jobs.isEmpty() && jobs.stream().anyMatch(job -> !JobStore.TERMINAL.contains(job.status())),
-                409, "NO_ACTIVE_BATCH");
-        jdbc.update("INSERT INTO study_cancellations(study_id,requested_by,reason) VALUES (?,?,?)",
-                study, owner, reason);
-        for (var job : jobs) {
-            if (JobStore.TERMINAL.contains(job.status())) {
-                continue;
-            }
-            if (store.publicationStarted(job)) {
-                // Fence the old lease. Only reconciliation of the original artifact is allowed.
-                store.stop(job, "NEEDS_REVIEW", "PUBLICATION_REVIEW");
-            } else if (jdbc.queryForObject("""
-                    SELECT EXISTS (SELECT FROM eval_case_checkpoints JOIN eval_runs USING (run_pk)
-                        WHERE job_id=? AND status IN ('IN_FLIGHT','UNKNOWN'))
-                    """, Boolean.class, job.id())) {
-                store.stop(job, "NEEDS_REVIEW", "UNKNOWN_ATTEMPT");
-            } else {
-                store.stop(job, "CANCELLED", "STUDY_CANCELLED");
-            }
-        }
+        store.stopStudy(study, owner, reason);
         return progress(study, owner);
     }
 

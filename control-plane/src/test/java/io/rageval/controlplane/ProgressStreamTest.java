@@ -290,6 +290,32 @@ class ProgressStreamTest extends GovernanceSupport {
     }
 
     @Test
+    void cancellingASealedBatchEmitsOneAggregateTerminalFrame() throws Exception {
+        var registration = registerStudy(OWNER, List.of(createSuite("papers", 2)));
+        String path = API + "studies/" + registration.remove("study_id").asText();
+        var permission = registration.deepCopy().put("reason", "synthetic test")
+                .put("expires_at", Instant.now().plusSeconds(600).toString());
+        assertThat(write("reviewer", "approver", API + "grants", permission, "approve").status()).isEqualTo(200);
+        assertThat(write(OWNER, ROLE, path + "/start", registration, "start").status()).isEqualTo(202);
+        String before = snapshot(path).required("cursor").asText();
+        try (var stream = open(path + "/events?after=" + before, headers(OWNER, ROLE))) {
+            assertThat(stream.code()).isEqualTo(200);
+            var command = mapper.createObjectNode().put("reason", "private-stop-marker");
+            var stop = write(OWNER, ROLE, path + "/cancel", command, "stop");
+            assertThat(stop.status()).isEqualTo(200);
+            var terminal = next(stream);
+            assertThat(terminal.event()).isEqualTo("terminal");
+            assertThat(terminal.payload()).isEqualTo(stop.body()).isEqualTo(snapshot(path));
+            assertThat(terminal.payload().required("status").asText()).isEqualTo("STOPPED");
+            assertThat(terminal.payload().toString()).doesNotContain("private-stop-marker", "job_id", "case_id");
+            assertThat(next(stream)).isNull();
+            try (var ended = open(path + "/events?after=" + terminal.id(), headers(OWNER, ROLE))) {
+                assertThat(ended.code()).isEqualTo(204);
+            }
+        }
+    }
+
+    @Test
     void sealedProgressIsAggregateOnlyAndStopsOnGrantRevocation(CapturedOutput output) throws Exception {
         var registration = registerStudy(OWNER, List.of(createSuite("confidential-papers", 2)));
         String path = API + "studies/" + registration.remove("study_id").asText();

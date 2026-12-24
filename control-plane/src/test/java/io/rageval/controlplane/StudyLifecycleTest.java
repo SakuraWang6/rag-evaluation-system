@@ -205,6 +205,102 @@ class StudyLifecycleTest extends GovernanceSupport {
     }
 
     @Test
+    void mixedBatchCancellationPreservesTerminalJobsAndFencesUncertainWork() throws Exception {
+        var registration = registerStudy(OWNER, List.of(createSuite("papers", 2)));
+        approve(registration);
+        String path = API + "studies/" + registration.remove("study_id").asText();
+        assertThat(write(OWNER, ROLE, path + "/start", registration, "start").status()).isEqualTo(202);
+
+        // Stage a deterministic worker snapshot. The pair tests exercise the actual receipt and artifact recovery.
+        jdbc.update("""
+                UPDATE eval_jobs j SET status=f.state,
+                    completed=CASE WHEN f.state IN ('PUBLISHING','COMPLETED') THEN total ELSE 0 END,
+                    lease_epoch=1, lease_owner=CASE WHEN f.leased THEN 'worker' END,
+                    lease_until=CASE WHEN f.leased THEN now()+interval '1 hour' END
+                FROM (VALUES ('papers-1-A','COMPLETED',false),('papers-1-B','FAILED',false),
+                             ('papers-1-C','RUNNING',true),('papers-2-A','RUNNING',true),
+                             ('papers-2-B','NEEDS_REVIEW',false),('papers-2-C','PUBLISHING',true))
+                     AS f(experiment,state,leased)
+                WHERE j.experiment_id=f.experiment
+                """);
+        jdbc.update("""
+                INSERT INTO eval_runs(job_id,run_id,record_ref,record_state)
+                SELECT job_id,experiment_id,'runs/'||experiment_id,'running'
+                FROM eval_jobs WHERE status IN ('RUNNING','NEEDS_REVIEW','PUBLISHING')
+                """);
+        jdbc.update("""
+                INSERT INTO eval_case_checkpoints(run_pk,repetition,case_id,seed,attempt_id,lease_epoch,
+                                                  binding_digest,status,evidence_digest)
+                SELECT r.run_pk,1,'papers-2-Q1',17,gen_random_uuid(),1,?,
+                       CASE WHEN j.status='RUNNING' THEN 'IN_FLIGHT' ELSE 'UNKNOWN' END,?
+                FROM eval_jobs j JOIN eval_runs r USING(job_id) WHERE experiment_id IN ('papers-2-A','papers-2-B')
+                """, EVIDENCE, EVIDENCE);
+        jdbc.update("""
+                INSERT INTO run_events(study_id,job_id,seq,event_type,completed,total,visibility)
+                SELECT study_id,job_id,7,'PUBLISHING',20,60,'SEALED_PROGRESS_ONLY' FROM eval_jobs WHERE status='PUBLISHING'
+                """);
+        jdbc.update("UPDATE study_event_cursors SET event_seq=7,progress_seq=2,last_completed=20,last_status='RUNNING'");
+
+        var command = mapper.createObjectNode().put("reason", "stop mixed batch");
+        var stop = write(OWNER, ROLE, path + "/cancel", command, "stop");
+        assertThat(stop.status()).as(stop.body().toString()).isEqualTo(200);
+        assertThat(stop.body().required("status").asText()).isEqualTo("STOPPED_PENDING_REVIEW");
+        assertThat(stop.body().required("completed").intValue()).isEqualTo(20);
+        assertThat(write(OWNER, ROLE, path + "/cancel", command, "stop").body()).isEqualTo(stop.body());
+        assertThat(read(path).body()).isEqualTo(stop.body());
+        assertThat(count("SELECT count(*) FROM eval_jobs WHERE status IN ('COMPLETED','FAILED') AND version=1"))
+                .isEqualTo(2);
+        assertThat(count("SELECT count(*) FROM eval_jobs WHERE lease_owner IS NOT NULL OR lease_until IS NOT NULL"))
+                .isZero();
+        assertThat(jdbc.queryForList("""
+                SELECT experiment_id||' '||status||' '||reason_code FROM eval_jobs WHERE version=2 ORDER BY experiment_id
+                """, String.class)).containsExactly("papers-1-C CANCELLED STUDY_CANCELLED",
+                "papers-2-A NEEDS_REVIEW UNKNOWN_ATTEMPT", "papers-2-B NEEDS_REVIEW UNKNOWN_ATTEMPT",
+                "papers-2-C NEEDS_REVIEW PUBLICATION_REVIEW");
+        assertThat(count("SELECT count(*) FROM eval_case_checkpoints WHERE status='UNKNOWN' AND evidence_digest=?",
+                EVIDENCE)).isEqualTo(2);
+        assertThat(count("SELECT count(*) FROM eval_case_checkpoints WHERE version=2 AND reason_code='UNKNOWN_ATTEMPT'"))
+                .isOne();
+        assertThat(count("""
+                SELECT count(*) FROM run_events e JOIN eval_jobs j USING(job_id) JOIN job_audit a USING(job_id)
+                WHERE e.seq BETWEEN 8 AND 11 AND e.event_type=j.status AND e.job_status=j.status
+                  AND e.completed=20 AND e.total=60 AND e.job_completed=j.completed AND e.job_total=j.total
+                  AND e.visibility='SEALED_PROGRESS_ONLY' AND a.action=j.status AND a.reason_code=j.reason_code
+                  AND a.decision='ALLOW' AND a.request_id=?
+                """, stop.header("X-Trace-Id"))).isEqualTo(4);
+        assertThat(count("""
+                SELECT count(*) FROM study_event_cursors WHERE event_seq=11 AND progress_seq=3
+                    AND last_completed=20 AND last_status='STOPPED_PENDING_REVIEW'
+                """)).isOne();
+        assertThat(count("SELECT count(*) FROM sealed_test_grants")).isOne();
+        assertThat(count("SELECT count(*) FROM grant_arms")).isEqualTo(3);
+    }
+
+    @Test
+    void failedStopEventsRollBackJobsAuditCursorAndIdempotencyKey() throws Exception {
+        var registration = registerStudy(OWNER, List.of(createSuite("papers", 1)));
+        approve(registration);
+        String path = API + "studies/" + registration.remove("study_id").asText();
+        assertThat(write(OWNER, ROLE, path + "/start", registration, "start").status()).isEqualTo(202);
+        var command = mapper.createObjectNode().put("reason", "stop rehearsal");
+        jdbc.execute("ALTER TABLE run_events ADD CONSTRAINT fail_stop CHECK (event_type <> 'CANCELLED')");
+        try {
+            var failed = write(OWNER, ROLE, path + "/cancel", command, "stop");
+            assertThat(failed.status()).isEqualTo(503);
+            assertThat(count("SELECT count(*) FROM eval_jobs WHERE status='QUEUED' AND version=1")).isEqualTo(3);
+            assertThat(count("SELECT count(*) FROM study_cancellations")).isZero();
+            assertThat(count("SELECT count(*) FROM job_audit WHERE action='CANCELLED'")).isZero();
+            assertThat(count("SELECT count(*) FROM study_event_cursors WHERE event_seq=3 AND progress_seq=1")).isOne();
+            assertThat(count("SELECT count(*) FROM idempotency_records WHERE operation='study.cancel'")).isZero();
+            assertThat(count("SELECT count(*) FROM audit_logs WHERE action='study.cancel' AND decision='DENY'")).isOne();
+        } finally {
+            jdbc.execute("ALTER TABLE run_events DROP CONSTRAINT fail_stop");
+        }
+        assertThat(write(OWNER, ROLE, path + "/cancel", command, "stop").status()).isEqualTo(200);
+        assertThat(count("SELECT count(*) FROM run_events WHERE event_type='CANCELLED'")).isEqualTo(3);
+    }
+
+    @Test
     void ownerCanCancelThirtyQueuedJobsByStudyIdOnce() throws Exception {
         var registration = registerStudy(OWNER, List.of(createSuite("papers", 5), createSuite("finance", 5)));
         approve(registration);

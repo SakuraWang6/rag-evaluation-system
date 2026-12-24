@@ -9,6 +9,7 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import io.rageval.controlplane.api.GatewayException;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -20,6 +21,7 @@ import java.util.function.Supplier;
 import org.slf4j.MDC;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.support.SqlArrayValue;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -166,8 +168,11 @@ class JobStore {
         jdbc.update("""
                 INSERT INTO job_audit (actor_id, job_id, action, decision, reason_code, attempt_id,
                                        evidence_digest, request_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """, actor, id, action, decision, reason, attempt, evidence,
-                Objects.requireNonNullElse(MDC.get("trace_id"), "internal"));
+                """, actor, id, action, decision, reason, attempt, evidence, requestId());
+    }
+
+    private String requestId() {
+        return Objects.requireNonNullElse(MDC.get("trace_id"), "internal");
     }
 
     // Reconcile the local slots with PostgreSQL under the job lock on every
@@ -203,6 +208,66 @@ class JobStore {
                 """, status, reason, job.id());
         event(job, status);
         audit("control-plane", job.id(), status, "ALLOW", reason, null, null);
+    }
+
+    /** The caller holds the registration lock. Read evidence in a fresh statement after locking every job. */
+    void stopStudy(UUID study, String owner, String reason) {
+        var active = new ArrayList<UUID>();
+        jdbc.query("SELECT job_id,status FROM eval_jobs WHERE study_id=? ORDER BY job_id FOR UPDATE", rs -> {
+            if (!TERMINAL.contains(rs.getString("status"))) {
+                active.add(rs.getObject("job_id", UUID.class));
+            }
+        }, study);
+        require(!active.isEmpty(), 409, "NO_ACTIVE_BATCH");
+        jdbc.update("INSERT INTO study_cancellations(study_id,requested_by,reason) VALUES (?,?,?)",
+                study, owner, reason);
+        int stopped = jdbc.update("""
+                WITH targets AS MATERIALIZED (
+                    SELECT j.job_id, CASE
+                        WHEN j.status='PUBLISHING' OR EXISTS (
+                            SELECT FROM run_events e WHERE e.job_id=j.job_id AND e.event_type='PUBLISHING'
+                        ) THEN 'PUBLICATION_REVIEW'
+                        WHEN EXISTS (
+                            SELECT FROM eval_case_checkpoints c JOIN eval_runs r USING(run_pk)
+                            WHERE r.job_id=j.job_id AND c.status IN ('IN_FLIGHT','UNKNOWN')
+                        ) THEN 'UNKNOWN_ATTEMPT'
+                        ELSE 'STUDY_CANCELLED' END AS reason
+                    FROM eval_jobs j WHERE j.study_id=? AND j.job_id=ANY(?)
+                ), stopped AS (
+                    UPDATE eval_jobs j SET
+                        status=CASE WHEN t.reason='STUDY_CANCELLED' THEN 'CANCELLED' ELSE 'NEEDS_REVIEW' END,
+                        reason_code=t.reason, lease_owner=NULL, lease_until=NULL, version=j.version+1, updated_at=now()
+                    FROM targets t WHERE j.job_id=t.job_id RETURNING j.job_id,j.status,j.reason_code
+                ), fenced AS (
+                    UPDATE eval_case_checkpoints c SET status='UNKNOWN', reason_code=s.reason_code,
+                        version=c.version+1, updated_at=now()
+                    FROM eval_runs r JOIN stopped s USING(job_id) WHERE c.run_pk=r.run_pk AND c.status='IN_FLIGHT'
+                )
+                INSERT INTO job_audit(actor_id,job_id,action,decision,reason_code,request_id)
+                SELECT 'control-plane',job_id,status,'ALLOW',reason_code,? FROM stopped
+                """, study, new SqlArrayValue("uuid", active.toArray()), requestId());
+        require(stopped == active.size(), 409, "PARTIAL_BATCH");
+        appendStopEvents(study, active);
+        active.forEach(cases::remove);
+    }
+
+    private void appendStopEvents(UUID study, List<UUID> active) {
+        // A separate statement sees the final statuses. Reserve the entire event range and advance
+        // the sealed cursor just once, even if several jobs need review before the study can stop.
+        int written = jdbc.update("""
+                WITH cursor AS (
+                    UPDATE study_event_cursors c SET event_seq=c.event_seq+?, progress_seq=c.progress_seq+1,
+                        last_completed=p.completed, last_status=p.status
+                    FROM study_progress p WHERE c.study_id=p.study_id AND c.study_id=?
+                    RETURNING c.study_id,c.event_seq,c.last_completed,p.total
+                )
+                INSERT INTO run_events(study_id,job_id,seq,event_type,completed,total,visibility,
+                                       job_status,job_completed,job_total)
+                SELECT j.study_id,j.job_id,c.event_seq - ? + row_number() OVER (ORDER BY j.job_id),
+                       j.status,c.last_completed,c.total,'SEALED_PROGRESS_ONLY',j.status,j.completed,j.total
+                FROM eval_jobs j JOIN cursor c USING(study_id) WHERE j.job_id=ANY(?)
+                """, active.size(), study, active.size(), new SqlArrayValue("uuid", active.toArray()));
+        require(written == active.size(), 409, "PARTIAL_BATCH");
     }
 
     <T> T transaction(String actor, UUID id, String action, Supplier<T> body) {
