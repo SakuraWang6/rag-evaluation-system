@@ -5,13 +5,14 @@ from __future__ import annotations
 import operator
 import re
 from collections.abc import Callable, Iterable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from fractions import Fraction
 
 from rag_eval.contracts import currency
 from rag_eval.contracts.currency import compatible_currencies
 from rag_eval.datasets._public_docx import ImportIssue
+from rag_eval.datasets._unit_scope import Declaration
 
 _LITERAL = r"(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?"
 _TOKEN = re.compile(rf"\s*({_LITERAL}|[()+*/-])")
@@ -249,7 +250,7 @@ class NumericWitness:
     """A cited value and only those source labels that apply to its position."""
 
     text: str
-    declarations: dict[str, str]
+    declarations: dict[str, Declaration]
 
 
 @dataclass(frozen=True, slots=True)
@@ -261,6 +262,7 @@ class _Units:
     rate: bool
     points: frozenset[str]
     ratio: bool
+    ambiguous_exception: bool = False
 
 
 def _units(
@@ -271,11 +273,7 @@ def _units(
     heading: bool = False,
     unresolved: str = "",
 ) -> _Units:
-    # In a declaration like "USD millions except per-share data", the
-    # exception does not apply to each individual amount in the table.
-    text = _UNIT_JOIN.sub(
-        " ", re.split(r"\bexcept\b", label, maxsplit=1, flags=re.IGNORECASE)[0]
-    )
+    text = _UNIT_JOIN.sub(" ", label)
     declared = path.endswith(("/scale", "/unit", "/currency"))
     text = _expand_scale_markers(text, declared=declared, heading=heading)
     if declared:
@@ -506,16 +504,45 @@ def numeric_literal(
     return None
 
 
+def _heading_units(path: str, declaration: Declaration) -> _Units:
+    default = _units(path, declaration.default, heading=True)
+    if declaration.scope == "ambiguous":
+        return replace(default, ambiguous_exception=True)
+    if not declaration.override:
+        return default
+    # Parse the complete replacement denomination. A scale-only clause
+    # changes the magnitude without silently clearing a known currency.
+    text = _expand_scale_markers(declaration.override, declared=True)
+    if annotation_scale(text) == "ones":
+        if declaration.scope == "default":
+            return default
+        return replace(default, scales=("ones",))
+    tokens, rest = _adjacent_units(text, before=False)
+    if not tokens or rest:
+        return replace(default, ambiguous_exception=True)
+    if declaration.scope == "default":
+        return default
+    override = _units(path, " ".join(tokens), heading=True)
+    if override.currencies and not override.scales and default.scales:
+        # "USD millions except X in USD" does not establish a multiplier.
+        return replace(default, ambiguous_exception=True)
+    if override.scales and not override.currencies:
+        return replace(override, currencies=default.currencies)
+    return override
+
+
 def _observations(witnesses: dict[str, NumericWitness]) -> Iterator[_Observation]:
     """Bind units to the matching number, even in a multi-amount paragraph."""
-    labels: dict[str, _Units] = {}
+    labels: dict[tuple[str, Declaration], _Units] = {}
     for path, witness in witnesses.items():
         text = normalize_quantity(witness.text)
-        for key, label in witness.declarations.items():
-            if key not in labels:
-                labels[key] = _units(key, label, heading=True)
-        headings = tuple(labels[key] for key in witness.declarations)
         matches = list(_WITNESS.finditer(text))
+        if not matches:
+            continue
+        for key in witness.declarations.items():
+            if key not in labels:
+                labels[key] = _heading_units(*key)
+        headings = tuple(labels[key] for key in witness.declarations.items())
         single_cell = path.startswith("/table/table/") and len(matches) == 1
         for match in matches:
             before = text[max(0, match.start() - 64) : match.start()]
@@ -553,6 +580,75 @@ def _observations(witnesses: dict[str, NumericWitness]) -> Iterator[_Observation
             )
 
 
+def _check_exceptions(used: list[_Observation]) -> None:
+    ambiguous = {
+        path
+        for observed in used
+        for label in observed.headings
+        if label.ambiguous_exception
+        for path in (observed.path, label.path)
+    }
+    if ambiguous:
+        raise DimensionConflict("ambiguous_unit_exception", ambiguous)
+
+
+_COUNT_REQUEST = re.compile(r"\b(?:how many|number of)\s+", re.IGNORECASE)
+_STRUCTURAL_COUNT = re.compile(
+    r"(?:(?:data|table|distinct|different)\s+)*(?:rows|columns|line items)\b|"
+    r"(?:(?:fiscal|financial|calendar|reporting)\s+)*"
+    r"(?:years|quarters|months|weeks|days|periods)\s+(?:(?:are|were)\s+)?"
+    r"(?:appear|show|shown|listed|represented|covered|include|included)\b",
+    re.IGNORECASE,
+)
+# Quantity headings can name the counted objects after the scale. Allow
+# standalone multipliers only in a unit slot, preserving bare numbers and
+# labels like "Class B".
+_COUNT_HEADING = re.compile(
+    rf"^{_SCALE}\s+of\b|(?:\bin\s+|[(（\[:,]\s*|\s+[-–—]\s+)"
+    rf"(?:{_SCALE}|[kmb]\b|{_FACTOR.pattern})",
+    re.IGNORECASE,
+)
+_COUNT_SCALE = re.compile(
+    rf"(?:\b(?:how many|number of)\s+(?:[a-z-]+\s+){{0,5}}|\bin\s+|[(（]\s*){_SCALE}",
+    re.IGNORECASE,
+)
+
+
+def verify_count(
+    witnesses: dict[str, NumericWitness], *, question: str, scale: str
+) -> None:
+    """A count of rows is independent of the values in those rows.
+
+    A scaled figure is not a cardinality. Do not rewrite the source annotation
+    or allow a magnitude in the question to become a count noun.
+    """
+    request = _COUNT_REQUEST.search(question)
+    if (
+        scale in ("", "ones")
+        and request
+        and _STRUCTURAL_COUNT.match(question, request.end())
+    ):
+        return
+    observations = list(_observations(witnesses))
+    _check_exceptions(observations)
+    scaled = {
+        path
+        for observed in observations
+        for label in observed.labels
+        if any(magnitude != "ones" for magnitude in label.scales)
+        or (label.path.endswith("/scale") and not label.scales)
+        for path in (observed.path, label.path)
+    }
+    for cell, witness in witnesses.items():
+        for path, label in witness.declarations.items():
+            if _COUNT_HEADING.search(label.selected):
+                scaled.update((path, cell))
+    if scale not in ("", "ones") or _COUNT_SCALE.search(question):
+        raise DimensionConflict("invalid_count_scale", scaled or witnesses)
+    if scaled:
+        raise DimensionConflict("dimension_conflict_count_scale", scaled)
+
+
 def _check_units(
     used: list[_Observation], unit: str, scale: str, question: str, *, derived: bool
 ) -> None:
@@ -567,6 +663,7 @@ def _check_units(
             for path in (observed.path, label.path)
         }
 
+    _check_exceptions(used)
     expected = currency_name(unit)
     unknown_scales = locations(
         lambda _, label: (

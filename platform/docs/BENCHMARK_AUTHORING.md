@@ -303,6 +303,12 @@ suite revision 5 for both datasets.
   and units in the cell. For example, a bare 97 in a column headed
   `FY2024 (%)` cannot support a dollar total. A currency label on an unrelated
   column does not change the unit of the cited amount.
+  A named exception applies to the matching row or column. Under
+  `USD millions except operating expenses in USD thousands`, an increase
+  from 80 to 97 in that row means 17 thousand USD. A conflicting
+  million-dollar annotation is excluded. Check the cited coordinates and
+  declaration in `evidence_paths`. An unresolved exception is sent for
+  review. An exception for per-share data does not affect regular totals.
   Check document and table declarations, headings, the question, the answer
   and each cited quantity together. Keep a compound unit such as `万元` with
   scale `ones`. Use an explicit currency code to disambiguate `¥`. A numeric
@@ -322,6 +328,13 @@ suite revision 5 for both datasets.
   Gold uses `count` and stores accepted noun phrases from the question. For
   “How many years?” a Gold value of `2` accepts `2` and `2 years`. Neither
   `2 months` nor `2 USD` matches. Counts require exact agreement.
+  A value of 2 under `Customer count (millions)` cannot establish a count
+  of two customers. Verify the multiplier in the original table and check
+  the `dimension_conflict_count_scale` or `invalid_count_scale` exclusion
+  before correcting the annotation. Counting the rows or reporting periods
+  shown in the table is independent of the magnitude of their values.
+  The [source unit tests](../tests/rag_eval_platform/test_source_dimensions.py)
+  cover these distinctions across cells, headings and whole tables.
 - See the synthetic [paper](../src/rag_eval/resources/quick-demo/qasper.json)
   and [financial report](../src/rag_eval/resources/quick-demo/tatqa.json).
   Both formats support document-level `family_aliases`. These are platform

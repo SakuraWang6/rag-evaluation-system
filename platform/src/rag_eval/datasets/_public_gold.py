@@ -30,10 +30,12 @@ from rag_eval.datasets._derivation import (
     normalize_witness_signs,
     numeric_literal,
     point_unit,
+    verify_count,
     verify_derivation,
     verify_numeric_span,
 )
 from rag_eval.datasets._public_docx import ImportIssue
+from rag_eval.datasets._unit_scope import axis_names, declaration
 
 _Objects = dict[str, CanonicalObject]
 
@@ -297,9 +299,17 @@ def _numeric_witnesses(
         for name in ("currency", "unit", "scale", "title")
         if table.get(name)
     }
+    # A row or column name can select an exception. The corner is a
+    # global declaration and must not also qualify as an axis name.
+    names = axis_names(
+        str(value)
+        for i, row in enumerate(table["table"])
+        for value in (row[1:] if i < header_rows else row[:1])
+    )
     result = {}
     for path, item in cited.items():
         labels = common.copy()
+        subjects = []
         if path.startswith("/table/table/"):
             labels.update(table_defaults)
             row, column = map(int, path.rsplit("/", 2)[-2:])
@@ -313,7 +323,13 @@ def _numeric_witnesses(
                 heading = f"/table/table/{i}/{j}"
                 if heading != path and heading in objects:
                     labels[heading] = objects[heading].canonical_value
-        result[path] = NumericWitness(item.canonical_value, labels)
+                    if i >= header_rows or j:
+                        subjects.append(labels[heading])
+        active = axis_names(subjects)
+        result[path] = NumericWitness(
+            item.canonical_value,
+            {key: declaration(label, active, names) for key, label in labels.items()},
+        )
     return result
 
 
@@ -366,13 +382,11 @@ def _singular_count(label: str) -> str:
 
 
 def _count_aliases(
-    q: dict[str, Any], number: NumericLiteral, unit: str, scale: str
+    q: dict[str, Any], number: NumericLiteral, unit: str
 ) -> tuple[str, ...]:
     value = number.value
     if value < 0 or value != value.to_integral_value():
         raise ImportIssue("invalid_count")
-    if scale not in ("", "ones"):
-        raise ImportIssue("invalid_count_scale")
     # Freeze the counted noun from the question. Unknown phrasing still
     # supports the bare integer.
     matches = _COUNT_NOUN.findall(_normalized(q["question"]))
@@ -514,7 +528,12 @@ def _tatqa(q: dict[str, Any], record: dict[str, Any], objects: _Objects) -> Gold
         scale = annotation_scale(scale or "") or number.scale
         aliases = ()
         if kind == "count":
-            aliases = _count_aliases(q, number, unit, scale)
+            verify_count(
+                _numeric_witnesses(mapped, objects, record),
+                question=q["question"],
+                scale=scale,
+            )
+            aliases = _count_aliases(q, number, unit)
             unit = "count"
             scale = "ones"
         else:
