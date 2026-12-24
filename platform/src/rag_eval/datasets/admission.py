@@ -38,7 +38,7 @@ from rag_eval.storage.atomic import atomic_write_json
 from rag_eval.storage.ids import safe_id
 
 
-DATA_GENERATION_POLICY_VERSION = "benchmark-data-generation-policy/1.0"
+DATA_GENERATION_POLICY_VERSION = "benchmark-data-generation-policy/1.1"
 ADMISSION_REPORT_SCHEMA_VERSION = "benchmark-admission-report/1.0"
 CALIBRATION_PROCESS_VERSION = "benchmark-calibration-reference-process/1.0"
 

@@ -74,7 +74,7 @@ from rag_eval.storage.ids import safe_id
 
 
 QualityProfile = Literal["standard", "successor_pilot", "public_projection"]
-FORMAL_VALIDATOR_VERSION = "formal-dataset-validator/2.1"
+FORMAL_VALIDATOR_VERSION = "formal-dataset-validator/2.2"
 FORMAL_REPORT_SCHEMA_VERSION = "formal-validation-report/1.0"
 FORMAL_RELEASE_SCHEMA_VERSION = "formal-dataset-release/2.0"
 FORMAL_READ_MODEL_SCHEMA_VERSION = "formal-release-read-model/1"

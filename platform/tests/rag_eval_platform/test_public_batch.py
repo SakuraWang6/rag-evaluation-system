@@ -8,6 +8,7 @@ from pathlib import Path
 from threading import Barrier
 
 import pytest
+
 from rag_eval.cli import main
 from rag_eval.datasets.curation import curation_store
 from rag_eval.datasets.formal import FormalDatasetError, FormalDatasetReleaseService
@@ -17,7 +18,6 @@ from rag_eval.datasets.public_import import (
 )
 from rag_eval.service import PlatformService
 from rag_eval.storage.layout import PlatformPaths
-
 from tests.rag_eval_platform.test_curation_cli import _papers
 from tests.rag_eval_platform.test_public_import import _metadata
 from tests.rag_eval_platform.test_suites import _paper

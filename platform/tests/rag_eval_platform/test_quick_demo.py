@@ -161,13 +161,15 @@ def test_quick_demo_runs_and_verifies_ten_dev_cases(
     # produces new artifacts without replacing a plan or contacting a judge.
     home = ["--home", str(tmp_path)]
     arguments = [*home, "quick-demo"]
-    assert main([*arguments, "--build-only"]) == 0
-    initial = json.loads(capsys.readouterr().out)
+    # Exercise the guide's first invocation on a truly empty home.
+    assert not list(tmp_path.iterdir())
     assert main(arguments) == 0
     summary = json.loads(capsys.readouterr().out)
     assert summary["split"] == "dev" and summary["adapter"] == "fake"
     assert summary["verified_cases"] == 10
     assert len(summary["runs"]) == 2
+    assert main([*arguments, "--build-only"]) == 0
+    initial = json.loads(capsys.readouterr().out)
     assert {item["manifest_digest"] for item in initial} == {
         run["manifest_digest"] for run in summary["runs"]
     }
@@ -182,7 +184,13 @@ def test_quick_demo_runs_and_verifies_ten_dev_cases(
     store = curation_store(service)
     assert len(service.run_history.list()) == 4
     assert len(service.resolved_run_plans.list()) == 2
-    for run in summary["runs"]:
+    for result in (summary, repeat):
+        assert {run["suite_key"]: run["revision"] for run in result["runs"]} == {
+            "quick-demo-qasper": 6,
+            "quick-demo-tatqa": 6,
+        }
+        assert len(result["runs"]) == 2
+    for run in summary["runs"] + repeat["runs"]:
         suite = store.verify(run["suite_key"], run["revision"], run["manifest_digest"])
         assert suite.pool_key is None and suite.split == "dev"
         assert (
@@ -201,6 +209,8 @@ def test_quick_demo_runs_and_verifies_ten_dev_cases(
         verification = json.loads(capsys.readouterr().out)
         assert verification["manifest_digest"] == run["manifest_digest"]
         run_id = run["run_id"]
+        assert main([*home, "verify-run", run_id]) == 0
+        assert json.loads(capsys.readouterr().out)["valid"] is True
         plan = service.run_history.plan(run_id)
         assert plan.schema_version == "2.0"
         assert plan.system.adapter_id == "fake"

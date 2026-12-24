@@ -6,6 +6,7 @@ from contextlib import closing
 
 import pytest
 from fastapi.testclient import TestClient
+
 from rag_eval.api import create_app
 from rag_eval.cli import main
 from rag_eval.contracts.canonical import canonical_json
@@ -15,7 +16,6 @@ from rag_eval.datasets.public_import import import_public_dataset
 from rag_eval.datasets.suites import BenchmarkSuiteStore, _digest
 from rag_eval.service import PlatformService
 from rag_eval.storage.layout import PlatformPaths
-
 from tests.rag_eval_platform.test_managed_execution import SECRET, _headers
 from tests.rag_eval_platform.test_public_import import _metadata
 from tests.rag_eval_platform.test_suites import _import, _paper, _request, _table

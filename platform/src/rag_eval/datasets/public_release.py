@@ -40,7 +40,7 @@ from rag_eval.datasets.formal import (
 )
 from rag_eval.storage.atomic import atomic_write_bytes, atomic_write_json
 
-PUBLIC_PROJECTION_VERSION: Final = "public-docx-projection/5"
+PUBLIC_PROJECTION_VERSION: Final = "public-docx-projection/6"
 _IMPORTER = "public-annotation-projection"
 # Imported source records have no authoring event time. The normalization epoch
 # is part of the replay format. DatasetRelease.created_at records publication.
