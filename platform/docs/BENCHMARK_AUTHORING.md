@@ -408,9 +408,14 @@ must point to a new file.
 new plans and reusing a queued or saved plan. An archival receipt confirms
 only the historical digest and review status. It carries no executable
 member references. The `kind` field distinguishes
-a `family_link` from a `development_contact`. Each direct link has its own
-witness and decision. A verified `false_link` dismisses only the reported
-link or erroneous contact. A confirmed development contact permanently
+a `family_link` from a `development_contact`. A conflict contains only the
+witnesses needed to connect the families. Independent paths require separate
+decisions. A reviewed `false_link` dismisses only that path or contact.
+Explicitly reported development exposure is recorded for each independent
+source before deciding whether the batch can be admitted. This includes
+otherwise usable sources alongside a damaged or disputed record. Submitting
+the same contact while it is pending is idempotent. An explicit report after
+a dismissal opens a new incident linked to the previous decision. A confirmed development contact permanently
 blocks use of the affected holdout. Other overlapping incidents and
 independent aliases retain their own history. Replaying an
 identical decision is safe. Changing one in place is forbidden. Correct

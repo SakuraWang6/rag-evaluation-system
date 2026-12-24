@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Literal
 
@@ -67,6 +67,7 @@ class _Record(BaseModel):
 class _Conflict(_Record):
     kind: Literal["family_link", "development_contact"]
     families: tuple[str, ...] = Field(min_length=1)
+    previous_dismissal: _Digest | None = None
     # Source grouping digest -> pinned import containing that precise observation.
     witnesses: dict[_Digest, _Digest] = Field(min_length=1)
 
@@ -218,12 +219,70 @@ def _direct_links(
     return {e: families for e, families in adjacent.items() if len(families) > 1}
 
 
+def _connecting_paths(
+    cluster: list[FamilyEvidence],
+    witnesses: set[FamilyEvidence],
+    prior: dict[FamilyEvidence, str],
+    quarantined: dict[FamilyEvidence, frozenset[str]],
+) -> Iterator[tuple[set[FamilyEvidence], set[str]]]:
+    """Isolate each independent conflict without discarding attached branches.
+
+    Reuse the same identifier, excerpt and shingle rules as admission. Removing
+    a disputed path turns its witnesses into boundaries. An independent path
+    still connects the two families and requires its own decision.
+    """
+    remaining = set(witnesses)
+    boundaries = {e: quarantined[e] for e in cluster if e in quarantined}
+    stable = set(cluster) - remaining - boundaries.keys()
+
+    def overlap(selected: set[FamilyEvidence]) -> set[str]:
+        for group in family_components((*stable, *selected), boundaries=boundaries):
+            if selected.isdisjoint(group):
+                continue
+            registered = {prior[e] for e in group if e in prior}
+            # A new B--C link touches an outstanding A--B at B. It needs a
+            # B--C decision, not a second decision about A.
+            neighbors = {
+                boundaries[e]
+                for e in group
+                if e in boundaries and boundaries[e].isdisjoint(registered)
+            }
+            if len(registered) + len(neighbors) >= 2:
+                return registered.union(*neighbors)
+        return set()
+
+    while remaining and overlap(remaining):
+        path = set(remaining)
+        # Try groups first so a large, unrelated branch is removed in one
+        # pass. Stable ordering also makes witness selection input independent.
+        pending = [sorted(path, key=lambda item: item.grouping_digest)]
+        while pending:
+            candidates = pending.pop()
+            reduced = path.difference(candidates)
+            if reduced and overlap(reduced):
+                path = reduced
+            elif len(candidates) > 1:
+                middle = len(candidates) // 2
+                pending.extend((candidates[:middle], candidates[middle:]))
+        families = overlap(path)
+        yield path, families
+        remaining -= path
+        boundaries.update(dict.fromkeys(path, frozenset(families)))
+
+
+@dataclass(frozen=True)
+class LinkInspection:
+    contacts: frozenset[FamilyEvidence]
+    rejection: str | None
+
+
 def _report_contact(
     db: sqlite3.Connection,
     current: dict[FamilyEvidence, str],
     prior: dict[FamilyEvidence, str],
     historical: set[FamilyEvidence],
-) -> None:
+    incidents: list[FamilyConflict],
+) -> bool:
     """An explicit report applies even to an already known, disputed or excluded source."""
     sealed = {
         key
@@ -232,20 +291,34 @@ def _report_contact(
         )
     }
     if not sealed:
-        return
+        return False
+    disputed = False
+    dismissed = {
+        entry.finding.digest: entry.review.digest
+        for entry in incidents
+        if entry.finding.kind == "development_contact"
+        and entry.review
+        and entry.status == "false_link"
+    }
     for cluster in family_components((*historical, *current)):
         witnesses = current.keys() & set(cluster)
         if not witnesses:
             continue
         for family in {prior[e] for e in cluster if e in prior} & sealed:
-            _remember(
-                db,
-                _Conflict(
-                    kind="development_contact",
-                    families=(family,),
-                    witnesses={e.grouping_digest: current[e] for e in witnesses},
-                ),
+            disputed = True
+            finding = _Conflict(
+                kind="development_contact",
+                families=(family,),
+                witnesses={e.grouping_digest: current[e] for e in witnesses},
             )
+            # Retries of an outstanding report are idempotent. A custodian
+            # reporting exposure after a dismissal is reporting a new event.
+            while finding.digest in dismissed:
+                finding = finding.model_copy(
+                    update={"previous_dismissal": dismissed[finding.digest]}
+                )
+            _remember(db, finding)
+    return disputed
 
 
 def inspect_links(
@@ -256,7 +329,7 @@ def inspect_links(
     retained: tuple[FamilyEvidence, ...],
     *,
     report_contact: bool,
-) -> None:
+) -> LinkInspection:
     """Inspect verified inputs under BEGIN IMMEDIATE, before any admission writes."""
     incidents = conflicts(db)
     records = [item for item in incidents if item.finding.kind == "family_link"]
@@ -290,8 +363,9 @@ def inspect_links(
         for evidence in _observations(result).values():
             current.setdefault(evidence, result.digest)
     historical = set(prior).union(retained)
-    if report_contact:
-        _report_contact(db, current, prior, historical)
+    sealed_contact = report_contact and _report_contact(
+        db, current, prior, historical, incidents
+    )
 
     # A corrected source can be submitted. The exact witness dismissed by a
     # custodian cannot be reintroduced under another suite or import name.
@@ -338,28 +412,24 @@ def inspect_links(
         if not witnesses:
             continue
 
-        # Direct contacts take precedence. With A--B under review, a new
-        # B--C source needs exactly one B--C decision, not another A--B--C
-        # decision. A contact through an independent witness still needs
-        # review even when *all* its families were already restricted.
-        neighbors = {
-            families for families in contacts if families.isdisjoint(registered)
-        }
+        neighbors = {group for group in contacts if group.isdisjoint(registered)}
         if len(registered) + len(neighbors) < 2:
             continue
-        blocked = True
-        unsafe.update(witnesses)
-        if any({e.grouping_digest for e in witnesses} <= group for group in refused):
-            repeated.update(e.grouping_digest for e in witnesses)
-            continue
-        _remember(
-            db,
-            _Conflict(
-                kind="family_link",
-                families=tuple(sorted(registered.union(*neighbors))),
-                witnesses={e.grouping_digest: current[e] for e in witnesses},
-            ),
-        )
+        for path, families in _connecting_paths(cluster, witnesses, prior, quarantined):
+            blocked = True
+            unsafe.update(path)
+            digests = {e.grouping_digest: current[e] for e in path}
+            if any(digests.keys() <= group for group in refused):
+                repeated.update(digests)
+                continue
+            _remember(
+                db,
+                _Conflict(
+                    kind="family_link",
+                    families=tuple(sorted(families)),
+                    witnesses=digests,
+                ),
+            )
 
     # A usable ID, title, excerpt or alias can link two later revisions even
     # when an unrelated source prevents publication of the whole batch.
@@ -374,9 +444,16 @@ def inspect_links(
         db.executemany(
             "INSERT OR IGNORE INTO observed_links VALUES(?,?)", links.items()
         )
+    rejection = None
     if repeated:
-        raise ValueError("correct the dismissed family link before reimporting")
-    if blocked:
-        raise ValueError(
-            "ambiguous overlap between registered families; review required"
-        )
+        rejection = "correct the dismissed family link before reimporting"
+    elif blocked:
+        rejection = "ambiguous overlap between registered families; review required"
+    elif sealed_contact:
+        rejection = "sealed family development contact reported; review required"
+    contacts_to_bind = frozenset(
+        item
+        for item in current.keys() - unsafe - quarantined.keys()
+        if report_contact and current[item] not in mislabeled
+    )
+    return LinkInspection(contacts_to_bind, rejection)

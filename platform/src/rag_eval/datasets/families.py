@@ -249,6 +249,22 @@ def group_documents(
         for metadata, doc in excluded_sources
     )
     current = tuple(dict.fromkeys((*incoming.values(), *excluded)))
+    by_evidence = assign_families(current, prior, retained)
+    evidence: dict[str, list[FamilyEvidence]] = defaultdict(list)
+    for item in current:
+        evidence[by_evidence[item]].append(item)
+    return FamilyAssignments(
+        by_release={key: by_evidence[item] for key, item in incoming.items()},
+        evidence={family: tuple(items) for family, items in evidence.items()},
+    )
+
+
+def assign_families(
+    current: Iterable[FamilyEvidence],
+    prior: dict[FamilyEvidence, str],
+    retained: Iterable[FamilyEvidence],
+) -> dict[FamilyEvidence, str]:
+    """Use one identity rule for verified contacts and publishable members."""
     by_evidence: dict[FamilyEvidence, str] = {}
     for cluster in family_components((*prior, *retained, *current)):
         # Material provenance belongs to the whole family. Reformatting a
@@ -268,10 +284,4 @@ def group_documents(
             else "family-" + _hash(min(item.primary for item in cluster))
         )
         by_evidence.update((item, family) for item in cluster)
-    evidence: dict[str, list[FamilyEvidence]] = defaultdict(list)
-    for item in current:
-        evidence[by_evidence[item]].append(item)
-    return FamilyAssignments(
-        by_release={key: by_evidence[item] for key, item in incoming.items()},
-        evidence={family: tuple(items) for family, items in evidence.items()},
-    )
+    return by_evidence

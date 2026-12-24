@@ -24,6 +24,7 @@ from rag_eval.datasets import registry_checkpoint
 from rag_eval.datasets.families import (
     FamilyAssignments,
     FamilyEvidence,
+    assign_families,
     group_documents,
 )
 from rag_eval.datasets.family_reviews import (
@@ -534,9 +535,25 @@ class BenchmarkSuiteStore:
         if admission:
             # No admission writes have occurred. A new overlap must survive
             # rejection even though the entire publication rolls back.
-            inspect_links(
+            inspection = inspect_links(
                 db, self.formal, results, prior, retained, report_contact=report_contact
             )
+            if inspection.contacts:
+                # Exposure is an independently reported fact, even if a
+                # sibling is damaged or is awaiting a custodian's decision.
+                contacts = assign_families(inspection.contacts, prior, retained)
+                history = _lineage(db)
+                by_family: dict[str, list[FamilyEvidence]] = {}
+                for item in sorted(
+                    inspection.contacts, key=lambda e: e.grouping_digest
+                ):
+                    family = contacts[item]
+                    if family not in history or history[family][0] == "dev":
+                        by_family.setdefault(family, []).append(item)
+                for family, items in by_family.items():
+                    _bind(db, family, "dev", None, tuple(items))
+            if inspection.rejection:
+                raise ValueError(inspection.rejection)
             unresolved = {
                 e.reason
                 for result in results
@@ -688,7 +705,7 @@ class BenchmarkSuiteStore:
                     db, verified, admission=True, report_contact=report_contact
                 )
             except ValueError:
-                # At this point only conflict/observation rows can have changed.
+                # Keep verified observations and explicit contacts, never a publication.
                 registry_checkpoint.advance(db, 0)
                 db.commit()
                 raise
@@ -710,20 +727,8 @@ class BenchmarkSuiteStore:
 
     def record_development_contact(self, *results: PublicImportResult) -> None:
         """Register pre-existing exposure even when no dev suite was frozen."""
-        disputed = False
-        with self._admission(results, report_contact=True) as (db, groups):
-            history = _lineage(db)
-            for family, evidence in groups.evidence.items():
-                if family in history and history[family][0] == "sealed_test":
-                    disputed = True
-                else:
-                    _bind(db, family, "dev", None, evidence)
-        # Other independent exposures are facts even if this batch also
-        # reported prior contact with one of the protected families.
-        if disputed:
-            raise ValueError(
-                "sealed family development contact reported; review required"
-            )
+        with self._admission(results, report_contact=True):
+            pass
 
     def partition(
         self,

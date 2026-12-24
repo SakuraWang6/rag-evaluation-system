@@ -170,6 +170,103 @@ def test_false_bridge_review_preserves_the_valid_alias_in_any_order(tmp_path, or
     assert related.members[0].family_key == dev.members[0].family_key
 
 
+def _initial_splits(tmp_path):
+    store = _open(tmp_path)
+    store.freeze(
+        _request(_import(store, _paper("one", "Tides.")), "one", split="dev"),
+        _request(_import(store, _paper("two", "Dunes.")), "two"),
+    )
+    return store
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+@pytest.mark.parametrize("independent", [1, 2])
+def test_only_connecting_witnesses_are_disputed(tmp_path, reverse, independent):
+    store = _initial_splits(tmp_path)
+    bridges = [
+        _bridge("begin", ("one", "middle")),
+        _bridge("end", ("middle", "two")),
+        _bridge("branch", ("one", "third")),
+        _bridge("leaf", ("third", "fourth")),
+    ]
+    if independent == 2:
+        bridges.extend(
+            [
+                _bridge("other", ("one", "via")),
+                _bridge("other-end", ("via", "two")),
+            ]
+        )
+    if reverse:
+        bridges.reverse()
+    with pytest.raises(ValueError, match="overlap"):
+        store.observe_rejected(_import(store, *bridges, excluded=len(bridges)))
+    conflicts = store.family_conflicts()
+    assert [issue["witness_count"] for issue in conflicts] == [2] * independent
+    for item in conflicts:
+        with pytest.raises(ValueError, match="overlap"):
+            _open(tmp_path).verify("two", 1)
+        store.review_conflict(_decision(item["conflict_digest"]))
+    reopened = _open(tmp_path)
+    dev = reopened.verify("one", 1)
+    reopened.verify("two", 1)
+    last = _import(reopened, _paper("fourth", "Ferns."))
+    with pytest.raises(ValueError, match="family"):
+        reopened.freeze(_request(last, "leak"))
+    (related,) = reopened.freeze(_request(last, "allowed", split="dev"))
+    assert related.members[0].family_key == dev.members[0].family_key
+
+
+@pytest.mark.parametrize("scenario", ["same-batch", "already-disputed", "damaged"])
+def test_rejected_reports_still_record_independent_development_exposure(
+    tmp_path, scenario
+):
+    store = _initial_splits(tmp_path)
+    three = _paper("three", "Ferns.")
+    if scenario == "already-disputed":
+        with pytest.raises(ValueError):
+            store.observe_rejected(
+                _import(store, _bridge("bridge", ("one", "two", "three")), excluded=1)
+            )
+        report = _import(store, three)
+    else:
+        bad = (
+            _bridge()
+            if scenario == "same-batch"
+            else dict(_bridge("bad", ("unknown",)), full_text=None)
+        )
+        report = _import(store, bad, three, excluded=1)
+    with pytest.raises(ValueError):
+        store.record_development_contact(report)
+    for item in store.family_conflicts():
+        if item["kind"] == "family_link":
+            store.review_conflict(_decision(item["conflict_digest"]))
+    reopened = _open(tmp_path)
+    clean = _import(reopened, three)
+    with pytest.raises(ValueError, match="family"):
+        reopened.freeze(_request(clean, "leak"))
+    (dev,) = reopened.freeze(_request(clean, "related", split="dev"))
+    assert dev.split == "dev"
+
+
+def test_reporting_a_new_exposure_after_a_dismissal_requires_a_new_decision(tmp_path):
+    store = _initial_splits(tmp_path)
+    report = _import(store, _paper("two", "Dunes."))
+    with pytest.raises(ValueError):
+        store.record_development_contact(report)
+    (first,) = store.family_conflicts()
+    store.review_conflict(_decision(first["conflict_digest"]))
+    store.verify("two", 1)
+    for _ in range(2):
+        with pytest.raises(ValueError):
+            store.record_development_contact(report)
+    assert sorted(item["status"] for item in store.family_conflicts()) == [
+        "false_link",
+        "pending",
+    ]
+    with pytest.raises(ValueError, match="overlap pending"):
+        _open(tmp_path).verify("two", 1)
+
+
 def test_same_batch_direct_disputes_are_adjudicated_independently(tmp_path):
     store = _open(tmp_path)
     for key, text, split in (
