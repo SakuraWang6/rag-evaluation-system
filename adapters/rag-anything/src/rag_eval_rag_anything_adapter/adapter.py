@@ -9,7 +9,7 @@ import importlib.util
 import json
 import os
 import subprocess
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -33,7 +33,6 @@ from rag_eval.contracts.native import (
 )
 from rag_eval.contracts.observation import (
     AdapterRunResultV2,
-    ContentObservation,
     ObservationStatus,
 )
 from rag_eval.contracts.wire import WorkerIdentityV2
@@ -162,6 +161,16 @@ class Runtime(Protocol):
     ) -> str | None: ...
 
     async def close(self) -> None: ...
+
+
+def _query_observer(
+    runtime: Runtime, config: RAGAnythingAdapterConfig
+) -> Callable[..., Awaitable[RuntimeQueryCapture]] | None:
+    """A same-query answer can be observed even if the catalog could not be read."""
+    if config.query_mode != "naive" or config.enable_vlm_query:
+        return None
+    observer = getattr(runtime, "query_with_observation", None)
+    return observer if callable(observer) else None
 
 
 class OfficialRAGAnythingRuntime:
@@ -781,11 +790,6 @@ class RAGAnythingAdapter:
         ingestion = await self._ingest_document(original_docx)
         runtime = self._require_prepared()[0]
         runtime_config = self._require_prepared()[1]
-        query_observation_supported = (
-            callable(getattr(runtime, "query_with_observation", None))
-            and runtime_config.query_mode == "naive"
-            and not runtime_config.enable_vlm_query
-        )
         source, runtime_profile, observation = build_prepared_identities(
             document=original_docx,
             runtime_config=runtime_config.model_dump(mode="json"),
@@ -795,7 +799,7 @@ class RAGAnythingAdapter:
             ingestion_observation_supported=(
                 self._native_observation_status != ObservationStatus.UNSUPPORTED
             ),
-            query_observation_supported=query_observation_supported,
+            query_observation_supported=_query_observer(runtime, runtime_config) is not None,
         )
         if self._native_observation_snapshot is not None:
             snapshot = self._native_observation_snapshot
@@ -988,26 +992,16 @@ class RAGAnythingAdapter:
             }
         )
         started = monotonic()
-        query_with_observation = getattr(runtime, "query_with_observation", None)
-        query_observation_supported = (
-            prepared_system.observation_profile.capabilities.candidate_retrieval
-        )
-        capture: RuntimeQueryCapture | None = None
-        if (
-            self._native_observation_snapshot is not None
-            and query_observation_supported
-            and callable(query_with_observation)
-        ):
-            observed = await query_with_observation(
+        query_with_observation = _query_observer(runtime, config)
+        if query_with_observation is not None:
+            capture = await query_with_observation(
                 request.question,
                 mode=config.query_mode,
                 generate_answer=request.generate_answer,
                 options=options,
             )
-            if not isinstance(observed, RuntimeQueryCapture):
+            if not isinstance(capture, RuntimeQueryCapture):
                 raise TypeError("runtime query observation has an invalid type")
-            capture = observed
-            answer = capture.answer
         else:
             answer = await runtime.query(
                 request.question,
@@ -1015,26 +1009,26 @@ class RAGAnythingAdapter:
                 generate_answer=request.generate_answer,
                 options=options,
             )
-            if self._native_observation_snapshot is not None:
-                capture = RuntimeQueryCapture.unavailable(
-                    answer=answer,
-                    reason=(
-                        "RAG-Anything profile does not expose verifiable "
-                        "same-execution query stages"
-                    ),
-                    status=(
-                        ObservationStatus.UNOBSERVED
-                        if query_observation_supported
-                        else ObservationStatus.UNSUPPORTED
-                    ),
-                    query_parameters={
-                        "mode": config.query_mode,
-                        "top_k": options["top_k"],
-                        "chunk_top_k": options["chunk_top_k"],
-                        "max_total_tokens": options["max_total_tokens"],
-                    },
-                )
+            capture = RuntimeQueryCapture.unavailable(
+                answer=answer,
+                reason=(
+                    "RAG-Anything profile does not expose verifiable "
+                    "same-execution query stages"
+                ),
+                status=(
+                    ObservationStatus.UNOBSERVED
+                    if prepared_system.observation_profile.capabilities.candidate_retrieval
+                    else ObservationStatus.UNSUPPORTED
+                ),
+                query_parameters={
+                    "mode": config.query_mode,
+                    "top_k": options["top_k"],
+                    "chunk_top_k": options["chunk_top_k"],
+                    "max_total_tokens": options["max_total_tokens"],
+                },
+            )
         elapsed = monotonic() - started
+        snapshot = self._native_observation_snapshot
         telemetry = {
             "latency": {"native_query_latency": elapsed},
             "native_query_executions": 1,
@@ -1042,24 +1036,18 @@ class RAGAnythingAdapter:
             "index_fingerprint": self._index_fingerprint,
             "retrieval_observability": (
                 capture.observation_status.value
-                if capture is not None
+                if snapshot is not None
                 else self._native_observation_status.value
             ),
         }
-        snapshot = self._native_observation_snapshot
         if snapshot is None:
             return unavailable_native_result(
                 prepared=prepared_system,
                 query=request,
                 status=self._native_observation_status,
                 reason=self._native_observation_reason,
-                answer=ContentObservation.observed(answer) if isinstance(answer, str) else None,
+                answer=capture.answer_observation,
                 telemetry=telemetry,
-            )
-        if capture is None:
-            capture = RuntimeQueryCapture.unavailable(
-                answer=answer,
-                reason="same-execution native query observation is unavailable",
             )
         try:
             result = build_native_run_result_v2(
@@ -1112,11 +1100,7 @@ class RAGAnythingAdapter:
                 system_version=runtime.system_version,
                 core_version=runtime.core_version,
                 adapter_version=ADAPTER_VERSION,
-                query_observation_supported=(
-                    callable(getattr(runtime, "query_with_observation", None))
-                    and config.query_mode == "naive"
-                    and not config.enable_vlm_query
-                ),
+                query_observation_supported=_query_observer(runtime, config) is not None,
             )
         except (OSError, TypeError, ValueError, RuntimeError) as exc:
             self._native_observation_status = ObservationStatus.CORRUPTED

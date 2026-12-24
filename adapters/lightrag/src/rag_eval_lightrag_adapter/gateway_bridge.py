@@ -8,6 +8,7 @@ request context. Nested extraction and embedding requests may run in parallel.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 import secrets
 import socket
@@ -15,7 +16,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from contextvars import Context, copy_context
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from aiohttp import web
 from rag_eval.managed.gateway import (
@@ -35,12 +36,43 @@ _ROLES = ("extract", "keyword", "query", "vlm")
 
 
 @dataclass
+class AnswerCompletion:
+    """Only a single answer-role response can certify the returned text."""
+
+    stop_reason: Literal["stop", "length", "unknown"] | None = None
+    _completed_digest: bytes | None = field(default=None, repr=False)
+
+    def record(self, choice: dict[str, Any]) -> None:
+        reason = choice.get("finish_reason")
+        if self.stop_reason is not None:
+            self.stop_reason = "unknown"
+        elif reason == "length":
+            self.stop_reason = "length"
+        elif reason == "stop":
+            self.stop_reason = "stop"
+            self._completed_digest = hashlib.sha256(
+                choice["message"]["content"].encode()
+            ).digest()
+        else:
+            self.stop_reason = "unknown"
+
+    def reason_for(self, answer: object) -> str | None:
+        # Native post-processing can shorten the provider's completed text.
+        if self.stop_reason == "stop" and (
+            not isinstance(answer, str)
+            or hashlib.sha256(answer.encode()).digest() != self._completed_digest
+        ):
+            return "unknown"
+        return self.stop_reason
+
+
+@dataclass
 class _Operation:
     context: Context | None
     failure: GatewayFailure | None = None
     pending: int = 0
     routes: set[str] = field(default_factory=set)
-    answered: bool = False
+    answer: AnswerCompletion = field(default_factory=AnswerCompletion)
 
 
 class NativeGateway:
@@ -161,7 +193,7 @@ class NativeGateway:
         mount: bool = False,
         require_chat: bool = False,
         require_answer: bool = False,
-    ) -> AsyncIterator[None]:
+    ) -> AsyncIterator[AnswerCompletion]:
         if not mount:
             require_gateway_permit()
         async with self._lock:
@@ -170,14 +202,14 @@ class NativeGateway:
             op = _Operation(None if mount else copy_context())
             self._active = op
             try:
-                yield
+                yield op.answer
                 if op.failure:
                     raise op.failure
                 if (
                     op.pending
                     or (not mount and _EMBED not in op.routes)
                     or (require_chat and _CHAT not in op.routes)
-                    or (require_answer and not op.answered)
+                    or (require_answer and op.answer.stop_reason is None)
                 ):
                     raise GatewayFailure(indeterminate=True)
             except BaseException as exc:
@@ -233,7 +265,8 @@ class NativeGateway:
             )
             _validate_response(route, body, data, binding)
             op.routes.add(route)
-            op.answered |= answering
+            if answering:
+                op.answer.record(data["choices"][0])
             return web.json_response(data)
         except GatewayFailure as exc:
             if op.failure is None or exc.code == "gateway_indeterminate":

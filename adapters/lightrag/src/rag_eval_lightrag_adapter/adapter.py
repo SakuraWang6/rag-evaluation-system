@@ -1011,11 +1011,13 @@ class LightRAGAdapter:
         payload.update(generation_payload(config, request.generation_options))
         started = monotonic()
         endpoint = "/query" if request.generate_answer else "/query/data"
+        stop_reason = None
         if self._gateway:
             async with self._gateway.operation(
                 require_chat=config.uses_kg, require_answer=request.generate_answer
-            ):
+            ) as completion:
                 response = await self._post_json(endpoint, payload)
+            stop_reason = completion.reason_for(response.get("response"))
         elif managed_call():
             raise ValueError("managed LightRAG transport was not initialized")
         else:
@@ -1024,7 +1026,9 @@ class LightRAGAdapter:
         text = response.get("response") if request.generate_answer else None
         answer = (
             ContentObservation.generated(
-                text, truncated=response.get("response_truncated", False)
+                text,
+                truncated=response.get("response_truncated"),
+                stop_reason=stop_reason,
             )
             if isinstance(text, str)
             else None

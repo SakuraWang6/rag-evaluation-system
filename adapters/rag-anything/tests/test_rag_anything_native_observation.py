@@ -48,6 +48,7 @@ from rag_eval.evaluation.unified.models import (
     UnifiedEvaluationResult,
 )
 from rag_eval.evaluation.unified.scorer import evaluate_unified_trace
+from rag_eval.review_policy import can_review_answer, support_unavailable_reason
 from rag_eval.runs.plans import digest_json
 from rag_eval_rag_anything_adapter.adapter import (
     OfficialRAGAnythingRuntime,
@@ -242,7 +243,9 @@ class ObservedRuntime:
     system_version = "1.3.1"
     core_version = "1.4.16"
 
-    def __init__(self, ingestion: RuntimeIngestionCapture, *, truncated: bool = False) -> None:
+    def __init__(
+        self, ingestion: RuntimeIngestionCapture, *, truncated: bool | None = False
+    ) -> None:
         self.ingestion = ingestion
         self.truncated = truncated
         self.model_digests = {"llm": "sha256:model"}
@@ -288,7 +291,7 @@ class ObservedRuntime:
                 "metadata": {"query_mode": "naive"},
                 "llm_response": {
                     "content": "42 ms",
-                    "truncated": self.truncated,
+                    **({"truncated": self.truncated} if self.truncated is not None else {}),
                     "is_streaming": False,
                     "response_iterator": None,
                 },
@@ -477,6 +480,7 @@ async def test_native_query_observation_failure_does_not_change_answer() -> None
 
     assert capture.answer == "native answer"
     assert capture.observation_status == ObservationStatus.CORRUPTED
+    assert capture.answer_observation.completeness == ObservationCompleteness.UNKNOWN
     assert capture.reason == "native query observation capture failed: aquery_llm_capture:TypeError"
     assert rag.lightrag.calls == 1
     assert rag.lightrag.chunks_vdb.calls == 1
@@ -488,7 +492,7 @@ async def _observe_paragraphs(
     document: OriginalDocumentV2,
     ingestion: RuntimeIngestionCapture,
     *,
-    truncated: bool = False,
+    truncated: bool | None = False,
 ) -> AdapterRunResultV2:
     runtime = ObservedRuntime(ingestion, truncated=truncated)
 
@@ -518,6 +522,29 @@ async def _observe_paragraphs(
     assert observed.trace.final_context.observation_status == ObservationStatus.OBSERVED
     assert runtime.query_calls == 1
     return observed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "truncated, expected",
+    [pytest.param(None, "unknown", id="no-marker"), pytest.param(False, "complete", id="complete")],
+)
+async def test_native_answer_grading_requires_completion_evidence(
+    monkeypatch, tmp_path, evaluate_native_result, truncated, expected
+):
+    context, document, ingestion = _write_native_inputs(tmp_path)
+    result = await _observe_paragraphs(
+        monkeypatch, context, document, ingestion, truncated=truncated
+    )
+    case = evaluate_native_result(
+        result, _paragraph_gold(document), adapter_id="rag-anything", depth=5
+    )
+    complete = expected == ObservationCompleteness.COMPLETE
+    assert result.trace.answer.completeness == expected
+    assert case.answer_judgment.value == ("correct" if complete else None)
+    assert can_review_answer(case) == complete
+    assert support_unavailable_reason(case) == (None if complete else "answer_unavailable")
+    assert case.evaluation.metric("ranked_complete_evidence_recall@5").value == 1
 
 
 @pytest.mark.asyncio
@@ -957,6 +984,7 @@ async def test_non_naive_profile_keeps_answer_but_marks_stages_unsupported(
     observed = await adapter.query(prepared, _query())
     assert observed.trace.answer.content == "42 ms"
     assert observed.trace.answer.observation_status == ObservationStatus.OBSERVED
+    assert observed.trace.answer.completeness == ObservationCompleteness.UNKNOWN
     assert (
         observed.trace.raw_retrieval.observation_status
         == ObservationStatus.UNSUPPORTED
@@ -972,6 +1000,46 @@ async def test_non_naive_profile_keeps_answer_but_marks_stages_unsupported(
     assert not prepared.observation_profile.capabilities.candidate_retrieval
     assert prepared.observation_profile.capabilities.ingestion_catalog
     assert runtime.query_calls == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("catalog", ["missing", "corrupt"])
+async def test_missing_ingestion_proof_does_not_erase_native_truncation(
+    tmp_path, monkeypatch, evaluate_native_result, catalog
+):
+    context, document, ingestion = _write_native_inputs(tmp_path)
+
+    class NoCatalog(ObservedRuntime):
+        async def observe_ingestion_catalog(self):
+            raise ValueError("invalid catalog")
+
+        async def query(self, *_args, **_kwargs):
+            self.query_calls += 1
+            return "42 ms"
+
+    runtime = NoCatalog(ingestion, truncated=True)
+    if catalog == "missing":
+        runtime.observe_ingestion_catalog = None
+
+    async def create(*_args, **_kwargs):
+        return runtime
+
+    monkeypatch.setattr(OfficialRAGAnythingRuntime, "create", create)
+    adapter = RAGAnythingAdapter()
+    prepared = await _prepare_direct(adapter, context, document, {"query_mode": "naive"})
+    result = await adapter.query(prepared, _query())
+    case = evaluate_native_result(
+        result, _paragraph_gold(document), adapter_id="rag-anything", depth=5
+    )
+    assert runtime.query_calls == 1
+    assert result.trace.answer.content == "42 ms"
+    assert result.trace.answer.completeness == ObservationCompleteness.TRUNCATED
+    assert result.trace.answer.diagnostics["stop_reason"] == "length"
+    assert result.telemetry["retrieval_observability"] == (
+        "unsupported" if catalog == "missing" else "corrupted"
+    )
+    assert case.answer_judgment.status == "unavailable"
+    assert case.evaluation.metric("ranked_complete_evidence_recall@5").value is None
 
 
 @pytest.mark.asyncio
@@ -1017,6 +1085,7 @@ async def test_native_wire_v2_answer_only_fallback_remains_typed_and_usable(
 
     assert observed.trace.answer.content == "42 ms"
     assert observed.trace.answer.observation_status == ObservationStatus.OBSERVED
+    assert observed.trace.answer.completeness == ObservationCompleteness.UNKNOWN
     assert (
         observed.trace.raw_retrieval.observation_status
         == ObservationStatus.UNSUPPORTED
@@ -1067,6 +1136,7 @@ async def test_native_wire_v2_answer_only_fallback_remains_typed_and_usable(
 
     assert answer_only.trace.answer.content == "answer without observation hooks"
     assert answer_only.trace.answer.observation_status == ObservationStatus.OBSERVED
+    assert answer_only.trace.answer.completeness == ObservationCompleteness.UNKNOWN
     assert (
         answer_only.trace.ingestion_catalog.observation_status
         == ObservationStatus.UNSUPPORTED

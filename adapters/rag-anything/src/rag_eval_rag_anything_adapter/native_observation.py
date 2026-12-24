@@ -109,11 +109,12 @@ class RuntimeQueryCapture:
         if not isinstance(self.answer, str):
             return None
         response = (self.query_result or {}).get("llm_response")
-        if not isinstance(response, Mapping) or response.get("content") != self.answer:
-            return ContentObservation.observed(self.answer)
-        return ContentObservation.generated(
-            self.answer, truncated=response.get("truncated", False)
+        truncated = (
+            response.get("truncated")
+            if isinstance(response, Mapping) and response.get("content") == self.answer
+            else None
         )
+        return ContentObservation.generated(self.answer, truncated=truncated)
 
     @classmethod
     def observed(

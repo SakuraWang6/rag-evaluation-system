@@ -10,9 +10,11 @@ from uuid import UUID
 import httpx
 import pytest
 import pytest_asyncio
+import test_lightrag_modes as modes
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 from rag_eval.managed.gateway import GatewayFailure, gateway_scope
+from rag_eval.review_policy import can_review_answer, support_unavailable_reason
 from rag_eval.runs.plans import digest_json
 from rag_eval_lightrag_adapter.adapter import (
     LightRAGAdapter,
@@ -21,6 +23,8 @@ from rag_eval_lightrag_adapter.adapter import (
     resolve_config,
 )
 from rag_eval_lightrag_adapter.gateway_bridge import NativeGateway, _validate_response
+
+native_adapter = modes.target
 
 CHAT = {"model": "chat", "messages": [{"role": "user", "content": "question"}]}
 EMBED = {"model": "embed", "input": ["passage"], "encoding_format": "float"}
@@ -35,6 +39,24 @@ MODELS = {
 }
 ROLES = ("extract", "keyword", "query", "vlm")
 CONFIG = {"model": MODELS, "embedding_dimension": len(VECTOR)}
+
+
+def _runtime_identity(endpoint):
+    identity = {
+        "binding": "openai",
+        "host": endpoint,
+        "model": "chat",
+        "is_cross_provider": False,
+    }
+    return {
+        **{key: value for key, value in MODELS.items() if not key.startswith("query_")},
+        "llm_binding_host": endpoint,
+        "embedding_binding_host": endpoint,
+        "role_llm_config": {
+            role: {**identity, "metadata": {**identity, "provider_options": {}}}
+            for role in ROLES
+        },
+    }
 
 
 @pytest.fixture
@@ -98,29 +120,152 @@ class Controller:
 
 
 @pytest_asyncio.fixture
-async def bridge(bindings):
+async def control_plane():
     control = Controller()
     app = web.Application()
     app.router.add_post("/{path:.*}", control.receive)
     async with TestServer(app, host="127.0.0.1") as server:
         control.url = str(server.make_url("/")).rstrip("/")
-        gateway = NativeGateway()
-        # A listener outlives the RPC that starts it. Its original permit
-        # must never become the default for subsequent requests.
-        with control.scope("startup"):
-            await gateway.start()
+        yield control
+
+
+@pytest_asyncio.fixture
+async def bridge(bindings, control_plane):
+    control = control_plane
+    gateway = NativeGateway()
+    # A listener outlives the RPC that starts it. Its original permit
+    # must never become the default for subsequent requests.
+    with control.scope("startup"):
+        await gateway.start()
+    try:
+        env = {}
+        gateway.configure(env, resolve_config(CONFIG))
+        async with httpx.AsyncClient(
+            base_url=gateway.endpoint + "/",
+            headers={"Authorization": "Bearer " + env["LLM_BINDING_API_KEY"]},
+            trust_env=False,
+        ) as child:
+            yield gateway, child, control
+    finally:
+        control.allow_chat.set()
+        await gateway.close()
+
+
+@pytest_asyncio.fixture
+async def managed_query(bindings, control_plane, native_adapter, tmp_path):
+    """Replace only the native child and drive its real loopback transport."""
+    adapter = native_adapter()
+    document = modes._document(tmp_path / "source")
+    env = {}
+
+    async def start(_root):
+        adapter._gateway.configure(env, resolve_config(CONFIG))
+        return {"configuration": _runtime_identity(env["LLM_BINDING_HOST"])}
+
+    async with httpx.AsyncClient(trust_env=False) as native:
+
+        async def call(role, route, body):
+            response = await native.post(
+                env["LLM_BINDING_HOST"] + route,
+                headers={"Authorization": "Bearer " + env[role + "_BINDING_API_KEY"]},
+                json=body,
+            )
+            response.raise_for_status()
+            return response.json()
+
+        async def index(_track):
+            await call("EMBEDDING", "/embeddings", EMBED)
+
+        async def chat(role, metadata):
+            choice = {"message": {"content": "25%"}, **metadata}
+            control_plane.response = web.json_response(
+                {"model": "chat", "choices": [choice]}
+            )
+            reply = await call(role, "/chat/completions", CHAT)
+            assert reply["choices"] == [choice]
+            return reply["choices"][0]["message"]["content"]
+
+        async def run(replies, native_truncated, *, native_answer=None):
+            async def query(_path, _payload):
+                await call("EMBEDDING", "/embeddings", EMBED)
+                for metadata in replies:
+                    answer = await chat("QUERY_LLM", metadata)
+                # Non-answer roles must not overwrite the query's evidence.
+                await chat("KEYWORD_LLM", {"finish_reason": "stop"})
+                return {
+                    **modes._response(adapter),
+                    "response": answer if native_answer is None else native_answer,
+                    "response_truncated": native_truncated,
+                }
+
+            adapter._post_json.side_effect = query
+            with control_plane.scope("query"):
+                return await adapter.query(prepared, modes.REQUEST)
+
+        adapter._start_server.side_effect = start
+        adapter._wait_for_ingestion.side_effect = index
         try:
-            env = {}
-            gateway.configure(env, resolve_config(CONFIG))
-            async with httpx.AsyncClient(
-                base_url=gateway.endpoint + "/",
-                headers={"Authorization": "Bearer " + env["LLM_BINDING_API_KEY"]},
-                trust_env=False,
-            ) as child:
-                yield gateway, child, control
+            with control_plane.scope("prepare"):
+                prepared = await adapter.prepare(
+                    document, modes._config(tmp_path / "work", CONFIG)
+                )
+            yield run, modes._gold(document)
         finally:
-            control.allow_chat.set()
-            await gateway.close()
+            await adapter.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "replies, native_truncated, expected",
+    [
+        pytest.param([{"finish_reason": None}], False, "unknown", id="null"),
+        pytest.param([{}], False, "unknown", id="missing"),
+        pytest.param(
+            [{"finish_reason": "private-stop"}], False, "unknown", id="unknown"
+        ),
+        pytest.param([{"finish_reason": "stop"}], False, "complete", id="stop"),
+        pytest.param([{"finish_reason": "length"}], False, "truncated", id="length"),
+        pytest.param([{"finish_reason": "stop"}], True, "truncated", id="native-limit"),
+        pytest.param(
+            [{"finish_reason": "length"}, {"finish_reason": "stop"}],
+            False,
+            "unknown",
+            id="multiple-answer-calls",
+        ),
+    ],
+)
+async def test_query_role_completion_reaches_real_adapter_grading(
+    managed_query, evaluate_native_result, replies, native_truncated, expected
+):
+    run, gold = managed_query
+    result = await run(replies, native_truncated)
+    case = evaluate_native_result(result, gold, adapter_id="lightrag", depth=20)
+    assert case.evaluation.metric("ranked_complete_evidence_recall@5").value == 1
+    assert result.trace.answer.content == "25%"
+    assert result.trace.answer.completeness == expected
+    assert "private-stop" not in result.model_dump_json()
+    complete = expected == "complete"
+    assert case.answer_judgment.status == ("observed" if complete else "unavailable")
+    assert case.answer_judgment.value == ("correct" if complete else None)
+    assert can_review_answer(case) == complete
+    assert support_unavailable_reason(case) == (
+        None if complete else "answer_unavailable"
+    )
+
+
+@pytest.mark.asyncio
+async def test_query_role_stop_cannot_certify_changed_native_answer(
+    managed_query, evaluate_native_result
+):
+    run, gold = managed_query
+    result = await run([{"finish_reason": "stop"}], False, native_answer="25")
+    case = evaluate_native_result(result, gold, adapter_id="lightrag", depth=20)
+    assert result.trace.answer.content == "25"
+    assert result.trace.answer.completeness == "unknown"
+    assert case.answer_judgment.status == "unavailable"
+    assert not can_review_answer(case)
+    assert support_unavailable_reason(case) == "answer_unavailable"
+    assert case.evaluation.metric("ranked_complete_evidence_recall@5").value == 1
 
 
 @pytest.mark.asyncio
@@ -486,24 +631,7 @@ async def test_managed_environment_and_health_pin_all_native_roles(
         "model_transport": "gateway",
         "managed_models_digest": digest_json(bindings),
     }
-    role_identity = {
-        "binding": "openai",
-        "host": gateway.endpoint,
-        "model": "chat",
-        "is_cross_provider": False,
-    }
-    runtime = {
-        **{key: value for key, value in MODELS.items() if not key.startswith("query_")},
-        "llm_binding_host": gateway.endpoint,
-        "embedding_binding_host": gateway.endpoint,
-        "role_llm_config": {
-            role: {
-                **role_identity,
-                "metadata": {**role_identity, "provider_options": {}},
-            }
-            for role in ROLES
-        },
-    }
+    runtime = _runtime_identity(gateway.endpoint)
     assert gateway.verify_runtime(runtime) == MODELS
     for key in (
         "llm_model",

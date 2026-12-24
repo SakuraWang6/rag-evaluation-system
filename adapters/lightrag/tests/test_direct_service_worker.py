@@ -19,7 +19,7 @@ from rag_eval.contracts.native import (
     PreparedSystemV2,
     ResolvedAdapterConfigV2,
 )
-from rag_eval.contracts.observation import ObservationStatus
+from rag_eval.contracts.observation import ObservationCompleteness, ObservationStatus
 from rag_eval.runs.plans import digest_json
 from rag_eval.worker.app import create_worker_app
 from rag_eval.worker.client import WorkerClient, WorkerRemoteError
@@ -157,6 +157,7 @@ def test_direct_worker_probes_before_prepare_and_keeps_external_identity(
     result = client.query(prepared, QUERY)
     assert result.system_version == health.identity.system_version
     assert result.trace.answer.content == "42 ms"
+    assert result.trace.answer.completeness == ObservationCompleteness.UNKNOWN
     assert (
         result.trace.raw_retrieval.observation_status == ObservationStatus.UNSUPPORTED
     )
