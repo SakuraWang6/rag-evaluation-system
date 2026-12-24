@@ -12,8 +12,8 @@ import type {
 
 const descriptor = {
   metric_id: 'ranked_metric@5',
-  scorer_id: 'unified',
-  scorer_version: '2.0',
+  scorer_id: 'canonical-unified-evidence',
+  scorer_version: '2.1',
   scorer_digest: `sha256:${'0'.repeat(64)}`,
   aggregation: 'canonical_extent_union',
   stage: 'ranked' as const,

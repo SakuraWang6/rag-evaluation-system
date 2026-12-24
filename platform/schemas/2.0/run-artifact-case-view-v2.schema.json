@@ -1300,8 +1300,8 @@
           "type": "string"
         },
         "scorer_version": {
-          "const": "2.0",
-          "default": "2.0",
+          "const": "2.1",
+          "default": "2.1",
           "title": "Scorer Version",
           "type": "string"
         },
@@ -1612,8 +1612,8 @@
           "type": "string"
         },
         "scorer_version": {
-          "const": "2.0",
-          "default": "2.0",
+          "const": "2.1",
+          "default": "2.1",
           "title": "Scorer Version",
           "type": "string"
         },

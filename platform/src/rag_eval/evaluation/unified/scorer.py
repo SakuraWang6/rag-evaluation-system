@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 
+from rag_eval.contracts import intervals
 from rag_eval.contracts.benchmark import BenchmarkAnswerV2, BenchmarkGoldV2
 from rag_eval.contracts.observation import StageName, UnifiedTrace
 from rag_eval.evaluation import answers
@@ -37,7 +38,7 @@ def scorer_source_digest() -> str:
         digest.update(value.encode("utf-8"))
         digest.update(b"\0")
     root = Path(__file__).parent
-    for path in sorted(root.glob("*.py")):
+    for path in (*sorted(root.glob("*.py")), Path(intervals.__file__)):
         digest.update(path.name.encode("utf-8"))
         digest.update(b"\0")
         digest.update(path.read_bytes())

@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from rag_eval.contracts.canonical import SourceSpan, canonical_json
+from rag_eval.contracts.intervals import merged_intervals
 from rag_eval.contracts.native import OriginalDocumentV2
 from rag_eval.contracts.observation import (
     AdapterCapabilitiesV2,
@@ -53,7 +54,6 @@ from rag_eval.contracts.observation import (
     TransformationRecord,
     UnifiedTrace,
     ValidationReceipt,
-    merged_intervals,
 )
 
 from rag_eval_lightrag_adapter.canonical_provenance import (

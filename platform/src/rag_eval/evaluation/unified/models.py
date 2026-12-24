@@ -16,7 +16,7 @@ from rag_eval.contracts.observation import StageName
 
 UNIFIED_EVALUATION_SCHEMA_VERSION = "2.0"
 UNIFIED_SCORER_ID = "canonical-unified-evidence"
-UNIFIED_SCORER_VERSION = "2.0"
+UNIFIED_SCORER_VERSION = "2.1"
 FORMAL_CORE_METRIC_IDS = (
     "ranked_evidence_coverage@1",
     "ranked_complete_evidence_recall@1",

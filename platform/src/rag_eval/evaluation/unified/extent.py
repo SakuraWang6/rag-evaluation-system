@@ -6,12 +6,12 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 
 from rag_eval.contracts.canonical import canonical_json
+from rag_eval.contracts.intervals import merged_intervals
 from rag_eval.contracts.observation import (
     CanonicalExtent,
     ExtentUnit,
     PhysicalCellFootprint,
     ProvenanceEdge,
-    merged_intervals,
 )
 
 UnitKey = tuple[str, str, str]

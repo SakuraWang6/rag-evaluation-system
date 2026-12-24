@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from rag_eval.contracts.canonical import SourceSpan, canonical_json
+from rag_eval.contracts.intervals import merged_intervals
 from rag_eval.contracts.native import OriginalDocumentV2
 from rag_eval.contracts.observation import (
     AdapterCapabilitiesV2,
@@ -49,7 +50,6 @@ from rag_eval.contracts.observation import (
     StageTransitionMode,
     UnifiedTrace,
     ValidationReceipt,
-    merged_intervals,
 )
 
 ADAPTER_ID = "rag-anything"

@@ -7,7 +7,6 @@ do not import Benchmark Gold, scoring policy, or a concrete RAG integration.
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Iterable
 from enum import StrEnum
 from typing import Any, Literal
 
@@ -380,19 +379,6 @@ def _extent_digest(extent_kind: str, units: tuple[ExtentUnit, ...]) -> str:
             "units": sorted(units, key=_extent_unit_key),
         }
     )
-
-
-def merged_intervals(
-    intervals: Iterable[tuple[int, int]],
-) -> tuple[tuple[int, int], ...]:
-    """Normalize half-open ranges in a single coordinate system."""
-    result: list[list[int]] = []
-    for start, end in sorted(intervals):
-        if not result or start > result[-1][1]:
-            result.append([start, end])
-        else:
-            result[-1][1] = max(result[-1][1], end)
-    return tuple((start, end) for start, end in result)
 
 
 class CanonicalExtent(ObservationModel):

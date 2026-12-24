@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import inspect
 from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
+
 from rag_eval.contracts.benchmark import (
     BenchmarkAnswerKindV2,
     BenchmarkAnswerV2,
@@ -17,6 +19,7 @@ from rag_eval.contracts.benchmark import (
     BenchmarkSourceIdentityV2,
 )
 from rag_eval.contracts.canonical import CanonicalObjectType, SourceSpan
+from rag_eval.contracts.intervals import merged_intervals
 from rag_eval.contracts.observation import (
     AdapterCapabilitiesV2,
     CanonicalExtent,
@@ -53,6 +56,7 @@ from rag_eval.evaluation.unified import (
     evaluate_unified_trace,
 )
 from rag_eval.evaluation.unified.extent import extent_coverage
+from rag_eval.evaluation.unified.scorer import scorer_source_digest
 
 SHA_A = "a" * 64
 SHA_B = "b" * 64
@@ -624,6 +628,21 @@ def _text_ranges(*ranges: tuple[int, int]) -> CanonicalExtent:
     )
 
 
+def test_unified_scorer_identity_covers_shared_interval_rules(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rules = Path(inspect.getfile(merged_intervals))
+    before = scorer_source_digest()
+    read = Path.read_bytes
+
+    def changed(path: Path) -> bytes:
+        source = read(path)
+        return source + b"# new interval rules" if path == rules else source
+
+    monkeypatch.setattr(Path, "read_bytes", changed)
+    assert scorer_source_digest() != before
+
+
 @pytest.mark.parametrize("selected", [0, 1], ids=["first", "second"])
 def test_disjoint_gold_ranges_at_the_same_coordinate_count_both_halves(selected: int) -> None:
     expected = _text_ranges((0, 2), (4, 6))
@@ -647,6 +666,7 @@ def test_disjoint_gold_ranges_at_the_same_coordinate_count_both_halves(selected:
     )
 
     result = evaluate_unified_trace(_gold(("gold-a",)), trace, profile=_profile(2))
+    assert result.scorer_version == "2.1"
     assert _metric(result, "candidate_evidence_coverage@2").value == 1.0
     assert _metric(result, "ranked_evidence_coverage@1").value == 0.5
     assert _metric(result, "ranked_complete_evidence_recall@1").value == 0.0
