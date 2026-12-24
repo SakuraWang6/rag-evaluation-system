@@ -1465,7 +1465,7 @@ class AuthoringWorkflow:
                     "candidate differs from the current Case or Gold. Edit and review again"
                 )
             if index is None:
-                target = self._target(dataset, candidate.target_id)
+                target = self._require_generation_eligible_target(dataset, candidate.target_id)
             elif candidate.target_id in index.targets:
                 target = self._eligible_target(index.targets[candidate.target_id])
             else:

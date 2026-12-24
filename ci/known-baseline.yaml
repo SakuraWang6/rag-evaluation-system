@@ -1,5 +1,5 @@
 schema_version: 2
-captured_at: "2026-12-25T00:46:53+08:00"
+captured_at: "2026-12-25T00:51:10+08:00"
 
 adapter_pytest:
   python: "3.11.15"
@@ -264,8 +264,9 @@ platform_pytest:
   pytest: "9.1.1"
   test_paths:
     - platform/tests
-  expected_collected: 2924
+  expected_collected: 2925
   required_passed_node_ids:
+    - "platform/tests/rag_eval_platform/test_authoring_transport.py::test_superseded_target_invalidates_the_same_single_and_batch_receipt"
     - "platform/tests/rag_eval_platform/test_adapter_observation_tck.py::test_length_limit_overrides_an_untruncated_envelope"
     - "platform/tests/rag_eval_platform/test_adapter_observation_tck.py::test_explicit_truncation_survives_an_unrecognized_provider_reason"
     - "platform/tests/rag_eval_platform/test_authoring_http_isolation.py::test_health_remains_available_while_an_editor_waits_for_publication[approve]"

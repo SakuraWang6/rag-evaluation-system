@@ -666,3 +666,30 @@ def test_regenerating_changed_gold_binds_the_actual_proposal_origin(
     assert history[-1].origin.configuration_digest == metadata["configuration_digest"]
     assert release.gold[0].origin_configuration_digest == metadata["configuration_digest"]
     assert KEY not in generated.text and upstream.url not in generated.text
+
+
+def test_superseded_target_invalidates_the_same_single_and_batch_receipt(tmp_path, upstream):
+    client, root, target, _ = _compatible(tmp_path, upstream)
+    candidate = _resolved(client, root, target, "延迟指标对应的数值是多少？")
+    candidate_id = candidate["candidate_id"]
+    upstream.answer_quality = True
+    created = client.post(
+        f"{root}/quality-jobs", json={**REMOTE, "candidate_ids": [candidate_id]}
+    )
+    assert created.status_code == 202, created.text
+    job = client.get(f"{root}/quality-jobs").json()[0]
+    assert job["state"] == "completed", job
+    batch = f"{root}/quality-jobs/{job['job_id']}/assessments"
+    single = f"{root}/candidates/{candidate_id}/quality-assessments"
+    (receipt,) = client.get(batch).json()
+    assert receipt["stale"] is False
+    assert receipt in client.get(single).json()
+
+    revision = client.post(
+        f"{root}/targets/{target.target_id}/revisions",
+        json={"reviewer": "editor", "reason": "correct the target scope"},
+    )
+    assert revision.status_code == 201, revision.text
+    stale = {**receipt, "stale": True}
+    assert client.get(batch).json() == [stale]
+    assert stale in client.get(single).json()
