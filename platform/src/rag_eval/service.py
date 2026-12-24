@@ -168,6 +168,8 @@ class PlatformService:
             if self.authoring is not None
             else None
         )
+        if self.formal_datasets is not None:
+            self.formal_datasets.recover_authoring_publications()
         self.portfolios = (
             BenchmarkPortfolioService(
                 paths.benchmark_portfolios,

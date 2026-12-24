@@ -9,7 +9,7 @@ import shutil
 import threading
 import uuid
 import zipfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -136,9 +136,14 @@ class AuthoringWorkspaceStore:
         self.mutation_lock = threading.RLock()
         self._local = threading.local()
         self._journals = root / ".pending"
+        self._recover_publication: Callable[[str], None] | None = None
         for journal in self._journals.glob("*.json"):
             with self.mutation(journal.stem):
                 pass
+
+    def bind_publication_recovery(self, recover: Callable[[str], None]) -> None:
+        """Resolve catalog/closure interruptions before admitting a new writer."""
+        self._recover_publication = recover
 
     @contextmanager
     def mutation(self, dataset_id: str) -> Iterator[None]:
@@ -150,6 +155,8 @@ class AuthoringWorkspaceStore:
                 WorkspaceCommit.model_validate_json(journal.read_bytes()).install(
                     self.workspace(key), journal
                 )
+            if self._recover_publication is not None:
+                self._recover_publication(key)
             yield
 
     @contextmanager
@@ -242,6 +249,17 @@ class AuthoringWorkspaceStore:
         current = dataset.model_copy(update={"updated_at": datetime.now(UTC)})
         self.save_model(workspace / "authoring.json", current)
         return current
+
+    def mark_formal_released(self, dataset_id: str, release_id: str) -> AuthoringDataset:
+        current = self.get(dataset_id)
+        if current.state in {AuthoringState.ARCHIVED, AuthoringState.DELETED}:
+            raise AuthoringStorageError("an archived workspace cannot be published")
+        if release_id in current.formal_release_ids and current.state == AuthoringState.FORMAL_RELEASED:
+            return current
+        return self.save(current.model_copy(update={
+            "state": AuthoringState.FORMAL_RELEASED,
+            "formal_release_ids": list(dict.fromkeys([*current.formal_release_ids, release_id])),
+        }))
 
     def delete_archived(self, authoring_dataset_id: str) -> None:
         """Permanently remove one explicitly archived local workspace.

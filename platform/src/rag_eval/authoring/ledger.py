@@ -38,6 +38,10 @@ class LedgerError(ValueError):
     """A formal Authoring state or immutability constraint was violated."""
 
 
+class LedgerConflictError(LedgerError):
+    """An existing immutable selection cannot be rebound."""
+
+
 class LedgerModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -781,8 +785,21 @@ class AuthoringLedger:
 
         root = self._root(dataset.authoring_dataset_id)
         path = root / "releases" / f"{safe_id(release_id)}.json"
-        if path.exists():
-            return AuthoringRelease.model_validate_json(path.read_text(encoding="utf-8"))
+        if self.store.exists(path):
+            marker = self.store.load_model(path, AuthoringRelease)
+            current = [self.current_case(dataset.authoring_dataset_id, key) for key in sorted(case_ids)]
+            gold_pins = tuple(
+                self.current_gold_for_case(dataset.authoring_dataset_id, case.case_id).gold_revision_id
+                for case in current
+            )
+            if (
+                marker.actor != actor
+                or marker.reason != reason
+                or marker.case_revision_ids != tuple(case.case_revision_id for case in current)
+                or marker.gold_revision_ids != gold_pins
+            ):
+                raise LedgerConflictError("this freeze already pins different revisions or a different actor")
+            return marker
         frozen_cases: list[CaseRevision] = []
         frozen_gold: list[GoldRevision] = []
         for case_id in sorted(case_ids):

@@ -10,12 +10,15 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shutil
 import zipfile
+from contextlib import ExitStack
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Lock
-from typing import Literal
+from typing import Literal, TypedDict
 
 from lxml import etree
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -32,11 +35,16 @@ from rag_eval.authoring.ledger import (
     EvidenceRole,
     GoldAnswer,
     GoldRevision,
+    LedgerConflictError,
     LedgerError,
     LifecycleState,
     Review,
 )
-from rag_eval.authoring.models import AuthoringDataset, BenchmarkTargetCandidate, CanonicalView
+from rag_eval.authoring.models import (
+    AuthoringDataset,
+    BenchmarkTargetCandidate,
+    CanonicalView,
+)
 from rag_eval.authoring.quality import (
     AUTHORING_QUALITY_POLICY_VERSION,
     AuditMethod,
@@ -54,8 +62,8 @@ from rag_eval.contracts.benchmark import (
     BenchmarkSourceIdentityV2,
     NativeBenchmarkReleaseV2,
     benchmark_case_selection_id,
-    native_canonical_catalog_bytes,
     native_benchmark_snapshot_digest,
+    native_canonical_catalog_bytes,
 )
 from rag_eval.contracts.canonical import (
     CANONICAL_GOLD_ELIGIBILITY_POLICY_IDENTITY,
@@ -71,7 +79,6 @@ from rag_eval.contracts.canonical import (
 from rag_eval.evaluation.answers import numeric_gold_targets
 from rag_eval.storage.atomic import atomic_write_bytes, atomic_write_json
 from rag_eval.storage.ids import safe_id
-
 
 QualityProfile = Literal["standard", "successor_pilot", "public_projection"]
 FORMAL_VALIDATOR_VERSION = "formal-dataset-validator/2.2"
@@ -284,6 +291,23 @@ class ReleaseOriginPin(FormalModel):
     source_document_ids: tuple[str, ...] = ()
 
 
+class _Publication(FormalModel):
+    """The first validated version binds the request and its complete output."""
+
+    input_digest: str
+    release_digest: str
+
+
+class _FrozenPayload(TypedDict):
+    cases: tuple[CaseRevision, ...]
+    gold: tuple[GoldRevision, ...]
+    case_history: dict[str, tuple[CaseRevision, ...]]
+    gold_history: dict[str, tuple[GoldRevision, ...]]
+    reviews: tuple[Review, ...]
+    approvals: tuple[Approval, ...]
+    adjudications: tuple[Adjudication, ...]
+
+
 class ReleaseLedgerState(FormalModel):
     ledger_selection_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
     source_event_ids: tuple[str, ...] = ()
@@ -483,7 +507,7 @@ class DatasetReleaseStore:
         self._canonical_cache: dict[str, tuple[str, CanonicalDocument]] = {}
         self._canonical_cache_lock = Lock()
 
-    def put(self, release: DatasetRelease) -> DatasetRelease:
+    def _existing(self, release: DatasetRelease) -> DatasetRelease | None:
         for existing in self.list(include_removed=True):
             if existing.dataset_id == release.dataset_id and existing.release_version == release.release_version:
                 if existing.release_digest != release.release_digest:
@@ -499,8 +523,70 @@ class DatasetReleaseStore:
             if existing.release_digest != release.release_digest:
                 raise FormalDatasetError("release ID collision")
             return existing
-        atomic_write_json(path, release.model_dump(mode="json"))
+        return None
+
+    def put(self, release: DatasetRelease) -> DatasetRelease:
+        existing = self._existing(release)
+        if existing is not None:
+            return existing
+        atomic_write_json(self.root / f"{release.release_id}.json", release.model_dump(mode="json"))
         return release
+
+    def install(self, staged: DatasetReleaseStore, release: DatasetRelease) -> DatasetRelease:
+        """Verify every destination before exposing any sidecar or catalog row."""
+        existing = self._existing(release)
+        if existing is not None:
+            return existing
+        destinations = []
+        for path in sorted(staged.root.rglob("*")):
+            if not path.is_file():
+                continue
+            target = self.root / path.relative_to(staged.root)
+            if target.is_symlink() or not target.parent.resolve().is_relative_to(self.root.resolve()):
+                raise FormalDatasetError("invalid snapshot destination")
+            if target.exists():
+                if _file_digest(target) != _file_digest(path):
+                    raise FormalDatasetError("immutable snapshot bytes conflict")
+            else:
+                destinations.append((path, target))
+        staged.put(release)
+        if staged.get(release.release_id) != release:
+            raise FormalDatasetError("staged catalog record differs from verified inputs")
+        marker = f"{release.release_id}.json"
+        with ExitStack() as undo:
+            for path, target in destinations:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                # The stage is on this volume. A hard link preserves ownership
+                # evidence across an abrupt exit, without replacing any writer.
+                target.hardlink_to(path)
+                undo.callback(target.unlink)
+            try:
+                (staged.root / marker).replace(self.root / marker)
+                return release
+            finally:
+                # The rename may have committed even when the caller saw an
+                # exception. Never roll back files referenced by a catalog row.
+                if (self.root / marker).is_file():
+                    undo.pop_all()
+
+    def discard_interrupted_stage(self, release_id: str, *, published: bool) -> None:
+        """Unlink only private stage files and their uncommitted, same-inode links."""
+        for stage in self.root.glob(f".prepare-{safe_id(release_id)}-*"):
+            if stage.is_symlink() or not stage.is_dir():
+                raise FormalDatasetError("invalid publication stage")
+            if not published:
+                for path in stage.rglob("*"):
+                    if not path.is_file() or path.is_symlink():
+                        continue
+                    dest = self.root / path.relative_to(stage)
+                    if (
+                        dest.is_file()
+                        and not dest.is_symlink()
+                        and dest.resolve().is_relative_to(self.root.resolve())
+                        and path.samefile(dest)
+                    ):
+                        dest.unlink()
+            shutil.rmtree(stage)
 
     def get(self, release_id: str) -> DatasetRelease:
         return DatasetRelease.model_validate_json(
@@ -558,9 +644,8 @@ class DatasetReleaseStore:
                 raise FormalDatasetError("canonical snapshot is immutable")
         else:
             atomic_write_json(path, value)
-        payload_digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        with self._canonical_cache_lock:
-            self._canonical_cache[release.release_id] = (payload_digest, document)
+        if self.canonical_snapshot(release.release_id) != document:
+            raise FormalDatasetError("canonical snapshot does not match verified input")
 
     def canonical_snapshot(self, release_id: str) -> CanonicalDocument:
         path = self.root / "canonical-snapshots" / f"{safe_id(release_id)}.json"
@@ -1591,6 +1676,32 @@ class FormalDatasetReleaseService:
         self._document_views: dict[str, FormalDocumentView] = {}
         self._read_model_locks: dict[str, Lock] = {}
         self._read_model_locks_guard = Lock()
+        self._closing = release_root / ".closing"
+
+    def recover_authoring_publications(self) -> None:
+        """Attach the product workspace. Staged importers have no product flow."""
+        self.authoring_store.bind_publication_recovery(self._recover_closure)
+        for pending in self._closing.glob("*.json"):
+            with self.authoring_store.mutation(pending.stem):
+                pass
+
+    def _recover_closure(self, dataset_id: str) -> None:
+        pending = self._closing / f"{safe_id(dataset_id)}.json"
+        if not pending.is_file():
+            return
+        release_id = safe_id(json.loads(pending.read_bytes()))
+        try:
+            release = self.releases.get(release_id)
+        except FileNotFoundError:
+            # The catalog did not commit. The immutable freeze remains pinned.
+            self.releases.discard_interrupted_stage(release_id, published=False)
+            pending.unlink()
+            return
+        if release.dataset_id != dataset_id or release.release_id != release_id:
+            raise FormalDatasetError("catalog entry does not match pending workspace closure")
+        self.releases.discard_interrupted_stage(release_id, published=True)
+        self.authoring_store.mark_formal_released(dataset_id, release_id)
+        pending.unlink()
 
     def validate(
         self,
@@ -1633,14 +1744,75 @@ class FormalDatasetReleaseService:
         parent_release_id: str | None = None,
         quality_profile: QualityProfile = "standard",
         known_p0_regressions: tuple[str, ...] = (),
+        close_workspace: bool = False,
     ) -> DatasetRelease:
-        if not release_version.strip() or not actor.strip() or not case_ids:
+        release_version = release_version.strip()
+        if not release_version or not actor.strip() or not case_ids:
             raise FormalDatasetError("release version, actor, and at least one Case are required")
-        dataset = self.authoring_store.get(dataset_id)
-        display_name = (display_name or "").strip() or Path(dataset.source.original_filename).stem
-        if not display_name:
-            display_name = dataset_id
-        current_cases = tuple(self.ledger.current_case(dataset_id, case_id) for case_id in sorted(set(case_ids)))
+        if len(case_ids) != len(set(case_ids)):
+            raise FormalDatasetError("release Case IDs must be unique")
+        with self.authoring_store.mutation(dataset_id):
+            dataset = self.authoring_store.get(dataset_id)
+            display_name = (display_name or "").strip() or Path(dataset.source.original_filename).stem
+            if not display_name:
+                display_name = dataset_id
+            with self.authoring_store.decision(dataset_id):
+                release, payload = self._prepare_publication(
+                    dataset,
+                    display_name=display_name,
+                    release_version=release_version,
+                    case_ids=tuple(sorted(case_ids)),
+                    actor=actor.strip(),
+                    parent_release_id=parent_release_id,
+                    quality_profile=quality_profile,
+                    known_p0_regressions=tuple(sorted(set(known_p0_regressions))),
+                )
+            if close_workspace:
+                atomic_write_json(self._closing / f"{dataset_id}.json", release.release_id)
+            published = self._publish_snapshots(dataset, release, payload)
+            if close_workspace:
+                self._recover_closure(dataset_id)
+            return published
+
+    def _prepare_publication(
+        self,
+        dataset: AuthoringDataset,
+        *,
+        display_name: str,
+        release_version: str,
+        case_ids: tuple[str, ...],
+        actor: str,
+        parent_release_id: str | None,
+        quality_profile: QualityProfile,
+        known_p0_regressions: tuple[str, ...],
+    ) -> tuple[DatasetRelease, _FrozenPayload]:
+        dataset_id = dataset.authoring_dataset_id
+        marker_id = f"formal-{dataset_id}-{_canonical_digest({'release_version': release_version})[:16]}"
+        path = self.authoring_store.workspace(dataset_id) / "ledger" / "publications" / f"{marker_id}.json"
+        binding = _canonical_digest({
+            "version": release_version,
+            "dataset": dataset_id,
+            "name": display_name,
+            "actor": actor,
+            "parent": parent_release_id,
+            "cases": case_ids,
+            "source": dataset.source.sha256,
+            "canonical": dataset.canonical_digest,
+            "validator": FORMAL_VALIDATOR_VERSION,
+            "quality": AUTHORING_QUALITY_POLICY_VERSION,
+            "profile": quality_profile,
+            "regressions": known_p0_regressions,
+        })
+        previous = self.authoring_store.load_model(path, _Publication) if path.exists() else None
+        if previous is not None and previous.input_digest != binding:
+            raise LedgerConflictError("release version already pins different publication inputs")
+        existing = next((
+            item for item in self.releases.list(include_removed=True)
+            if item.dataset_id == dataset_id and item.release_version == release_version
+        ), None)
+        if existing is not None and self.releases.is_removed(existing.release_id):
+            raise LedgerConflictError("release version was removed from the catalog")
+        current_cases = tuple(self.ledger.current_case(dataset_id, case_id) for case_id in case_ids)
         current_gold = tuple(self.ledger.current_gold_for_case(dataset_id, case.case_id) for case in current_cases)
         preflight = self.validator.validate(
             dataset,
@@ -1660,7 +1832,7 @@ class FormalDatasetReleaseService:
                 raise FormalDatasetError("parent release belongs to a different dataset")
         freeze_marker = self.ledger.freeze_release(
             dataset,
-            release_id=f"formal-{dataset_id}-{_canonical_digest({'release_version': release_version})[:16]}",
+            release_id=marker_id,
             case_ids=tuple(item.case_id for item in current_cases),
             actor=actor.strip(),
             reason="freeze revisions selected for formal Dataset Release",
@@ -1678,6 +1850,30 @@ class FormalDatasetReleaseService:
         self.releases.reports.put(report)
         if report.has_errors:
             raise FormalDatasetError(f"formal validation failed after freeze; report={report.report_digest}")
+        payload = self._frozen_payload(dataset_id, freeze_marker)
+        release = self._build_release(
+            dataset,
+            freeze_marker,
+            report,
+            display_name=display_name,
+            release_version=release_version,
+            actor=actor.strip(),
+            parent_release_id=parent_release_id,
+            payload_snapshot_digest=self.releases.payload_snapshot_digest(**payload),
+            quality_profile=quality_profile,
+        )
+        intent = _Publication(input_digest=binding, release_digest=release.release_digest)
+        if previous is not None and intent != previous:
+            raise LedgerConflictError("release version already pins different revisions or audit inputs")
+        if existing is not None and existing.release_digest != release.release_digest:
+            raise LedgerConflictError("release version is immutable")
+        if previous is None:
+            self.authoring_store.save_model(path, intent)
+        return release, payload
+
+    def _frozen_payload(
+        self, dataset_id: str, freeze_marker: AuthoringRelease
+    ) -> _FrozenPayload:
         frozen_cases = tuple(
             self.ledger.get_case_revision(dataset_id, item)
             for item in freeze_marker.case_revision_ids
@@ -1718,7 +1914,7 @@ class FormalDatasetReleaseService:
             for item in self.ledger.list_adjudications(dataset_id)
             if item.target_revision_id in lineage_ids
         )
-        payload_snapshot_digest = self.releases.payload_snapshot_digest(
+        return _FrozenPayload(
             cases=frozen_cases,
             gold=frozen_gold,
             case_history=case_history,
@@ -1727,37 +1923,44 @@ class FormalDatasetReleaseService:
             approvals=payload_approvals,
             adjudications=payload_adjudications,
         )
-        release = self._build_release(
-            dataset,
-            freeze_marker,
-            report,
-            display_name=display_name,
-            release_version=release_version.strip(),
-            actor=actor.strip(),
-            parent_release_id=parent_release_id,
-            payload_snapshot_digest=payload_snapshot_digest,
-            quality_profile=quality_profile,
-        )
+
+    def _publish_snapshots(
+        self, dataset: AuthoringDataset, release: DatasetRelease, payload: _FrozenPayload
+    ) -> DatasetRelease:
         canonical = self.validator._load_canonical_document(dataset, self.authoring_store)
-        self.releases.put_canonical_snapshot(release, canonical)
-        self.releases.put_source_snapshot(
-            release, self.authoring_store.source_path(dataset.authoring_dataset_id)
-        )
-        self.releases.put_payload_snapshots(
-            release,
-            cases=frozen_cases,
-            gold=frozen_gold,
-            case_history=case_history,
-            gold_history=gold_history,
-            reviews=payload_reviews,
-            approvals=payload_approvals,
-            adjudications=payload_adjudications,
-        )
-        # Build the small product-facing projections once, when the immutable
-        # release is published.  The full Canonical snapshot stays available
-        # for audit/rebuild work but is never the normal page-read path.
-        self._materialize_read_models(release)
-        return self.releases.put(release)
+        try:
+            published = self.releases.get(release.release_id)
+        except FileNotFoundError:
+            published = None
+        if published is not None:
+            if published.release_digest != release.release_digest:
+                raise LedgerConflictError("release ID collision")
+            try:
+                source = self.releases.source_snapshot(published.release_id)
+                if _file_digest(source) != published.document.source_digest:
+                    raise FormalDatasetError("invalid source snapshot")
+                if self.releases.canonical_snapshot(published.release_id) != canonical:
+                    raise FormalDatasetError("invalid canonical snapshot")
+                self._load_pinned_payload_snapshot(published)
+            except (OSError, ValueError) as exc:
+                raise FormalDatasetError("committed release snapshots are missing or invalid") from exc
+            return published
+
+        with TemporaryDirectory(
+            dir=self.releases.root, prefix=f".prepare-{release.release_id}-"
+        ) as temporary:
+            staged = FormalDatasetReleaseService(
+                authoring_store=self.authoring_store, release_root=Path(temporary)
+            )
+            staged.releases.put_canonical_snapshot(release, canonical)
+            staged.releases.put_source_snapshot(
+                release, self.authoring_store.source_path(dataset.authoring_dataset_id)
+            )
+            staged.releases.put_payload_snapshots(release, **payload)
+            if _file_digest(staged.releases.source_snapshot(release.release_id)) != release.document.source_digest:
+                raise FormalDatasetError("staged source does not match its pinned digest")
+            staged._materialize_read_models(release)
+            return self.releases.install(staged.releases, release)
 
     def remove_from_catalog(self, release_id: str, *, actor: str) -> DatasetRelease:
         """Remove an immutable release from the current product catalog only."""
@@ -2914,7 +3117,7 @@ class FormalDatasetReleaseService:
             approvals=tuple(sorted(approvals, key=lambda item: item.approval_id)),
             origins=origins,
             created_by=actor,
-            created_at=datetime.now(UTC),
+            created_at=marker.created_at,
         )
 
     @staticmethod

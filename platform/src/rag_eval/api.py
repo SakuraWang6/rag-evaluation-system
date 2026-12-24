@@ -52,6 +52,7 @@ from rag_eval.api_requests import (
     SystemConnectionRequest,
 )
 from rag_eval.artifact_contract import artifact_digest
+from rag_eval.authoring.ledger import LedgerConflictError
 from rag_eval.authoring.models import (
     AnalysisJobStatus,
     AuthoringState,
@@ -1656,7 +1657,7 @@ def create_app(
             raise HTTPException(status_code=404, detail="authoring dataset not found") from exc
 
     @app.post("/api/v1/authoring/datasets/{authoring_dataset_id}/formal-releases", status_code=201)
-    async def publish_authoring_formal_release(
+    def publish_authoring_formal_release(
         authoring_dataset_id: str,
         request: AuthoringFormalReleaseRequest,
     ) -> dict[str, Any]:
@@ -1670,7 +1671,7 @@ def create_app(
             # active-job check therefore protects both sides of the freeze:
             # no queued/running writer can already exist and none can be
             # enqueued between the check and FORMAL_RELEASED transition.
-            with authoring.store.mutation_lock:
+            with authoring.store.mutation_lock, authoring.store.mutation(authoring_dataset_id):
                 dataset = authoring.get(authoring_dataset_id)
                 active = authoring.active_background_jobs(authoring_dataset_id)
                 if active:
@@ -1689,10 +1690,14 @@ def create_app(
                     for item in service.formal_datasets.releases.list(include_removed=True)
                     if item.dataset_id == authoring_dataset_id
                 ]
+                published = next(
+                    (item for item in predecessors if item.release_version == request.release_version.strip()),
+                    None,
+                )
                 parent_release_id = (
-                    max(predecessors, key=lambda item: item.created_at).release_id
-                    if predecessors
-                    else None
+                    published.parent_release_id if published is not None
+                    else max(predecessors, key=lambda item: item.created_at).release_id
+                    if predecessors else None
                 )
                 release = service.formal_datasets.freeze(
                     authoring_dataset_id,
@@ -1703,8 +1708,8 @@ def create_app(
                     parent_release_id=parent_release_id,
                     quality_profile=request.quality_profile,
                     known_p0_regressions=tuple(request.known_p0_regressions),
+                    close_workspace=True,
                 )
-                authoring.workflow.mark_formal_released(dataset, release_id=release.release_id)
                 return {
                     "release_id": release.release_id,
                     "dataset_id": release.dataset_id,
@@ -1713,6 +1718,8 @@ def create_app(
                     "case_count": len(release.cases),
                     "gold_count": len(release.gold),
                 }
+        except LedgerConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail="authoring dataset not found") from exc
         except (ValueError, AuthoringWorkflowError) as exc:

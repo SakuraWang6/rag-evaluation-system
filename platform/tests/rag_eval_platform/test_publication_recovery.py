@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -111,3 +114,279 @@ def test_approval_replay_restores_review_and_membership_once(
     assert (
         after.post(review, json={**request, "reviewer": "another"}).status_code == 409
     )
+
+
+def _approve(platform, client, dataset_id, target, **kwargs):
+    url, request = _propose(platform, client, dataset_id, target, **kwargs)
+    approved = client.post(url, json=request)
+    assert approved.status_code == 200, approved.text
+    return "case-" + approved.json()["candidate_id"].removeprefix("candidate-")
+
+
+def _publication(dataset_id):
+    return f"/api/v1/authoring/datasets/{dataset_id}/formal-releases", {
+        "display_name": "Latency",
+        "release_version": "1.0",
+        "actor": "publisher",
+    }
+
+
+def test_publish_replay_has_one_release_and_no_self_parent(tmp_path: Path) -> None:
+    platform, client, dataset_id, target = _start(tmp_path)
+    case_id = _approve(platform, client, dataset_id, target)
+    url, request = _publication(dataset_id)
+    first = client.post(url, json=request)
+    assert first.status_code == 201, first.text
+    restored, after = _open(tmp_path)
+    replay = after.post(url, json={**request, "release_version": " 1.0 "})
+    assert replay.status_code == 201, replay.text
+    assert first.json() == replay.json()
+    formal = restored.formal_datasets
+    (release,) = formal.releases.list(include_removed=True)
+    assert release.release_id == first.json()["release_id"]
+    assert release.parent_release_id is None
+    assert [case.case_id for case in release.cases] == [case_id]
+    assert len(list((formal.releases.root / "source-snapshots").glob("*.docx"))) == 1
+    assert len(formal.resolve_native_benchmark(release.release_id).cases) == 1
+
+
+def test_publication_rejects_a_changed_selection_after_snapshot_fault(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    platform, client, dataset_id, target = _start(tmp_path)
+    first_case = _approve(platform, client, dataset_id, target)
+    url, request = _publication(dataset_id)
+    with monkeypatch.context() as fault:
+        _interrupt_rename(fault, lambda p: p.parent.name == "source-snapshots")
+        with pytest.raises(OSError, match="interrupted"):
+            client.post(url, json=request)
+
+    restored, after = _open(tmp_path)
+    second_case = _approve(
+        restored, after, dataset_id, target, question="表中的响应延迟为多少毫秒？"
+    )
+    conflict = after.post(url, json=request)
+    assert conflict.status_code == 409, conflict.text
+    assert restored.formal_datasets.releases.list(include_removed=True) == []
+    assert restored.authoring.get(dataset_id).state.value == "approved"
+    published = after.post(url, json={**request, "release_version": "2.0"})
+    assert published.status_code == 201, published.text
+    formal = restored.formal_datasets
+    (release,) = formal.releases.list()
+    assert {case.case_id for case in release.cases} == {first_case, second_case}
+    assert len(formal.resolve_native_benchmark(release.release_id).cases) == 2
+    for name in ("canonical-snapshots", "source-snapshots", "payload-snapshots"):
+        assert len(list((formal.releases.root / name).iterdir())) == 1
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"display_name": "Other"},
+        {"actor": "different"},
+        {"quality_profile": "successor_pilot"},
+        {"known_p0_regressions": ["late"]},
+    ],
+)
+def test_frozen_version_rejects_changed_inputs_before_another_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed
+) -> None:
+    platform, client, dataset_id, target = _start(tmp_path)
+    _approve(platform, client, dataset_id, target)
+    url, request = _publication(dataset_id)
+    with monkeypatch.context() as fault:
+        _interrupt_rename(fault, lambda p: p.parent.name == "releases")
+        with pytest.raises(OSError, match="interrupted"):
+            client.post(url, json=request)
+    restored, after = _open(tmp_path)
+    conflict = after.post(url, json={**request, **changed})
+    assert conflict.status_code == 409, conflict.text
+    assert not restored.formal_datasets.releases.list()
+    assert not (restored.formal_datasets.releases.root / "source-snapshots").exists()
+    original = after.post(url, json=request)
+    assert original.status_code == 201, original.text
+    assert len(restored.formal_datasets.releases.list()) == 1
+
+
+@pytest.mark.parametrize(
+    "boundary",
+    [
+        "canonical-snapshots",
+        "source-snapshots",
+        "payload-snapshots",
+        "catalog",
+        "catalog_committed",
+        "workspace",
+        "response",
+    ],
+)
+def test_retry_after_freeze_snapshot_catalog_or_response_loss(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, boundary: str
+) -> None:
+    platform, client, dataset_id, target = _start(tmp_path)
+    case_id = _approve(platform, client, dataset_id, target)
+    url, request = _publication(dataset_id)
+    releases = platform.formal_datasets.releases
+    workspace = platform.authoring.store.workspace(dataset_id)
+    replace = os.replace
+
+    def interrupt(source, destination):
+        path = Path(destination)
+        catalog = path.parent == releases.root and path.name.startswith(
+            "dataset-release-"
+        )
+        closing = path == workspace / "authoring.json"
+        if (
+            boundary == "catalog"
+            and catalog
+            or boundary == "workspace"
+            and closing
+            or path.parent.name == boundary
+        ):
+            raise OSError("power loss")
+        replace(source, destination)
+        if (
+            boundary == "catalog_committed"
+            and catalog
+            or boundary == "response"
+            and closing
+        ):
+            raise OSError("lost acknowledgement")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, "replace", interrupt)
+        with pytest.raises(OSError, match="power loss|lost acknowledgement"):
+            client.post(url, json=request)
+    frozen = releases.list()
+    if not frozen:
+        assert not any((releases.root / "source-snapshots").glob("*.docx"))
+
+    restored, after = _open(tmp_path)
+    if frozen:
+        assert restored.authoring.get(dataset_id).state.value == "formal_released"
+    replay = after.post(url, json=request)
+    assert replay.status_code == 201, replay.text
+    formal = restored.formal_datasets
+    (release,) = formal.releases.list(include_removed=True)
+    assert replay.json()["release_id"] == release.release_id
+    if frozen:
+        assert frozen == [release]
+    assert restored.authoring.get(dataset_id).formal_release_ids == [release.release_id]
+    assert len(formal.ledger.list_approvals(dataset_id)) == 2
+    assert (
+        len(
+            [
+                event
+                for event in formal.ledger.list_events(dataset_id)
+                if event.event_type == "release_frozen"
+            ]
+        )
+        == 1
+    )
+    assert [case.case_id for case in release.cases] == [case_id]
+    assert len(formal.resolve_native_benchmark(release.release_id).cases) == 1
+    assert formal.rebuild(release.release_id).reproducible
+
+
+def test_publication_verifies_staged_source_before_install(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    platform, client, dataset_id, target = _start(tmp_path)
+    _approve(platform, client, dataset_id, target)
+    url, request = _publication(dataset_id)
+    replace = os.replace
+
+    def corrupt_staged_docx(src, dest):
+        replace(src, dest)
+        if Path(dest).parent.name == "source-snapshots":
+            with Path(dest).open("ab") as stream:
+                stream.write(b"valid zip, wrong digest")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, "replace", corrupt_staged_docx)
+        rejected = client.post(url, json=request)
+        assert rejected.status_code == 400, rejected.text
+        assert "source" in rejected.json()["detail"].lower()
+    assert not platform.formal_datasets.releases.list()
+    assert client.post(url, json=request).status_code == 201
+
+
+def test_committed_replay_checks_originals_without_rewriting_snapshots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    platform, client, dataset_id, target = _start(tmp_path)
+    _approve(platform, client, dataset_id, target)
+    url, request = _publication(dataset_id)
+    first = client.post(url, json=request)
+    assert first.status_code == 201, first.text
+    with monkeypatch.context() as fault:
+        _interrupt_rename(fault, lambda p: p.parent.name.endswith("-snapshots"))
+        again = client.post(url, json=request)
+        assert again.status_code == 201, again.text
+        assert again.json() == first.json()
+    source = platform.formal_datasets.releases.source_snapshot(
+        first.json()["release_id"]
+    )
+    source.write_bytes(b"damaged")
+    assert client.post(url, json=request).status_code == 400
+    assert source.read_bytes() == b"damaged"
+    source.unlink()
+    assert client.post(url, json=request).status_code == 400
+    assert not source.exists()
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_hard_exit_at_catalog_boundary_recovers_only_its_own_files(
+    tmp_path: Path, committed: bool
+) -> None:
+    platform, client, dataset_id, target = _start(tmp_path)
+    _approve(platform, client, dataset_id, target)
+    url, request = _publication(dataset_id)
+    other = platform.formal_datasets.releases.root / "source-snapshots" / "other.docx"
+    other.parent.mkdir()
+    other.write_bytes(b"belongs to another publisher")
+    # A real process exit bypasses ExitStack and TemporaryDirectory cleanups.
+    crash = """
+import json, os, sys
+from pathlib import Path
+from fastapi.testclient import TestClient
+from rag_eval.api import create_app
+from rag_eval.service import PlatformService
+from rag_eval.storage.layout import PlatformPaths
+
+platform = PlatformService(PlatformPaths(Path(sys.argv[1])), product_enabled=True)
+client = TestClient(create_app(platform, start_supervisor=False))
+replace = os.replace
+def interrupted(src, dest):
+    if Path(dest).parent == platform.formal_datasets.releases.root:
+        if json.loads(sys.argv[4]):
+            replace(src, dest)
+        os._exit(77)
+    replace(src, dest)
+
+os.replace = interrupted
+client.post(sys.argv[2], json=json.loads(sys.argv[3]))
+"""
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            crash,
+            str(tmp_path),
+            url,
+            json.dumps(request),
+            json.dumps(committed),
+        ],
+        check=False,
+        timeout=30,
+    )
+    assert result.returncode == 77
+    restored, after = _open(tmp_path)
+    releases = restored.formal_datasets.releases
+    assert not list(releases.root.glob(".prepare-*"))
+    assert not list(releases.root.glob(".dataset-release-*.tmp"))
+    assert other.read_bytes() == b"belongs to another publisher"
+    assert len(releases.list()) == int(committed)
+    assert len(list(other.parent.glob("*.docx"))) == int(committed) + 1
+    assert after.post(url, json=request).status_code == 201
+    assert len(releases.list()) == 1
