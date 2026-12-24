@@ -46,20 +46,30 @@ class StudyService {
         return preview(id, owner);
     }
 
-    private JsonNode study(UUID id, String owner) {
+    record StudyPin(UUID study, String owner, String digest) {}
+
+    interface Preparation {
+        StudyPin verify();
+    }
+
+    private record Preview(StudyPin pin, JsonNode manifest) {}
+
+    private Preview study(UUID id, String owner) {
         var rows = jdbc.queryForList("SELECT manifest,preview_digest FROM eval_studies WHERE study_id=? AND owner_id=?",
                 id, owner);
         require(!rows.isEmpty(), 404, "STUDY_NOT_FOUND");
         var row = rows.getFirst();
         JsonNode manifest = store.json(row.get("manifest").toString());
-        require(StudyManifest.fingerprint(manifest).equals(row.get("preview_digest")), 409, "PREVIEW_DRIFT");
-        return manifest;
+        String digest = StudyManifest.fingerprint(manifest);
+        require(digest.equals(row.get("preview_digest")), 409, "PREVIEW_DRIFT");
+        return new Preview(new StudyPin(id, owner, digest), manifest);
     }
 
     ObjectNode preview(UUID id, String owner) {
-        JsonNode manifest = study(id, owner);
+        var preview = study(id, owner);
+        var manifest = preview.manifest();
         var result = store.mapper.createObjectNode().put("study_id", id.toString())
-                .put("preview_digest", StudyManifest.fingerprint(manifest));
+                .put("preview_digest", preview.pin().digest());
         describe(result, manifest);
         return jdbc.queryForObject(StudyApproval.OWNER_PROGRESS + """
                 SELECT p.*,study_classification(p.registration_id) AS classification FROM owner_progress p
@@ -104,13 +114,34 @@ class StudyService {
         }, manifest.required("suites").toString());
     }
 
-    ObjectNode register(UUID id, String owner, JsonNode request, boolean replay) {
-        UUID study = uuid(request, "study_id");
-        var manifest = study(study, owner);
-        var digest = digest(request, "preview_digest");
-        require(request.size() == 2 && StudyManifest.fingerprint(manifest).equals(digest), 409, "PREVIEW_DRIFT");
+    // Return work to the caller. The short snapshot transaction (including any grant
+    // locks) must have ended before either suite or plan resolution contacts Python.
+    private Preparation verification(Preview preview) {
+        return () -> {
+            manifests.revalidate(preview.manifest());
+            return preview.pin();
+        };
+    }
+
+    private Preview requestedPreview(String owner, JsonNode request) {
+        var preview = study(uuid(request, "study_id"), owner);
+        String digest = digest(request, "preview_digest");
+        require(request.size() == 2 && preview.pin().digest().equals(digest), 409, "PREVIEW_DRIFT");
+        return preview;
+    }
+
+    @Transactional(readOnly = true)
+    Preparation prepareRegistration(String owner, JsonNode request) {
+        return verification(requestedPreview(owner, request));
+    }
+
+    ObjectNode register(UUID id, String owner, JsonNode request, boolean replay, StudyPin checked) {
+        var preview = requestedPreview(owner, request);
+        UUID study = preview.pin().study();
+        String digest = preview.pin().digest();
         if (!replay) {
-            manifests.revalidate(manifest);
+            require(preview.pin().equals(checked), 409, "PREVIEW_DRIFT");
+            var manifest = preview.manifest();
             int created = jdbc.update("""
                     INSERT INTO experiment_registrations(registration_id,study_id,registered_by,registration_digest,manifest)
                     VALUES (?,?,?,?,?::jsonb) ON CONFLICT (study_id) DO NOTHING
@@ -169,35 +200,47 @@ class StudyService {
         return result;
     }
 
-    ObjectNode start(UUID study, String owner, JsonNode request, boolean replay) {
+    private record Launch(UUID registration, Preview preview, UUID grant) {}
+
+    private Launch authorizedLaunch(UUID study, String owner, JsonNode request) {
         UUID id = uuid(request, "registration_id");
         String digest = digest(request, "registration_digest");
-        var manifest = study(study, owner);
-        require(request.size() == 2 && StudyManifest.fingerprint(manifest).equals(digest), 409, "REGISTRATION_DRIFT");
-        require(Boolean.TRUE.equals(jdbc.queryForObject("""
-                SELECT EXISTS (SELECT FROM experiment_registrations r JOIN registration_decisions d USING(registration_id)
-                  WHERE registration_id=? AND r.study_id=? AND r.registration_digest=? AND d.decision='APPROVED')
-                """, Boolean.class, id, study, digest)), 403, "APPROVAL_REQUIRED");
-        // Fail locally even during an engine outage. Recheck under the row lock after I/O.
-        require(!cancelled(study), 409, "STUDY_CANCELLED");
-        if (!replay) {
-            manifests.revalidate(manifest);
-        }
-        jdbc.queryForObject("SELECT registration_id FROM experiment_registrations WHERE registration_id=? FOR UPDATE",
-                UUID.class, id);
+        var preview = study(study, owner);
+        require(request.size() == 2 && preview.pin().digest().equals(digest), 409, "REGISTRATION_DRIFT");
+        var approved = jdbc.queryForList("""
+                SELECT registration_id FROM experiment_registrations r
+                JOIN registration_decisions d USING(registration_id)
+                WHERE registration_id=? AND r.study_id=? AND r.registration_digest=? AND d.decision='APPROVED'
+                FOR UPDATE OF r
+                """, UUID.class, id, study, digest);
+        require(!approved.isEmpty(), 403, "APPROVAL_REQUIRED");
+        // A separate statement sees a concurrent cancellation committed before we acquired the registration lock.
         require(!cancelled(study), 409, "STUDY_CANCELLED");
         var grants = jdbc.queryForList("""
                 SELECT grant_id FROM sealed_test_grants WHERE registration_id=? ORDER BY grant_id
                 """, UUID.class, id);
-        require(grants.size() == manifest.required("suites").size() && store.authorized(id, grants.getFirst()),
-                403, "GRANT_REVOKED");
-        var plans = manifest.required("plans");
+        require(!grants.isEmpty() && grants.size() == preview.manifest().required("suites").size()
+                && store.authorized(id, grants.getFirst()), 403, "GRANT_REVOKED");
+        return new Launch(id, preview, grants.getFirst());
+    }
+
+    @Transactional
+    Preparation prepareStart(UUID study, String owner, JsonNode request) {
+        return verification(authorizedLaunch(study, owner, request).preview());
+    }
+
+    ObjectNode start(UUID study, String owner, JsonNode request, boolean replay, StudyPin checked) {
+        // Reacquire registration and grant locks after I/O, including on idempotent replay.
+        var authorized = authorizedLaunch(study, owner, request);
+        require(replay || authorized.preview().pin().equals(checked), 409, "REGISTRATION_DRIFT");
+        var id = authorized.registration();
+        var plans = authorized.preview().manifest().required("plans");
         int existing = jdbc.queryForObject("SELECT count(*) FROM eval_jobs WHERE registration_id=?", Integer.class, id);
         require(existing == 0 || existing == plans.size(), 409, "PARTIAL_BATCH");
         if (existing == 0) {
             require(!replay, 409, "BATCH_MISSING");
             launch.enqueue(study, id, owner, plans);
-            require(store.authorized(id, grants.getFirst()), 403, "GRANT_REVOKED");
+            require(store.authorized(id, authorized.grant()), 403, "GRANT_REVOKED");
         }
         return store.mapper.createObjectNode().put("study_id", study.toString()).put("run_count", plans.size());
     }

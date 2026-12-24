@@ -87,8 +87,9 @@ class GovernanceController {
 
     @PostMapping("/registrations")
     ResponseEntity<ObjectNode> register(HttpServletRequest request, @RequestBody JsonNode body) {
-        return created("registrations", "registration_id", requests.run(request, "researcher",
-                "registration.freeze", null, body, (actor, id, replay) -> studies.register(id, actor, body, replay)));
+        return created("registrations", "registration_id", requests.runPrepared(request, "researcher",
+                "registration.freeze", null, body, actor -> studies.prepareRegistration(actor, body).verify(),
+                (actor, id, replay, checked) -> studies.register(id, actor, body, replay, checked)));
     }
 
     @GetMapping("/registrations")
@@ -125,18 +126,10 @@ class GovernanceController {
 
     @PostMapping("/grants")
     ObjectNode approve(HttpServletRequest request, @RequestBody JsonNode body) {
-        return requests.runPrepared(request, "approver", "grant.approve", registrationId(body), body,
+        UUID registration = GovernanceRequests.resourceReference(body, "registration_id");
+        return requests.runPrepared(request, "approver", "grant.approve", registration, body,
                 actor -> grants.prepare(actor, body).verify(),
                 (actor, target, replay, checked) -> grants.approve(target, actor, body, replay, checked));
-    }
-
-    static UUID registrationId(JsonNode body) {
-        // Preserve attribution for well-formed denials. Validate malformed IDs inside the audited boundary.
-        try {
-            return UUID.fromString(body.path("registration_id").asText());
-        } catch (IllegalArgumentException invalid) {
-            return null;
-        }
     }
 
     @GetMapping("/grants/{id}")
@@ -165,8 +158,9 @@ class GovernanceController {
 
     @PostMapping("/studies/{id}/start")
     ResponseEntity<ObjectNode> start(HttpServletRequest request, @PathVariable UUID id, @RequestBody JsonNode body) {
-        return ResponseEntity.accepted().body(requests.run(request, "researcher", "study.start", id, body,
-                (actor, target, replay) -> studies.start(target, actor, body, replay)));
+        return ResponseEntity.accepted().body(requests.runPrepared(request, "researcher", "study.start", id, body,
+                actor -> studies.prepareStart(id, actor, body).verify(),
+                (actor, target, replay, checked) -> studies.start(target, actor, body, replay, checked)));
     }
 
     static ResponseEntity<ObjectNode> created(String collection, String key, ObjectNode result) {

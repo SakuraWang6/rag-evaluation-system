@@ -60,7 +60,9 @@ class GovernanceRequests {
         var actor = identity.read(request);
         String hash = RequestDigest.sha256(request.getMethod() + " " + request.getRequestURI(),
                 body == null ? new byte[0] : CanonicalJson.bytes(body));
-        UUID reference = target == null && body != null ? GovernanceController.registrationId(body) : target;
+        // A failed registration has no assigned registration ID. Attribute the attempt to the previewed study.
+        String parent = "registration.freeze".equals(operation) ? "study_id" : "registration_id";
+        UUID reference = target == null && body != null ? resourceReference(body, parent) : target;
         Key pending = null;
         var done = prepare == null ? null : new CompletableFuture<Void>();
         try {
@@ -134,6 +136,17 @@ class GovernanceRequests {
                 done.complete(null);
                 preparing.remove(pending, done);
             }
+        }
+    }
+
+    static UUID resourceReference(JsonNode body, String field) {
+        // Preserve attribution for well-formed denials. Validate malformed IDs inside the audited boundary.
+        String value = body.path(field).asText();
+        try {
+            UUID id = UUID.fromString(value);
+            return id.toString().equalsIgnoreCase(value) ? id : null;
+        } catch (IllegalArgumentException invalid) {
+            return null;
         }
     }
 

@@ -28,6 +28,7 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -98,97 +99,215 @@ class GrantServiceTest extends GovernanceSupport {
         return ids.stream().map(id -> plans.get(id).deepCopy()).toList();
     }
 
-    private void assertNoDatabaseLease() {
-        assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
-        assertThat(TransactionSynchronizationManager.hasResource(db)).isFalse();
+    private record Transition(String path, String principal, String role, String url, ObjectNode body, int status) {}
+
+    private Transition transition(String operation) throws Exception {
+        var catalog = List.of(createSuite("papers", 1));
+        if ("registration.freeze".equals(operation)) {
+            var body = previewStudy("owner", catalog);
+            return new Transition("/api/v1/studies/" + body.required("study_id").asText(),
+                    "owner", "researcher", "/api/v1/registrations", body, 201);
+        }
+        var registration = registerStudy("owner", catalog);
+        String path = "/api/v1/studies/" + registration.remove("study_id").asText();
+        var approval = approval(registration);
+        if ("grant.approve".equals(operation)) {
+            return new Transition(path, REVIEWER, "approver", GRANTS, approval, 200);
+        }
+        accepted(approve(approval, "approve"), "APPROVED", 1);
+        return new Transition(path, "owner", "researcher", path + "/start", registration, 202);
     }
 
-    @Test
-    void slowApprovalAndSameKeyRetriesLeaveProgressAndAuditAvailable() throws Exception {
-        var registration = registerStudy("owner", List.of(createSuite("papers", 1)));
-        var body = approval(registration);
-        String path = "/api/v1/studies/" + registration.required("study_id").asText();
+    private Exchange submit(Transition action, String key) throws Exception {
+        return write(action.principal(), action.role(), action.url(), action.body(), key);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"registration.freeze", "grant.approve", "study.start"})
+    void slowRevalidationAndSameKeyRetriesLeaveProgressAndAuditAvailable(String operation) throws Exception {
+        var action = transition(operation);
+        String path = action.path();
         var owner = headers("owner", "researcher");
         var inside = new CountDownLatch(1);
         var release = new CountDownLatch(1);
+        var leased = new AtomicBoolean();
         clearInvocations(stubPython);
         doAnswer(call -> {
-            assertNoDatabaseLease();
+            leased.set(databaseLeased());
             return suites.get(call.getArgument(0, String.class)).deepCopy();
         }).when(stubPython).resolveSuite(anyString(), anyInt(), anyString());
         doAnswer(call -> {
-            assertNoDatabaseLease();
+            if (databaseLeased()) {
+                leased.set(true);
+            }
             inside.countDown();
-            assertThat(release.await(8, TimeUnit.SECONDS)).isTrue();
+            assertThat(release.await(12, TimeUnit.SECONDS)).isTrue();
             return batch(call.getArgument(0));
         }).when(stubPython).resolveBatch(anyList(), anyList());
 
         assertThat(exchange("GET", path, null, owner).status()).isEqualTo(200);
         int pool = db.getMaximumPoolSize();
         var calls = new ArrayList<Future<Exchange>>();
+        int peak = 0;
+        Exchange progress;
+        long latency;
         try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
             try {
-                calls.add(threads.submit(() -> approve(body, "same")));
+                calls.add(threads.submit(() -> submit(action, "same")));
                 assertThat(inside.await(5, TimeUnit.SECONDS)).isTrue();
                 var issued = new CountDownLatch(pool - 1);
                 for (int i = 1; i < pool; i++) {
                     calls.add(threads.submit(() -> {
                         issued.countDown();
-                        return approve(body, "same");
+                        return submit(action, "same");
                     }));
                 }
                 assertThat(issued.await(5, TimeUnit.SECONDS)).isTrue();
-                int peak = 0;
                 long until = System.nanoTime() + Duration.ofMillis(500).toNanos();
                 while (System.nanoTime() < until) {
                     peak = Math.max(peak, db.getHikariPoolMXBean().getActiveConnections());
                     Thread.sleep(10);
                 }
-                assertThat(peak).isLessThan(pool);
                 assertThat(calls).noneMatch(Future::isDone);
                 long start = System.nanoTime();
-                var progress = exchange("GET", path, null, owner);
-                long latency = Duration.ofNanos(System.nanoTime() - start).toMillis();
-                System.out.printf("Pending approval requests=%d peakConnections=%d progressMs=%d%n", pool, peak, latency);
-                assertThat(progress.status()).isEqualTo(200);
-                assertThat(latency).isLessThan(db.getConnectionTimeout());
+                progress = exchange("GET", path, null, owner);
+                latency = Duration.ofNanos(System.nanoTime() - start).toMillis();
             } finally {
                 release.countDown();
             }
             var first = calls.getFirst().get();
-            accepted(first, "APPROVED", 1);
+            if (operation.equals("grant.approve")) {
+                accepted(first, "APPROVED", 1);
+            }
             for (var call : calls) {
+                assertThat(call.get().status()).isEqualTo(action.status());
                 assertThat(call.get().body()).isEqualTo(first.body());
             }
         }
         assertThat(exchange("GET", path, null, owner).status()).isEqualTo(200);
+        int audits = count("SELECT count(*) FROM audit_logs WHERE action='study.progress' AND decision='ALLOW'");
+        System.out.printf("Pending %s requests=%d peakConnections=%d progressMs=%d status=%d progressAudits=%d%n",
+                operation, pool, peak, latency, progress.status(), audits);
+        assertThat(progress.status()).isEqualTo(200);
+        assertThat(latency).isLessThan(db.getConnectionTimeout());
+        assertThat(peak).isLessThan(pool);
+        assertThat(leased.get()).isFalse();
+        assertThat(audits).isEqualTo(3);
+        var different = action.body().deepCopy().put("changed", true);
+        denied(write(action.principal(), action.role(), action.url(), different, "same"), 409, "IDEMPOTENCY_CONFLICT");
+        verify(stubPython).resolveSuite(anyString(), anyInt(), anyString());
         verify(stubPython).resolveBatch(anyList(), anyList());
-        assertAllocations(1);
-        assertThat(count("SELECT count(*) FROM registration_decisions")).isOne();
-        assertThat(count("SELECT count(*) FROM audit_logs WHERE action='study.progress' AND decision='ALLOW'"))
-                .isEqualTo(3);
-        assertThat(count("SELECT count(*) FROM audit_logs WHERE action='grant.approve' AND reason_code='OK'")).isOne();
-        assertThat(count("SELECT count(*) FROM audit_logs WHERE action='grant.approve' AND reason_code='REPLAY'"))
+        assertThat(count("SELECT count(*) FROM experiment_registrations")).isOne();
+        int approvals = operation.equals("registration.freeze") ? 0 : 1;
+        assertThat(count("SELECT count(*) FROM registration_decisions")).isEqualTo(approvals);
+        assertThat(count("SELECT count(*) FROM sealed_test_grants")).isEqualTo(approvals);
+        assertThat(count("SELECT count(*) FROM job_grants")).isEqualTo(approvals);
+        assertThat(count("SELECT count(*) FROM grant_arms")).isEqualTo(approvals * 3);
+        assertThat(count("SELECT count(*) FROM eval_runs")).isZero();
+        assertThat(count("SELECT count(*) FROM eval_jobs")).isEqualTo(operation.equals("study.start") ? 3 : 0);
+        assertThat(count("SELECT count(*) FROM audit_logs WHERE action=? AND reason_code='OK'", operation)).isOne();
+        assertThat(count("SELECT count(*) FROM audit_logs WHERE action=? AND reason_code='REPLAY'", operation))
                 .isEqualTo(pool - 1);
     }
 
-    @Test
-    void remoteFailuresLeaveTheKeyRetryableAndEachAttemptAudited() throws Exception {
-        var body = approval(registerStudy("owner", List.of(createSuite("papers", 1))));
+    private boolean databaseLeased() {
+        return TransactionSynchronizationManager.isActualTransactionActive()
+                || TransactionSynchronizationManager.hasResource(db);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"registration.freeze", "grant.approve", "study.start"})
+    void remoteFailuresLeaveTheKeyRetryableAndEachAttemptAudited(String operation) throws Exception {
+        var action = transition(operation);
         doThrow(new SocketTimeoutException(), new CancellationException(), new IOException())
                 .doAnswer(call -> batch(call.getArgument(0))).when(stubPython).resolveBatch(anyList(), anyList());
         for (int i = 0; i < 3; i++) {
-            denied(approve(body, "retry"), 503, "ENGINE_UNAVAILABLE");
-            assertAllocations(0);
+            denied(submit(action, "retry"), 503, "ENGINE_UNAVAILABLE");
+            assertAllocations(operation.equals("study.start") ? 1 : 0);
         }
-        assertThat(count("SELECT count(*) FROM registration_decisions")).isZero();
-        assertThat(count("SELECT count(*) FROM idempotency_records WHERE operation='grant.approve'")).isZero();
+        assertThat(count("SELECT count(*) FROM idempotency_records WHERE operation=?", operation)).isZero();
+        String target = operation.equals("grant.approve") ? action.body().required("registration_id").asText()
+                : action.path().substring(action.path().lastIndexOf('/') + 1);
         assertThat(count("""
-                SELECT count(*) FROM audit_logs WHERE action='grant.approve' AND decision='DENY'
-                AND reason_code='ENGINE_UNAVAILABLE'
-                """)).isEqualTo(3);
-        accepted(approve(body, "retry"), "APPROVED", 1);
+                SELECT count(*) FROM audit_logs WHERE action=? AND decision='DENY'
+                AND reason_code='ENGINE_UNAVAILABLE' AND resource_id=?
+                """, operation, UUID.fromString(target))).isEqualTo(3);
+        assertThat(submit(action, "retry").status()).isEqualTo(action.status());
+        assertThat(count("SELECT count(*) FROM idempotency_records WHERE operation=?", operation)).isOne();
+        assertThat(count("SELECT count(*) FROM experiment_registrations")).isOne();
+        assertThat(count("SELECT count(*) FROM eval_jobs")).isEqualTo(operation.equals("study.start") ? 3 : 0);
+        assertThat(count("SELECT count(*) FROM registration_decisions"))
+                .isEqualTo(operation.equals("registration.freeze") ? 0 : 1);
+    }
+
+    private void withdraw(String change) throws Exception {
+        if (change.equals("EXPIRED")) {
+            assertThat(jdbc.update("UPDATE job_grants SET expires_at=now()")).isOne();
+        } else {
+            String id = jdbc.queryForObject("SELECT grant_id FROM job_grants", String.class);
+            var reason = mapper.createObjectNode().put("reason", "Withdraw approval");
+            assertThat(write(REVIEWER, "approver", GRANTS + "/" + id + "/revoke", reason, "withdraw").status())
+                    .isEqualTo(200);
+        }
+    }
+
+    private void verifyBlockedStart() {
         assertAllocations(1);
+        assertThat(count("SELECT count(*) FROM job_admissions")).isZero();
+        assertThat(count("SELECT count(*) FROM idempotency_records WHERE operation='study.start'")).isZero();
+        assertThat(count("""
+                SELECT count(*) FROM audit_logs WHERE action='study.start' AND decision='DENY'
+                    AND reason_code='GRANT_REVOKED' AND registration_id IS NOT NULL
+                """)).isOne();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"REVOKED", "EXPIRED"})
+    void inactiveBatchFailsBeforeAnyRemoteVerificationEvenInAnOutage(String change) throws Exception {
+        var action = transition("study.start");
+        withdraw(change);
+        clearInvocations(stubPython);
+        var progress = exchange("GET", action.path(), null, headers("owner", "researcher"));
+        assertThat(progress.body().required("approval_status").asText()).isEqualTo(change);
+        doThrow(new SocketTimeoutException()).when(stubPython).resolveBatch(anyList(), anyList());
+        denied(submit(action, "outage"), 403, "GRANT_REVOKED");
+        verifyNoInteractions(stubPython);
+        verifyBlockedStart();
+        doAnswer(call -> batch(call.getArgument(0))).when(stubPython).resolveBatch(anyList(), anyList());
+        denied(submit(action, "healthy"), 403, "GRANT_REVOKED");
+        verifyNoInteractions(stubPython);
+        assertThat(count("SELECT count(*) FROM audit_logs WHERE action='study.start' AND reason_code='GRANT_REVOKED'"))
+                .isEqualTo(2);
+        assertAllocations(1);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"REVOKED", "EXPIRED"})
+    void finalLaunchTransactionRechecksGrantsChangedDuringVerification(String change) throws Exception {
+        var action = transition("study.start");
+        doAnswer(call -> {
+            withdraw(change);
+            return batch(call.getArgument(0));
+        }).when(stubPython).resolveBatch(anyList(), anyList());
+        denied(submit(action, "start"), 403, "GRANT_REVOKED");
+        verifyBlockedStart();
+    }
+
+    @Test
+    void cancellationCommittedDuringVerificationPreventsAnotherLaunch() throws Exception {
+        var action = transition("study.start");
+        assertThat(submit(action, "first").status()).isEqualTo(202);
+        doAnswer(call -> {
+            var body = mapper.createObjectNode().put("reason", "Cancel launched study");
+            var cancelled = write("owner", "researcher", action.path() + "/cancel", body, "cancel");
+            assertThat(cancelled.status()).isEqualTo(200);
+            return batch(call.getArgument(0));
+        }).when(stubPython).resolveBatch(anyList(), anyList());
+        denied(submit(action, "second"), 409, "STUDY_CANCELLED");
+        assertThat(count("SELECT count(*) FROM eval_jobs WHERE status='CANCELLED'")).isEqualTo(3);
+        assertThat(count("SELECT count(*) FROM eval_jobs")).isEqualTo(3);
+        assertThat(count("SELECT count(*) FROM audit_logs WHERE action='study.start' AND reason_code='STUDY_CANCELLED'"))
+                .isOne();
     }
 
     @Test

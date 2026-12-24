@@ -151,12 +151,17 @@ abstract class GovernanceSupport extends ManagedTestSupport {
         return body;
     }
 
-    ObjectNode registerStudy(String owner, List<UUID> suiteIds) throws Exception {
+    ObjectNode previewStudy(String owner, List<UUID> suiteIds) throws Exception {
         var study = write(owner, "researcher", "/api/v1/studies", studyBody(suiteIds), randomUUID().toString());
         assertThat(study.status()).as(study.body().toString()).isBetween(200, 201);
         String id = study.body().required("study_id").asText();
-        var body = mapper.createObjectNode().put("study_id", id)
+        return mapper.createObjectNode().put("study_id", id)
                 .put("preview_digest", study.body().required("preview_digest").asText());
+    }
+
+    ObjectNode registerStudy(String owner, List<UUID> suiteIds) throws Exception {
+        var body = previewStudy(owner, suiteIds);
+        String id = body.required("study_id").asText();
         var registration = write(owner, "researcher", "/api/v1/registrations", body, randomUUID().toString());
         assertThat(registration.status()).as(registration.body().toString()).isBetween(200, 201);
         assertThat(registration.body().required("study_id").asText()).isEqualTo(id);
