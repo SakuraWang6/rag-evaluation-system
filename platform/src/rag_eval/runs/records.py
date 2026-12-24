@@ -17,7 +17,8 @@ from rag_eval.runs.plans import (
     ResolvedRunPlanStore,
     ResolvedRunPlanV2,
 )
-from rag_eval.storage.atomic import atomic_write_json
+from rag_eval.storage.atomic import atomic_write_json, exclusive_writer
+from rag_eval.storage.history import HistoryEntry, HistoryIndex
 
 RUN_RECORD_V2_SCHEMA_VERSION = "2.0"
 RUN_RECORD_V2_FILENAME = "run-record.json"
@@ -215,6 +216,11 @@ class RunRecordStoreV2:
         self.resolved_plans = resolved_plans
         self.root.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._writer = self.root / ".history" / "writer"
+        self._history = HistoryIndex(
+            self.root,
+            lambda: (HistoryEntry(row.run_id, row.created_at) for row in self.list()),
+        )
 
     def create(
         self,
@@ -235,7 +241,7 @@ class RunRecordStoreV2:
             state=RunRecordStateV2.PENDING,
             created_at=created_at or datetime.now(UTC),
         )
-        with self._lock:
+        with self._lock, exclusive_writer(self._writer):
             path = self._path(record.run_id)
             if path.exists():
                 existing = self.get(record.run_id)
@@ -249,13 +255,23 @@ class RunRecordStoreV2:
                 raise FileExistsError(
                     f"Run directory already contains another format: {run_id}"
                 )
-            self._write(record)
+            # Run ordering is immutable. Transitions never change created_at.
+            with self._history.publishing(HistoryEntry(record.run_id, record.created_at)):
+                self._write(record)
         return record
 
     def get(self, run_id: str) -> RunRecordV2:
-        return RunRecordV2.model_validate_json(
+        record = RunRecordV2.model_validate_json(
             self._path(run_id).read_text(encoding="utf-8")
         )
+        if record.run_id != run_id:
+            raise ValueError("RunRecordV2 identity does not match the selected Run")
+        return record
+
+    def page(self, cursor: str | None, limit: int) -> tuple[list[RunRecordV2], str | None]:
+        with self._lock, exclusive_writer(self._writer):
+            ids, next_cursor = self._history.page_ids(cursor, limit)
+            return [self.get(identifier) for identifier in ids], next_cursor
 
     def list(self) -> list[RunRecordV2]:
         with self._lock:

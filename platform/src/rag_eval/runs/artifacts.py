@@ -47,13 +47,18 @@ def _write_model(path: Path, model) -> str:
     return _sha256_bytes(payload)
 
 
-def _directory_hashes(root: Path) -> dict[str, str]:
-    if not root.is_dir():
+def _directory_hashes(
+    root: Path, read: Callable[[Path], bytes] = Path.read_bytes
+) -> dict[str, str]:
+    if root.is_symlink() or not root.is_dir():
         raise FileNotFoundError(root)
-    return {
-        path.relative_to(root).as_posix(): _sha256_bytes(path.read_bytes())
-        for path in sorted(item for item in root.rglob("*") if item.is_file())
-    }
+    hashes = {}
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink():
+            raise OSError("Artifact members must not be symbolic links")
+        if path.is_file():
+            hashes[path.relative_to(root).as_posix()] = _sha256_bytes(read(path))
+    return hashes
 
 
 def _profile_identities(
@@ -246,9 +251,17 @@ class ArtifactV2Reader:
     def __init__(self, root: Path) -> None:
         self.root = root
 
+    def _read(self, path: Path) -> bytes:
+        if self.root.is_symlink() or path.is_symlink():
+            raise OSError("Artifact members must not be symbolic links")
+        return path.read_bytes()
+
+    def _hashes(self) -> dict[str, str]:
+        return _directory_hashes(self.root, self._read)
+
     def manifest(self) -> RunArtifactManifestV2:
         return RunArtifactManifestV2.model_validate_json(
-            (self.root / ARTIFACT_V2_MANIFEST).read_text(encoding="utf-8")
+            self._read(self.root / ARTIFACT_V2_MANIFEST)
         )
 
     def cases(self) -> tuple[RunArtifactCaseV2, ...]:
@@ -273,12 +286,12 @@ class ArtifactV2Reader:
 
     def case_index(self) -> ArtifactCaseIndexV2:
         return ArtifactCaseIndexV2.model_validate_json(
-            (self.root / "case-index.json").read_text(encoding="utf-8")
+            self._read(self.root / "case-index.json")
         )
 
     def summary(self) -> RunArtifactSummaryV2:
         return RunArtifactSummaryV2.model_validate_json(
-            (self.root / "summary.json").read_text(encoding="utf-8")
+            self._read(self.root / "summary.json")
         )
 
     def raw_case(self, case_id: str, *, repetition: int = 1) -> dict[str, object]:
@@ -298,7 +311,7 @@ class ArtifactV2Reader:
         path = Path(reference.path)
         if path.is_absolute() or ".." in path.parts:
             raise ValueError("unsafe Artifact 2.0 case reference")
-        payload = json.loads((self.root / path).read_text(encoding="utf-8"))
+        payload = json.loads(self._read(self.root / path))
         if not isinstance(payload, dict):
             # Match the ValueError contract for malformed on-disk JSON.
             raise ValueError("Artifact 2.0 case is not an object")  # noqa: TRY004
@@ -328,7 +341,7 @@ class ArtifactV2Reader:
             item.path: item.sha256 for item in manifest.checksum_graph.nodes
         }
         try:
-            actual_all = _directory_hashes(self.root)
+            actual_all = self._hashes()
         except OSError:
             return ArtifactV2Verification(valid=False, missing=tuple(sorted(expected)))
         actual = {
@@ -353,86 +366,92 @@ class ArtifactV2Reader:
         )
 
     def verify(self) -> ArtifactV2Verification:
-        invalid_models: list[str] = []
-        try:
-            manifest = self.manifest()
-        except (OSError, ValueError, ValidationError, json.JSONDecodeError):
-            return ArtifactV2Verification(
-                valid=False,
-                missing=(ARTIFACT_V2_MANIFEST,)
-                if not (self.root / ARTIFACT_V2_MANIFEST).is_file()
-                else (),
-                invalid_models=(ARTIFACT_V2_MANIFEST,),
-            )
-        expected = {
-            item.path: item.sha256 for item in manifest.checksum_graph.nodes
-        }
-        actual_all = _directory_hashes(self.root)
-        actual = {
-            path: digest
-            for path, digest in actual_all.items()
-            if path != ARTIFACT_V2_MANIFEST
-        }
-        missing = tuple(sorted(set(expected) - set(actual)))
-        unexpected = tuple(sorted(set(actual) - set(expected)))
-        mismatched = tuple(
-            sorted(
-                path
-                for path in set(expected).intersection(actual)
-                if expected[path] != actual[path]
-            )
-        )
-        for reference in manifest.cases:
-            try:
-                self._case_reference(reference.path)
-            except (OSError, ValueError, ValidationError, json.JSONDecodeError):
-                invalid_models.append(reference.path)
-        try:
-            cases = self.cases()
-            summary = self.summary()
-            index = self.case_index()
-            snapshots = {}
-            for case in cases:
-                snapshot = case.benchmark_case
-                previous = snapshots.setdefault(case.case_id, snapshot)
-                if previous != snapshot:
-                    invalid_models.append(ARTIFACT_V2_MANIFEST)
-                if (
-                    snapshot.gold.source_identity
-                    != manifest.benchmark_identity.source_identity
-                ):
-                    invalid_models.append(reference.path)
-            if set(snapshots) != {item.case_id for item in manifest.cases}:
-                invalid_models.append(ARTIFACT_V2_MANIFEST)
-            expected_runtime_profiles, expected_observation_profiles = (
-                _profile_identities(cases)
-            )
-            if expected_runtime_profiles != manifest.runtime_profiles:
-                invalid_models.append(ARTIFACT_V2_MANIFEST)
-            if expected_observation_profiles != manifest.observation_profiles:
-                invalid_models.append(ARTIFACT_V2_MANIFEST)
-            if summary != build_artifact_summary(cases):
-                invalid_models.append("summary.json")
-            if index != build_case_index(cases):
-                invalid_models.append("case-index.json")
-        except (OSError, ValueError, ValidationError, json.JSONDecodeError):
-            invalid_models.extend(("summary.json", "case-index.json"))
-        invalid = tuple(sorted(set(invalid_models)))
-        return ArtifactV2Verification(
-            valid=not missing and not unexpected and not mismatched and not invalid,
-            missing=missing,
-            unexpected=unexpected,
-            mismatched=mismatched,
-            invalid_models=invalid,
-        )
+        return ArtifactReadSnapshot(self.root).verify()
 
     def _case_reference(self, relative: str) -> RunArtifactCaseV2:
         path = Path(relative)
         if path.is_absolute() or ".." in path.parts:
             raise ValueError("unsafe Artifact 2.0 case reference")
-        return RunArtifactCaseV2.model_validate_json(
-            (self.root / path).read_text(encoding="utf-8")
-        )
+        return RunArtifactCaseV2.model_validate_json(self._read(self.root / path))
+
+
+class ArtifactReadSnapshot(ArtifactV2Reader):
+    """Reuse verified bytes only inside one presentation request.
+
+    Large Runs can exceed the buffer. Any later reread must still match the
+    checksum observed in the same request. Nothing survives into the next read.
+    """
+
+    def __init__(self, root: Path) -> None:
+        super().__init__(root)
+        self._remaining = 4 * 1024 * 1024
+        self._payloads: dict[Path, bytes] = {}
+        self._digests: dict[str, str] | None = None
+        self._manifest: RunArtifactManifestV2 | None = None
+        self._cases: tuple[RunArtifactCaseV2, ...] | None = None
+
+    def _read(self, path: Path) -> bytes:
+        if path in self._payloads:
+            return self._payloads[path]
+        payload = super()._read(path)
+        if self._digests is not None:
+            relative = path.relative_to(self.root).as_posix()
+            if self._digests.get(relative) != _sha256_bytes(payload):
+                raise ValueError("Artifact member changed during presentation")
+        if len(payload) <= self._remaining:
+            self._payloads[path] = payload
+            self._remaining -= len(payload)
+        return payload
+
+    def _hashes(self) -> dict[str, str]:
+        if self._digests is None:
+            self._digests = super()._hashes()
+        return self._digests
+
+    def manifest(self) -> RunArtifactManifestV2:
+        if self._manifest is None:
+            self._manifest = super().manifest()
+        return self._manifest
+
+    def cases(self) -> tuple[RunArtifactCaseV2, ...]:
+        return self._cases if self._cases is not None else super().cases()
+
+    def verify(self) -> ArtifactV2Verification:
+        integrity = self.verify_integrity()
+        if not integrity.valid:
+            return integrity
+        manifest = self.manifest()
+        invalid: set[str] = set()
+        cases = []
+        snapshots = {}
+        for reference in manifest.cases:
+            try:
+                case = self._case_reference(reference.path)
+            except (OSError, ValueError):
+                invalid.add(reference.path)
+                continue
+            cases.append(case)
+            snapshot = case.benchmark_case
+            if snapshots.setdefault(case.case_id, snapshot) != snapshot:
+                invalid.add(ARTIFACT_V2_MANIFEST)
+            if snapshot.gold.source_identity != manifest.benchmark_identity.source_identity:
+                invalid.add(reference.path)
+        if set(snapshots) != {item.case_id for item in manifest.cases}:
+            invalid.add(ARTIFACT_V2_MANIFEST)
+        loaded = tuple(cases)
+        try:
+            runtime, observation = _profile_identities(loaded)
+            if runtime != manifest.runtime_profiles or observation != manifest.observation_profiles:
+                invalid.add(ARTIFACT_V2_MANIFEST)
+            if self.summary() != build_artifact_summary(loaded):
+                invalid.add("summary.json")
+            if self.case_index() != build_case_index(loaded):
+                invalid.add("case-index.json")
+        except (OSError, ValueError):
+            invalid.update(("summary.json", "case-index.json"))
+        if not invalid:
+            self._cases = loaded
+        return ArtifactV2Verification(valid=not invalid, invalid_models=tuple(sorted(invalid)))
 
 
 __all__ = [

@@ -71,12 +71,11 @@ from rag_eval.authoring.workflow import (
     AuthoringWorkflowError,
     CandidateConflictError,
 )
-from rag_eval.comparison import compare_persisted_runs_v2
+from rag_eval.comparison import compare_with_evidence
 from rag_eval.contracts.run import ExperimentSpec, RuntimeModelSelection
 from rag_eval.datasets.docx_render import render_docx_html
 from rag_eval.datasets.formal import FormalDatasetError
 from rag_eval.execution_provider import cleanup_managed_run
-from rag_eval.jobs import TERMINAL_JOB_STATUSES
 from rag_eval.llm import (
     LLMConfigurationConflict,
     LLMProviderConfig,
@@ -1931,11 +1930,21 @@ def create_app(
         return job.model_dump(mode="json")
 
     @app.get("/api/v1/jobs")
-    async def jobs() -> list[dict[str, Any]]:
-        return [item.model_dump(mode="json") for item in service.jobs.list()]
+    def jobs(
+        cursor: str | None = None, limit: int = Query(default=100, ge=1, le=100)
+    ) -> dict[str, Any]:
+        try:
+            items, next_cursor = service.jobs.page(cursor, limit)
+            return {"items": items, "next_cursor": next_cursor}
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/v1/jobs/active")
+    def active_jobs() -> list[dict[str, Any]]:
+        return [item.model_dump(mode="json") for item in service.jobs.active()]
 
     @app.get("/api/v1/jobs/{job_id}")
-    async def job(job_id: str) -> dict[str, Any]:
+    def job(job_id: str) -> dict[str, Any]:
         try:
             return service.jobs.get(job_id).model_dump(mode="json")
         except (OSError, ValueError) as exc:
@@ -1950,8 +1959,14 @@ def create_app(
         return record.model_dump(mode="json")
 
     @app.get("/api/v1/runs")
-    async def runs() -> list[RunRecordViewV2]:
-        return await run_in_threadpool(service.run_history.list_views)
+    def runs(
+        cursor: str | None = None, limit: int = Query(default=100, ge=1, le=100)
+    ) -> dict[str, Any]:
+        try:
+            items, next_cursor = service.run_history.page_views(cursor, limit)
+            return {"items": items, "next_cursor": next_cursor}
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/v1/runs/{run_id}")
     async def run(run_id: str) -> RunRecordViewV2:
@@ -2388,16 +2403,16 @@ def create_app(
             raise HTTPException(status_code=404, detail="case not found") from exc
 
     @app.get("/api/v1/runs/{run_id}/report", response_class=PlainTextResponse)
-    async def report(run_id: str) -> str:
+    def report(run_id: str) -> str:
         try:
             return service.run_history.report(run_id)
         except (OSError, ValueError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.post("/api/v1/comparisons/validate")
-    async def compare(request: ComparisonRequest) -> dict[str, Any]:
+    def compare(request: ComparisonRequest) -> dict[str, Any]:
         try:
-            decision = compare_persisted_runs_v2(
+            decision, evidence = compare_with_evidence(
                 service, request.run_ids, request.tier, spec=request.comparison_spec
             )
         except (OSError, ValueError) as exc:
@@ -2418,13 +2433,8 @@ def create_app(
                 for item in decision.metric_decisions
             ],
             "runs": [
-                {
-                    # The UI receives a label only after eligibility is determined.
-                    "run": service.run_history.run_view(run_id),
-                    "summary": service.run_history.artifact_overview(
-                        run_id
-                    ).model_dump(mode="json"),
-                }
+                # The UI receives a label only after eligibility is determined.
+                service.run_history.comparison_view(evidence[run_id])
                 for run_id in request.run_ids
             ],
         }
@@ -2507,9 +2517,8 @@ def create_app(
                     }
                     active_bindings = [
                         (job, binding)
-                        for job in service.jobs.list()
-                        if job.status not in TERMINAL_JOB_STATUSES
-                        and job.experiment.runtime_model_selection is not None
+                        for job in service.jobs.active()
+                        if job.experiment.runtime_model_selection is not None
                         for binding in (
                             job.experiment.runtime_model_selection.generation,
                             job.experiment.runtime_model_selection.embedding,
@@ -2712,9 +2721,8 @@ def create_app(
                 service.products.validate_connection_candidate(candidate)
                 active_jobs = [
                     job
-                    for job in service.jobs.list()
+                    for job in service.jobs.active()
                     if job.experiment.connection_key == connection.key
-                    and job.status not in TERMINAL_JOB_STATUSES
                 ]
                 changes_runtime = (
                     existing is None
@@ -2776,9 +2784,8 @@ def create_app(
         with service.configuration_mutation_lock:
             active_jobs = [
                 job
-                for job in service.jobs.list()
+                for job in service.jobs.active()
                 if job.experiment.connection_key == system_id
-                and job.status not in TERMINAL_JOB_STATUSES
             ]
             if active_jobs:
                 raise HTTPException(
@@ -2824,9 +2831,8 @@ def create_app(
         with service.configuration_mutation_lock:
             active_jobs = [
                 job
-                for job in service.jobs.list()
+                for job in service.jobs.active()
                 if job.experiment.connection_key == system_id
-                and job.status not in TERMINAL_JOB_STATUSES
             ]
             if active_jobs:
                 raise HTTPException(

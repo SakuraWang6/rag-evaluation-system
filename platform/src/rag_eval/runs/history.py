@@ -7,6 +7,9 @@ It intentionally has no archive discovery or legacy projection fallback.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from typing import Any
+
 from rag_eval.report import artifact_v2_markdown_report
 from rag_eval.run_presentations import RunPresentationStore
 from rag_eval.runs.artifacts import ArtifactV2Reader
@@ -32,6 +35,14 @@ from rag_eval.runs.views import (
 )
 
 
+@dataclass(frozen=True, slots=True)
+class ComparisonEvidence:
+    record: RunRecordV2
+    plan: ResolvedRunPlanV2
+    overview: RunArtifactOverviewView
+    summary: dict[str, Any]
+
+
 class RunArtifactHistory:
     """Join RunRecord/Plan identity without creating a second result source."""
 
@@ -53,27 +64,43 @@ class RunArtifactHistory:
         return self.records.get(run_id)
 
     def plan(self, run_id: str) -> ResolvedRunPlanV2:
-        record = self.get(run_id)
-        plan = self.plans.get(
-            ResolvedRunPlanReferenceV2(
-                path=record.resolved_plan_path,
-                digest=record.resolved_plan_digest,
-            )
+        return self._plan_for(self.get(run_id))
+
+    def _plan_for(
+        self,
+        record: RunRecordV2,
+        cache: dict[ResolvedRunPlanReferenceV2, ResolvedRunPlanV2] | None = None,
+    ) -> ResolvedRunPlanV2:
+        reference = ResolvedRunPlanReferenceV2(
+            path=record.resolved_plan_path,
+            digest=record.resolved_plan_digest,
         )
+        plan = cache.get(reference) if cache is not None else None
+        if plan is None:
+            plan = self.plans.get(reference)
+            if cache is not None:
+                cache[reference] = plan
         if plan.experiment_id != record.experiment_id:
             raise ValueError("RunRecordV2 references another Experiment's plan")
         return plan
 
-    def list_views(self) -> list[RunRecordViewV2]:
-        return [self.run_view(item.run_id) for item in self.list()]
+    def page_views(
+        self, cursor: str | None, limit: int
+    ) -> tuple[list[RunRecordViewV2], str | None]:
+        records, next_cursor = self.records.page(cursor, limit)
+        plans: dict[ResolvedRunPlanReferenceV2, ResolvedRunPlanV2] = {}
+        views = [self._view(row, self._plan_for(row, plans)) for row in records]
+        return views, next_cursor
 
     def run_view(self, run_id: str) -> RunRecordViewV2:
         record = self.get(run_id)
-        plan = self.plan(run_id)
+        return self._view(record, self._plan_for(record))
+
+    def _view(self, record: RunRecordV2, plan: ResolvedRunPlanV2) -> RunRecordViewV2:
         display_name = ""
         source = "generated"
         if self.presentations is not None:
-            presentation = self.presentations.get(run_id)
+            presentation = self.presentations.get(record.run_id)
             if presentation.latest is not None:
                 display_name = presentation.latest.display_name
                 source = "override"
@@ -96,15 +123,19 @@ class RunArtifactHistory:
 
     def artifact_presentation(self, run_id: str) -> ArtifactPresentationReader:
         record = self.get(run_id)
+        return self._presentation(record, self._plan_for(record))
+
+    def _presentation(
+        self, record: RunRecordV2, plan: ResolvedRunPlanV2
+    ) -> ArtifactPresentationReader:
         if (
             record.state != RunRecordStateV2.COMPLETED
             or record.artifact_path != ARTIFACT_V2_REFERENCE
             or record.artifact_digest is None
         ):
             raise FileNotFoundError(
-                f"Run {run_id} has no completed Artifact 2.0 result"
+                f"Run {record.run_id} has no completed Artifact 2.0 result"
             )
-        plan = self.plan(run_id)
         return ArtifactPresentationReader(
             self.records.root / record.run_id,
             run_id=record.run_id,
@@ -159,10 +190,23 @@ class RunArtifactHistory:
         return self.artifact_presentation(run_id).cases()
 
     def artifact_comparison_summary(self, run_id: str) -> dict[str, object]:
-        return self.artifact_presentation(run_id).comparison_summary()
+        return self.comparison_evidence(run_id).summary
+
+    def comparison_evidence(self, run_id: str) -> ComparisonEvidence:
+        record = self.get(run_id)
+        plan = self._plan_for(record)
+        overview, summary = self._presentation(record, plan).comparison()
+        return ComparisonEvidence(record, plan, overview, summary)
+
+    def comparison_view(self, evidence: ComparisonEvidence) -> dict[str, object]:
+        return {
+            "run": self._view(evidence.record, evidence.plan),
+            "summary": evidence.overview.model_dump(mode="json"),
+        }
 
     def report(self, run_id: str) -> str:
-        return artifact_v2_markdown_report(self.artifact_reader(run_id))
+        snapshot = self.artifact_presentation(run_id).verified_snapshot()
+        return artifact_v2_markdown_report(snapshot)
 
 
 __all__ = ["RunArtifactHistory"]

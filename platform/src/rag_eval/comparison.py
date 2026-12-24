@@ -22,6 +22,7 @@ from rag_eval.runs.plans import ResolvedRunPlanV2, digest_json
 from rag_eval.runs.records import RunRecordStateV2, RunRecordV2
 
 if TYPE_CHECKING:
+    from rag_eval.runs.history import ComparisonEvidence
     from rag_eval.service import PlatformService
 
 _VERSION_FACTOR = "system.system_config_digest"
@@ -89,30 +90,40 @@ def compare_persisted_runs_v2(
 ) -> ComparisonDecision:
     """Resolve each strict arm from its RunRecord, never from request content."""
 
-    history = service.run_history
+    decision, _ = compare_with_evidence(service, run_ids, requested, spec=spec)
+    return decision
+
+
+def compare_with_evidence(
+    service: PlatformService,
+    run_ids: Sequence[str],
+    requested: ComparisonTier,
+    *,
+    spec: ComparisonSpec | None = None,
+) -> tuple[ComparisonDecision, dict[str, ComparisonEvidence]]:
+    """Retain the exact verified inputs for the lifetime of the response."""
+    evidence = {
+        key: service.run_history.comparison_evidence(key) for key in dict.fromkeys(run_ids)
+    }
     runs = []
-    summaries = {}
     for run_id in run_ids:
-        record = history.get(run_id)
-        if record.run_id != run_id:
-            raise ValueError("RunRecordV2 identity does not match the selected Run")
-        plan = history.plan(run_id)
+        arm = evidence[run_id]
         experiment = None
         if requested == ComparisonTier.STRICT_CONTROLLED:
             try:
-                experiment = service.experiments.get(record.experiment_id)
+                experiment = service.experiments.get(arm.record.experiment_id)
             except (OSError, ValueError):
                 # Report a failed comparison without exposing paths or raw content.
                 pass
-        runs.append(ArtifactComparisonRunV2(record, plan, experiment))
-        summaries[run_id] = history.artifact_comparison_summary(run_id)
-    return validate_artifact_comparison_v2(
+        runs.append(ArtifactComparisonRunV2(arm.record, arm.plan, experiment))
+    decision = validate_artifact_comparison_v2(
         runs,
         requested,
-        summaries=summaries,
+        summaries={key: value.summary for key, value in evidence.items()},
         spec=spec,
         require_active_release=service.require_active_release,
     )
+    return decision, evidence
 
 
 def _preregistration_errors(

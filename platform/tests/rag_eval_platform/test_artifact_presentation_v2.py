@@ -6,7 +6,6 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-
 from rag_eval.api import create_app
 from rag_eval.contracts.schema import PUBLIC_MODELS
 from rag_eval.runs import ArtifactV2Reader, ArtifactWriter
@@ -22,6 +21,7 @@ from rag_eval.runs.plans import (
 )
 from rag_eval.service import PlatformService
 from rag_eval.storage.layout import PlatformPaths
+
 from tests.rag_eval_platform.test_run_artifact_v2 import (
     _benchmark_identity,
     _evaluated_case,
@@ -274,7 +274,7 @@ def test_legacy_artifact_api_is_not_a_supported_read_route(
     _forbid_runtime_projection(monkeypatch)
     client = TestClient(create_app(service, start_supervisor=False))
 
-    assert client.get("/api/v1/runs").json() == []
+    assert client.get("/api/v1/runs").json() == {"items": [], "next_cursor": None}
     assert client.get("/api/v1/runs/archive-run-1").status_code == 404
     assert client.get("/api/v1/runs/archive-run-1/summary").status_code == 404
     assert client.get("/api/v1/runs/archive-run-1/cases").status_code == 404

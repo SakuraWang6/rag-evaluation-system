@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from rag_eval.adapters.query_controls import execution_issue
 from rag_eval.evaluation.unified.models import MetricDescriptor
-from rag_eval.runs.artifacts import ArtifactV2Reader, ArtifactV2Verification
+from rag_eval.runs.artifacts import ArtifactReadSnapshot, ArtifactV2Verification
 from rag_eval.runs.models import (
     ARTIFACT_V2_DIRECTORY,
     ArtifactAnswerJudgment,
@@ -155,10 +155,16 @@ class ArtifactPresentationReader:
         return self.run_directory / ARTIFACT_V2_DIRECTORY
 
     def overview(self) -> RunArtifactOverviewView:
-        state, verification = self._state()
+        return self._overview(*self._state())
+
+    def _overview(
+        self,
+        state: ArtifactViewAvailability,
+        verification: ArtifactVerificationView,
+        reader: ArtifactReadSnapshot,
+    ) -> RunArtifactOverviewView:
         if state == ArtifactViewAvailability.CORRUPTED:
             return RunArtifactOverviewView(**self._envelope(state, verification))
-        reader = ArtifactV2Reader(self.artifact_root)
         summary = reader.summary()
         bindings: dict[tuple[str, str], MetricDescriptorBindingView] = {}
         if self.expected_plan is not None:
@@ -183,7 +189,7 @@ class ArtifactPresentationReader:
         )
 
     def case_index(self) -> RunArtifactCaseIndexView:
-        state, verification = self._state()
+        state, verification, reader = self._state()
         if state == ArtifactViewAvailability.CORRUPTED:
             return RunArtifactCaseIndexView(**self._envelope(state, verification))
         entries = tuple(
@@ -198,22 +204,20 @@ class ArtifactPresentationReader:
                 core_metrics_available=item.core_metrics_available,
                 failure_kind=item.failure_kind,
             )
-            for item in ArtifactV2Reader(self.artifact_root).case_index().cases
+            for item in reader.case_index().cases
         )
         return RunArtifactCaseIndexView(
             **self._envelope(state, verification), cases=entries
         )
 
     def case(self, case_id: str, *, repetition: int = 1) -> RunArtifactCaseView:
-        state, verification = self._state()
+        state, verification, reader = self._state()
         envelope = self._envelope(state, verification)
         if state == ArtifactViewAvailability.CORRUPTED:
             return RunArtifactCaseView(**envelope)
         return RunArtifactCaseView(
             **envelope,
-            artifact_case=ArtifactV2Reader(self.artifact_root).case(
-                case_id, repetition=repetition
-            ),
+            artifact_case=reader.case(case_id, repetition=repetition),
         )
 
     def case_presentation(
@@ -221,7 +225,7 @@ class ArtifactPresentationReader:
     ) -> dict[str, Any]:
         """Return the UI projection while retaining full proofs on disk."""
 
-        state, verification = self._state()
+        state, verification, reader = self._state()
         envelope = {
             "schema_version": ARTIFACT_PRESENTATION_SCHEMA_VERSION,
             "artifact_contract_version": "2.0",
@@ -229,9 +233,7 @@ class ArtifactPresentationReader:
         }
         if state == ArtifactViewAvailability.CORRUPTED:
             return {**envelope, "artifact_case": None}
-        payload = ArtifactV2Reader(self.artifact_root).raw_case(
-            case_id, repetition=repetition
-        )
+        payload = reader.raw_case(case_id, repetition=repetition)
         adapter_result = payload.get("adapter_result")
         if isinstance(adapter_result, dict):
             trace = adapter_result.get("trace")
@@ -308,34 +310,41 @@ class ArtifactPresentationReader:
         return {**envelope, "artifact_case": payload}
 
     def case_model(self, case_id: str, *, repetition: int = 1) -> RunArtifactCaseV2:
-        state, _verification = self._state()
+        state, _, reader = self._state()
         if state != ArtifactViewAvailability.AVAILABLE:
             raise ValueError("corrupted Artifact 2.0 cannot provide a review subject")
-        return ArtifactV2Reader(self.artifact_root).case(
-            case_id, repetition=repetition
-        )
+        return reader.case(case_id, repetition=repetition)
+
+    def verified_snapshot(self) -> ArtifactReadSnapshot:
+        state, _, reader = self._state()
+        if state != ArtifactViewAvailability.AVAILABLE:
+            raise ValueError(CORRUPTED_REASON)
+        return reader
 
     def case_models(self) -> tuple[RunArtifactCaseV2, ...]:
-        state, _verification = self._state()
-        if state != ArtifactViewAvailability.AVAILABLE:
-            raise ValueError("corrupted Artifact 2.0 cannot provide cases")
-        return ArtifactV2Reader(self.artifact_root).cases()
+        return self.verified_snapshot().cases()
 
     def cases(self) -> RunArtifactCaseCollectionView:
-        state, verification = self._state()
+        state, verification, reader = self._state()
         envelope = self._envelope(state, verification)
         if state == ArtifactViewAvailability.CORRUPTED:
             return RunArtifactCaseCollectionView(**envelope)
         values = tuple(
             RunArtifactCaseView(**envelope, artifact_case=item)
-            for item in ArtifactV2Reader(self.artifact_root).cases()
+            for item in reader.cases()
         )
         return RunArtifactCaseCollectionView(**envelope, cases=values)
 
-    def comparison_summary(self) -> dict[str, Any]:
-        """Adapt persisted aggregates to the comparison validator's read shape."""
+    def comparison(self) -> tuple[RunArtifactOverviewView, dict[str, Any]]:
+        """Use one verified snapshot for both comparison evidence and disclosure."""
+        state, verification, reader = self._state()
+        overview = self._overview(state, verification, reader)
+        return overview, self._comparison_summary(overview, reader)
 
-        overview = self.overview()
+    @staticmethod
+    def _comparison_summary(
+        overview: RunArtifactOverviewView, reader: ArtifactReadSnapshot
+    ) -> dict[str, Any]:
         if overview.summary is None or overview.manifest is None:
             return {
                 "artifact_contract_version": "2.0",
@@ -347,7 +356,7 @@ class ArtifactPresentationReader:
         # each answer can attest to the requested native query after restart.
         issues = {
             issue.value
-            for case in ArtifactV2Reader(self.artifact_root).cases()
+            for case in reader.cases()
             if (issue := execution_issue(case.adapter_result))
         }
         return {
@@ -379,8 +388,8 @@ class ArtifactPresentationReader:
 
     def _state(
         self,
-    ) -> tuple[ArtifactViewAvailability, ArtifactVerificationView]:
-        reader = ArtifactV2Reader(self.artifact_root)
+    ) -> tuple[ArtifactViewAvailability, ArtifactVerificationView, ArtifactReadSnapshot]:
+        reader = ArtifactReadSnapshot(self.artifact_root)
         verification = reader.verify_integrity()
         invalid_models = list(verification.invalid_models)
         if verification.valid:
@@ -463,6 +472,7 @@ class ArtifactPresentationReader:
             if verification.valid
             else ArtifactViewAvailability.CORRUPTED,
             view,
+            reader,
         )
 
     def _envelope(

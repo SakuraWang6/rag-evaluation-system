@@ -124,15 +124,39 @@
       "success_status": "200",
       "request_schema": "EvaluationFinalizeRequest",
       "response_type": "object",
-      "client": {"method": "finalizeEvaluationDraft", "args": ["draft-1"], "path": "/product/evaluation-drafts/draft-1/finalize"}
+      "client": {"method": "finalizeEvaluationDraft", "args": ["draft-1", "sha256:1111111111111111111111111111111111111111111111111111111111111111", false], "path": "/product/evaluation-drafts/draft-1/finalize"}
     },
     {
       "id": "job-list",
       "method": "GET",
       "server_path": "/api/v1/jobs",
       "success_status": "200",
-      "response_type": "array",
+      "response_type": "object",
       "client": {"method": "jobs", "args": [], "path": "/jobs"}
+    },
+    {
+      "id": "active-jobs",
+      "method": "GET",
+      "server_path": "/api/v1/jobs/active",
+      "success_status": "200",
+      "response_type": "array",
+      "client": {"method": "activeJobs", "args": [], "path": "/jobs/active"}
+    },
+    {
+      "id": "job-detail",
+      "method": "GET",
+      "server_path": "/api/v1/jobs/{job_id}",
+      "success_status": "200",
+      "response_type": "object",
+      "client": {"method": "job", "args": ["job-1"], "path": "/jobs/job-1"}
+    },
+    {
+      "id": "run-list",
+      "method": "GET",
+      "server_path": "/api/v1/runs",
+      "success_status": "200",
+      "response_type": "object",
+      "client": {"method": "runs", "args": [], "path": "/runs"}
     },
     {
       "id": "run-summary",

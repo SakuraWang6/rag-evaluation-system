@@ -17,6 +17,7 @@ from rag_eval.contracts.run import ExperimentSpec
 from rag_eval.runs.plans import ResolvedRunPlanReferenceV2
 from rag_eval.runs.records import RunRecordStateV2, RunRecordStoreV2, RunRecordV2
 from rag_eval.storage.atomic import atomic_write_json, exclusive_writer
+from rag_eval.storage.history import HistoryEntry, HistoryIndex
 from rag_eval.storage.ids import safe_id
 from rag_eval.worker.process import terminate_process_group
 
@@ -54,6 +55,10 @@ class JobRecord(BaseModel):
     execution_provider: str = Field(min_length=1)
     error: str | None = None
 
+    def history_entry(self) -> HistoryEntry:
+        active = None if self.status in TERMINAL_JOB_STATUSES else self.status.value
+        return HistoryEntry(self.job_id, self.updated_at, active)
+
     def matches_run(self, record: RunRecordV2) -> bool:
         return (
             self.run_id == record.run_id
@@ -89,7 +94,8 @@ class JobStore:
         self.root = root
         self.run_records = run_records
         self.root.mkdir(parents=True, exist_ok=True)
-        self._writer = root / ".jobs.lock"
+        self._writer = root / ".history" / "writer"
+        self._history = HistoryIndex(root, lambda: (job.history_entry() for job in self.list()))
 
     @staticmethod
     def idempotent_job_id(idempotency_key: str) -> str:
@@ -162,11 +168,8 @@ class JobStore:
                     # it reached a terminal state.  Only an explicit new
                     # submission may request a rerun.
                     return existing
-            for current in self.list():
-                if (
-                    current.experiment.experiment_id != experiment.experiment_id
-                    or current.status in TERMINAL_JOB_STATUSES
-                ):
+            for current in self.active():
+                if current.experiment.experiment_id != experiment.experiment_id:
                     continue
                 if (
                     current.experiment != experiment
@@ -191,7 +194,22 @@ class JobStore:
 
     def get(self, job_id: str) -> JobRecord:
         path = self.root / f"{safe_id(job_id)}.json"
-        return JobRecord.model_validate_json(path.read_text(encoding="utf-8"))
+        job = JobRecord.model_validate_json(path.read_text(encoding="utf-8"))
+        if job.job_id != job_id:
+            raise ValueError("Job record does not match its ID")
+        return job
+
+    def active(self) -> list[JobRecord]:
+        with exclusive_writer(self._writer):
+            return [
+                job for identifier in self._history.active_ids()
+                if (job := self.get(identifier)).status not in TERMINAL_JOB_STATUSES
+            ]
+
+    def page(self, cursor: str | None, limit: int) -> tuple[list[JobRecord], str | None]:
+        with exclusive_writer(self._writer):
+            ids, next_cursor = self._history.page_ids(cursor, limit)
+            return [self.get(identifier) for identifier in ids], next_cursor
 
     def list(self) -> list[JobRecord]:
         return [
@@ -243,11 +261,9 @@ class JobStore:
 
     def claim_next(self) -> JobRecord | None:
         with exclusive_writer(self._writer):
-            queued = [job for job in self.list() if job.status == JobStatus.QUEUED]
-            if not queued:
-                return None
-            selected = min(queued, key=lambda job: (job.created_at, job.job_id))
-            return self.transition(selected.job_id, JobStatus.RUNNING)
+            # A queued Job's updated_at is its creation timestamp until claimed.
+            job_id = self._history.oldest(JobStatus.QUEUED.value)
+            return self.transition(job_id, JobStatus.RUNNING) if job_id else None
 
     @contextmanager
     def publication(self, job_id: str) -> Iterator[None]:
@@ -316,7 +332,7 @@ class JobStore:
 
     def recover(self) -> list[JobRecord]:
         recovered: list[JobRecord] = []
-        for job in self.list():
+        for job in self.active():
             if job.status not in {JobStatus.RUNNING, JobStatus.CANCELLING}:
                 continue
             if job.worker_pid is not None:
@@ -335,10 +351,11 @@ class JobStore:
         return recovered
 
     def _write(self, record: JobRecord) -> None:
-        atomic_write_json(
-            self.root / f"{safe_id(record.job_id)}.json",
-            record.model_dump(mode="json"),
-        )
+        with self._history.publishing(record.history_entry()):
+            atomic_write_json(
+                self.root / f"{safe_id(record.job_id)}.json",
+                record.model_dump(mode="json"),
+            )
 
 
 def terminate_verified_worker(pid: int, run_id: str | None) -> bool:

@@ -9,6 +9,7 @@ from rag_eval.contracts.run import ExperimentSpec
 from rag_eval.jobs import JobStatus, JobStore
 from rag_eval.runs.plans import ResolvedRunPlanReferenceV2
 from rag_eval.systems import SystemRegistration
+
 from tests.rag_eval_platform.test_native_formal_cutover import (
     _native_product_service,
     _preview_native_experiment,
@@ -150,4 +151,4 @@ def test_api_keeps_system_registration_local_and_retired_routes_out(
     legacy = service.paths.runs / "old-legacy"
     legacy.mkdir()
     (legacy / "run.json").write_text('{"schema":"legacy"}', encoding="utf-8")
-    assert client.get("/api/v1/runs").json() == []
+    assert client.get("/api/v1/runs").json() == {"items": [], "next_cursor": None}
