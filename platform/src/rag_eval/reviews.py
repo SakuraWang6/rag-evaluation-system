@@ -10,15 +10,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from enum import StrEnum
 from math import isfinite
 from pathlib import Path
 from typing import TYPE_CHECKING, Generic, TypedDict, TypeVar
 
-from filelock import FileLock, Timeout
 from pydantic import BaseModel, ConfigDict, Field
 
 from rag_eval.contracts.benchmark import BenchmarkAnswerKindV2
@@ -202,6 +203,23 @@ class ReviewConflict(ValueError):
     """The requested adjudication could not be committed."""
 
 
+@contextmanager
+def _ledger_lock(path: Path) -> Iterator[None]:
+    """Reserve one writer across threads and processes for this ledger."""
+    # Atomic publication replaces the JSON inode. SQLite reserves a stable
+    # sibling for the lifetime of the connection, without storing review data.
+    # Leave the sibling in place so waiters always use the same lock.
+    with closing(sqlite3.connect(path.with_suffix(".lock"), timeout=10)) as lock:
+        try:
+            lock.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as exc:
+            primary_code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+            if primary_code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise
+            raise ReviewConflict("review ledger is busy, retry the submission") from None
+        yield
+
+
 _Record = TypeVar("_Record", CaseReviewRecord, AnswerSupportReviewRecord)
 _Verdict = TypeVar("_Verdict", CaseReviewVerdict, AnswerSupportVerdict)
 
@@ -262,14 +280,8 @@ class _ReviewStore(Generic[_Record, _Verdict]):
     ) -> _Record:
         path = self._path(run_id, case_id, repetition)
         path.parent.mkdir(parents=True, exist_ok=True)
-        # Atomic publication replaces the JSON inode. Lock a stable sibling
-        # across the read, precedence check, revision assignment and replace.
         # Provider calls happen before this short cross-process critical section.
-        try:
-            lock = FileLock(path.with_suffix(".lock")).acquire(timeout=10, poll_interval=0.01)
-        except Timeout:
-            raise ReviewConflict("review ledger is busy, retry the submission") from None
-        with lock:
+        with _ledger_lock(path):
             record = self.get(
                 run_id, case_id, repetition, artifact_case_digest=artifact_case_digest
             )

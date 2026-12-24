@@ -3,6 +3,7 @@
 import asyncio
 import json
 import multiprocessing
+import os
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 
@@ -227,6 +228,66 @@ def test_separate_processes_append_distinct_revisions(tmp_path):
     )
     assert [(item.revision, item.reviewer) for item in record.decisions] == receipts
     assert [rev for rev, _ in receipts] == list(range(1, 5))
+
+
+def _crash_during_append(root, published):
+    publish = reviews.atomic_write_json
+
+    def crash(path, data):
+        if published:
+            publish(path, data)
+        # Simulate a lost writer without running context managers or finalizers.
+        os._exit(23)
+
+    reviews.atomic_write_json = crash
+    _write(root, "interrupted")
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_next_writer_recovers_after_process_exit(tmp_path, published):
+    first = _write(tmp_path, "first")
+    process = multiprocessing.get_context("spawn").Process(
+        target=_crash_during_append, args=(tmp_path, published)
+    )
+    process.start()
+    try:
+        process.join(timeout=30)
+        assert process.exitcode == 23
+    finally:
+        if process.is_alive():
+            process.terminate()
+            process.join(timeout=5)
+
+    recovered = _write(tmp_path, "next")
+    assert recovered.decisions[0] == first.latest
+    expected = [(1, "first"), (2, "interrupted"), (3, "next")]
+    if not published:
+        expected = [(1, "first"), (2, "next")]
+    assert [(d.revision, d.reviewer) for d in recovered.decisions] == expected
+    assert (
+        CaseReviewStore(tmp_path).get("run", "case", 1, artifact_case_digest=DIGEST)
+        == recovered
+    )
+
+
+def test_failed_publication_releases_ledger_and_preserves_revision(
+    tmp_path, monkeypatch
+):
+    first = _write(tmp_path, "first", support=True)
+
+    def fail(path, data):
+        raise OSError("synthetic write failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(reviews, "atomic_write_json", fail)
+        with pytest.raises(OSError, match="synthetic write failure") as failure:
+            _write(tmp_path, "failed", support=True)
+
+    # Keep the exception and its writer frame alive through the next append.
+    recovered = _write(tmp_path, "next", support=True)
+    assert failure.value.__traceback__ is not None
+    assert recovered.decisions[:-1] == first.decisions
+    assert (recovered.latest.revision, recovered.latest.reviewer) == (2, "next")
 
 
 @pytest.mark.parametrize("corruption", ["run", "case", "repetition", "revision"])

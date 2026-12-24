@@ -3629,7 +3629,6 @@ source = { editable = "platform" }
 dependencies = [
     { name = "cryptography" },
     { name = "fastapi" },
-    { name = "filelock" },
     { name = "httpx" },
     { name = "keyring" },
     { name = "lxml" },
@@ -3647,7 +3646,6 @@ test = [
 requires-dist = [
     { name = "cryptography", specifier = ">=44" },
     { name = "fastapi", specifier = ">=0.115" },
-    { name = "filelock", specifier = ">=3.18" },
     { name = "httpx", specifier = ">=0.28" },
     { name = "keyring", specifier = ">=25" },
     { name = "lxml", specifier = ">=5.3" },

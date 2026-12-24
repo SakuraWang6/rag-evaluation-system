@@ -1,5 +1,5 @@
 schema_version: 2
-captured_at: "2026-12-24T17:45:40+08:00"
+captured_at: "2026-12-24T17:55:41+08:00"
 
 adapter_pytest:
   python: "3.11.15"
@@ -178,7 +178,7 @@ platform_pytest:
   pytest: "9.1.1"
   test_paths:
     - platform/tests
-  expected_collected: 2209
+  expected_collected: 2212
   required_passed_node_ids:
     - "platform/tests/rag_eval_platform/test_answer_claims.py::test_refusal_is_scoped_to_the_missing_fact[The paper never states the manufacturer.-correct]"
     - "platform/tests/rag_eval_platform/test_answer_claims.py::test_numeric_citations_cannot_hide_competing_claims[(Source: Table 1). Correction: 17 million EUR.]"
@@ -220,6 +220,9 @@ platform_pytest:
     - "platform/tests/rag_eval_platform/test_managed_inference.py::test_resample_protocol_ceiling_matches_published_contract"
     - "platform/tests/rag_eval_platform/test_review_concurrency.py::test_late_model_proposal_conflicts_without_overwriting_human"
     - "platform/tests/rag_eval_platform/test_review_concurrency.py::test_separate_processes_append_distinct_revisions"
+    - "platform/tests/rag_eval_platform/test_review_concurrency.py::test_next_writer_recovers_after_process_exit[False]"
+    - "platform/tests/rag_eval_platform/test_review_concurrency.py::test_next_writer_recovers_after_process_exit[True]"
+    - "platform/tests/rag_eval_platform/test_review_concurrency.py::test_failed_publication_releases_ledger_and_preserves_revision"
     - "platform/tests/rag_eval_platform/test_review_concurrency.py::test_concurrent_review_receipts_survive_restart[/review-answer_correctness-correctness-verdicts0-8]"
     - "platform/tests/rag_eval_platform/test_review_eligibility.py::test_complete_pending_answer_is_reviewable_and_prior_freeze_is_immutable"
     - "platform/tests/rag_eval_platform/test_review_eligibility.py::test_ineligible_responses_never_acquire_an_effective_review[timeout]"
