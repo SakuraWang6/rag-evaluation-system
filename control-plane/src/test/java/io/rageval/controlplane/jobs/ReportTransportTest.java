@@ -34,6 +34,40 @@ class ReportTransportTest {
     private final ServiceTokens tokens = new ServiceTokens(SECRET, mapper);
     @TempDir Path home;
 
+    @Test
+    void supportRequiresACompleteContextAndBoundedDecisionMetadata() throws Exception {
+        var scope = (ObjectNode) mapper.readTree("""
+                {"study_id":"s","registration_id":"reg","report_digest":"d","run_id":"r","case_id":"c","repetition":1}
+                """);
+        var result = scope.deepCopy().put("version", "managed-report/4").put("arm_code", "A")
+                .put("domain", "qasper").put("question", "duration").put("answer", "42 ms")
+                .put("evidence_result", "unlocalized").put("verdict", "correct").putNull("comparison");
+        result.putArray("evidence");
+        var context = result.putArray("stages").addObject().put("stage", "context")
+                .put("observation_status", "observed").put("completeness", "complete").put("item_count", 1);
+        context.putArray("positions");
+        var support = result.putObject("answer_support").put("verdict", "supported")
+                .put("source", "human").put("revision", 2).putNull("unavailable_reason");
+        ReportProjection.check(scope, result);
+        support.put("note", "private");
+        assertThatThrownBy(() -> ReportProjection.check(scope, result)).hasMessage("ARTIFACT_INVALID");
+        support.remove("note");
+        context.put("completeness", "partial");
+        assertThatThrownBy(() -> ReportProjection.check(scope, result)).hasMessage("ARTIFACT_INVALID");
+        context.put("completeness", "complete").put("item_count", 0);
+        assertThatThrownBy(() -> ReportProjection.check(scope, result)).hasMessage("ARTIFACT_INVALID");
+        context.put("item_count", 1);
+        result.put("evidence_result", "no_trace");
+        assertThatThrownBy(() -> ReportProjection.check(scope, result)).hasMessage("ARTIFACT_INVALID");
+        context.put("observation_status", "unobserved").put("completeness", "unknown").putNull("item_count");
+        support.put("unavailable_reason", "context_unobserved");
+        assertThatThrownBy(() -> ReportProjection.check(scope, result)).hasMessage("ARTIFACT_INVALID");
+        support.putNull("verdict").putNull("source").put("revision", 0);
+        ReportProjection.check(scope, result);
+        support.put("unavailable_reason", "private");
+        assertThatThrownBy(() -> ReportProjection.check(scope, result)).hasMessage("ARTIFACT_INVALID");
+    }
+
     static Stream<Arguments> reportSizes() {
         var cases = Stream.of(Arguments.of(5_110, 14, 2_000), Arguments.of(1_789, 10, 50_000));
         // Opt in to both ceilings together without slowing the regular unit suite.
@@ -114,6 +148,19 @@ class ReportTransportTest {
 
                 // A well-formed field with an inconsistent denominator must also fail closed.
                 var arm = (ObjectNode) result.at("/domains/0/arms/0");
+                var support = arm.withObject("/answer_support");
+                var coverage = support.withObject("/coverage");
+                assertThat(coverage.path("supported_rate").isNull()).isTrue();
+                coverage.put("supported_rate", 0.0);
+                assertThatThrownBy(() -> ReportProjection.check(scope, result)).hasMessage("ARTIFACT_INVALID");
+                coverage.putNull("supported_rate").put("judged", 1);
+                assertThatThrownBy(() -> ReportProjection.check(scope, result)).hasMessage("ARTIFACT_INVALID");
+                coverage.put("judged", 0);
+                var reasons = coverage.withObject("/unavailable_reasons");
+                reasons.put("private_note", 0);
+                assertThatThrownBy(() -> ReportProjection.check(scope, result)).hasMessage("ARTIFACT_INVALID");
+                reasons.remove("private_note");
+                ReportProjection.check(scope, result);
                 arm.put("evidence_observation_rate", 0.5);
                 assertThatThrownBy(() -> ReportProjection.check(scope, result)).hasMessage("ARTIFACT_INVALID");
                 arm.put("evidence_observation_rate", 1.0);

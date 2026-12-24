@@ -32,7 +32,7 @@ from rag_eval.managed.reports import (
     _locations,
     _text,
 )
-from rag_eval.reviews import CaseReviewSource, CaseReviewVerdict
+from rag_eval.reviews import AnswerSupportVerdict, CaseReviewSource, CaseReviewVerdict
 from rag_eval.runs.orchestration import EvaluationEngine
 from tests.rag_eval_platform.managed_fixture import fixture, prepare_sealed_pair
 from tests.rag_eval_platform.test_managed_execution import SECRET, Job, _headers, _reply
@@ -162,7 +162,7 @@ def test_frozen_versions_are_immutable_and_revalidate_the_whole_batch(
         "PYTHONPATH", os.pathsep.join(map(str, [platform, platform / "src"]))
     )
     service = fixture(tmp_path)
-    prepare_sealed_pair(service, tmp_path)
+    prepare_sealed_pair(service, tmp_path, hide_secondary_context=True)
     references = json.loads((tmp_path / "sealed-plans.json").read_bytes())["plans"]
     experiments = {item["arm_code"]: item["experiment_id"] for item in references}
     batch = _batch()
@@ -310,10 +310,45 @@ def test_frozen_versions_are_immutable_and_revalidate_the_whole_batch(
             reviewer="restricted-actor",
             note="restricted-note",
         )
+        # A has visible context. The same old decision against B's answer-only
+        # record stays in the ledger but never becomes an effective verdict.
+        for pin in batch["runs"]:
+            item = service.run_history.artifact_reader(pin["run_id"]).cases()[0]
+            service.answer_support_reviews.append(
+                run_id=pin["run_id"],
+                case_id=item.case_id,
+                repetition=item.repetition,
+                artifact_case_digest=item.case_digest,
+                verdict=AnswerSupportVerdict.SUPPORTED,
+                source=CaseReviewSource.HUMAN,
+                reviewer="restricted-actor",
+                note="restricted-note",
+            )
         latest = _post(client, "freeze", batch).json()
         assert latest["report_digest"] != old["report_digest"]
         revised = _post(client, "read", _access(latest, **coordinates))
         assert revised.json()["verdict"] == verdict.value
+        assert revised.json()["version"] == "managed-report/4"
+        assert row.json()["answer_support"]["revision"] == 0
+        assert revised.json()["answer_support"] == {
+            "revision": 1, "verdict": "supported", "source": "human", "unavailable_reason": None
+        }
+        secondary = coordinates | {"run_id": batch["runs"][1]["run_id"]}
+        other = _post(client, "read", _access(latest, **secondary)).json()
+        assert other["evidence_result"] == "no_trace"
+        assert other["answer_support"] == {
+            "revision": 0, "verdict": None, "source": None, "unavailable_reason": "context_unobserved"
+        }
+        report = _post(client, "read", _access(latest)).json()
+        first, second = report["domains"][0]["arms"]
+        assert first["answer_support"]["counts"]["supported"] == 1
+        assert first["answer_support"]["coverage"]["supported_rate"] == 1
+        assert second["answer_support"]["counts"]["supported"] == 0
+        assert second["answer_support"]["coverage"] == {
+            "eligible": 0, "judged": 0, "supported_rate": None,
+            "unavailable_reasons": {"context_unobserved": 1},
+        }
+        assert "restricted-" not in json.dumps([other, report])
         assert "restricted-" not in revised.text
         assert _post(client, "read", _access(old, **coordinates)).json() == row.json()
         with monkeypatch.context() as change:
@@ -341,6 +376,8 @@ def test_frozen_versions_are_immutable_and_revalidate_the_whole_batch(
             pin.pop("config_digest")
             pin.pop("query_tokens")
         for pin, item in zip(frozen.batch.runs, historical["decisions"], strict=True):
+            item.pop("support_unavailable_reason", None)
+            item.pop("support_source", None)
             item["evidence_observed"] = item.pop("evidence_result") in {
                 "complete",
                 "partial",
@@ -416,6 +453,8 @@ def _verify_archived_inference(service, frozen, home, monkeypatch):
     record = frozen.model_dump(mode="json")
     record["version"] = "managed-report/2"
     for item in record["decisions"]:
+        item.pop("support_unavailable_reason", None)
+        item.pop("support_source", None)
         item["evidence_observed"] = item.pop("evidence_result") in {
             "complete",
             "partial",
@@ -427,6 +466,7 @@ def _verify_archived_inference(service, frozen, home, monkeypatch):
         rule = domain["inference"]
         rule["evidence_coverage"] = rule.pop("minimum_evidence_observation_rate")
         for arm in domain["arms"]:
+            arm.pop("answer_support")
             rate = arm["evidence_observation_rate"]
             for key in list(arm):
                 if key.startswith("evidence_") and key != "evidence_observed":
@@ -696,6 +736,7 @@ def _paired_study(arms="ABCD", *, counts=None, plan=None, size=8):
                         authorization_digest=DIGEST,
                         answerable=True,
                         evidence_result="complete" if code != "D" else "no_trace",
+                        support_unavailable_reason="context_unobserved" if code == "D" else None,
                         verdict="correct" if j < passed else "incorrect",
                         correctness_digest=DIGEST,
                         support_digest=DIGEST,
@@ -746,7 +787,7 @@ def test_refusal_only_documents_are_outside_the_planned_endpoint(freeze_pair, si
     for i in range(10):
         rows[i] = rows[i].model_copy(update={"answerable": False, "verdict": "correct"})
     result = freeze_pair(batch, rows)
-    assert result["version"] == "managed-report/3"
+    assert result["version"] == "managed-report/4"
     first, second = result["domains"]
     assert first["documents"] == second["primary_documents"] == size
     assert first["primary_documents"] == size - 1
@@ -840,7 +881,11 @@ def _observed_decision(
         answer=SimpleNamespace(
             observation_status=ObservationStatus.OBSERVED, completeness=completeness, content="25%"
         ),
-        final_context=SimpleNamespace(observation_status=ObservationStatus.OBSERVED),
+        final_context=SimpleNamespace(
+            observation_status=ObservationStatus.OBSERVED,
+            completeness=ObservationCompleteness.COMPLETE,
+            items=(SimpleNamespace(content="synthetic context"),),
+        ),
     )
     evaluation = SimpleNamespace(localizations=[] if context is None else [context])
     case = SimpleNamespace(

@@ -191,7 +191,7 @@ def test_model_review_requires_eligible_gold_or_observed_context(tmp_path, monke
         ("answer_support", "answer_support", "/semantic-answer-support-review"),
     ):
         for entry in (overlay[axis], summary[key]["cases"][0]):
-            assert entry["reviewable"] is True
+            assert entry["reviewable"] is (axis == "answer_correctness")
             assert entry["semantic_reviewable"] is False
         assert client.post(CASE + route, json={}).status_code == 422
     assert not service.semantic_reviewer.eligible(RUN, case)

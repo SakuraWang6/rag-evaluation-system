@@ -126,7 +126,7 @@ class DiagnosisController {
                 for (String key : List.of("study_id", "registration_id", "report_digest")) {
                     require(plan.path(key).equals(view.path(key)), 409, "ARTIFACT_INVALID");
                 }
-                require(Set.of("managed-report/2", "managed-report/3").contains(view.path("version").asText()),
+                require(Set.of("managed-report/2", "managed-report/3", "managed-report/4").contains(view.path("version").asText()),
                         409, "DIAGNOSTICS_UNAVAILABLE");
             }
             var result = DiagnosisViews.project(tool, plan, views,

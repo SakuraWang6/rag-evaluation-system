@@ -11,9 +11,13 @@ from rag_eval.worker.app import WorkerDefinition
 from tests.rag_eval_platform.index_worker_fixture import NondeterministicGraph
 
 
-def _rank_fixture(result, reverse):
-    """Change only two spare ranks inside the Worker, before validation or publication."""
-    from rag_eval.contracts.observation import UnifiedTrace
+def _rank_fixture(result, reverse, *, hide_context=False):
+    """Vary two spare ranks and optionally omit final context before publication."""
+    from rag_eval.contracts.observation import (
+        ObservationCompleteness,
+        ObservationStatus,
+        UnifiedTrace,
+    )
 
     trace = result.trace
     source = trace.ingestion_catalog.items[0]
@@ -42,6 +46,16 @@ def _rank_fixture(result, reverse):
         raw_retrieval=order(trace.raw_retrieval, extras),
         ranked_retrieval=order(trace.ranked_retrieval, extras[::-1] if reverse else extras),
     )
+    if hide_context:
+        fields["final_context"] = trace.final_context.model_copy(
+            update={
+                "items": (),
+                "observation_status": ObservationStatus.UNOBSERVED,
+                "completeness": ObservationCompleteness.UNKNOWN,
+                "proven_prefix_depth": None,
+                "reason": "fixture omits the generator context",
+            }
+        )
     return result.model_copy(update={"trace": UnifiedTrace.build(**fields)})
 
 
@@ -72,7 +86,10 @@ class ManagedGraph(NondeterministicGraph):
             assert result["choices"][0]["message"]["content"] == "private-answer"
         result = await super().query(prepared_system, request)
         if config.get("paired_rank_fixture"):
-            return _rank_fixture(result, config["context_policy"] == "protected_text_kg")
+            return _rank_fixture(
+                result, config["context_policy"] == "protected_text_kg",
+                hide_context=config.get("omit_context_fixture", False),
+            )
         if "营业收入" in request.question and "百分之几" in request.question:
             from rag_eval.contracts.observation import ContentObservation, UnifiedTrace
 
@@ -281,7 +298,7 @@ def publish_fixture_plans(service, suite, base, arms):
     }
 
 
-def prepare_sealed_pair(service, home: Path):
+def prepare_sealed_pair(service, home: Path, *, hide_secondary_context=False):
     """Stage a single synthetic paper for the cross-language registration test."""
     from rag_eval.datasets.curation import curation_store
     from rag_eval.storage.atomic import atomic_write_json
@@ -294,6 +311,8 @@ def prepare_sealed_pair(service, home: Path):
         code: service.experiments.get(code).adapter_config | {"paired_rank_fixture": True}
         for code in ("A", "B")
     }
+    if hide_secondary_context:
+        arms["B"]["omit_context_fixture"] = True
     request = publish_fixture_plans(service, suite, service.experiments.get("A"), arms)
     atomic_write_json(home / "sealed-plans.json", request)
 

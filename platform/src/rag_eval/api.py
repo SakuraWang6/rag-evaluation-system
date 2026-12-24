@@ -88,11 +88,11 @@ from rag_eval.products import (
     canonical_experiment,
     readiness_api_view,
 )
+from rag_eval.review_policy import can_review_answer, support_unavailable_reason
 from rag_eval.reviews import (
     CaseReviewSource,
     ReviewConflict,
     SemanticReviewError,
-    can_review_answer,
     case_review_overlay_api_view,
     run_review_summary_api_view,
 )
@@ -2239,10 +2239,8 @@ def create_app(
                     run_id, case_id, repetition=repetition
                 )
             )
-            if not can_review_answer(artifact_case):
-                raise HTTPException(
-                    status_code=422, detail="review requires a complete, observed answer"
-                )
+            if reason := support_unavailable_reason(artifact_case):
+                raise HTTPException(status_code=422, detail=f"support review unavailable ({reason})")
             record = await run_in_threadpool(
                 lambda: service.answer_support_reviews.append(
                     run_id=run_id,

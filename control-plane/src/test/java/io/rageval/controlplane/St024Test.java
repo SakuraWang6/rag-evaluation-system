@@ -243,7 +243,7 @@ class St024Test extends GovernanceSupport {
     private void checkReport(JsonNode report) {
         assertThat(report.required("classification").asText()).isEqualTo("EXPLORATORY");
         assertThat(report.required("case_index")).hasSize(300);
-        assertThat(report.required("version").asText()).isEqualTo("managed-report/3");
+        assertThat(report.required("version").asText()).isEqualTo("managed-report/4");
         assertThat(report.at("/inference/data_kind").asText()).isEqualTo("SYNTHETIC");
         assertThat(report.at("/inference/effect").asText()).isEqualTo("NOT_ESTABLISHED");
         assertThat(report.required("metering_complete").asBoolean()).isFalse();
@@ -261,6 +261,9 @@ class St024Test extends GovernanceSupport {
             assertThat(arms).extracting(arm -> arm.required("arm_code").asText()).containsExactly("A", "B", "C");
             for (var arm : arms) {
                 assertThat(arm.required("answerable").asInt()).isEqualTo(50);
+                assertThat(arm.at("/answer_support/coverage/judged").intValue()).isZero();
+                assertThat(arm.at("/answer_support/coverage/supported_rate").isNull()).isTrue();
+                assertThat(arm.at("/answer_support/counts/not_reviewed").intValue()).isEqualTo(50);
                 assertThat(arm.required("tokens_per_query").isNull()).isTrue();
             }
         }

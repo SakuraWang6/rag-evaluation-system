@@ -32,7 +32,12 @@ from rag_eval.managed.protocols import (
 )
 from rag_eval.managed.qualification import strict_pair, strict_reference
 from rag_eval.managed.receipts import publication
-from rag_eval.reviews import can_review_answer
+from rag_eval.review_policy import (
+    SupportUnavailable,
+    can_review_answer,
+    support_summary,
+    support_unavailable_reason,
+)
 from rag_eval.runs.models import RunArtifactCaseV2
 from rag_eval.runs.plans import PrimaryScope, digest_json
 from rag_eval.runs.records import RunRecordStateV2
@@ -180,6 +185,12 @@ class _DecisionFields(_Model):
 
 
 class Decision(_DecisionFields):
+    support_unavailable_reason: SupportUnavailable | None = Field(
+        default=None, exclude_if=lambda reason: reason is None
+    )
+    support_source: Literal["human", "llm"] | None = Field(
+        default=None, exclude_if=lambda source: source is None
+    )
     execution_issue: Literal["conflict", "unverified"] | None = Field(
         default=None, exclude_if=lambda issue: issue is None
     )
@@ -199,7 +210,7 @@ class _SnapshotFields(_Model):
 
 
 class _Publication(_SnapshotFields):
-    version: Literal["managed-report/3"]
+    version: Literal["managed-report/4"]
     decisions: tuple[Decision, ...]
     projection: dict
     batch: FreezeRequest
@@ -208,7 +219,9 @@ class _Publication(_SnapshotFields):
 class Snapshot(_SnapshotFields):
     """Decoder for previously frozen bytes, never used to issue a report."""
 
-    version: Literal["managed-report/1", "managed-report/2", "managed-report/3"]
+    version: Literal[
+        "managed-report/1", "managed-report/2", "managed-report/3", "managed-report/4"
+    ]
     decisions: tuple[Decision, ...] | tuple[_ArchivedDecision, ...]
     projection: dict | None = None
     batch: _ArchivedBatch
@@ -216,7 +229,7 @@ class Snapshot(_SnapshotFields):
     @model_validator(mode="after")
     def check_version(self):
         if not self.decisions or isinstance(self.decisions[0], Decision) != (
-            self.version == "managed-report/3"
+            self.version in {"managed-report/3", "managed-report/4"}
         ):
             raise ValueError("unexpected evidence record for report version")
         return self
@@ -367,10 +380,12 @@ def _decision(
     # separately determines whether that answer belongs to this treatment.
     issue = execution_issue(case.adapter_result)
     decision = support_review = None
+    support_reason = "answer_unavailable" if issue else support_unavailable_reason(case)
     verdict = "unavailable"
     if issue is None and can_review_answer(case):
         decision = correctness.latest_human or correctness.latest
-        support_review = support.latest_human or support.latest
+        if support_reason is None:
+            support_review = support.latest_human or support.latest
         verdict = (
             decision.verdict.value
             if decision
@@ -396,6 +411,8 @@ def _decision(
         evidence_result="execution_failed" if issue else _evidence_result(case),
         verdict=verdict,
         correctness_revision=decision.revision if decision else 0,
+        support_unavailable_reason=support_reason,
+        support_source=support_review.source.value if support_review else None,
         support_revision=support_review.revision if support_review else 0,
         support_verdict=support_review.verdict.value if support_review else None,
         correctness_digest=artifact_digest(correctness),
@@ -650,6 +667,9 @@ def _results(batch: FreezeRequest, decisions, controls):
                 needs_review=sum(row.verdict == "needs_review" for row in rows),
                 unavailable=sum(row.verdict == "unavailable" for row in rows),
                 **_evidence_stats(rows),
+                answer_support=support_summary(
+                    (row.support_verdict, row.support_unavailable_reason) for row in rows
+                ),
                 query_tokens=sum(tokens) if measured else None,
                 tokens_per_query=sum(tokens) / len(rows) if measured else None,
             )
@@ -714,7 +734,7 @@ def _freeze_projection(service, batch, decisions, *, checks: BatchChecks | None 
         for row in decisions
     )
     return _Publication(
-        version="managed-report/3",
+        version="managed-report/4",
         batch=batch,
         classification=classification,
         decisions=pinned,
@@ -935,6 +955,14 @@ def read_report(service: PlatformService, query: ReadRequest) -> dict:
                 selected.update(
                     version=snapshot.version, comparison=decision.comparison
                 )
+            if snapshot.version == "managed-report/4":
+                selected["evidence_result"] = decision.evidence_result
+                selected["answer_support"] = {
+                    "unavailable_reason": decision.support_unavailable_reason,
+                    "verdict": decision.support_verdict,
+                    "source": decision.support_source,
+                    "revision": decision.support_revision,
+                }
     header = {
         "study_id": str(batch.study_id),
         "registration_id": str(batch.registration_id),

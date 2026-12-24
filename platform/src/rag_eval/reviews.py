@@ -29,8 +29,12 @@ from rag_eval._review_batches import (
     review_lock,
 )
 from rag_eval.contracts.benchmark import BenchmarkAnswerKindV2
-from rag_eval.contracts.observation import ObservationStatus
-from rag_eval.evaluation.unified.answer_observation import has_complete_answer
+from rag_eval.review_policy import (
+    SupportUnavailable,
+    can_review_answer,
+    support_summary,
+    support_unavailable_reason,
+)
 from rag_eval.runs.models import ArtifactAnswerStatus, RunArtifactCaseV2
 from rag_eval.storage.atomic import atomic_write_json
 from rag_eval.storage.ids import safe_id
@@ -138,9 +142,8 @@ class CaseReviewRecord(ReviewModel):
 class AnswerSupportVerdict(StrEnum):
     """Whether the generated answer is supported by its final RAG context.
 
-    This is deliberately not an answer-correctness verdict.  A response can
-    be supported by an incomplete context and still be incorrect relative to
-    Gold, or it can be correct while relying on unavailable context.
+    The captured context can lack Gold evidence even when its observation is
+    complete. A correct answer can equally be unsupported by that context.
     """
 
     SUPPORTED = "supported"
@@ -311,26 +314,12 @@ class AnswerSupportReviewStore(_ReviewStore[AnswerSupportReviewRecord, AnswerSup
     human_label = "support adjudication"
 
 
-def can_review_answer(case: RunArtifactCaseV2) -> bool:
-    """Reviews judge an actual answer. They cannot repair a failed request."""
-    return (
-        case.status == "completed"
-        and case.answer_judgment.status != ArtifactAnswerStatus.UNAVAILABLE
-        and case.adapter_result is not None
-        and has_complete_answer(case.adapter_result.trace.answer)
-    )
-
-
 def _can_request_semantic_review(case: RunArtifactCaseV2, *, support: bool) -> bool:
     """Share model eligibility between the batch queue and the review UI."""
+    if support:
+        return support_unavailable_reason(case) is None
     if not can_review_answer(case):
         return False
-    if support:
-        return (
-            case.adapter_result is not None
-            and case.adapter_result.trace.final_context.observation_status
-            == ObservationStatus.OBSERVED
-        )
     return (
         case.gold_answer.kind in {BenchmarkAnswerKindV2.TEXT, BenchmarkAnswerKindV2.FORMULA}
         and case.answer_judgment.status == ArtifactAnswerStatus.NEEDS_REVIEW
@@ -339,6 +328,7 @@ def _can_request_semantic_review(case: RunArtifactCaseV2, *, support: bool) -> b
 
 class _Outcome(TypedDict):
     reviewable: bool
+    unavailable_reason: SupportUnavailable | None
     semantic_reviewable: bool
     effective_verdict: str
     effective_source: str
@@ -349,17 +339,23 @@ def _outcome(
     case: RunArtifactCaseV2,
     record: CaseReviewRecord | AnswerSupportReviewRecord,
 ) -> _Outcome:
-    reviewable = can_review_answer(case)
+    correctness = isinstance(record, CaseReviewRecord)
+    reason: SupportUnavailable | None
+    if correctness:
+        reason = None if can_review_answer(case) else "answer_unavailable"
+    else:
+        reason = support_unavailable_reason(case)
+    reviewable = reason is None
     decision = (record.latest_human or record.latest) if reviewable else None
     if decision:
         return _Outcome(
             reviewable=True,
+            unavailable_reason=None,
             semantic_reviewable=False,
             effective_verdict=decision.verdict.value,
             effective_source=decision.source.value,
             review_revision=decision.revision,
         )
-    correctness = isinstance(record, CaseReviewRecord)
     verdict = "not_reviewed"
     if correctness:
         verdict = (
@@ -368,7 +364,10 @@ def _outcome(
         )
     return _Outcome(
         reviewable=reviewable,
-        semantic_reviewable=_can_request_semantic_review(case, support=not correctness),
+        unavailable_reason=reason,
+        semantic_reviewable=reviewable and (
+            not correctness or _can_request_semantic_review(case, support=False)
+        ),
         effective_verdict=verdict,
         effective_source="rule" if correctness else "none",
         review_revision=None,
@@ -407,7 +406,7 @@ def case_review_overlay_api_view(
         artifact_case_digest=case.case_digest,
     )
     return {
-        "schema_version": "case-review-overlay/2",
+        "schema_version": "case-review-overlay/3",
         "run_id": run_id,
         "case_id": case.case_id,
         "repetition": case.repetition,
@@ -452,12 +451,6 @@ def run_review_summary_api_view(
         "needs_review": 0,
         "unavailable": 0,
     }
-    support_counts: dict[str, int] = {
-        "supported": 0,
-        "unsupported": 0,
-        "needs_review": 0,
-        "not_reviewed": 0,
-    }
 
     for case in sorted(cases, key=lambda item: (item.repetition, item.case_id)):
         correctness = case_reviews.get(
@@ -477,7 +470,6 @@ def run_review_summary_api_view(
         answer = _outcome(case, correctness)
         grounding = _outcome(case, support)
         correctness_counts[answer["effective_verdict"]] += 1
-        support_counts[grounding["effective_verdict"]] += 1
         correctness_cases.append({
             **identity, **answer,
             "rule_judgment": case.answer_judgment.model_dump(mode="json"),
@@ -485,7 +477,7 @@ def run_review_summary_api_view(
         support_cases.append({**identity, **grounding})
 
     return {
-        "schema_version": "run-review-summary/2",
+        "schema_version": "run-review-summary/3",
         "run_id": run_id,
         "raw_artifact_metrics_immutable": True,
         "correctness": {
@@ -494,7 +486,9 @@ def run_review_summary_api_view(
             "batch_status": correctness_status.api_view(),
         },
         "answer_support": {
-            "counts": support_counts,
+            **support_summary(
+                (row["effective_verdict"], row["unavailable_reason"]) for row in support_cases
+            ),
             "cases": support_cases,
             "batch_status": support_status.api_view(),
         },
@@ -800,8 +794,8 @@ class SemanticAnswerSupportReviewer:
         *,
         remote_consent: bool = False,
     ) -> AnswerSupportReviewRecord:
-        if case.adapter_result is None or not _can_request_semantic_review(case, support=True):
-            raise SemanticReviewError("support review requires a complete answer and observed context")
+        if reason := support_unavailable_reason(case):
+            raise SemanticReviewError(f"support review unavailable ({reason})")
         with self.store.reserve_proposal(run_id, case):
             return self._propose(run_id, case, remote_consent=remote_consent)
 

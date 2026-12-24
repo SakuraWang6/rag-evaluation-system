@@ -28,6 +28,7 @@ def decision(_service, pin, case, dispatch, _receipt):
         authorization_digest=dispatch.authorization,
         answerable=True,
         evidence_result="no_trace",
+        support_unavailable_reason="context_unobserved",
         synthetic=True,
         verdict=verdict,
         correctness_digest=reports.digest_json(verdict),
