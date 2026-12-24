@@ -667,6 +667,7 @@ export interface AuthoringDataset {
   source: { original_filename: string; sha256: string; size_bytes: number }
   document_id: string | null
   canonical_digest: string | null
+  canonical_contract_digest?: string | null
   analysis: { record_count?: number; records_by_status?: Record<string, number>; records_by_object_type?: Record<string, number> }
   failure: string | null
   formal_release_ids?: string[]
@@ -813,6 +814,17 @@ export interface CandidateQualityAssessment {
   assessment_id: string
   candidate_id: string
   candidate_version: number
+  binding: {
+    case_revision_id: string
+    gold_revision_id: string
+    question_revision_digest: string
+    answer_revision_digest: string
+    gold_semantics_digest: string
+    target_revision_digest: string
+    canonical_document_digest: string
+    policy_version: string
+    input_digest: string
+  }
   question_type: string
   assessment_result: AssessmentResult
   overall_reason: string

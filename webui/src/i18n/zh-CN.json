@@ -725,6 +725,8 @@
   "product.authoring.verifiedDimensions": "已确认 {{count}} / {{total}} 项",
   "product.authoring.equivalentMustBeGold": "存在可独立支持答案但尚未加入 Gold 的证据，请先加入并保存。",
   "product.authoring.reviewer": "审核人",
+  "product.authoring.independentReviewer": "修改过这版题目、答案或证据的人不能批准。请由另一位审核人重新核验。",
+  "product.authoring.reviewConflict": "审核时题目或依据已变化。请载入最新检查后重新核验。",
   "product.authoring.notResolved": "尚未完成",
   "product.authoring.saveEdit": "保存修改",
   "product.authoring.saveBeforeReview": "请先保存当前修改，再批准或拒绝。",

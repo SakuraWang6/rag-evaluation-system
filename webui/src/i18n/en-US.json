@@ -725,6 +725,8 @@
   "product.authoring.verifiedDimensions": "Verified {{count}} / {{total}} items",
   "product.authoring.equivalentMustBeGold": "Equivalent independent evidence remains outside Gold. Add it and save first.",
   "product.authoring.reviewer": "Reviewer",
+  "product.authoring.independentReviewer": "Anyone who edited this question, answer or evidence cannot approve this revision. Ask another reviewer to verify it.",
+  "product.authoring.reviewConflict": "The question or its evidence changed during review. Load the latest checks and verify again.",
   "product.authoring.notResolved": "not completed",
   "product.authoring.saveEdit": "Save edit",
   "product.authoring.saveBeforeReview": "Save these changes before approving or rejecting.",

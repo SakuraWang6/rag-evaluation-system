@@ -1,9 +1,12 @@
 import type {
   AlternativeEvidenceCandidate,
   AlternativeEvidenceReview,
+  AuthoringCandidate,
+  AuthoringDataset,
   AuthoringQualityJob,
   AuthoringResolution,
   AuthoringTarget,
+  CandidateQualityAssessment,
   HumanQualityDecision,
   QualityDimension,
 } from '../types'
@@ -138,6 +141,26 @@ export function selectedTargetInWindow(targets: AuthoringTarget[], selectedId: s
 }
 
 export type AlternativeReviewDraft = Record<string, Pick<AlternativeEvidenceReview, 'decision' | 'reason'>>
+
+export function currentQualityAssessment(
+  assessments: CandidateQualityAssessment[],
+  candidate: AuthoringCandidate,
+  dataset: AuthoringDataset | null,
+  target: AuthoringTarget | undefined,
+): CandidateQualityAssessment | null {
+  if (!dataset || !target?.generation_eligible || target.superseded_by_target_id) return null
+  const documentDigest = dataset.canonical_contract_digest ?? dataset.canonical_digest
+  return assessments.filter(({ binding, audit_method, candidate_id, candidate_version, stale }) =>
+    stale === false && candidate_id === candidate.candidate_id && candidate_version === candidate.version &&
+    (audit_method === 'AUTOMATED_STRUCTURAL' || audit_method === 'LLM_ASSISTED_SEMANTIC') &&
+    binding?.case_revision_id && binding.gold_revision_id && binding.policy_version &&
+    binding.target_revision_digest === target.target_revision_digest &&
+    binding.canonical_document_digest === documentDigest &&
+    [binding.question_revision_digest, binding.answer_revision_digest, binding.gold_semantics_digest,
+      binding.input_digest, binding.target_revision_digest, binding.canonical_document_digest]
+      .every(digest => /^[0-9a-f]{64}$/.test(digest))
+  ).sort((left, right) => right.created_at.localeCompare(left.created_at))[0] ?? null
+}
 
 export function buildHumanVerifiedDecision(
   reason: string,

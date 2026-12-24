@@ -17,7 +17,9 @@ import {
   Upload,
   WandSparkles,
 } from 'lucide-react'
-import { api } from '../api'
+import { api, ApiRequestError } from '../api'
+import { HumanReviewPanel } from './HumanReviewPanel'
+import { useCandidateReviews } from './useCandidateReviews'
 import {
   authoringJobProgressLabel,
   isAuthoringJobActive,
@@ -36,17 +38,14 @@ import {
 import {
   authoringAdmissionReasonMessageKey,
   authoringTargetRationaleMessageKey,
-  buildHumanVerifiedDecision,
   canonicalAnswerEditorText,
   generationEligibleTargets,
   matchingAuthoringTargets,
   qualityJobProgress,
-  requiredQualityDimensions,
   resolutionForAnswerKind,
   resolutionWithEditedCanonical,
   selectedTargetInWindow,
   visibleTargetWindow,
-  type AlternativeReviewDraft,
 } from './review'
 import type {
   AuthoringAnalysisJob,
@@ -59,13 +58,12 @@ import type {
   AuthoringTarget,
   AuthoringTargetPreview,
   AuthoringTargetReassessment,
-  CandidateQualityAssessment,
   FormalCaseContent,
   FormalCaseListItem,
   FormalDatasetsResponse,
   FormalDocumentView,
   FormalReleaseCaseIndexResponse,
-  QualityDimension,
+  HumanQualityDecision,
 } from '../types'
 import { FormalDocumentViewer, type EvidenceHighlightGroup } from '../documents/FormalDocumentViewer'
 import { useLocale } from '../i18n/context'
@@ -492,7 +490,7 @@ export function ProductDatasetsPage({ formalDatasets, refresh, authoringDatasets
       className="dataset-creation-modal"
       title={resumedAuthoringDataset?.source.original_filename || t('product.authoring.title')}
       closeLabel={t('product.datasets.closeCreation')}
-      onClose={closeCreation}
+      onClose={() => closeCreation()}
     >
       <div className="creation-flow">
         <DocumentAuthoring initialDataset={resumedAuthoringDataset} authoritativeDataset={resumedAuthoringDataset ? authoringDatasets.find((item) => item.authoring_dataset_id === resumedAuthoringDataset.authoring_dataset_id) ?? null : null} jobSnapshots={authoringJobs} onDirtyChange={setAuthoringDirty} onJobActiveChange={setAuthoringJobActive} onJobsObserved={observeAuthoringJobs} onForegroundDatasetChange={setForegroundAuthoringDataset} onChanged={handleAuthoringChanged} onRegistered={async () => { setAuthoringDirty(false); await refreshAll(); closeCreation(true) }} />
@@ -559,7 +557,7 @@ function DocumentAuthoring({ onRegistered, onChanged, onDirtyChange, onJobActive
   authoritativeDataset?: AuthoringDataset | null
   jobSnapshots?: AuthoringJobSnapshots
 }) {
-  const { locale, t } = useLocale()
+  const { t } = useLocale()
   const [dataset, setDataset] = useState<AuthoringDataset | null>(initialDataset)
   const [targets, setTargets] = useState<AuthoringTarget[]>([])
   const [candidates, setCandidates] = useState<AuthoringCandidate[]>([])
@@ -581,7 +579,6 @@ function DocumentAuthoring({ onRegistered, onChanged, onDirtyChange, onJobActive
   const [analysisElapsedSeconds, setAnalysisElapsedSeconds] = useState(0)
   const [discoveryJob, setDiscoveryJob] = useState<AuthoringDiscoveryJob | null>(null)
   const [discoveryElapsedSeconds, setDiscoveryElapsedSeconds] = useState(0)
-  const [reviewer, setReviewer] = useState('local-reviewer')
   const [targetSearch, setTargetSearch] = useState('')
   const [manualTargetSearch, setManualTargetSearch] = useState('')
   const [targetWindowOffset, setTargetWindowOffset] = useState(0)
@@ -597,11 +594,8 @@ function DocumentAuthoring({ onRegistered, onChanged, onDirtyChange, onJobActive
   const [correctionReason, setCorrectionReason] = useState('')
   const [reassessmentSummary, setReassessmentSummary] = useState<AuthoringTargetReassessment['summary'] | null>(null)
   const [qualityJob, setQualityJob] = useState<AuthoringQualityJob | null>(null)
-  const [qualityAssessments, setQualityAssessments] = useState<Record<string, CandidateQualityAssessment[]>>({})
-  const [qualityLoadingIds, setQualityLoadingIds] = useState<Record<string, boolean>>({})
-  const [qualityReasons, setQualityReasons] = useState<Record<string, string>>({})
-  const [qualityDimensions, setQualityDimensions] = useState<Record<string, Partial<Record<QualityDimension, boolean>>>>({})
-  const [alternativeReviews, setAlternativeReviews] = useState<Record<string, AlternativeReviewDraft>>({})
+  const reviews = useCandidateReviews(dataset, qualityJob)
+  const { reviewer, setReviewer, invalidate: invalidateVerification } = reviews
   const [resolutionEdits, setResolutionEdits] = useState<Record<string, AuthoringResolution>>({})
   const [releaseName, setReleaseName] = useState('')
   const [releaseVersion, setReleaseVersion] = useState('1.0.0')
@@ -679,38 +673,6 @@ function DocumentAuthoring({ onRegistered, onChanged, onDirtyChange, onJobActive
     { value: 'set', label: t('product.authoring.answerKindSet') },
     { value: 'abstain', label: t('product.authoring.answerKindAbstain') },
   ]
-  const assessmentSourceLabel = (method: CandidateQualityAssessment['audit_method']) => ({ AUTOMATED_STRUCTURAL: t('product.authoring.assessmentRuleBased'), LLM_ASSISTED_SEMANTIC: t('product.authoring.assessmentLlmAssisted'), HUMAN_VERIFIED: t('product.authoring.assessmentHumanVerified') })[method]
-  const qualityReasonSummary = (reason: string): string => {
-    if (locale !== 'zh-CN') return reason
-    if (reason === 'semantic quality requires independent human verification') return t('product.authoring.reasonSemanticVerification')
-    if (reason === 'deterministic structure is necessary but semantic admission remains human-owned') return t('product.authoring.reasonHumanOwned')
-    if (reason === 'no alternative evidence was found; this does not prove completeness') return t('product.authoring.reasonNoAlternativeNotProof')
-    if (reason === 'answer/evidence maps to Bundle 2.0') return t('product.authoring.reasonBundleRepresentable')
-    if (reason === 'answer/evidence cannot be faithfully exported') return t('product.authoring.reasonBundleNotRepresentable')
-    if (reason === 'no exact or normalized duplicate; SEMANTIC_DUPLICATE requires intent + expected answer + evidence capability review') return t('product.authoring.reasonNoDeterministicDuplicate')
-    const alternatives = reason.match(/^(\d+) alternative evidence candidate\(s\) require review$/)
-    if (alternatives) return t('product.authoring.reasonAlternativeReview', { count: alternatives[1] })
-    const structuralGates = reason.match(/^candidate failed structural gates:\s*(.+)$/)
-    if (structuralGates) return t('product.authoring.reasonStructuralGates', { gates: structuralGates[1] })
-    const discoveryMethods = reason.match(/^candidate discovered from\s+(.+)$/)
-    if (discoveryMethods) return t('product.authoring.reasonAlternativeDiscovered', { methods: discoveryMethods[1] })
-    return t('product.authoring.reasonSeeTechnicalDetails')
-  }
-  const qualityForPresentation = (assessment: CandidateQualityAssessment | null): CandidateQualityAssessment | null => {
-    if (!assessment || locale !== 'zh-CN') return assessment
-    const rawReasons = [
-      assessment.overall_reason,
-      ...assessment.findings.map((finding) => `${finding.dimension}: ${finding.reason}`),
-      ...assessment.alternative_candidates.map((alternative) => `${alternative.alternative_id}: ${alternative.rationale}`),
-    ]
-    return {
-      ...assessment,
-      overall_reason: qualityReasonSummary(assessment.overall_reason),
-      findings: assessment.findings.map((finding) => ({ ...finding, reason: qualityReasonSummary(finding.reason) })),
-      alternative_candidates: assessment.alternative_candidates.map((alternative) => ({ ...alternative, rationale: qualityReasonSummary(alternative.rationale) })),
-      assessor_identity: `${assessment.assessor_identity}\n\n${t('product.authoring.rawReasonDetails')}\n${rawReasons.join('\n')}`,
-    }
-  }
   const currentTargets = useMemo(() => targets.filter((target) => !target.superseded_by_target_id), [targets])
   const usableTargets = useMemo(() => generationEligibleTargets(currentTargets), [currentTargets])
   const pendingTargets = useMemo(() => currentTargets.filter((target) => target.admission_state === 'PENDING'), [currentTargets])
@@ -794,9 +756,7 @@ function DocumentAuthoring({ onRegistered, onChanged, onDirtyChange, onJobActive
     Object.values(answerEdits).some((value) => value.trim()) ||
     Object.keys(resolutionEdits).length ||
     Object.values(admissionReasons).some((value) => value.trim()) ||
-    Object.values(qualityReasons).some((value) => value.trim()) ||
-    Object.values(qualityDimensions).some((values) => Object.values(values).some(Boolean)) ||
-    Object.values(alternativeReviews).some((values) => Object.values(values).some((value) => value.reason.trim() || value.decision)) ||
+    reviews.dirty ||
     Boolean(dataset && (
       releaseName !== defaultAuthoringReleaseName(dataset.source.original_filename) ||
       releaseVersion !== '1.0.0'
@@ -877,10 +837,6 @@ function DocumentAuthoring({ onRegistered, onChanged, onDirtyChange, onJobActive
     setCorrectionReason('')
     setTargetSearch('')
     setManualTargetSearch('')
-    setQualityAssessments({})
-    setQualityReasons({})
-    setQualityDimensions({})
-    setAlternativeReviews({})
     setAuthoringDocument(null)
     authoringDocumentRequest.current = null
     authoringDocumentRequestToken.current += 1
@@ -1049,11 +1005,6 @@ function DocumentAuthoring({ onRegistered, onChanged, onDirtyChange, onJobActive
         const next = jobs.find((job) => ['queued', 'running'].includes(job.state)) ?? jobs[0] ?? null
         if (cancelled) return
         setQualityJob(next)
-        if (next && !['queued', 'running'].includes(next.state)) {
-          const completed = next.items.filter((item) => item.assessment_id).map((item) => item.candidate_id)
-          const updates = await Promise.all(completed.map(async (candidateId) => [candidateId, await api.authoringCandidateQualityAssessments(dataset.authoring_dataset_id, candidateId)] as const))
-          if (!cancelled) setQualityAssessments((current) => ({ ...current, ...Object.fromEntries(updates) }))
-        }
       } catch (cause) {
         if (!cancelled) setError(cause instanceof Error ? cause.message : String(cause))
       } finally {
@@ -1123,7 +1074,7 @@ function DocumentAuthoring({ onRegistered, onChanged, onDirtyChange, onJobActive
     if (!file) return
     if (dataset && (hasUnsavedChanges || anyAuthoringJobActive) && !window.confirm(t('product.authoring.replaceDocxConfirm'))) return
     setBusy(true); setError('')
-    try { const value = await api.uploadAuthoringDocument(file); authoringWorkspaceSnapshots.delete(value.authoring_dataset_id); setDataset(value); setReleaseName(defaultAuthoringReleaseName(value.source.original_filename)); setReleaseVersion('1.0.0'); setTargets([]); setCandidates([]); setAnalysisJob(null); setGenerationJob(null); setDiscoveryJob(null); setQualityJob(null); setWorkspaceLoading(false); setTargetPreviews({}); setExpandedSourceIds({}); setAnswerDrafts({}); setResolutionEdits({}); setEdits({}); setAnswerEdits({}); setQualityAssessments({}); setTargetAdmissionMode('strict'); setBatchAdmissionTargetIds([]); setBatchAdmissionReason(''); setCorrectionTargetId(''); setCorrectionReason(''); setAuthoringDocument(null); authoringDocumentRequest.current = null; authoringDocumentRequestToken.current += 1; setDocumentEvidenceIds([]); setDocumentOpen(false); setDocumentLoading(false); setDocumentError(''); setMessage(t('product.authoring.uploaded')); await onChanged?.() }
+    try { const value = await api.uploadAuthoringDocument(file); authoringWorkspaceSnapshots.delete(value.authoring_dataset_id); setDataset(value); setReleaseName(defaultAuthoringReleaseName(value.source.original_filename)); setReleaseVersion('1.0.0'); setTargets([]); setCandidates([]); setAnalysisJob(null); setGenerationJob(null); setDiscoveryJob(null); setQualityJob(null); setWorkspaceLoading(false); setTargetPreviews({}); setExpandedSourceIds({}); setAnswerDrafts({}); setResolutionEdits({}); setEdits({}); setAnswerEdits({}); setTargetAdmissionMode('strict'); setBatchAdmissionTargetIds([]); setBatchAdmissionReason(''); setCorrectionTargetId(''); setCorrectionReason(''); setAuthoringDocument(null); authoringDocumentRequest.current = null; authoringDocumentRequestToken.current += 1; setDocumentEvidenceIds([]); setDocumentOpen(false); setDocumentLoading(false); setDocumentError(''); setMessage(t('product.authoring.uploaded')); await onChanged?.() }
     catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
     finally { setBusy(false) }
   }
@@ -1347,28 +1298,6 @@ function DocumentAuthoring({ onRegistered, onChanged, onDirtyChange, onJobActive
     catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
     finally { setBusy(false) }
   }
-  const loadQualityAssessments = async (candidate: AuthoringCandidate) => {
-    if (!dataset || qualityLoadingIds[candidate.candidate_id]) return
-    setQualityLoadingIds((current) => ({ ...current, [candidate.candidate_id]: true })); setError('')
-    try {
-      const assessments = await api.authoringCandidateQualityAssessments(dataset.authoring_dataset_id, candidate.candidate_id)
-      setQualityAssessments((current) => ({ ...current, [candidate.candidate_id]: assessments }))
-    } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
-    finally { setQualityLoadingIds((current) => ({ ...current, [candidate.candidate_id]: false })) }
-  }
-  const refreshStructuralQualityAssessment = async (candidate: AuthoringCandidate) => {
-    if (!dataset || qualityLoadingIds[candidate.candidate_id]) return
-    setQualityLoadingIds((current) => ({ ...current, [candidate.candidate_id]: true })); setError('')
-    try {
-      const assessment = await api.refreshAuthoringCandidateStructuralQualityAssessment(dataset.authoring_dataset_id, candidate.candidate_id)
-      setQualityAssessments((current) => ({
-        ...current,
-        [candidate.candidate_id]: [assessment, ...(current[candidate.candidate_id] ?? []).filter((item) => item.assessment_id !== assessment.assessment_id)],
-      }))
-      setMessage(t('product.authoring.structuralQualityRefreshed', { count: assessment.alternative_candidates.length }))
-    } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
-    finally { setQualityLoadingIds((current) => ({ ...current, [candidate.candidate_id]: false })) }
-  }
   const createQualityAssessmentJob = async () => {
     if (!dataset) return
     const ids = candidates.filter((candidate) => candidate.state === 'review_required' && candidate.answer_evidence && !candidate.gates.some((gate) => gate.status === 'FAIL')).map((candidate) => candidate.candidate_id)
@@ -1396,16 +1325,17 @@ function DocumentAuthoring({ onRegistered, onChanged, onDirtyChange, onJobActive
     catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
     finally { setBusy(false) }
   }
-  const currentQualityAssessment = (candidateId: string) => [...(qualityAssessments[candidateId] ?? [])].filter((assessment) => !assessment.stale).sort((left, right) => right.created_at.localeCompare(left.created_at))[0] ?? null
   const currentResolution = (candidate: AuthoringCandidate): AuthoringResolution | null => resolutionEdits[candidate.candidate_id] ?? candidate.answer_evidence
   const updateResolution = (candidate: AuthoringCandidate, patch: Partial<AuthoringResolution>) => {
     const resolution = currentResolution(candidate)
     if (!resolution) return
+    invalidateVerification(candidate.candidate_id)
     setResolutionEdits((current) => ({ ...current, [candidate.candidate_id]: { ...resolution, ...patch } }))
   }
   const changeAnswerKind = (candidate: AuthoringCandidate, answerKind: AuthoringResolution['answer_kind']) => {
     const resolution = currentResolution(candidate)
     if (!resolution) return
+    invalidateVerification(candidate.candidate_id)
     const updated = resolutionForAnswerKind(resolution, answerKind)
     setResolutionEdits((current) => ({ ...current, [candidate.candidate_id]: updated }))
     setAnswerEdits((current) => ({ ...current, [candidate.candidate_id]: canonicalAnswerEditorText(updated) }))
@@ -1462,29 +1392,28 @@ function DocumentAuthoring({ onRegistered, onChanged, onDirtyChange, onJobActive
     catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
     finally { setBusy(false) }
   }
-  const review = async (candidate: AuthoringCandidate, decision: 'accept' | 'reject') => {
+  const review = async (candidate: AuthoringCandidate, decision: 'accept' | 'reject', qualityDecision?: HumanQualityDecision) => {
     if (!dataset || !canSubmitAuthoringReview(dataset.authoring_dataset_id, reviewer)) return
     setBusy(true); setError('')
     try {
-      const qualityDecision = decision === 'accept'
-        ? buildHumanVerifiedDecision(
-          qualityReasons[candidate.candidate_id] ?? '',
-          currentQualityAssessment(candidate.candidate_id)?.alternative_candidates ?? [],
-          alternativeReviews[candidate.candidate_id] ?? {},
-          requiredQualityDimensions.filter((dimension) => qualityDimensions[candidate.candidate_id]?.[dimension]),
-        )
-        : undefined
       await api.reviewAuthoringCandidate(dataset.authoring_dataset_id, candidate.candidate_id, candidate.version, decision, reviewer, '', undefined, undefined, qualityDecision)
       await refreshCandidates(dataset.authoring_dataset_id)
       setEdits((current) => { const next = { ...current }; delete next[candidate.candidate_id]; return next })
       setAnswerEdits((current) => { const next = { ...current }; delete next[candidate.candidate_id]; return next })
       setResolutionEdits((current) => { const next = { ...current }; delete next[candidate.candidate_id]; return next })
-      setQualityReasons((current) => ({ ...current, [candidate.candidate_id]: '' }))
-      setQualityDimensions((current) => ({ ...current, [candidate.candidate_id]: {} }))
-      setAlternativeReviews((current) => { const next = { ...current }; delete next[candidate.candidate_id]; return next })
+      invalidateVerification(candidate.candidate_id)
       setMessage(decision === 'accept' ? t('product.authoring.candidateApproved') : t('product.authoring.candidateRejected'))
     }
-    catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
+    catch (cause) {
+      if (cause instanceof ApiRequestError && cause.message === 'author cannot approve their own Case or Gold') {
+        reviews.markSelfReview(candidate.candidate_id)
+      } else if (cause instanceof ApiRequestError && cause.status === 409) {
+        reviews.markConflict(candidate.candidate_id)
+        try {
+          await refreshCandidates(dataset.authoring_dataset_id)
+        } catch (failure) { setError(failure instanceof Error ? failure.message : String(failure)) }
+      } else setError(cause instanceof Error ? cause.message : String(cause))
+    }
     finally { setBusy(false) }
   }
   const edit = async (candidate: AuthoringCandidate) => {
@@ -1504,7 +1433,7 @@ function DocumentAuthoring({ onRegistered, onChanged, onDirtyChange, onJobActive
       : undefined
     if (!questionChanged && !editedResolution) return
     setBusy(true); setError('')
-    try { await api.reviewAuthoringCandidate(dataset.authoring_dataset_id, candidate.candidate_id, candidate.version, 'edit', reviewer, '', questionChanged ? editedQuestion : undefined, editedResolution); await refreshCandidates(dataset.authoring_dataset_id); setEdits((current) => { const next = { ...current }; delete next[candidate.candidate_id]; return next }); setResolutionEdits((current) => { const next = { ...current }; delete next[candidate.candidate_id]; return next }); setAnswerEdits((current) => { const next = { ...current }; delete next[candidate.candidate_id]; return next }); setQualityAssessments((current) => ({ ...current, [candidate.candidate_id]: [] })); setMessage(t('product.authoring.editSaved')) }
+    try { await api.reviewAuthoringCandidate(dataset.authoring_dataset_id, candidate.candidate_id, candidate.version, 'edit', reviewer, '', questionChanged ? editedQuestion : undefined, editedResolution); await refreshCandidates(dataset.authoring_dataset_id); setEdits((current) => { const next = { ...current }; delete next[candidate.candidate_id]; return next }); setResolutionEdits((current) => { const next = { ...current }; delete next[candidate.candidate_id]; return next }); setAnswerEdits((current) => { const next = { ...current }; delete next[candidate.candidate_id]; return next }); setMessage(t('product.authoring.editSaved')) }
     catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
     finally { setBusy(false) }
   }
@@ -1723,28 +1652,23 @@ function DocumentAuthoring({ onRegistered, onChanged, onDirtyChange, onJobActive
         const answerChanged = Boolean(candidate.answer_evidence && (answerEdits[candidate.candidate_id] ?? answer) !== originalAnswer)
         const resolutionChanged = Boolean(resolutionEdits[candidate.candidate_id])
         const candidateHasUnsavedChanges = questionChanged || answerChanged || resolutionChanged
-        const quality = qualityForPresentation(currentQualityAssessment(candidate.candidate_id))
-        const verified = qualityDimensions[candidate.candidate_id] ?? {}
-        const candidateAlternativeReviews = alternativeReviews[candidate.candidate_id] ?? {}
-        const qualityReady = Boolean(
-          !candidateHasUnsavedChanges && quality && qualityReasons[candidate.candidate_id]?.trim() &&
-          requiredQualityDimensions.every((dimension) => verified[dimension]) &&
-          quality.alternative_candidates.every((alternative) => {
-            const value = candidateAlternativeReviews[alternative.alternative_id]
-            return value?.decision && value.decision !== 'equivalent' && value.reason.trim()
-          }),
-        )
         const candidateTerminal = ['approved', 'rejected'].includes(candidate.state)
         return <article className={`candidate-card${candidateTerminal ? ' candidate-card--readonly' : ''}`} key={candidate.candidate_id}>
           <div className="candidate-card__header"><span>{t('product.authoring.candidateNumber', { index: index + 1 })}</span><span className="candidate-card__state">{stateLabel(candidate.state)}</span><span>{gateSummary(candidate)}</span></div>
           <div className="candidate-card__fields">
-            <label><span>{t('product.authoring.question')}</span><textarea readOnly={candidateTerminal} value={edits[candidate.candidate_id] ?? candidate.question} onChange={(event) => setEdits((current) => ({ ...current, [candidate.candidate_id]: event.target.value }))} rows={2} /></label>
-            {candidate.answer_evidence ? resolution?.answer_kind === 'abstain' ? <section className="candidate-card__missing"><b>{t('product.authoring.abstainAnswer')}</b><p>{resolution.negative_rationale || t('product.authoring.abstainRationaleMissing')}</p></section> : <label><span>{t('product.authoring.proposedAnswer')}</span><textarea readOnly={candidateTerminal} value={answerEdits[candidate.candidate_id] ?? answer} onChange={(event) => setAnswerEdits((current) => ({ ...current, [candidate.candidate_id]: event.target.value }))} rows={2} /></label> : <section className="candidate-card__missing"><b>{t('product.authoring.answerPending')}</b><div className="candidate-answer-inline"><Button variant="quiet" onClick={() => void generateAnswer(candidate)} disabled={busy || candidateTerminal}>{t('product.authoring.generateAnswer')}</Button><input readOnly={candidateTerminal} value={answerDrafts[candidate.candidate_id] ?? ''} onChange={(event) => setAnswerDrafts((current) => ({ ...current, [candidate.candidate_id]: event.target.value }))} placeholder={t('product.authoring.answerPlaceholder')} /><Button onClick={() => void resolveManual(candidate)} disabled={busy || candidateTerminal || !(answerDrafts[candidate.candidate_id] ?? '').trim()}>{t('product.authoring.saveAnswer')}</Button></div></section>}
+            <label><span>{t('product.authoring.question')}</span><textarea readOnly={candidateTerminal} value={edits[candidate.candidate_id] ?? candidate.question} onChange={(event) => { invalidateVerification(candidate.candidate_id); setEdits((current) => ({ ...current, [candidate.candidate_id]: event.target.value })) }} rows={2} /></label>
+            {candidate.answer_evidence ? resolution?.answer_kind === 'abstain' ? <section className="candidate-card__missing"><b>{t('product.authoring.abstainAnswer')}</b><p>{resolution.negative_rationale || t('product.authoring.abstainRationaleMissing')}</p></section> : <label><span>{t('product.authoring.proposedAnswer')}</span><textarea readOnly={candidateTerminal} value={answerEdits[candidate.candidate_id] ?? answer} onChange={(event) => { invalidateVerification(candidate.candidate_id); setAnswerEdits((current) => ({ ...current, [candidate.candidate_id]: event.target.value })) }} rows={2} /></label> : <section className="candidate-card__missing"><b>{t('product.authoring.answerPending')}</b><div className="candidate-answer-inline"><Button variant="quiet" onClick={() => void generateAnswer(candidate)} disabled={busy || candidateTerminal}>{t('product.authoring.generateAnswer')}</Button><input readOnly={candidateTerminal} value={answerDrafts[candidate.candidate_id] ?? ''} onChange={(event) => setAnswerDrafts((current) => ({ ...current, [candidate.candidate_id]: event.target.value }))} placeholder={t('product.authoring.answerPlaceholder')} /><Button onClick={() => void resolveManual(candidate)} disabled={busy || candidateTerminal || !(answerDrafts[candidate.candidate_id] ?? '').trim()}>{t('product.authoring.saveAnswer')}</Button></div></section>}
           </div>
           {candidate.gates.length > 0 && <details className="candidate-gates"><summary>{t('product.authoring.gateDetails')} · {gateSummary(candidate)}</summary>{candidate.gates.map((gate) => <article key={gate.gate_id} className={`candidate-gate candidate-gate--${gate.status.toLocaleLowerCase()}`}><span>{gateStatusLabel(gate.status)}</span><div><b>{gateLabel(gate.gate_id)}</b><details><summary>{t('product.authoring.gateTechnicalDetails')}</summary><p>{gate.message}</p><code>{gate.gate_id}</code>{gate.details && Object.keys(gate.details).length > 0 && <code>{JSON.stringify(gate.details)}</code>}</details></div></article>)}</details>}
           {resolution && <details className="gold-editor"><summary>{t('product.authoring.goldEditorTitle')}</summary><fieldset disabled={candidateTerminal}><div className="gold-editor__grid"><label><span>{t('product.authoring.answerKind')}</span><select value={resolution.answer_kind} onChange={(event) => changeAnswerKind(candidate, event.target.value as AuthoringResolution['answer_kind'])}>{answerKindOptions.map((item) => <option value={item.value} key={item.value}>{item.label}</option>)}</select></label><label><span>{t('product.authoring.acceptedValues')}</span><textarea rows={2} value={(resolution.accepted_values ?? []).join('\n')} placeholder={t('product.authoring.onePerLine')} onChange={(event) => updateResolution(candidate, { accepted_values: event.target.value.split('\n').map((value) => value.trim()).filter(Boolean) })} /></label></div><div className="gold-evidence-editor"><header><b>{t('product.authoring.evidenceGroups')}</b><Button variant="quiet" onClick={() => updateResolution(candidate, { evidence: [...(resolution.evidence ?? []), { source_object_id: '', required_group: `group-${(resolution.evidence?.length ?? 0) + 1}`, near_miss_object_ids: [] }] })}><Plus size={13} />{t('product.authoring.addEvidence')}</Button></header>{(resolution.evidence ?? []).map((evidence, evidenceIndex) => <div className="gold-evidence-editor__row" key={`${candidate.candidate_id}-evidence-${evidenceIndex}`}><label><span>{t('product.authoring.evidenceObjectId')}</span><input value={evidence.source_object_id} onChange={(event) => updateResolution(candidate, { evidence: (resolution.evidence ?? []).map((item, itemIndex) => itemIndex === evidenceIndex ? { ...item, source_object_id: event.target.value } : item) })} /></label><label><span>{t('product.authoring.requiredGroup')}</span><input value={evidence.required_group ?? 'group-1'} onChange={(event) => updateResolution(candidate, { evidence: (resolution.evidence ?? []).map((item, itemIndex) => itemIndex === evidenceIndex ? { ...item, required_group: event.target.value } : item) })} /></label><label><span>{t('product.authoring.nearMissIds')}</span><input value={(evidence.near_miss_object_ids ?? []).join(', ')} onChange={(event) => updateResolution(candidate, { evidence: (resolution.evidence ?? []).map((item, itemIndex) => itemIndex === evidenceIndex ? { ...item, near_miss_object_ids: event.target.value.split(',').map((value) => value.trim()).filter(Boolean) } : item) })} /></label><Button variant="quiet" className="button--danger" aria-label={t('product.authoring.removeEvidence')} onClick={() => updateResolution(candidate, { evidence: (resolution.evidence ?? []).filter((_, itemIndex) => itemIndex !== evidenceIndex) })}><Trash2 size={13} /></Button></div>)}</div><div className="gold-editor__grid"><label><span>{t('product.authoring.negativeScopeIds')}</span><textarea rows={2} value={(resolution.negative_scope_object_ids ?? []).join('\n')} placeholder={t('product.authoring.onePerLine')} onChange={(event) => updateResolution(candidate, { negative_scope_object_ids: event.target.value.split('\n').map((value) => value.trim()).filter(Boolean) })} /></label><label><span>{t('product.authoring.negativeRationale')}</span><textarea rows={2} value={resolution.negative_rationale ?? ''} onChange={(event) => updateResolution(candidate, { negative_rationale: event.target.value || null })} /></label></div></fieldset></details>}
           <div className="candidate-card__source"><Button variant="quiet" onClick={() => void openAuthoringDocument(sourceHighlightsForCandidate(candidate))}><Eye size={14} />{t('product.authoring.viewSourcePreview')}</Button></div>
-          {candidate.state === 'review_required' && <details className="human-quality-panel"><summary>{t('product.authoring.humanQualityTitle')}</summary><div className="human-quality-panel__body">{qualityLoadingIds[candidate.candidate_id] ? <p>{t('product.authoring.qualityLoading')}</p> : !quality ? <div className="human-quality-panel__empty"><p>{t('product.authoring.loadQualityHint')}</p><div><Button onClick={() => void loadQualityAssessments(candidate)}>{t('product.authoring.loadQuality')}</Button><Button variant="primary" onClick={() => void refreshStructuralQualityAssessment(candidate)}><RefreshCw size={13} />{t('product.authoring.refreshStructuralQuality')}</Button></div></div> : <><section className="quality-assessment-summary"><div><b>{t('product.authoring.latestAssessment')}</b><StatusBadge state={quality.assessment_result} /></div><p>{quality.overall_reason}</p><small>{assessmentSourceLabel(quality.audit_method)}</small><details className="quality-technical-details"><summary>{t('product.authoring.assessmentTechnicalDetails')}</summary><code>{quality.audit_method} · {quality.assessor_identity}</code></details></section><fieldset className="quality-checklist"><legend>{t('product.authoring.qualityChecklist')}</legend>{requiredQualityDimensions.map((dimension) => { const automated = quality.findings.find((finding) => finding.dimension === dimension); return <label key={dimension}><input type="checkbox" checked={verified[dimension] === true} onChange={(event) => setQualityDimensions((current) => ({ ...current, [candidate.candidate_id]: { ...current[candidate.candidate_id], [dimension]: event.target.checked } }))} /><span><b>{t(`product.authoring.qualityDimension.${dimension}` as MessageKey)}</b><small>{automated?.reason ?? t('product.authoring.independentVerification')}</small></span></label>})}</fieldset>{quality.alternative_candidates.length > 0 && <section className="alternative-review"><header><b>{t('product.authoring.alternativeEvidenceTitle')}</b><span>{quality.alternative_candidates.length}</span></header>{quality.alternative_candidates.map((alternative) => { const current = candidateAlternativeReviews[alternative.alternative_id]; return <article key={alternative.alternative_id}><div><code>{alternative.canonical_object_id}</code><p>{alternative.rationale}</p></div><Button variant="quiet" onClick={() => void openAuthoringDocument([{ id: alternative.alternative_id, label: t('product.authoring.alternativeEvidence'), tone: 'near-miss', objectIds: [alternative.canonical_object_id] }])}><Eye size={13} />{t('product.authoring.viewSourcePreview')}</Button><label><span>{t('product.authoring.alternativeDecision')}</span><select value={current?.decision ?? ''} onChange={(event) => setAlternativeReviews((values) => ({ ...values, [candidate.candidate_id]: { ...(values[candidate.candidate_id] ?? {}), [alternative.alternative_id]: { decision: event.target.value as 'equivalent' | 'not_equivalent' | 'supporting_only', reason: current?.reason ?? '' } } }))}><option value="">{t('product.authoring.chooseDecision')}</option><option value="not_equivalent">{t('product.authoring.notEquivalent')}</option><option value="supporting_only">{t('product.authoring.supportingOnly')}</option><option value="equivalent">{t('product.authoring.equivalent')}</option></select></label><label><span>{t('product.authoring.reviewReason')}</span><input value={current?.reason ?? ''} disabled={!current?.decision} onChange={(event) => { if (!current?.decision) return; setAlternativeReviews((values) => ({ ...values, [candidate.candidate_id]: { ...(values[candidate.candidate_id] ?? {}), [alternative.alternative_id]: { decision: current.decision, reason: event.target.value } } })) }} /></label>{current?.decision === 'equivalent' && <Button onClick={() => addAlternativeToGold(candidate, alternative.canonical_object_id)}><Plus size={13} />{t('product.authoring.addAlternativeToGold')}</Button>}</article>})}</section>}<label className="human-quality-reason"><span>{t('product.authoring.verificationReason')}</span><textarea rows={2} value={qualityReasons[candidate.candidate_id] ?? ''} onChange={(event) => setQualityReasons((current) => ({ ...current, [candidate.candidate_id]: event.target.value }))} placeholder={t('product.authoring.verificationReasonPlaceholder')} /></label><div className="human-quality-panel__status"><span>{t('product.authoring.verifiedDimensions', { count: requiredQualityDimensions.filter((dimension) => verified[dimension]).length, total: requiredQualityDimensions.length })}</span>{quality.alternative_candidates.some((alternative) => candidateAlternativeReviews[alternative.alternative_id]?.decision === 'equivalent') && <strong>{t('product.authoring.equivalentMustBeGold')}</strong>}<Button variant="primary" onClick={() => void review(candidate, 'accept')} disabled={busy || !qualityReady || !canSubmitAuthoringReview(dataset?.authoring_dataset_id, reviewer)}>{t('product.authoring.approve')}</Button></div></>}</div></details>}
+          {dataset && candidate.state === 'review_required' && !candidateHasUnsavedChanges && <HumanReviewPanel
+            {...reviews.forCandidate(candidate, targetById.get(candidate.target_id))}
+            disabled={busy || !canSubmitAuthoringReview(dataset.authoring_dataset_id, reviewer)}
+            onView={openAuthoringDocument}
+            onAdd={objectId => addAlternativeToGold(candidate, objectId)}
+            onApprove={decision => void review(candidate, 'accept', decision)}
+          />}
           {!['approved', 'rejected'].includes(candidate.state) && <div className="candidate-card__actions">{candidateHasUnsavedChanges && <span className="candidate-card__unsaved" role="status"><CircleAlert size={14} />{t('product.authoring.saveBeforeReview')}</span>}<Button onClick={() => void edit(candidate)} disabled={busy || !candidateHasUnsavedChanges}>{t('product.authoring.saveEdit')}</Button><Button onClick={() => void review(candidate, 'reject')} disabled={busy || candidateHasUnsavedChanges || !canSubmitAuthoringReview(dataset?.authoring_dataset_id, reviewer)}>{t('product.authoring.reject')}</Button></div>}
         </article>
       })}</div>
