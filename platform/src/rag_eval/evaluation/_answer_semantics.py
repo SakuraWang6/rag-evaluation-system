@@ -31,7 +31,7 @@ class AnswerScore:
 # Parse the most specific metric as one phrase. Matching "income" anywhere
 # would, for example, conflate operating income and net income.
 _METRICS = {
-    "operating_expenses": r"operating expenses?|opex|营业费用|运营费用|营运费用|营业支出|运营支出|经营费用|经营支出",
+    "operating_expenses": r"operating expenses?|opex|(?:营业|运营|营运|经营)性?(?:费用|支出)",
     "operating_cost": r"operating costs?|营业成本|运营成本",
     "operating_margin": r"operating (?:profit )?margin|营业利润率|经营利润率",
     "operating_profit": r"operating (?:profit|income)|营业利润|经营利润",
@@ -55,6 +55,7 @@ _METRICS = {
     "profit": r"profits?|利润",
     "loss": r"loss(?:es)?|亏损",
     "assets": r"assets?|资产",
+    "liabilities": r"liabilit(?:y|ies)|负债",
     "debt": r"debt|债务",
     "equity": r"equity|权益",
     "balance": r"balance|余额",
@@ -64,16 +65,18 @@ _METRICS = {
     "share_price": r"share (?:price|value)|股价",
     "price": r"price|价格",
 }
-# A qualifier belongs to the metric, even when a dash would otherwise expose
-# the opposite metric as a substring. Prefer a known compound (e.g. net income)
-# over decomposing it into a qualifier and a generic noun.
-_METRIC = re.compile(
-    r"(?<![a-z-])(?P<qualifiers>(?:non[ -]?|非|"
-    r"(?:adjusted|unadjusted|recurring|current|deferred|taxable|gross|net|"
-    r"short[ -]term|long[ -]term|domestic|foreign|other) ){0,4}?)(?:"
-    + "|".join(f"(?P<{key}>{pattern})" for key, pattern in _METRICS.items())
-    + r")(?![a-z])"
+# Capture the entire noun phrase up to a clause boundary. A closed list of
+# adjectives loses novel distinctions, e.g. taxable versus non-taxable income.
+# Only after collecting the modifiers do we resolve the longest known head.
+_HEAD = "(?:" + "|".join(f"(?P<{k}>{v})" for k, v in _METRICS.items()) + ")"
+_METRIC_HEAD = re.compile(rf"(?<![a-z-]){_HEAD}$")
+_MODIFIER = (
+    r"(?!(?:a|an|the|is|was|were|are|do|does|did|had|have|has|what|which|how|"
+    r"much|in|at|by|from|during|for|of|to|on|as|per|and|or|versus|vs|between|"
+    r"reported|actual|total|its|their|our|this|that)\b)[a-z]+(?:-[a-z]+)* "
+    r"|(?![的和或与及从为是年总])[\u4e00-\u9fff]的?"
 )
+_METRIC = re.compile(rf"(?<![a-z-])(?:{_MODIFIER}){{0,12}}{_HEAD}(?![a-z])")
 _UP = re.compile(
     r"\b(?:increas(?:e[ds]?|ing)|ris(?:e[sn]?|ing)|rose|grew|grow(?:th|n|s|ing)?|"
     r"gain(?:ed|s)?|went up|was up|were up)\b|增长|增加|上升|上涨|提高|增幅"
@@ -99,17 +102,20 @@ _METRIC_SUBJECT = re.compile(
 
 
 def _metric_text(text: str) -> str:
-    return re.sub(r"\s*[-‐‑‒–—]\s*", "-", text).replace("营业外", "非营业")
+    text = re.sub(r"\s*[-‐‑‒–—]\s*", "-", text).replace("营业外", "非营业")
+    return re.sub(r"\bnon[ -]?(?=[a-z]{3})", "non ", text)
 
 
 def _metric_keys(text: str) -> set[tuple[str, str]]:
-    return {
-        (
-            match["qualifiers"].replace("非", "non").replace("-", "").replace(" ", ""),
-            match.lastgroup,
-        )
-        for match in _METRIC.finditer(_metric_text(text))
-    }
+    keys = set()
+    for match in _METRIC.finditer(_metric_text(text)):
+        # Keep both sides of the attributive particle together. Recover the
+        # same head for 非经营性的支出 and 非经营性支出 before comparing modifiers.
+        phrase = match[0].replace("的", "")
+        head = _METRIC_HEAD.search(phrase)
+        modifier = phrase[: head.start()].strip().replace("非", "non")
+        keys.add((modifier.replace("-", " "), head.lastgroup))
+    return keys
 
 
 def is_metric_subject(subject: str) -> bool:
@@ -178,48 +184,70 @@ _SOURCE = (
     r"(?:the |this )?(?:provided |given |available |supplied )?"
     r"(?:paper|article|report|document|text|context|passage|source|material|information)"
 )
-_IN_SOURCE = rf"(?: (?:in|by|from|based on) {_SOURCE})?"
+_IN_SOURCE = rf"(?: (?:in|by|from|based on) {_SOURCE}| by (?:the )?authors?)?"
 _MISSING = (
     r"(?:mentioned|provided|specified|stated|identified|named|reported|"
-    r"disclosed|indicated|given|included|described|listed|supplied)"
+    r"disclosed|revealed|indicated|given|included|described|listed|supplied)"
 )
+_UNSPECIFIED = r"(?:unspecified|unknown|unnamed|unidentified|undisclosed|unstated)"
+_IDENTIFY = r"(?:identify|mention|specify|state|indicate|name|give|list|provide|disclose|reveal|say|tell us)"
 _CANNOT = r"(?:(?:i|we) )?(?:cannot|can['’]t|can not|(?:(?:am|are) )?unable to)"
-_ZH_SOURCE = r"(?:(?:给定的?|提供的?|所给的?|该|这篇|原)?(?:论文|文章|文档|上下文|资料|报告|原文|文中|文献|材料|文本)(?:中|里)?)"
-_ZH_MISSING = r"(?:并)?(?:未(?:能)?|没有|没|不曾)(?:明确)?(?:提到|提及|说明|指出|给出|提供|列出|标明|指明|披露|记载|注明|交代|包含)"
+_ZH_SOURCE = r"(?:(?:给定的?|提供的?|所给的?|该|这篇|原)?(?:论文|文章|文档|上下文|资料|报告|原文|本文|文中|文献|材料|文本)(?:中|里)?)"
+_ZH_NEGATIVE = r"(?:并)?(?:未(?:能)?|没有|没|不曾)"
+_ZH_REPORT = r"(?:明确)?(?:提到|提及|说明|指出|给出|提供|列出|标明|指明|披露|透露|记载|注明|交代|包含)"
+_ZH_MISSING = rf"{_ZH_NEGATIVE}{_ZH_REPORT}"
 _GENERIC = re.compile(
     rf"(?:(?:it|this|the answer|this information|that information) is )?not {_MISSING}{_IN_SOURCE}"
     rf"|{_CANNOT} (?:answer|determine)(?: (?:this|it|the answer|(?:the|this) question))?{_IN_SOURCE}"
     rf"|(?:the answer|this|it) (?:cannot|can['’]t) be determined{_IN_SOURCE}"
     rf"|(?:there is )?(?:insufficient|not enough|no) information(?: to answer(?: (?:the|this) question)?)?{_IN_SOURCE}"
     rf"|{_SOURCE} does not provide (?:sufficient|enough) information to answer(?: (?:the|this) question)?"
-    r"|i (?:do not|don['’]t) know|unanswerable"
+    r"|i (?:do not|don['’]t) know(?: the answer)?|unanswerable"
     rf"|(?:{_ZH_SOURCE})?{_ZH_MISSING}(?:(?:该|这一|此|相关)信息)?"
     rf"|(?:(?:{_ZH_SOURCE}|信息)(?:不充分|不足|有限)[,， ]*)?(?:我)?(?:无法|不能)(?:从{_ZH_SOURCE})?"
     r"(?:确定|判断|回答|得出)(?:该问题|这个问题|答案|结论)?"
-    r"|(?:信息|资料|证据)不足|不知道"
+    r"|(?:信息|资料|证据)不足|(?:我)?不知道(?:答案)?"
 )
 _TARGETED = tuple(
     re.compile(pattern)
     for pattern in (
-        rf"{_SOURCE} (?:does not|doesn['’]t|did not|never) (?:identify|mention|specify|state|indicate|name|give|list|provide|disclose|say|tell us) (?P<target>.+)",
+        rf"{_SOURCE} (?:does not|doesn['’]t|did not|never|fails? to|failed to) {_IDENTIFY} (?P<target>.+)",
+        rf"{_SOURCE} (?:leaves|left) (?P<target>.+?) {_UNSPECIFIED}",
         rf"{_SOURCE} (?:omits|omitted) (?P<target>.+)",
+        rf"{_SOURCE} lacks (?:any )?information (?:on|about) (?P<target>.+)",
         rf"{_SOURCE} (?:gives|provides|contains) no information (?:on|about) (?P<target>.+)",
-        rf"no information (?:is|was) {_MISSING} (?:on|about) (?P<target>.+?){_IN_SOURCE}",
-        rf"no information (?:on|about) (?P<target>.+?) (?:is|was) {_MISSING}{_IN_SOURCE}",
+        (
+            rf"(?:(?:{_SOURCE} (?:makes?|made|contains)|there (?:is|was)) )?"
+            rf"no mention (?:(?:is |was )?made )?of (?P<target>.+?){_IN_SOURCE}"
+        ),
+        rf"no information (?:is|was) (?:{_MISSING}|available) (?:on|about) (?P<target>.+?){_IN_SOURCE}",
+        rf"no information (?:on|about) (?P<target>.+?) (?:is|was) (?:{_MISSING}|available){_IN_SOURCE}",
         rf"no (?P<target>.+?) (?:(?:is|was|has been) )?{_MISSING}{_IN_SOURCE}",
         rf"(?P<target>.+?) (?:is not|was not|isn['’]t|wasn['’]t|has not been|is never) {_MISSING}{_IN_SOURCE}",
-        rf"(?P<target>.+?) (?:is|was) (?:unspecified|unknown|unnamed|unidentified){_IN_SOURCE}",
+        rf"(?P<target>.+?) (?:is|was|remains|remained) {_UNSPECIFIED}{_IN_SOURCE}",
         rf"(?:there is )?insufficient information to (?:identify|determine|name) (?P<target>.+?){_IN_SOURCE}",
         rf"it (?:is not|was not|isn['’]t|wasn['’]t) {_MISSING} (?P<target>.+)",
         rf"{_CANNOT} (?:identify|determine|name|tell|provide) (?P<target>.+?){_IN_SOURCE}",
+        rf"(?:i|we) (?:do not|don['’]t) know (?P<target>.+?){_IN_SOURCE}",
         rf"(?:{_ZH_SOURCE})?{_ZH_MISSING}(?P<target>.+)",
+        rf"(?:{_ZH_SOURCE})?(?:缺少|缺乏|缺失|没有)(?P<target>.+?)(?:的)?(?:相关)?信息",
+        rf"(?P<target>.+?)(?:在{_ZH_SOURCE})?(?:缺失|不详|未知|不明)",
         rf"(?P<target>.+?)(?:在{_ZH_SOURCE})?{_ZH_MISSING}",
-        rf"(?:我)?(?:无法|不能)(?:从{_ZH_SOURCE})?(?:确定|判断|知道|给出|识别)(?P<target>.+)",
+        rf"(?P<target>.+?){_ZH_NEGATIVE}在{_ZH_SOURCE}{_ZH_REPORT}",
+        rf"(?:我)?(?:无法|不能)(?:从{_ZH_SOURCE})?(?:确定|判断|知道|得知|给出|识别)(?P<target>.+)",
     )
 )
 _REFUSAL_CUE = re.compile(
-    r"\b(?:no|not|never|cannot|can['’]t|[a-z]+n['’]t|unable|insufficient|unknown|unavailable|unspecified|unclear|omits|omitted)\b"
-    r"|未|不|无法|没有|没提"
+    r"\b(?:no|not|never|cannot|can['’]t|[a-z]+n['’]t|unable|insufficient|"
+    rf"{_UNSPECIFIED}|unavailable|unclear|omits|omitted|fails? to|failed to|lacks)\b"
+    r"|未|不|无法|没有|没提|缺少|缺乏|缺失"
+)
+_LOCATION_QUESTION = re.compile(
+    r"^where\b|^(?:at |in )?(?:what|which) (?:\w+ )?(?:sites?|locations?|places?)\b"
+    r"|哪里|何处|哪些?地点"
+)
+_LOCATION_TARGET = re.compile(
+    r"(?P<testing>test(?:ing)? |测试|试验)?(?:sites?|locations?|places?|地点|位置)"
 )
 # A question may express the requested role with a verb instead of a noun.
 # Match the interrogative too, to distinguish *who* from *when* it was made.
@@ -229,7 +257,8 @@ _ROLES = (
             r"manufacturer|maker|producer|manufacturing company|制造商|生产商|生产厂家|厂商|厂家"
         ),
         re.compile(
-            r"(?:who|which company|what company|which firm) (?:made|manufactured|produced|built) (?:the )?(.+)"
+            r"(?:who|(?:which|what) (?:company|firm)|(?:company|firm) (?:that|which)) "
+            r"(?:made|manufactured|produced|built) (?:the )?(.+)"
         ),
         re.compile(
             r"(?:是)?(?:谁|哪家(?:公司|企业)?|哪个(?:公司|企业|厂家))(?:负责)?(?:制造|生产)(?:了|的)?"
@@ -261,15 +290,28 @@ def _role_reference(
     return None
 
 
-def _matches_target(question: str, target: str) -> bool:
+def matches_target(question: str, target: str) -> bool:
     """Allow a restated question, its requested noun, or an equivalent role."""
-    target = target.strip().removeprefix("the ").removeprefix("name of the ")
-    target = re.sub(r"(?:['’]s name|的名字|的名称|名称)$", "", target)
+    target = target.strip().removeprefix("the ")
+    if embedded := re.fullmatch(r"who (?:the )?(.+) (?:is|was)", target):
+        target = embedded[1]
+    target = re.sub(r"^(?:name|identity) of (?:the )?", "", target)
+    target = re.sub(
+        r"(?:['’]s (?:name|identity)|的名字|的名称|名称|是谁|是哪家(?:公司|企业)?)$",
+        "",
+        target,
+    )
     question = question.rstrip(" ?。")
     if not target or not question:
         return False
     if question == target:
         return True
+    if _LOCATION_QUESTION.search(question) and (
+        place := _LOCATION_TARGET.fullmatch(target)
+    ):
+        return not place["testing"] or bool(
+            re.search(r"\btest(?:s|ing|ed)?\b|测试|试验", question)
+        )
     # A literal interrogative noun must be the requested fact, not merely
     # another word from the source question (e.g. a purchase date).
     direct = re.sub(r"^(?:what|which) (?:(?:is|was|were|are) )?(?:the )?", "", question)
@@ -289,22 +331,34 @@ def _matches_target(question: str, target: str) -> bool:
     return False
 
 
-def explicit_refusal(answer: str) -> bool:
-    body = answer.rstrip(" .。!！")
-    return len(body) <= 512 and _GENERIC.fullmatch(body) is not None
+def _refuses_target(body: str, question: str) -> bool:
+    for pattern in _TARGETED:
+        if match := pattern.fullmatch(body):
+            target = re.sub(
+                r"^(?:关于|有关)|(?:的)?(?:相关)?信息$", "", match["target"]
+            )
+            if matches_target(question, target):
+                return True
+    return False
 
 
-def score_abstention(answer: str, question: str) -> AnswerScore:
-    if explicit_refusal(answer):
-        return AnswerScore(AnswerVerdict.PASS, "explicit refusal to answer")
+def score_refusal(
+    answer: str, question: str, *, answerable: bool
+) -> AnswerScore | None:
+    """Only a complete, on-topic refusal takes precedence over the answer type."""
     body = answer.rstrip(" .。!！")
-    if len(body) <= 512:
-        for pattern in _TARGETED:
-            match = pattern.fullmatch(body)
-            if match and _matches_target(question, match["target"]):
-                return AnswerScore(
-                    AnswerVerdict.PASS, "requested fact explicitly missing"
-                )
+    if len(body) <= 512 and (
+        _GENERIC.fullmatch(body) or _refuses_target(body, question)
+    ):
+        if answerable:
+            return AnswerScore(
+                AnswerVerdict.FAIL, "answerable question received a refusal"
+            )
+        return AnswerScore(
+            AnswerVerdict.PASS, "explicit refusal to answer the requested question"
+        )
+    if answerable:
+        return None
     if _REFUSAL_CUE.search(answer):
         return AnswerScore(
             AnswerVerdict.NEEDS_REVIEW,

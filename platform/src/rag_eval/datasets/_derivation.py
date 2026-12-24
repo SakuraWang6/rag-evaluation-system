@@ -52,7 +52,7 @@ _DENOMINATOR_LABEL = re.compile(
 _CURRENCY_CODE = rf"USD[A-Za-z_]*|{currency.CODE_PATTERN}"
 _CURRENCY = (
     rf"(?<![A-Za-z])(?:{_CURRENCY_CODE})(?![A-Za-z])|"
-    rf"(?<![A-Za-z])(?:[a-z]{{1,3}})?\$|[€£¥￥]|{currency.CJK_PATTERN}"
+    rf"(?<![A-Za-z])(?:[a-z]{{1,3}})?\$|[€£¥￥₹]|{currency.CJK_PATTERN}"
 )
 _SCALE = (
     r"['’]?(\b(?:thousand|million|billion|trillion|mn|bn|tn)(?=s?\b)|"
@@ -86,32 +86,63 @@ _COMPACT_SUFFIX = re.compile(
     rf"(?<=\d)\s*(thousands?|millions?|billions?|trillions?|mn|bn|tn|[kmb]|bps?|pp|pct|{_CURRENCY_CODE})(?![A-Za-z0-9_])",
     re.IGNORECASE,
 )
-_MONEY = rf"{_CURRENCY}|\b{currency.NAME_PATTERN}\b"
+_MONEY = rf"{_CURRENCY}|\b{currency.NAME_PATTERN}\b|\brupees?\b"
 _MONEY_WORD = re.compile(_MONEY, re.IGNORECASE)
-_FACTOR = r"1(?:(?:000){1,4}|(?:,000){1,4})"
-_PLURAL_FACTOR = re.compile(rf"(?<![\d,.])({_FACTOR})['’]?s\b", re.IGNORECASE)
-_QUALIFIED_FACTOR = re.compile(
-    rf"(?P<intro>(?:[(（\[]\s*|\b(?:amounts?|units?|expressed|denominated)\s+)in\s+"
-    rf"(?:(?:{_MONEY})\s*)?)"
-    rf"(?P<factor>{_FACTOR})"
-    rf"(?=\s*(?:(?:{_MONEY})\s*)?(?:[)）\]]|$))",
+# Code-shaped tokens are possible units only in a denomination position.
+# Do not treat an arbitrary acronym elsewhere in a paragraph as a currency.
+_CODE = r"(?<![A-Za-z0-9_])(?-i:[A-Z]{3})(?![A-Za-z0-9_])"
+_CODE_WORD = re.compile(_CODE)
+_CODE_LEFT = re.compile(rf"(?:\d|\b(?:in|of)|{_SCALE}|[(（\[])\s*$", re.IGNORECASE)
+_CODE_RIGHT = re.compile(rf"\s*(?:\d|{_SCALE}|[)）\]])", re.IGNORECASE)
+_FACTOR = re.compile(
+    r"(?<![A-Za-z0-9,.])(?P<times>[x×]\s*)?"
+    r"(?P<factor>1(?:(?:000){1,4}|(?:,000){1,4}|(?:[ \u00a0\u202f]000){1,4}))"
+    r"(?P<plural>['’]?s)?(?![A-Za-z0-9]|[.,]\d)",
     re.IGNORECASE,
 )
+_IN_FACTOR = re.compile(rf"\bin\s+(?:(?:{_MONEY})\s*)?$", re.IGNORECASE)
+_WRAPPED_FACTOR = re.compile(rf"(?:{_MONEY})\s*[(（\[]\s*$", re.IGNORECASE)
 _SHORT_SCALE_LEFT = re.compile(
     rf"(?:(?:{_MONEY})\s*[(（\[]?|(?:[(（\[]|\b(?:units?|amounts?|expressed|denominated)|\d)\s*in)\s*$",
     re.IGNORECASE,
 )
 _SHORT_SCALE_RIGHT = re.compile(rf"\s*(?:of\s+)?(?:{_MONEY})", re.IGNORECASE)
-_UNIT = rf"(?P<unit>{_MONEY}|{_SCALE}|{_POINTS.pattern}|{_PERCENT.pattern})"
+_UNIT = rf"(?P<unit>{_MONEY}|{_SCALE}|{_POINTS.pattern}|{_PERCENT.pattern}|{_CODE})"
 _UNIT_BEFORE = re.compile(rf"{_UNIT}\s*$", re.IGNORECASE)
 _UNIT_AFTER = re.compile(rf"^\s*{_UNIT}", re.IGNORECASE)
 _UNIT_WRAPPER = re.compile(r"[(（\[]([^()（）\[\]]+)[)）\]]")
-_UNIT_JOIN = re.compile(r"[-‐‑–](?=\s*[a-z%％$€£¥￥])", re.IGNORECASE)
+_UNIT_JOIN = re.compile(r"[-‐‑–](?=\s*[a-z%％$€£¥￥₹])", re.IGNORECASE)
 _AMOUNT_REQUEST = re.compile(
     rf"\b(?:how much|what amount)\b|金额是多少|多少钱|"
-    rf"\bin\s+(?:{_SCALE}\s+(?:of\s+)?)?(?:{_MONEY})\s*[?.!]*$",
+    rf"(?:多少|[用以按]|单位\s*(?:为|是|[：:]))\s*(?:{_SCALE})?\s*(?:{_MONEY})|"
+    rf"(?:\bin\s+|[(（\[]\s*)(?:{_MONEY}|{_SCALE}\s*(?:of\s+|{_MONEY}|{_CODE}))",
     re.IGNORECASE,
 )
+# In prose only inspect a denomination slot, never an arbitrary noun phrase.
+# A general currency word later in the phrase cannot resolve an unknown prefix.
+_DENOMINATION = re.compile(
+    rf"(?:{_SCALE})(?:\s+of)?\s+|"
+    r"\b(?:amounts?|denominated|expressed|measured|stated)\s+in\s+|"
+    r"\b(?:currency|units?)\s*[:=]\s*",
+    re.IGNORECASE,
+)
+_CJK_DECLARATION = re.compile(
+    r"单位\s*[为是：:=]\s*([^，,。？?）)\]]{1,64})|"
+    r"[以用按]\s*([^，,。？?）)\]]{1,64}?)\s*为单位"
+)
+_CLAUSE_BOUNDARY = re.compile(
+    r"\b(?:in|on|at|as|by|from|to|for|and|or|of|with|during|since|until|between|"
+    r"compared|versus|vs|respectively|is|are|was|were|has|have|had|did|does|"
+    r"last|this|the|fiscal|fy|q[1-4]|plus|minus|total)\b",
+    re.IGNORECASE,
+)
+_AMOUNT_PREFIX = re.compile(r"\b(?:was|were|is|are|to|by|of|at|from)\s+", re.IGNORECASE)
+_CHANGE_SUBJECT = re.compile(
+    r"\b(?:an?|the|its|their) (?:percentage )?(?:increase|decrease|rise|fall|growth|change|difference)$"
+)
+_UNIT_NAME = re.compile(r"[a-z]+(?:\s+[a-z]+)*(?!\w)", re.IGNORECASE)
+_CJK_UNIT_NAME = re.compile(r"(?![的于在和与或为年])[\u4e00-\u9fff]+")
+_MONTH_YEAR = re.compile(r"[a-z]+\.?\s+(?:\d{1,2},?\s+)?\d{4}\b", re.IGNORECASE)
 
 
 def currency_name(name: str) -> str:
@@ -126,8 +157,27 @@ def point_unit(text: str) -> str | None:
     return None
 
 
-def currency_markers(text: str) -> tuple[str, ...]:
-    return tuple(currency_name(t) for t in _MONEY_WORD.findall(text))
+def currency_markers(text: str, *, prose: bool = False) -> tuple[str, ...]:
+    if prose:
+        text = normalize_quantity(text)
+    currencies = [currency_name(t) for t in _MONEY_WORD.findall(text)]
+    if prose and (name := _unresolved_denomination(text)):
+        currencies.append(currency_name(name))
+    for match in _CODE_WORD.finditer(text):
+        token = match[0]
+        if (
+            _MONEY_WORD.fullmatch(token)
+            or _POINTS.fullmatch(token)
+            or _PERCENT.fullmatch(token)
+        ):
+            continue
+        if (
+            text.strip() == token
+            or _CODE_LEFT.search(text, max(0, match.start() - 64), match.start())
+            or _CODE_RIGHT.match(text, match.end())
+        ):
+            currencies.append(token.casefold())
+    return tuple(currencies)
 
 
 class DimensionConflict(ImportIssue):
@@ -153,12 +203,26 @@ def normalize_quantity(text: str) -> str:
     return _expand_scale_markers(text)
 
 
-def _expand_scale_markers(text: str, *, declared: bool = False) -> str:
+def _expand_scale_markers(
+    text: str, *, declared: bool = False, heading: bool = False
+) -> str:
     """Parse explicit scale markers without turning Class B or 1,000 into units."""
-    text = _PLURAL_FACTOR.sub(lambda m: _SCALE_FACTORS[m[1]], text)
-    text = _QUALIFIED_FACTOR.sub(
-        lambda m: m["intro"] + _SCALE_FACTORS[m["factor"]], text
-    )
+
+    def factor(match: re.Match[str]) -> str:
+        left = text[max(0, match.start() - 64) : match.start()]
+        # USD (1,000) in a heading is a denomination. In a value cell
+        # the same parentheses may instead be an accounting minus sign.
+        if (
+            declared
+            or match["plural"]
+            or match["times"]
+            or _IN_FACTOR.search(left)
+            or (heading and _WRAPPED_FACTOR.search(left))
+        ):
+            return _SCALE_FACTORS[re.sub(r"[,\s]", "", match["factor"])]
+        return match[0]
+
+    text = _FACTOR.sub(factor, text)
 
     def expand(match: re.Match[str]) -> str:
         if (
@@ -199,14 +263,26 @@ class _Units:
     ratio: bool
 
 
-def _units(path: str, label: str, *, rate: bool = False) -> _Units:
+def _units(
+    path: str,
+    label: str,
+    *,
+    rate: bool = False,
+    heading: bool = False,
+    unresolved: str = "",
+) -> _Units:
     # In a declaration like "USD millions except per-share data", the
     # exception does not apply to each individual amount in the table.
     text = _UNIT_JOIN.sub(
         " ", re.split(r"\bexcept\b", label, maxsplit=1, flags=re.IGNORECASE)[0]
     )
     declared = path.endswith(("/scale", "/unit", "/currency"))
-    text = _expand_scale_markers(text, declared=declared)
+    text = _expand_scale_markers(text, declared=declared, heading=heading)
+    if declared:
+        _, unresolved = _adjacent_units(text, before=False)
+        unresolved = unresolved.strip(" .,")
+    elif heading:
+        unresolved = _unresolved_denomination(text)
     if path.endswith("/title"):
         # Company names and report topics are not unit declarations. Read
         # only self-contained qualified phrases such as "(USD millions)"
@@ -236,16 +312,14 @@ def _units(path: str, label: str, *, rate: bool = False) -> _Units:
     points = frozenset(
         name for word in _POINTS.findall(text) if (name := point_unit(word))
     )
-    if not (currencies or percent or points):
-        # An unknown denomination does not disappear just because a known
-        # scale accompanies it. Restrict this check to declarations and
-        # amount cells, to avoid interpreting company names as currencies.
-        if declared or (path.startswith("/table/table/") and _WITNESS.search(text)):
-            unknown = _SCALE_WORD.sub(" ", _WITNESS.sub(" ", text)).strip(" ()[]（）")
-            if re.fullmatch(r"[A-Za-z]{3,}", unknown) and unknown.casefold() != "ones":
-                currencies = (currency_name(unknown),)
-        if path.endswith(("/currency", "/unit")) and not (currencies or scales):
-            currencies = (currency_name(text),)
+    if (
+        unresolved
+        and unresolved.casefold() != "ones"
+        and unresolved not in _SCALE_FACTORS
+    ):
+        # Preserve the whole unknown denomination alongside any recognized
+        # tokens, e.g. "Jamaican dollars" cannot reduce to "dollars" (USD).
+        currencies += (currency_name(unresolved),)
     return _Units(
         path=path,
         percent=percent,
@@ -297,9 +371,70 @@ def _adjacent_units(context: str, *, before: bool) -> tuple[list[str], str]:
     return units, context
 
 
+def _unit_remainder(tail: str) -> str:
+    """Keep an unconsumed name, stopping before ordinary sentence context."""
+    if (
+        _CLAUSE_BOUNDARY.match(tail)
+        or _DENOMINATOR.match(tail)
+        or _MONTH_YEAR.match(tail)
+    ):
+        return ""
+    name = _UNIT_NAME.match(tail)
+    return _CLAUSE_BOUNDARY.split(name[0], maxsplit=1)[0].strip() if name else ""
+
+
+def _unresolved_denomination(text: str) -> str:
+    for declaration in _CJK_DECLARATION.finditer(text):
+        _, tail = _adjacent_units(declaration[1] or declaration[2], before=False)
+        if tail:
+            return tail
+    slots = [
+        text[m.end() : m.end() + 128]
+        for m in _DENOMINATION.finditer(text)
+        if not _CLAUSE_BOUNDARY.match(text, m.end())
+    ]
+    slots.extend(
+        label for label in _UNIT_WRAPPER.findall(text) if _SCALE_WORD.search(label)
+    )
+    # A question may also put the name before the scale, or omit the
+    # scale altogether. Only bind the last "in" clause of an amount request.
+    if _AMOUNT_REQUEST.search(text):
+        subject, connector, last = text.casefold().rpartition(" in ")
+        if connector and not _CHANGE_SUBJECT.search(subject):
+            slots.append(last)
+    for slot in slots:
+        _, tail = _adjacent_units(slot, before=False)
+        if name := _unit_remainder(tail):
+            return name
+    return ""
+
+
+def _unresolved_local_unit(left: str, end: str, *, cell: bool) -> str:
+    # Inspect only the slot between a predicate and a value. A final known
+    # token in "rose to Jamaican dollars 97" must not hide its qualifier.
+    candidate = _AMOUNT_PREFIX.split(left)[-1].strip()
+    if (
+        (cell or candidate != left)
+        and _UNIT_NAME.fullmatch(candidate)
+        and not _CLAUSE_BOUNDARY.search(candidate)
+    ):
+        return candidate
+    if (
+        cell
+        and _CJK_UNIT_NAME.fullmatch(left)
+        and not left.endswith(("为", "是", "至"))
+    ):
+        return left
+    if name := _CJK_UNIT_NAME.match(end):
+        return name[0]
+    return _unit_remainder(end)
+
+
 def _literal_units(tokens: list[str], paths: Iterable[str]) -> tuple[str, str]:
     """Resolve a complete unit expression for either an annotation or span."""
     labels = _units("", " ".join(tokens))
+    if any(code not in currency.ALIASES for code in labels.currencies):
+        raise DimensionConflict("ambiguous_gold", paths)
     units = set(labels.currencies) | set(labels.points)
     scales = set(labels.scales)
     if labels.percent:
@@ -347,6 +482,19 @@ def numeric_literal(
         suffix, after = _adjacent_units(text[match.end() :], before=False)
         if not before and not after:
             return NumericLiteral(match[1], *_literal_units(prefix + suffix, paths))
+        # A label may be unknown to the vocabulary on both sides. A stated
+        # unit or the same name requested by "in <unit>" still binds a quote.
+        if (
+            _CJK_DECLARATION.search(question)
+            or _DENOMINATION.search(question)
+            or (
+                after
+                and question.casefold()
+                .rstrip(" ?.!")
+                .endswith(" in " + after.casefold())
+            )
+        ):
+            raise DimensionConflict("ambiguous_gold", paths)
     # Preserve genuine prose. An unsupported amount, approximation, composite
     # or range must never silently become an exact-match textual answer.
     if (
@@ -365,7 +513,7 @@ def _observations(witnesses: dict[str, NumericWitness]) -> Iterator[_Observation
         text = normalize_quantity(witness.text)
         for key, label in witness.declarations.items():
             if key not in labels:
-                labels[key] = _units(key, label)
+                labels[key] = _units(key, label, heading=True)
         headings = tuple(labels[key] for key in witness.declarations)
         matches = list(_WITNESS.finditer(text))
         single_cell = path.startswith("/table/table/") and len(matches) == 1
@@ -375,6 +523,11 @@ def _observations(witnesses: dict[str, NumericWitness]) -> Iterator[_Observation
             prefix, left = _adjacent_units(before, before=True)
             suffix, end = _adjacent_units(after, before=False)
             markers = text if single_cell else " ".join(prefix + suffix)
+            # In "$97-million expense" the hyphenated amount modifies a
+            # noun. A whitespace-separated unit must instead parse in full.
+            unresolved = _unresolved_local_unit(left, end, cell=single_cell)
+            if prefix and _UNIT_JOIN.match(after) and unresolved.isalpha():
+                unresolved = ""
             if left.endswith("百分之"):
                 markers += " %"
             # A trailing minus in a financial cell denotes a negative amount.
@@ -393,6 +546,7 @@ def _observations(witnesses: dict[str, NumericWitness]) -> Iterator[_Observation
                     path,
                     markers,
                     rate=bool(_DENOMINATOR.match(end) or _RATE_PREFIX.search(left)),
+                    unresolved=unresolved,
                 ),
                 headings=headings,
                 accounting=accounting,
@@ -422,7 +576,7 @@ def _check_units(
     )
     if unknown_scales:
         raise DimensionConflict("invalid_scale", unknown_scales)
-    requested = _units("", question)
+    requested = _units("", question, heading=True)
     # The verified arithmetic subset cannot establish a per-share or other
     # denominator from a total, even if the final result is a growth rate.
     if requested.rate:

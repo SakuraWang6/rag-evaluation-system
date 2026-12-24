@@ -335,19 +335,25 @@ _SCALES = {
     "千万",
     "亿",
 }
-# Require a complete noun phrase followed by a clause boundary. A recognized
-# noun can also be a modifier ("employee benefit plans", "store openings").
-# Unknown continuations keep only the integer, never a guessed prefix.
+# In a "how many" / "number of" clause the countable head is plural, even
+# when the answer is one. A singular noun before it is a modifier. In
+# particular a following "work" or "offer" does not prove a verb boundary.
+_COUNT_HEAD = (
+    r"years|quarters|months|weeks|days|periods|employees|branches|stores|customers|"
+    r"subsidiaries|companies|countries|segments|plans|programs|orders|permits|"
+    r"letters|visas|schedules|agreements|contracts|policies|transactions|awards"
+)
+_COUNT_MODIFIER = (
+    r"(?!(?:and|or|of|are|were|have|had|did|do|will|can|that|which)\b)"
+    r"[a-z]+(?:-[a-z]+)*(?<!s) "
+)
 _COUNT_NOUN = re.compile(
     r"\b(?:how many|number of) "
-    r"((?:(?:fiscal|calendar|financial|reporting) )?"
-    r"(?:years?|quarters?|months?|weeks?|days?|periods?)"
-    r"|(?:(?:employee )?(?:benefit|pension|retirement|health) )?plans?"
-    r"|employees?|branches|stores?|customers?|subsidiaries|companies|countries|segments?)\b"
+    rf"((?:{_COUNT_MODIFIER}){{0,5}}(?:{_COUNT_HEAD}))\b"
     r"(?=[?.!]*$| (?:are|is|were|was|has|have|had|did|does|do|will|can|"
     r"in|on|at|for|from|between|with|that|which|during|before|after|"
     r"appears?|shows?|shown|includes?|included|represented|listed|reported|"
-    r"work|exist|participate|cover|provide|remain|qualify|receive|offer)\b)"
+    r"work|exist|participate|cover|provide|remain|qualify|receive|offer)(?=\s|[?.!]|$))"
 )
 
 
@@ -398,7 +404,7 @@ def _check_corroboration(unit: str, mapped: _Objects) -> None:
     # currency. Table declarations are checked only at the cited positions.
     for path, obj in mapped.items():
         if path.startswith("/paragraphs/") and not compatible_currencies(
-            {expected, *currency_markers(obj.canonical_value)}
+            {expected, *currency_markers(obj.canonical_value, prose=True)}
         ):
             raise DimensionConflict("conflicting_annotations", (path,))
 

@@ -73,7 +73,7 @@ from rag_eval.storage.ids import safe_id
 
 
 QualityProfile = Literal["standard", "successor_pilot", "public_projection"]
-FORMAL_VALIDATOR_VERSION = "formal-dataset-validator/2.0"
+FORMAL_VALIDATOR_VERSION = "formal-dataset-validator/2.1"
 FORMAL_REPORT_SCHEMA_VERSION = "formal-validation-report/1.0"
 FORMAL_RELEASE_SCHEMA_VERSION = "formal-dataset-release/2.0"
 FORMAL_READ_MODEL_SCHEMA_VERSION = "formal-release-read-model/1"
@@ -82,10 +82,7 @@ _WORDPROCESSINGML = "http://schemas.openxmlformats.org/wordprocessingml/2006/mai
 
 def benchmark_answer(answer: GoldAnswer, question: str) -> BenchmarkAnswerV2:
     """Bind published Gold to the same question at resolution and verification."""
-    return BenchmarkAnswerV2(
-        **answer.model_dump(),
-        scoring_question=question if answer.kind in {"numeric", "abstain"} else None,
-    )
+    return BenchmarkAnswerV2(**answer.model_dump(), scoring_question=question)
 
 
 class FormalDatasetError(ValueError):

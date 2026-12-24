@@ -93,7 +93,7 @@ class ControlledWorkflowTest extends MeteredStudySupport {
             assertThat(arm.required("generation_model").textValue()).isEqualTo("mock/test-chat@r1");
             assertThat(arm.required("embedding_model").textValue()).isEqualTo("mock/test-embed@r1");
             assertThat(arm.required("scorer_digest").textValue()).startsWith("sha256:");
-            assertThat(arm.required("answer_scorer_version").textValue()).isEqualTo("1.7");
+            assertThat(arm.required("answer_scorer_version").textValue()).isEqualTo("1.8");
             assertThat(arm.required("retrieval_candidate_k").intValue()).isEqualTo(20);
             assertThat(arm.required("final_context_k").intValue()).isEqualTo(5);
             assertThat(arm.required("max_context_tokens").intValue()).isEqualTo(12000);

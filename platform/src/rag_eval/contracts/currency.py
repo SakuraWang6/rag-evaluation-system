@@ -35,6 +35,10 @@ _NAME_CODES.update(
         "renminbi": "cny",
         "chinese yuan": "cny",
         "chinese renminbi": "cny",
+        "yen": "jpy",
+        "japanese yen": "jpy",
+        "indian rupee": "inr",
+        "indian rupees": "inr",
     }
 )
 NAME_PATTERN = (
@@ -73,6 +77,8 @@ _CJK_NAMES = {
     "人民币元": "cny",
     "人民币": "cny",
     "日元": "jpy",
+    "日圆": "jpy",
+    "印度卢比": "inr",
     "英镑": "gbp",
     "港元": "hkd",
     "澳元": "aud",
@@ -95,6 +101,7 @@ ALIASES = {
     "nz$": "nzd",
     "€": "eur",
     "£": "gbp",
+    "₹": "inr",
     # The symbol alone cannot distinguish yuan from yen.
     "¥": "¥",
     "￥": "¥",

@@ -1,4 +1,4 @@
-"""Typed deterministic answer scorer v1.7.
+"""Typed deterministic answer scorer v1.8.
 
 The scorer owns only outcomes it can establish without interpretation.  Text
 answers which are neither an exact match nor a mechanical contradiction are
@@ -18,17 +18,20 @@ from pathlib import Path
 
 from rag_eval.contracts import currency
 from rag_eval.contracts.benchmark import BenchmarkAnswerKindV2, BenchmarkAnswerV2
+from rag_eval.evaluation import _formula
 from rag_eval.evaluation._answer_semantics import (
     AnswerScore,
     AnswerVerdict,
-    explicit_refusal,
     is_metric_subject,
+    matches_target,
     numeric_scope_conflict,
-    score_abstention,
+    score_refusal,
 )
 
+canonical_formula = _formula.canonical_formula
+
 ANSWER_SCORER_ID = "typed-answer"
-ANSWER_SCORER_VERSION = "1.7"
+ANSWER_SCORER_VERSION = "1.8"
 
 
 def scorer_source_digest() -> str:
@@ -38,6 +41,7 @@ def scorer_source_digest() -> str:
     for path in (
         Path(__file__),
         Path(__file__).with_name("_answer_semantics.py"),
+        Path(__file__).with_name("_formula.py"),
         Path(currency.__file__),
     ):
         digest.update(path.name.encode("utf-8") + b"\0")
@@ -54,16 +58,21 @@ def score_answer(answer: str | None, gold: BenchmarkAnswerV2) -> AnswerScore:
         return AnswerScore(AnswerVerdict.FAIL, "answer is empty")
 
     question = normalize_text(gold.scoring_question or "")
-    if gold.kind == BenchmarkAnswerKindV2.ABSTAIN:
-        return score_abstention(normalize_text(text), question)
+    refusal = score_refusal(
+        normalize_text(text),
+        question,
+        answerable=gold.kind != BenchmarkAnswerKindV2.ABSTAIN,
+    )
+    if refusal is not None:
+        return refusal
     if gold.kind == BenchmarkAnswerKindV2.NUMERIC:
         return _score_numeric(text, gold, question)
 
     accepted = _accepted_values(gold)
     if gold.kind == BenchmarkAnswerKindV2.TEXT:
-        return _score_text(text, accepted)
+        return _score_text(text, accepted, question)
     if gold.kind == BenchmarkAnswerKindV2.FORMULA:
-        return _score_formula(text, accepted)
+        return _formula.score_formula(text, accepted, question)
     if gold.kind == BenchmarkAnswerKindV2.SET:
         canonical = (
             list(gold.canonical) if isinstance(gold.canonical, tuple) else accepted
@@ -85,59 +94,94 @@ def normalize_text(value: str) -> str:
     return re.sub(r"\s+", " ", unicodedata.normalize("NFKC", value).strip().casefold())
 
 
-def _contains_value(answer: str, expected: str) -> bool:
-    normalized_answer = normalize_text(answer)
-    normalized_expected = normalize_text(expected)
-    if not normalized_expected:
-        return False
-    start = normalized_answer.find(normalized_expected)
-    while start >= 0:
-        end = start + len(normalized_expected)
-        # Treat ASCII identifiers as tokens only next to another ASCII
-        # identifier character.  Chinese prose commonly attaches a term such
-        # as ``HTTP`` directly to ``协议``; rejecting that is a false boundary
-        # and unnecessarily sends an otherwise determinate answer to review.
-        left_ok = start == 0 or not (
-            _is_ascii_identifier_char(normalized_expected[0])
-            and _is_ascii_identifier_char(normalized_answer[start - 1])
-        )
-        right_ok = end == len(normalized_answer) or not (
-            _is_ascii_identifier_char(normalized_expected[-1])
-            and _is_ascii_identifier_char(normalized_answer[end])
-        )
-        if left_ok and right_ok:
-            return True
-        start = normalized_answer.find(normalized_expected, start + 1)
-    return False
+# A citation can follow a complete answer. Never search the cited material
+# for an answer, or treat the last colon/copula in an arbitrary sentence as
+# the start of a claim.
+_TEXT_REFERENCE = re.compile(
+    r"(?:^|(?<=[\s.。,，;；])|[(（\[【]\s*)(?:#{1,6}\s*)?(?:\*\*)?"
+    r"(?:sources?|references?|citations?|evidence|参考资料|参考文献|引用|来源|证据)"
+    r"(?:\*\*)?(?:[ \t]*[:：](?:\*\*)?|(?=[ \t]*(?:\n|$)))",
+    re.IGNORECASE,
+)
+_CITATION_NUMBER = re.compile(r"(?:\s*(?:\[\d+\]|【\d+】)){1,16}[.。]?$")
+# Only discard references that can be consumed in full. A free-form suffix
+# can contain a second answer, regardless of sentence or line boundaries.
+_REFERENCE_BULLET = re.compile(r"^(?:[-*]|\d+[.)])\s+")
+_REFERENCE_LOCATOR = re.compile(
+    r"(?:\[\d+\]|【\d+】"
+    r"|(?:the )?(?:paper|article|report|document|text|abstract)|原文|论文|文档|摘要"
+    r"|(?:tables?|fig(?:ure)?s?|sections?|sec|pages?|pp?|appendix|表格?|图|章节?|附录)"
+    r"\.?\s*(?:[a-z]?\d+(?:[.-]\d+)*[a-z]?|[a-z]|[一二三四五六七八九十百]+)?)"
+    r"[\s,;、]*"
+)
+_TEXT_STATEMENT = re.compile(
+    r"(?P<subject>.+?)\s*(?:[:=]|\b(?:is|was|were|are)\b|[是为])\s*(?P<value>.+)"
+)
+_ANSWER_SUBJECT = re.compile(
+    r"(?:(?:the |my )?(?:correct |right |final )?(?:answer|response)|it)"
+    r"|(?:正确|最终)?答案|回答"
+)
 
 
-def _is_ascii_identifier_char(value: str) -> bool:
-    return value.isascii() and value.isalnum()
+def _asserted_value(body: str, question: str) -> str | None:
+    if claim := _TEXT_STATEMENT.fullmatch(body):
+        subject = claim["subject"]
+        if _ANSWER_SUBJECT.fullmatch(subject) or matches_target(question, subject):
+            return claim["value"]
+    return None
 
 
-def _score_text(answer: str, accepted: list[str]) -> AnswerScore:
-    normalized = normalize_text(answer)
-    values = {normalize_text(value) for value in accepted if normalize_text(value)}
-    if normalized in values:
+def _references_only(references: str) -> bool:
+    found = False
+    for raw in references.splitlines():
+        line = normalize_text(raw).rstrip(".。")
+        if label := _TEXT_REFERENCE.match(line):
+            closing = {"(": ")", "[": "]", "【": "】"}.get(line[0])
+            line = line[label.end() :].strip()
+            if closing:
+                if not line.endswith(closing):
+                    return False
+                line = line[:-1].rstrip(" .。")
+        line = _REFERENCE_BULLET.sub("", line)
+        pos = 0
+        while pos < len(line):
+            item = _REFERENCE_LOCATOR.match(line, pos)
+            if not item:
+                return False
+            pos = item.end()
+            found = True
+    return found
+
+
+def _score_text(answer: str, accepted: list[str], question: str) -> AnswerScore:
+    values = {normalize_text(value) for value in accepted if value.strip()}
+    if normalize_text(answer) in values:
         return AnswerScore(AnswerVerdict.PASS, "exact normalized text matched")
-    if explicit_refusal(normalized):
-        return AnswerScore(AnswerVerdict.FAIL, "answerable question received a refusal")
-    if _is_unambiguous_value_statement(answer, accepted):
-        return AnswerScore(
-            AnswerVerdict.PASS,
-            "unambiguous answer statement matched",
-        )
-    if any(_contains_value(answer, value) for value in accepted):
-        return AnswerScore(
-            AnswerVerdict.NEEDS_REVIEW,
-            "text contains a gold value but is not exact-normalized",
-        )
-    # A text mismatch is often a legitimate paraphrase (or an equally real
-    # contradiction) that a lexical rule cannot safely distinguish.  Keep it
-    # out of the final score until the semantic LLM / human stages decide it.
+
+    citation = _TEXT_REFERENCE.search(answer)
+    if citation:
+        if not _references_only(answer[citation.start() :]):
+            return AnswerScore(
+                AnswerVerdict.NEEDS_REVIEW,
+                "possible competing claim after a reference",
+            )
+        answer = answer[: citation.start()].rstrip(" ,，;；")
+    body = _CITATION_NUMBER.sub("", normalize_text(answer)).rstrip()
+    # Strip only an assertion's sentence terminator. A question, a second
+    # claim, a qualification or an alternative is not a single assertion.
+    for candidate in (body, _asserted_value(body, question)):
+        if candidate and (
+            candidate in values
+            or (candidate[-1] in ".。!" and candidate[:-1] in values)
+        ):
+            return AnswerScore(
+                AnswerVerdict.PASS, "unambiguous answer statement matched"
+            )
     return AnswerScore(
         AnswerVerdict.NEEDS_REVIEW,
-        "text semantic equivalence requires LLM or human adjudication",
+        "no single affirmative answer matching Gold outside citations"
+        if citation
+        else "text does not establish a single affirmative Gold answer",
     )
 
 
@@ -146,53 +190,7 @@ _REFERENCE_SECTION = re.compile(
     r"参考资料|参考文献|引用|来源)\b.*$",
     re.IGNORECASE | re.DOTALL,
 )
-_NEGATION_OR_ALTERNATIVE = re.compile(
-    r"(?:不是|并非|非\s*[^。；;，,]*$|而不是|或者|或是|还是|either|or|not)"
-    r"|(?:\bno\b|\bneither\b)",
-    re.IGNORECASE,
-)
 _TRAILING_PUNCTUATION = re.compile(r"^[\s。．.!！?？,，;；:：\)）\]】]*$")
-_LEADING_ANSWER_OPERATOR = re.compile(r"(?:是|为|:|：|=|\bis\b)\s*$", re.IGNORECASE)
-
-
-def _is_unambiguous_value_statement(answer: str, accepted: list[str]) -> bool:
-    """Accept a single value in a plain answer sentence, not arbitrary prose.
-
-    Models routinely wrap a short text Gold value in a sentence such as
-    ``型号是 S2910-48GT4XS-E。`` and then append a references section.  That is
-    a determinate answer, not an answer needing human review.  We deliberately
-    keep the rule narrow: it accepts exactly one Gold occurrence introduced by
-    an answer operator and permits only punctuation afterwards.  Negation and
-    alternatives still require review.
-    """
-
-    body = _REFERENCE_SECTION.split(answer, maxsplit=1)[0].strip()
-    if not body or _NEGATION_OR_ALTERNATIVE.search(body):
-        return False
-    matches: list[tuple[int, int]] = []
-    for value in accepted:
-        normalized_value = normalize_text(value)
-        if not normalized_value:
-            continue
-        normalized_body = normalize_text(body)
-        start = normalized_body.find(normalized_value)
-        while start >= 0:
-            end = start + len(normalized_value)
-            if _contains_value(normalized_body[start:end], normalized_value):
-                matches.append((start, end))
-            start = normalized_body.find(normalized_value, start + 1)
-    if len(matches) != 1:
-        return False
-
-    normalized_body = normalize_text(body)
-    start, end = matches[0]
-    prefix = normalized_body[:start]
-    suffix = normalized_body[end:]
-    return bool(
-        _LEADING_ANSWER_OPERATOR.search(prefix)
-        and _TRAILING_PUNCTUATION.fullmatch(suffix)
-    )
-
 
 _NUMBER_RE = re.compile(
     r"(?<![\d.])(?<!\d,)([-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(?!\d|[.,]\d)"
@@ -210,7 +208,7 @@ _UNCERTAIN_AMOUNT = re.compile(
     r"between|versus|vs|instead|doubt)\b|[≠<>≤≥≲≳≈~?]|!\s*=|"
     r"\(\s*[$€£¥]?\s*\d[^)]*\)|"
     r"[–—]\s*[$€£¥]?\s*\d|"
-    r"不是|并非|不正确|错误|有误|不对|否认|或|不足|超过|少于|至少|至多|不等于|负|"
+    r"不是|并非|不正确|错误|有误|不对|否认|或|不足|超过|少于|至少|至多|不等于|负(?!债)|"
     r"上限|下限|上界|下界|最多|最少|高于|低于|大于|小于|不|假如|假设|如果|可能|约为|以上|以下",
     re.IGNORECASE,
 )
@@ -247,7 +245,7 @@ _SCALES = {
 # A code-shaped continuation must be consumed as a whole. A $ prefix does
 # not make "$17 USDC" or "$17 USD_extra" evidence for USD.
 _CURRENCY = (
-    rf"(?:(?:us|a|au|c|ca|hk|nz)?\$|[€£¥]|{currency.CJK_PATTERN}|"
+    rf"(?:(?:us|a|au|c|ca|hk|nz)?\$|[€£¥₹]|{currency.CJK_PATTERN}|"
     rf"{currency.NAME_PATTERN}(?![a-z0-9_])|usd[a-z0-9_]*|{currency.CODE_PATTERN}(?![a-z_]))"
 )
 _PREFIX = re.compile(rf"(?:(?<![a-z_])({_CURRENCY})|([+-]))\s*$")
@@ -316,6 +314,7 @@ class _Claim:
     value: Decimal
     before: str
     after: str
+    currency_code: str | None = None
 
     def explicit(self) -> bool:
         # Unknown comparisons and additional qualifications need review even
@@ -400,7 +399,7 @@ def _amount(
         else:
             sign = prefix[2]
         left = left[: prefix.start()]
-    if left.endswith(("$", "€", "£", "¥", "±")) or re.search(r"[a-z_]$", left):
+    if left.endswith(("$", "€", "£", "¥", "₹", "±")) or re.search(r"[a-z_]$", left):
         return None
     value = Decimal(sign + raw)
     percent_prefix = left.rstrip().endswith("百分之")
@@ -426,9 +425,8 @@ def _amount(
     ):
         if currency_token:
             markers.append(currency_token)
-        if not markers or not currency.compatible_currencies(
-            {base, *(currency.ALIASES.get(code, code) for code in markers)}
-        ):
+        codes = {base, *(currency.ALIASES.get(code, code) for code in markers)}
+        if not markers or not currency.compatible_currencies(codes):
             return None
         tail = right[suffix.end() :].lstrip()
         share_suffix = _PER_SHARE.match(tail)
@@ -442,7 +440,9 @@ def _amount(
             return None
         given = _SCALES[scale.removesuffix("s")] if scale else 1
         expected = _SCALES[declared[0].removesuffix("s")] if len(declared) == 2 else 1
-        return _Claim(value * given / expected, left, tail)
+        return _Claim(
+            value * given / expected, left, tail, next(iter(codes - {"¥"}), None)
+        )
 
     if markers:
         return None
@@ -507,6 +507,7 @@ def numeric_gold_targets(
         normalized_unit = f"{money[1]} {money[2]}"
     accepted = [canonical, *accepted_values]
     targets = set()
+    explicit_currency = None
     with localcontext() as context:
         context.prec = 160
         for index, literal in enumerate(accepted):
@@ -534,6 +535,16 @@ def numeric_gold_targets(
                     f"{field} is ambiguous or conflicts with the declared unit"
                 )
             targets.add(claim.value)
+            # A shared symbol cannot independently mean yuan for one alias
+            # and yen for the next. Bind the entire group before scoring.
+            if claim.currency_code:
+                if explicit_currency and claim.currency_code != explicit_currency:
+                    raise ValueError(f"{field} conflicts with another Gold currency")
+                explicit_currency = claim.currency_code
+    if "¥" in normalized_unit:
+        if not explicit_currency:
+            raise ValueError("unit ¥ requires an explicit Gold currency")
+        normalized_unit = normalized_unit.replace("¥", explicit_currency)
     return normalized_unit, frozenset(targets)
 
 
@@ -593,61 +604,6 @@ def _score_numeric(answer: str, gold: BenchmarkAnswerV2, question: str) -> Answe
             if conflict:
                 return conflict
     return AnswerScore(AnswerVerdict.PASS, "unambiguous numeric value and unit matched")
-
-
-# Normalize presentation only. NFKC would turn superscripts into ordinary
-# digits, and case folding would merge variables such as W and w.
-_FORMULA_WRAPPERS = (("$$", "$$"), ("$", "$"), (r"\(", r"\)"), (r"\[", r"\]"))
-_FORMULA_ATOM = re.compile(r"(?:[^\W\d_]\w*|\d+(?:\.\d+)?)")
-_FRACTION = re.compile(r"\\frac\s*\{([^{}]+)\}\s*\{([^{}]+)\}")
-
-
-def canonical_formula(value: str) -> str:
-    formula = unicodedata.normalize("NFC", value).strip()
-    for opening, closing in _FORMULA_WRAPPERS:
-        if formula.startswith(opening) and formula.endswith(closing):
-            inner = formula[len(opening) : -len(closing)]
-            if opening not in inner and closing not in inner:
-                formula = inner.strip()
-            break
-    formula = re.sub(r"\\(?:left|right)\s*(?=[()\[\]])", "", formula)
-    formula = re.sub(r"\\(?:times|cdot)(?![a-zA-Z])|[×⋅]", "*", formula)
-    formula = formula.replace("−", "-")
-    formula = re.sub(
-        r"\\(?:eta(?![a-zA-Z])|mathrm\{eta\})|(?<!\w)eta(?![a-zA-Z0-9])", "η", formula
-    )
-    formula = re.sub(r"_\s*\{\s*([a-zA-Z0-9]+)\s*\}(?!\w)", r"_\1", formula)
-    formula = re.sub(r"\^\s*\{\s*([a-zA-Z0-9])\s*\}(?!\w)", r"^\1", formula)
-    # Remove spacing around operators without joining distinct identifiers
-    # or fusing a factorial followed by equality into an inequality.
-    formula = re.sub(r"\s+", " ", formula)
-    formula = re.sub(r"(?<=[\w)\]]) (?=[=+*/^(),-])", "", formula)
-    formula = re.sub(r"(?<=[=+*/^(),-]) (?=[\w(\\])", "", formula)
-    return "=".join(_fraction_side(side) for side in formula.split("="))
-
-
-def _fraction_side(side: str) -> str:
-    # Only an entire side can be rewritten without knowing precedence in
-    # the surrounding expression. x/\frac{a}{b} must not become x/a/b.
-    fraction = _FRACTION.fullmatch(side)
-    if not fraction:
-        return side
-    operands = (part.strip() for part in fraction.groups())
-    return "/".join(
-        part if _FORMULA_ATOM.fullmatch(part) else f"({part})" for part in operands
-    )
-
-
-def _score_formula(answer: str, accepted: list[str]) -> AnswerScore:
-    candidate = canonical_formula(answer)
-    canonicals = {canonical_formula(value) for value in accepted}
-    canonicals.discard("")
-    if candidate and candidate in canonicals:
-        return AnswerScore(AnswerVerdict.PASS, "normalized formula matched exactly")
-    return AnswerScore(
-        AnswerVerdict.NEEDS_REVIEW,
-        "formula equivalence requires a versioned parser or AST evaluator",
-    )
 
 
 _SET_SEPARATOR = re.compile(r"[,;\n\u3001\uff0c\uff1b]+")

@@ -158,6 +158,7 @@ def test_scorer_digest_includes_currency_question_and_abstention_rules():
     for path in (
         source,
         source.with_name("_answer_semantics.py"),
+        source.with_name("_formula.py"),
         Path(currency.__file__),
     ):
         digest.update(path.name.encode("utf-8") + b"\0")
