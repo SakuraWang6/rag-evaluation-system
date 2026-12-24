@@ -90,6 +90,92 @@ def lock_path() -> Path:
     return Path(__file__).resolve().parents[1] / "worker-runtime-lock.yaml"
 
 
+class FakeClock:
+    now = 100.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        assert seconds >= 0
+        self.now += seconds
+
+
+@pytest.fixture
+def readiness(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, FakeClock]:
+    clock = FakeClock()
+    monkeypatch.setattr(MODULE, "time", clock)
+    return MODULE.WorkerHttpClient("http://127.0.0.1", "token", "run"), clock
+
+
+def test_readiness_allows_one_cold_capability_probe(readiness, monkeypatch) -> None:
+    client, clock = readiness
+    calls = []
+
+    def probe(timeout: float):
+        assert 0 < timeout <= 60
+        calls.append(timeout)
+        clock.sleep(min(timeout, 9.5))
+        if timeout < 9.5:
+            raise MODULE.SmokeError("capability import still in progress")
+        return {"ready": True}
+
+    monkeypatch.setattr(client, "health", probe)
+    assert client.wait_until_ready(60)["ready"]
+    assert len(calls) == 1
+
+
+def test_readiness_limits_requests_and_backoff_to_remaining_time(
+    readiness, monkeypatch
+) -> None:
+    client, clock = readiness
+    deadline = clock.monotonic() + 0.25
+    requests = []
+
+    def starting(timeout: float):
+        assert len(requests) < 10, "polling without backoff"
+        requests.append((timeout, deadline - clock.monotonic()))
+        return {"ready": False, "status": "starting"}
+
+    monkeypatch.setattr(client, "health", starting)
+    with pytest.raises(MODULE.SmokeError, match="timed out"):
+        client.wait_until_ready(0.25)
+    assert len(requests) >= 2
+    assert all(0 < timeout <= remaining for timeout, remaining in requests)
+    assert clock.monotonic() <= deadline
+
+
+def test_readiness_retries_connection_error_then_starting(
+    readiness, monkeypatch
+) -> None:
+    client, clock = readiness
+    replies = iter([None, {"ready": False, "status": "starting"}, {"ready": True}])
+
+    def probe(timeout: float):
+        assert timeout > 0
+        reply = next(replies)
+        if reply is None:
+            raise MODULE.SmokeError("connection refused")
+        return reply
+
+    monkeypatch.setattr(client, "health", probe)
+    start = clock.monotonic()
+    assert client.wait_until_ready(1)["ready"]
+    assert 0 < clock.monotonic() - start < 1
+
+
+def test_readiness_rejects_late_success(readiness, monkeypatch) -> None:
+    client, clock = readiness
+
+    def late(timeout: float):
+        clock.sleep(1.01)
+        return {"ready": True}
+
+    monkeypatch.setattr(client, "health", late)
+    with pytest.raises(MODULE.SmokeError, match="timed out"):
+        client.wait_until_ready(1)
+
+
 @pytest.mark.parametrize("worker", ["lightrag", "rag-anything"])
 def test_runtime_lock_uses_full_source_and_image_pins(
     lock_path: Path, worker: str

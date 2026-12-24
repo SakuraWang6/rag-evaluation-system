@@ -294,18 +294,24 @@ class WorkerHttpClient:
 
     def wait_until_ready(self, timeout: float) -> Mapping[str, Any]:
         deadline = time.monotonic() + timeout
-        last_error: Exception | None = None
-        while time.monotonic() < deadline:
+        last_error = "no /health response"
+        while (remaining := deadline - time.monotonic()) > 0:
             try:
-                health = self.health(timeout=2.0)
-                if health.get("ready") is True:
-                    return health
-                last_error = SmokeError(
-                    f"Worker is not ready: {health.get('status')!r}"
-                )
+                # LightRAG can spend 10s importing its capabilities on every
+                # /health request. Allow that probe to finish before retrying.
+                health = self.health(timeout=min(12.0, remaining))
             except SmokeError as exc:
-                last_error = exc
-            time.sleep(0.1)
+                last_error = str(exc)
+            else:
+                if health.get("ready") is True:
+                    if time.monotonic() < deadline:
+                        return health
+                    last_error = "/health reported readiness after the deadline"
+                    break
+                last_error = f"Worker is not ready: {health.get('status')!r}"
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(0.1, remaining))
         raise SmokeError(f"readiness timed out after {timeout:g}s: {last_error}")
 
     def _wire_request(
