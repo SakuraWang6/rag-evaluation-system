@@ -1,6 +1,7 @@
 import { configuredProfile, runtimeModelOwner, type ModelOwner } from './systems/profiles'
 import type {
   EvaluationDraft,
+  EvaluationDraftRequest,
   FormalDatasetReleaseSummary,
   LLMProviderConfig,
   ProductSystemSummary,
@@ -94,6 +95,53 @@ export function productSystemUnavailabilityMessageKey(system: ProductSystemSumma
   return system.profile_available
     ? 'product.wizard.systemNeedsCheck'
     : 'product.wizard.systemProfileUnavailable'
+}
+
+/** The wizard may edit a saved draft only if its controls can represent every setting. */
+export function requiresReadOnlyDraft(draft: EvaluationDraft, profile: SystemProfile | undefined): boolean {
+  if (draft.case_ids !== null || Object.keys(draft.metric_overrides).length) return true
+  const advanced = draft.mode === 'advanced'
+  if (!advanced && (draft.seed !== 0 || draft.repetitions !== 1)) return true
+  if (!Number.isSafeInteger(draft.seed) || draft.seed < 0 || !Number.isSafeInteger(draft.repetitions)) return true
+  const timeout = profile?.query_timeout_min_seconds
+  for (const [key, value] of Object.entries(draft.adapter_overrides)) {
+    if (key === 'query_mode' && typeof value === 'string' && profile?.query_modes.includes(value)) continue
+    if (key === 'query_timeout_seconds' && advanced && timeout != null && typeof value === 'number' && Number.isSafeInteger(value) && value >= timeout) continue
+    return true
+  }
+  for (const [key, value] of Object.entries(draft.query_overrides)) {
+    if (!advanced) return true
+    if (key === 'generate_answer' && typeof value === 'boolean') continue
+    if (['retrieval_candidate_k', 'final_context_k', 'max_context_tokens'].includes(key)
+      && typeof value === 'number' && Number.isSafeInteger(value) && value > 0) continue
+    return true
+  }
+  return false
+}
+
+export function newRunFromDraft(draft: EvaluationDraft): EvaluationDraftRequest {
+  const { runtime_model_selection: models } = draft
+  return {
+    mode: draft.mode,
+    dataset_release_id: draft.dataset_release_id,
+    system_id: draft.system_id,
+    ...(draft.connection_id && { connection_id: draft.connection_id }),
+    profile_id: draft.profile_id,
+    profile_version: draft.profile_version,
+    display_name: draft.display_name,
+    adapter_overrides: draft.adapter_overrides,
+    query_overrides: draft.query_overrides,
+    metric_overrides: draft.metric_overrides,
+    case_ids: draft.case_ids,
+    seed: draft.seed,
+    repetitions: draft.repetitions,
+    ...(models && {
+      generation_provider_id: models.generation.provider_id,
+      generation_model: models.generation.model,
+      embedding_provider_id: models.embedding.provider_id,
+      embedding_model: models.embedding.model,
+    }),
+  }
 }
 
 export function isEvaluationDraftRestorable(

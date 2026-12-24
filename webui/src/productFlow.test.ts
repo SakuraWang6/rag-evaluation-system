@@ -146,6 +146,8 @@ describe('system and runtime model selection', () => {
       runnable: true, runtime_reason: null,
     }
     const draft: EvaluationDraft = {
+      draft_id: 'draft-a', draft_digest: 'sha256:' + 'a'.repeat(64), finalized: false,
+      created_at: '2026-09-12T00:00:00Z', updated_at: '2026-09-12T00:00:00Z',
       mode: 'basic', dataset_release_id: release.release_id, system_id: readySystem.system_id,
       profile_id: readySystem.profile_id, profile_version: readySystem.profile_version, display_name: '',
       runtime_model_selection: {

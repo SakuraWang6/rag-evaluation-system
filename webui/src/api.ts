@@ -19,6 +19,7 @@ import type {
   SystemConnectionPayload,
   EvaluationDraft,
   EvaluationDraftRequest,
+  EvaluationPreview,
   AuthoringDataset,
   AuthoringAnalysisJob,
   AuthoringTarget,
@@ -195,8 +196,8 @@ export const api = {
   saveEvaluationDraft: (draft: EvaluationDraftRequest) => request<EvaluationDraft>('/product/evaluation-drafts', {
     method: 'POST', body: JSON.stringify(draft),
   }),
-  previewEvaluationDraft: (draftId: string) => request<ExperimentSpec>(`/product/evaluation-drafts/${encodeURIComponent(draftId)}/preview`),
-  finalizeEvaluationDraft: (draftId: string) => request<{ experiment: ExperimentSpec; job?: JobRecord }>(`/product/evaluation-drafts/${encodeURIComponent(draftId)}/finalize`, {
-    method: 'POST', body: JSON.stringify({ queue: true }),
+  previewEvaluationDraft: (draftId: string) => request<EvaluationPreview>(`/product/evaluation-drafts/${encodeURIComponent(draftId)}/preview`),
+  finalizeEvaluationDraft: (draftId: string, previewDigest: string, confirmRemote: boolean) => request<{ experiment: ExperimentSpec; job: JobRecord; replayed: boolean }>(`/product/evaluation-drafts/${encodeURIComponent(draftId)}/finalize`, {
+    method: 'POST', body: JSON.stringify({ queue: true, preview_digest: previewDigest, confirm_remote: confirmRemote }),
   }),
 }

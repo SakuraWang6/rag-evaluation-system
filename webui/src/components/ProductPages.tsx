@@ -14,20 +14,23 @@ import {
   ShieldCheck,
   Sparkles,
 } from 'lucide-react'
-import { api } from '../api'
+import { api, ApiRequestError } from '../api'
 import {
   compatibleModelChoices,
   draftModelSelection,
   draftRetrievalSettings,
   evaluationModelChoices,
   isEvaluationDraftRestorable,
+  newRunFromDraft,
   productSystemUnavailabilityMessageKey,
+  requiresReadOnlyDraft,
   type EvaluationModelChoice,
 } from '../productFlow'
 import type {
   EvaluationDraft,
   EvaluationDraftRequest,
-  ExperimentSpec,
+  EvaluationPreview,
+  JobRecord,
   FormalDatasetsResponse,
   LLMConfigRevision,
   LLMProviderConfig,
@@ -39,7 +42,7 @@ import type {
 } from '../types'
 import { useLocale } from '../i18n/context'
 import { setNavigationGuard } from '../navigationGuard'
-import type { MessageKey } from '../i18n'
+import { localizeEnumKey, type MessageKey } from '../i18n'
 import { ErrorBanner } from './feedback'
 import { Button, DisclosureSection, Modal, SegmentedControl, StatusBadge, Surface } from './primitives'
 import { PageHeader } from './AppShell'
@@ -389,27 +392,7 @@ export function LLMConfigurationPage() {
   </>
 }
 
-const finalizedEvaluationDraftStorageKey = 'rag-eval-webui.finalized-evaluation-drafts'
-
-function finalizedEvaluationDraftIds(): Set<string> {
-  try {
-    const value = JSON.parse(window.localStorage.getItem(finalizedEvaluationDraftStorageKey) ?? '[]')
-    return new Set(Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [])
-  } catch {
-    return new Set()
-  }
-}
-
-function rememberFinalizedEvaluationDraft(draftId: string): void {
-  try {
-    const values = [draftId, ...finalizedEvaluationDraftIds()].slice(0, 100)
-    window.localStorage.setItem(finalizedEvaluationDraftStorageKey, JSON.stringify(values))
-  } catch {
-    // A storage hint must never prevent a server-confirmed evaluation run.
-  }
-}
-
-export function NewEvaluationPage({ formalDatasets, onQueued }: { formalDatasets: FormalDatasetsResponse; onQueued: () => void }) {
+export function NewEvaluationPage({ formalDatasets, onQueued }: { formalDatasets: FormalDatasetsResponse; onQueued: (job: JobRecord) => void }) {
   const { t } = useLocale()
   const [profiles, setProfiles] = useState<SystemProfile[]>([])
   const [systems, setSystems] = useState<ProductSystemSummary[]>([])
@@ -431,7 +414,10 @@ export function NewEvaluationPage({ formalDatasets, onQueued }: { formalDatasets
   const [seed, setSeed] = useState('0')
   const [repetitions, setRepetitions] = useState('1')
   const [draft, setDraft] = useState<EvaluationDraft | null>(null)
-  const [preview, setPreview] = useState<ExperimentSpec | null>(null)
+  const [reload, setReload] = useState<{ draftId?: string } | null>(null)
+  const [edited, setEdited] = useState(false)
+  const [preview, setPreview] = useState<EvaluationPreview | null>(null)
+  const [stalePreview, setStalePreview] = useState(false)
   const [message, setMessage] = useState('')
   const [error, setError] = useState('')
   const [previewBusy, setPreviewBusy] = useState(false)
@@ -440,6 +426,7 @@ export function NewEvaluationPage({ formalDatasets, onQueued }: { formalDatasets
 
   useEffect(() => {
     let cancelled = false
+    setSystemsLoaded(false)
     void Promise.all([api.profiles(), api.productSystems(), api.evaluationDrafts()]).then(async ([nextProfiles, nextSystems, savedDrafts]) => {
       if (cancelled) return
       const needsProviders = nextSystems.some((item) => !productSystemUnavailabilityMessageKey(item)
@@ -457,13 +444,15 @@ export function NewEvaluationPage({ formalDatasets, onQueued }: { formalDatasets
       setSystemsLoaded(true)
       setModelChoices(nextModels)
       setEmbeddingChoices(nextEmbeddings)
-      const finalizedIds = finalizedEvaluationDraftIds()
       const restorableCandidates = [...savedDrafts]
-        .filter((item) => !item.draft_id || !finalizedIds.has(item.draft_id))
-        .sort((left, right) => (right.updated_at ?? right.created_at ?? '').localeCompare(left.updated_at ?? left.created_at ?? ''))
+        .filter(item => !reload?.draftId || item.draft_id === reload.draftId)
+        .sort((left, right) => right.updated_at.localeCompare(left.updated_at))
       const restorableDraft = restorableCandidates
-        .find((item) => isEvaluationDraftRestorable(item, formalDatasets.releases, nextSystems, nextModels, nextEmbeddings, nextProfiles))
+        .find((item) => item.finalized || isEvaluationDraftRestorable(item, formalDatasets.releases, nextSystems, nextModels, nextEmbeddings, nextProfiles))
       if (restorableDraft) {
+        setEdited(false)
+        setStalePreview(false)
+        setPreview(null)
         const adapter = restorableDraft.adapter_overrides
         const query = restorableDraft.query_overrides
         const retrieval = draftRetrievalSettings(restorableDraft)
@@ -489,7 +478,10 @@ export function NewEvaluationPage({ formalDatasets, onQueued }: { formalDatasets
         setSeed(String(restorableDraft.seed))
         setRepetitions(String(restorableDraft.repetitions))
         setDraft(restorableDraft)
-        setMessage(t('product.wizard.draftRestored'))
+        if (restorableDraft.finalized) await previewSpec(restorableDraft)
+        else setMessage(t('product.wizard.draftRestored'))
+      } else if (reload?.draftId) {
+        setError(t('product.wizard.draftUnavailable'))
       } else {
         const firstReadySystem = nextSystems.find((item) => !productSystemUnavailabilityMessageKey(item))
         if (firstReadySystem) setSystemId(connectionKey(firstReadySystem))
@@ -498,14 +490,21 @@ export function NewEvaluationPage({ formalDatasets, onQueued }: { formalDatasets
         setEmbedding(choices.embeddings[0]?.value ?? '')
         if (restorableCandidates.length) setMessage(t('product.wizard.draftUnavailable'))
       }
-    }).catch((cause) => setError(cause instanceof Error ? cause.message : String(cause)))
+    }).catch((cause) => {
+      if (!cancelled) setError(cause instanceof Error ? cause.message : String(cause))
+    })
     return () => { cancelled = true }
-  }, [])
+  }, [reload])
 
   const selectedReleaseId = datasetValue.startsWith('release:') ? datasetValue.slice('release:'.length) : null
   const selectedRelease = formalDatasets.releases.find((item) => item.release_id === selectedReleaseId)
   const system = systems.find((item) => connectionKey(item) === systemId && !productSystemUnavailabilityMessageKey(item))
   const profile = configuredProfile(profiles, system)
+  const readOnly = draft && (draft.finalized || (!edited && requiresReadOnlyDraft(draft, profile)))
+  const originalJob = preview?.job
+  const originalStatus = originalJob && localizeEnumKey(originalJob.status)
+  const retry = Boolean(preview && (error || (preview.queue_requested && !originalJob)))
+  const busy = !systemsLoaded || previewBusy || runBusy
   const { models: modelChoices, embeddings: embeddingChoices } = compatibleModelChoices(profile, allModels, allEmbeddings, model)
   const queryModes = profile?.query_modes ?? []
   const queryTimeoutMinimum = profile?.query_timeout_min_seconds ?? null
@@ -514,14 +513,22 @@ export function NewEvaluationPage({ formalDatasets, onQueued }: { formalDatasets
   const selectedEmbedding = embeddingChoices.find((item) => item.value === embedding)
   const modelOwner = runtimeModelOwner(profile, system?.connection_mode)
   const selection = draftModelSelection(modelOwner, selectedModel, selectedEmbedding)
+  const runnable = validDataset && system && profile && selection
   const modelSummary = modelOwner === 'worker' ? t('product.wizard.workerManaged')
     : modelOwner === 'service' ? t('product.wizard.serviceManagedUnverified')
       : `${selectedModel?.label ?? t('common.none')} · ${selectedEmbedding?.label ?? t('common.none')}`
+  const serviceUrl = preview?.experiment.adapter_config.service_url
+  const runtime = preview?.experiment.runtime_model_selection
+  const destination = typeof serviceUrl === 'string' ? serviceUrl
+    : runtime ? [runtime.generation, runtime.embedding].map(binding => `${binding.provider_id} · ${binding.model}`).join(' / ')
+      : system?.logical_endpoint_ref ?? preview?.experiment.system_id ?? systemId
 
   const clearPreview = () => {
     if (previewBusy || runBusy) return
     previewRequest.current += 1
+    setEdited(true)
     setPreview(null)
+    setStalePreview(false)
     setMessage('')
     setError('')
   }
@@ -535,6 +542,23 @@ export function NewEvaluationPage({ formalDatasets, onQueued }: { formalDatasets
     setQueryTimeoutSeconds('')
     clearPreview()
   }
+  const startBlankDraft = () => {
+    const firstReady = systems.find(item => !productSystemUnavailabilityMessageKey(item))
+    const choices = compatibleModelChoices(configuredProfile(profiles, firstReady), allModels, allEmbeddings)
+    selectSystem(firstReady ? connectionKey(firstReady) : '')
+    setModel(choices.models[0]?.value ?? '')
+    setEmbedding(choices.embeddings[0]?.value ?? '')
+    setDraft(null)
+    setDatasetValue('')
+    setRunName('')
+    setMode('basic')
+    setCandidateK('')
+    setContextK('')
+    setTokenBudget('')
+    setGenerateAnswer('default')
+    setSeed('0')
+    setRepetitions('1')
+  }
   const selectModel = (value: string) => {
     const choices = compatibleModelChoices(profile, allModels, allEmbeddings, value)
     if (!choices.embeddings.some((item) => item.value === embedding)) setEmbedding('')
@@ -542,7 +566,7 @@ export function NewEvaluationPage({ formalDatasets, onQueued }: { formalDatasets
     clearPreview()
   }
   const buildDraft = (): EvaluationDraftRequest | null => {
-    if (!validDataset || !system || !profile) return null
+    if (!selectedRelease?.runnable || !system || !profile) return null
     if (!selection) throw new Error(t('product.wizard.modelsRequired'))
     const parseInteger = (value: string, minimum: number, label: string): number | undefined => {
       if (!value.trim()) return undefined
@@ -572,7 +596,7 @@ export function NewEvaluationPage({ formalDatasets, onQueued }: { formalDatasets
     return {
       ...(draft?.draft_id ? { draft_id: draft.draft_id } : {}),
       mode,
-      dataset_release_id: selectedRelease!.release_id,
+      dataset_release_id: selectedRelease.release_id,
       system_id: system.system_id,
       ...(system.connection_id && { connection_id: system.connection_id }),
       profile_id: profile.profile_id,
@@ -593,29 +617,30 @@ export function NewEvaluationPage({ formalDatasets, onQueued }: { formalDatasets
       repetitions: selectedRepetitions,
     }
   }
-  const previewSpec = async () => {
+  const previewSpec = async (source?: EvaluationDraft | EvaluationDraftRequest) => {
     if (previewBusy || runBusy) return
     const request = ++previewRequest.current
     setPreviewBusy(true)
+    setStalePreview(false)
+    setPreview(null)
     setMessage('')
     setError('')
     try {
-      const value = buildDraft()
+      const value = source ?? (draft && !edited ? draft : buildDraft())
       if (!value) return
-      let saved: EvaluationDraft
-      try {
-        saved = await api.saveEvaluationDraft(value)
-      } catch (cause) {
-        const detail = cause instanceof Error ? cause.message : String(cause)
-        if (!value.draft_id || !detail.includes('already finalized')) throw cause
-        saved = await api.saveEvaluationDraft({ ...value, draft_id: undefined })
-      }
+      const saved = 'draft_digest' in value ? value : await api.saveEvaluationDraft(value)
       if (request !== previewRequest.current) return
       setDraft(saved)
-      const result = await api.previewEvaluationDraft(saved.draft_id || '')
+      setEdited(false)
+      const result = await api.previewEvaluationDraft(saved.draft_id)
       if (request !== previewRequest.current) return
+      if (!saved.draft_digest || saved.draft_digest !== result.draft_digest || !result.preview_digest) {
+        setStalePreview(true)
+        return
+      }
+      setDraft({ ...saved, finalized: result.finalized })
       setPreview(result)
-      setMessage(t('product.wizard.ready'))
+      if (!result.finalized) setMessage(t('product.wizard.ready'))
       setError('')
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause))
@@ -625,17 +650,29 @@ export function NewEvaluationPage({ formalDatasets, onQueued }: { formalDatasets
     }
   }
   const run = async () => {
-    if (!draft?.draft_id || runBusy || previewBusy) return
-    const usesRemoteModel = modelOwner === 'platform' && (selectedModel?.provider_kind === 'openai_compatible' || selectedEmbedding?.provider_kind === 'openai_compatible')
-    if (usesRemoteModel && !window.confirm(t('product.wizard.remoteRunConfirm'))) return
+    if (!draft || !preview || runBusy || previewBusy) return
+    if (preview.remote_confirmation_required && !window.confirm(t('product.wizard.remoteRunConfirm', { destination }))) return
     setRunBusy(true)
+    setMessage('')
+    setError('')
     try {
-      await api.finalizeEvaluationDraft(draft.draft_id)
-      rememberFinalizedEvaluationDraft(draft.draft_id)
+      const result = await api.finalizeEvaluationDraft(draft.draft_id, preview.preview_digest, preview.remote_confirmation_required)
+      setDraft({ ...draft, finalized: true })
+      setPreview({ ...preview, finalized: true, queue_requested: true, job: result.job })
+      if (result.replayed) return
       setMessage(t('product.wizard.queued'))
       setError('')
-      onQueued()
-    } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) } finally { setRunBusy(false) }
+      onQueued(result.job)
+    } catch (cause) {
+      if (cause instanceof ApiRequestError && cause.status === 409) {
+        setPreview(null)
+        setStalePreview(true)
+      } else {
+        setError(cause instanceof Error ? cause.message : String(cause))
+      }
+    } finally {
+      setRunBusy(false)
+    }
   }
 
   return <>
@@ -644,7 +681,12 @@ export function NewEvaluationPage({ formalDatasets, onQueued }: { formalDatasets
     {systemsLoaded && !systems.some((item) => !productSystemUnavailabilityMessageKey(item)) &&
       <p className="field-note"><a href="#/systems">{t('product.wizard.configureSystem')}</a></p>}
     <Surface className="wizard-form">
-      <fieldset className="wizard-form__fieldset" disabled={previewBusy || runBusy} aria-busy={previewBusy || runBusy}>
+      {readOnly ? <>
+        <p className="field-note">{t(draft.finalized ? 'product.wizard.finalized' : 'product.wizard.readOnly')}</p>
+        <DisclosureSection title={draft.display_name || draft.draft_id}>
+          <pre className="canonical-spec">{JSON.stringify(draft, null, 2)}</pre>
+        </DisclosureSection>
+      </> : <fieldset className="wizard-form__fieldset" disabled={busy} aria-busy={busy}>
       <div className="authoring-actions"><span className="field-note">{t('product.wizard.mode')}</span><SegmentedControl label={t('product.wizard.mode')} value={mode} onChange={(value) => { setMode(value); clearPreview() }} options={[{ value: 'basic', label: t('product.wizard.basicMode') }, { value: 'advanced', label: t('product.wizard.advancedMode') }]} /></div>
       <div className="authoring-grid">
         <label><span>{t('product.wizard.runName')}</span><input value={runName} maxLength={160} placeholder={t('product.wizard.runNamePlaceholder')} onChange={(event) => { setRunName(event.target.value); clearPreview() }} /><small className="field-note">{t('product.wizard.runNameHint')}</small></label>
@@ -677,16 +719,46 @@ export function NewEvaluationPage({ formalDatasets, onQueued }: { formalDatasets
         <label><span>{t('product.wizard.metricRange')}</span><select value="native-v2" disabled><option value="native-v2">{t('product.wizard.metricBalanced')}</option></select></label>
         {queryTimeoutMinimum !== null && <label><span>{t('product.wizard.queryTimeout')}</span><input type="number" min={queryTimeoutMinimum} step={1} inputMode="numeric" placeholder={t('product.wizard.useSystemDefault')} value={queryTimeoutSeconds} onChange={(event) => { setQueryTimeoutSeconds(event.target.value); clearPreview() }} /><small className="field-note">{t('product.wizard.queryTimeoutHelp')}</small></label>}
         <label><span>{t('product.wizard.answerGeneration')}</span><select value={generateAnswer} onChange={(event) => { setGenerateAnswer(event.target.value); clearPreview() }}><option value="default">{t('product.wizard.useSystemDefault')}</option><option value="on">{t('product.wizard.answerGenerationOn')}</option><option value="off">{t('product.wizard.answerGenerationOff')}</option></select></label>
-        <label><span>{t('product.wizard.repetitions')}</span><select value={repetitions} onChange={(event) => { setRepetitions(event.target.value); clearPreview() }}>{[1, 3, 5, 10].map((value) => <option value={value} key={value}>{value}</option>)}</select></label>
+        <label><span>{t('product.wizard.repetitions')}</span><input type="number" min={1} step={1} inputMode="numeric" value={repetitions} onChange={(event) => { setRepetitions(event.target.value); clearPreview() }} /></label>
         <label><span>{t('product.wizard.seed')}</span><input inputMode="numeric" value={seed} onChange={(event) => { setSeed(event.target.value); clearPreview() }} /><small className="field-note">{t('product.wizard.seedHelp')}</small></label>
       </div></DisclosureSection>}
       {modelOwner === 'service' && <p className="field-note">{t('product.wizard.directProvenanceBoundary')}</p>}
-      <div className="authoring-actions"><Button onClick={() => void previewSpec()} disabled={previewBusy || runBusy || !validDataset || !system || !profile || !selection}>{previewBusy ? t('product.wizard.preparingPreview') : t('product.wizard.review')}</Button><Button variant="primary" onClick={() => void run()} disabled={runBusy || previewBusy || !preview}>{runBusy ? t('product.wizard.queueing') : t('product.wizard.run')} {!runBusy && <Play size={16} />}</Button></div>
-      {(previewBusy || runBusy || preview) && <section className="evaluation-frozen-summary" role="status"><ShieldCheck size={17} /><div><b>{t('product.wizard.frozenSummaryTitle')}</b><small>{selectedRelease?.name ?? t('common.none')} · {system?.display_name ?? t('common.none')} · {modelSummary}</small></div></section>}
-      </fieldset>
+      </fieldset>}
+      <div className="authoring-actions">
+        {(stalePreview || error) && <Button onClick={() => {
+          setError('')
+          setMessage('')
+          setPreview(null)
+          setReload({ draftId: draft?.draft_id })
+        }} disabled={previewBusy || runBusy}>{t('product.wizard.reload')}</Button>}
+        {draft && <Button onClick={startBlankDraft} disabled={busy}>{t('product.wizard.newDraft')}</Button>}
+        {draft?.finalized && <Button onClick={() => void previewSpec(newRunFromDraft(draft))} disabled={busy || !runnable}>
+          {t('product.wizard.rerun')}
+        </Button>}
+        <Button onClick={() => void previewSpec()} disabled={busy || (!draft?.finalized && !runnable)}>
+          {previewBusy ? t('product.wizard.preparingPreview') : t('product.wizard.review')}
+        </Button>
+        {(!draft?.finalized || retry) && <Button variant="primary" onClick={() => void run()} disabled={busy || !preview}>
+          {runBusy ? t('product.wizard.queueing') : retry ? t('product.wizard.retry') : t('product.wizard.run')} {!runBusy && <Play size={16} />}
+        </Button>}
+      </div>
+      {originalJob && <p role="status">{t('product.wizard.originalJob', {
+        id: originalJob.job_id, status: originalStatus ? t(originalStatus) : originalJob.status,
+      })}</p>}
+      {preview?.queue_requested === false && <p role="status">{t('product.wizard.notQueued')}</p>}
+      {preview?.queue_requested && !originalJob && <p role="status">{t('product.wizard.interrupted')}</p>}
+      {preview && <section className="evaluation-frozen-summary" role="status">
+        <ShieldCheck size={17} /><div>
+          <b>{t('product.wizard.frozenSummaryTitle')}</b>
+          <small>{selectedRelease?.name ?? t('common.none')} · {system?.display_name ?? t('common.none')} · {modelSummary}</small>
+          {preview.remote_confirmation_required && <small>{t('product.wizard.remoteRoute', { destination })}</small>}
+          <small>{t('product.datasets.caseCount', { count: preview.experiment.case_ids?.length ?? selectedRelease?.case_count ?? 0 })} · {t('product.wizard.seed')} {preview.experiment.seed} · {t('product.wizard.repetitions')} {preview.experiment.repetitions}</small>
+        </div>
+      </section>}
     </Surface>
     {message && <p className="product-message"><CheckCircle2 size={15} /> {message}</p>}
     {error && <ErrorBanner message={error} />}
-    {preview && <DisclosureSection title={t('product.wizard.canonicalSpec')}><pre className="canonical-spec">{JSON.stringify(preview, null, 2)}</pre></DisclosureSection>}
+    {stalePreview && <p className="error-banner" role="alert">{t('product.wizard.stalePreview')}</p>}
+    {preview && <DisclosureSection title={t('product.wizard.canonicalSpec')}><pre className="canonical-spec">{JSON.stringify(preview.experiment, null, 2)}</pre></DisclosureSection>}
   </>
 }

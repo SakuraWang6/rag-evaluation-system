@@ -954,25 +954,14 @@ export interface AuthoringDiscoveryJob {
   error_detail: string | null
 }
 
-export interface EvaluationDraft {
+interface EvaluationSettings {
   connection_id?: string | null
-  draft_id?: string
-  created_at?: string
-  updated_at?: string
   mode: 'basic' | 'advanced'
   dataset_release_id: string
   system_id: string
   profile_id: string
   profile_version: string
   display_name: string
-  generation_provider_id?: string
-  generation_model?: string
-  embedding_provider_id?: string
-  embedding_model?: string
-  runtime_model_selection?: {
-    generation: { provider_id: string; provider_kind: LLMProviderKind; logical_endpoint_ref: string; model: string; provider_config_digest: string; api_key_configured: boolean }
-    embedding: { provider_id: string; provider_kind: LLMProviderKind; logical_endpoint_ref: string; model: string; provider_config_digest: string; api_key_configured: boolean }
-  } | null
   adapter_overrides: Record<string, unknown>
   query_overrides: Record<string, unknown>
   metric_overrides: Record<string, unknown>
@@ -981,7 +970,35 @@ export interface EvaluationDraft {
   repetitions: number
 }
 
-export type EvaluationDraftRequest = EvaluationDraft
+export interface EvaluationDraftRequest extends EvaluationSettings {
+  draft_id?: string
+  generation_provider_id?: string
+  generation_model?: string
+  embedding_provider_id?: string
+  embedding_model?: string
+}
+
+export interface EvaluationDraft extends EvaluationSettings {
+  draft_id: string
+  draft_digest: string
+  finalized: boolean
+  created_at: string
+  updated_at: string
+  runtime_model_selection: {
+    generation: { provider_id: string; provider_kind: LLMProviderKind; logical_endpoint_ref: string; model: string; provider_config_digest: string; api_key_configured: boolean }
+    embedding: { provider_id: string; provider_kind: LLMProviderKind; logical_endpoint_ref: string; model: string; provider_config_digest: string; api_key_configured: boolean }
+  } | null
+}
+
+export interface EvaluationPreview {
+  experiment: ExperimentSpec
+  draft_digest: string
+  preview_digest: string
+  remote_confirmation_required: boolean
+  finalized: boolean
+  queue_requested: boolean | null
+  job: JobRecord | null
+}
 
 export interface ProductSystemDraftTestResult {
   status: 'not_tested' | 'passed' | 'failed'
@@ -1009,6 +1026,7 @@ export interface SystemSummary {
 }
 
 export interface ExperimentSpec {
+  runtime_model_selection?: EvaluationDraft['runtime_model_selection']
   connection_id?: string | null
   experiment_id: string
   display_name?: string | null
