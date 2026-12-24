@@ -297,6 +297,7 @@ class _Publication(FormalModel):
 
     input_digest: str
     release_digest: str
+    parent_release_id: str | None
     selection_digest: str | None
     case_ids: tuple[str, ...]
 
@@ -1734,6 +1735,23 @@ class FormalDatasetReleaseService:
         )
         return self.releases.reports.put(report)
 
+    def _publication_path(self, dataset_id: str, version: str) -> Path:
+        suffix = _canonical_digest({"release_version": version.strip()})[:16]
+        ledger = self.authoring_store.workspace(dataset_id) / "ledger"
+        return ledger / "publications" / f"formal-{dataset_id}-{suffix}.json"
+
+    def publication_parent(self, dataset_id: str, version: str) -> str | None:
+        """Choose the latest parent once, under the publishing workspace lock."""
+        path = self._publication_path(dataset_id, version)
+        if path.is_file():
+            return self.authoring_store.load_model(path, _Publication).parent_release_id
+        predecessors = (
+            item for item in self.releases.list(include_removed=True)
+            if item.dataset_id == dataset_id
+        )
+        latest = max(predecessors, key=lambda item: item.created_at, default=None)
+        return latest.release_id if latest else None
+
     def freeze(
         self,
         dataset_id: str,
@@ -1791,8 +1809,8 @@ class FormalDatasetReleaseService:
         selection_digest: str | None,
     ) -> tuple[DatasetRelease, _FrozenPayload]:
         dataset_id = dataset.authoring_dataset_id
-        marker_id = f"formal-{dataset_id}-{_canonical_digest({'release_version': release_version})[:16]}"
-        path = self.authoring_store.workspace(dataset_id) / "ledger" / "publications" / f"{marker_id}.json"
+        path = self._publication_path(dataset_id, release_version)
+        marker_id = path.stem
         binding = _canonical_digest({
             "version": release_version,
             "dataset": dataset_id,
@@ -1870,6 +1888,7 @@ class FormalDatasetReleaseService:
         intent = _Publication(
             input_digest=binding,
             release_digest=release.release_digest,
+            parent_release_id=parent_release_id,
             selection_digest=selection_digest,
             case_ids=case_ids,
         )

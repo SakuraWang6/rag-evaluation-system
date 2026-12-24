@@ -1685,19 +1685,8 @@ def create_app(
                     )
                 plan = authoring.workflow.publication_plan(dataset)
                 selected = plan.select(request.selection_digest, request.case_ids)
-                predecessors = [
-                    item
-                    for item in service.formal_datasets.releases.list(include_removed=True)
-                    if item.dataset_id == authoring_dataset_id
-                ]
-                published = next(
-                    (item for item in predecessors if item.release_version == request.release_version.strip()),
-                    None,
-                )
-                parent_release_id = (
-                    published.parent_release_id if published is not None
-                    else max(predecessors, key=lambda item: item.created_at).release_id
-                    if predecessors else None
+                parent_release_id = service.formal_datasets.publication_parent(
+                    authoring_dataset_id, request.release_version
                 )
                 release = service.formal_datasets.freeze(
                     authoring_dataset_id,

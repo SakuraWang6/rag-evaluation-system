@@ -547,3 +547,33 @@ def test_missing_authorship_cannot_be_recreated_from_candidate(
     assert edited.status_code == 400, edited.text
     assert client.get(url).json() == before
     assert not list(records.rglob("*.json"))
+
+
+@pytest.mark.parametrize("existing_parent", [False, True])
+def test_interrupted_release_pins_its_original_parent_after_another_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, existing_parent: bool
+) -> None:
+    platform, client, dataset_id, target = _start(tmp_path)
+    _approve(platform, client, dataset_id, target)
+    url, request = _confirmed(client, dataset_id)
+    parent = None
+    if existing_parent:
+        original = client.post(url, json={**request, "release_version": "0.5"})
+        assert original.status_code == 201, original.text
+        parent = original.json()["release_id"]
+    with monkeypatch.context() as fault:
+        _interrupt_rename(fault, lambda path: path.parent.name == "releases")
+        with pytest.raises(OSError, match="interrupted"):
+            client.post(url, json=request)
+
+    _, second = _open(tmp_path)
+    newer = second.post(url, json={**request, "release_version": "2.0"})
+    assert newer.status_code == 201, newer.text
+    restored, after = _open(tmp_path)
+    retry = after.post(url, json=request)
+    assert retry.status_code == 201, retry.text
+    releases = restored.formal_datasets.releases
+    assert releases.get(retry.json()["release_id"]).parent_release_id == parent
+    assert releases.get(newer.json()["release_id"]).parent_release_id == parent
+    assert after.post(url, json=request).json() == retry.json()
+    assert len(releases.list()) == 2 + int(existing_parent)
