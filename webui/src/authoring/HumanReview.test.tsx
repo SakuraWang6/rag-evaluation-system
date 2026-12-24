@@ -347,3 +347,45 @@ it('isolates workspaces with identical candidate identifiers even when an old ch
   expect(mount.querySelector('.quality-technical-details')?.textContent).toContain('second-check')
   expect(button('批准答案').disabled).toBe(false)
 })
+
+it('shows a late assessment after the last quality poll without a manual reload', async () => {
+  vi.useFakeTimers()
+  try {
+    let finish!: (response: Response) => void
+    const pending = new Promise<Response>(resolve => { finish = resolve })
+    let reads = 0
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+      const path = new URL(String(input)).pathname
+      if (path.endsWith('/quality-jobs')) {
+        const done = ++reads > 1
+        return Response.json([{
+          authoring_dataset_id: 'manual', job_id: 'check-candidates', state: done ? 'completed' : 'running',
+          provider: 'ollama', seed: 0, remote_consent: false, cancel_requested: false,
+          requested_at: date, started_at: date, completed_at: done ? date : null,
+          items: [{
+            candidate_id: 'candidate-a', assessment_id: done ? 'check-3' : null, state: done ? 'succeeded' : 'running',
+            attempts: 1, error_code: null, error_detail: null, started_at: date, completed_at: done ? date : null,
+          }],
+        }])
+      }
+      if (path.endsWith('/candidate-a/quality-assessments')) return pending
+      if (path.endsWith('-jobs')) return Response.json([])
+      if (path.endsWith('/targets')) return Response.json([target])
+      if (path.endsWith('/candidates')) return Response.json([candidate])
+      throw new Error('Unexpected request ' + path)
+    })
+    await renderPage()
+    await click('继续编辑')
+    expect(mount.querySelector('.quality-job-panel')?.textContent).toContain('已处理 0 / 1')
+    await act(async () => vi.advanceTimersByTimeAsync(1000))
+    expect(mount.querySelector('.quality-job-panel')?.textContent).toContain('已处理 1 / 1')
+    expect(mount.querySelector('.quality-technical-details')).toBeNull()
+    await act(async () => vi.advanceTimersByTimeAsync(3000))
+    await act(async () => finish(Response.json([assessment])))
+    expect(reads).toBe(2)
+    expect(mount.querySelector('.quality-technical-details')?.textContent).toContain('candidate-quality-policy')
+    await verifyAll()
+  } finally {
+    vi.useRealTimers()
+  }
+})

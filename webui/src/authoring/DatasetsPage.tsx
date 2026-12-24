@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react'
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, type ChangeEvent } from 'react'
 import {
   Archive,
   BrainCircuit,
@@ -170,9 +170,7 @@ export function ProductDatasetsPage({ formalDatasets, refresh, authoringDatasets
   const refreshAll = async () => {
     await Promise.all([refresh(), refreshAuthoring()])
   }
-  const handleAuthoringChanged = useCallback(async () => {
-    await refreshAuthoring()
-  }, [refreshAuthoring])
+  const handleAuthoringChanged = refreshAuthoring
   const closeCreation = (force = false) => {
     if (!force && authoringJobActive && !window.confirm(t('product.datasets.activeJobCloseConfirm'))) return
     if (!force && authoringDirty && !window.confirm(t('product.datasets.closeDirtyConfirm'))) return
@@ -548,7 +546,7 @@ function AuthoringSourcePreview({ preview, loading }: { preview?: AuthoringTarge
 
 function DocumentAuthoring({ onRegistered, onChanged, onDirtyChange, onJobActiveChange, onJobsObserved, onForegroundDatasetChange, initialDataset = null, authoritativeDataset = null, jobSnapshots = {} }: {
   onRegistered: (count: number) => Promise<void>
-  onChanged?: () => Promise<void>
+  onChanged: () => Promise<AuthoringDataset[]>
   onDirtyChange?: (dirty: boolean) => void
   onJobActiveChange?: (active: boolean) => void
   onJobsObserved?: (datasetId: string, jobs: AuthoringJobLists) => void
@@ -804,12 +802,6 @@ function DocumentAuthoring({ onRegistered, onChanged, onDirtyChange, onJobActive
     setGenerationJob(next)
     return next
   }, [])
-  const refreshDiscoveryJobs = useCallback(async (datasetId: string) => {
-    const jobs = await api.authoringDiscoveryJobs(datasetId)
-    const next = visibleDiscoveryJob(jobs)
-    setDiscoveryJob(next)
-    return next
-  }, [])
   useEffect(() => {
     if (!initialDataset) return
     const datasetId = initialDataset.authoring_dataset_id
@@ -1025,41 +1017,15 @@ function DocumentAuthoring({ onRegistered, onChanged, onDirtyChange, onJobActive
     return () => window.clearInterval(timer)
   }, [discoveryJob?.job_id, discoveryJob?.started_at, discoveryJobActive])
   useEffect(() => {
-    if (!dataset || !discoveryJob || !['queued', 'running'].includes(discoveryJob.state)) return
+    if (!dataset || !discoveryJobActive) return
     let cancelled = false
     let inFlight = false
     const refresh = async () => {
       if (inFlight) return
       inFlight = true
       try {
-        const next = await refreshDiscoveryJobs(dataset.authoring_dataset_id)
-        if (!next) return
-        if (['queued', 'running'].includes(next.state)) {
-          // Rule discovery has already covered the full document. Once that
-          // first snapshot is saved, let authors use it while the optional
-          // model suggestion continues in the background.
-          if (next.rule_target_count > 0 && targets.length === 0) {
-            const [nextTargets, datasets] = await Promise.all([
-              api.authoringTargets(dataset.authoring_dataset_id),
-              api.authoringDatasets(),
-            ])
-            if (cancelled) return
-            setTargets(nextTargets)
-            setDataset(datasets.find((item) => item.authoring_dataset_id === dataset.authoring_dataset_id) ?? dataset)
-          }
-          return
-        }
-        if (next.state === 'completed') {
-          const [nextTargets, datasets] = await Promise.all([
-            api.authoringTargets(dataset.authoring_dataset_id),
-            api.authoringDatasets(),
-          ])
-          if (cancelled) return
-          setTargets(nextTargets)
-          setDataset(datasets.find((item) => item.authoring_dataset_id === dataset.authoring_dataset_id) ?? dataset)
-          setMessage(t('product.authoring.targetsReady'))
-          await onChanged?.()
-        }
+        const jobs = await api.authoringDiscoveryJobs(dataset.authoring_dataset_id)
+        if (!cancelled) setDiscoveryJob(visibleDiscoveryJob(jobs))
       } catch (cause) {
         if (!cancelled) setError(cause instanceof Error ? cause.message : String(cause))
       } finally {
@@ -1069,7 +1035,47 @@ function DocumentAuthoring({ onRegistered, onChanged, onDirtyChange, onJobActive
     void refresh()
     const timer = window.setInterval(() => { void refresh() }, 850)
     return () => { cancelled = true; window.clearInterval(timer) }
-  }, [dataset?.authoring_dataset_id, discoveryJob?.job_id, discoveryJob?.state, onChanged, refreshDiscoveryJobs, t, targets.length])
+  }, [dataset?.authoring_dataset_id, discoveryJob?.job_id, discoveryJobActive])
+  // Rule targets can be used while the model is still working. Completion
+  // supersedes that snapshot, but stopping the poll must not cancel the read.
+  const [discoveryError, setDiscoveryError] = useState('')
+  const rulesReady = discoveryJobActive && Boolean(discoveryJob?.rule_target_count) && !targets.length
+  const discoveryComplete = discoveryJob?.state === 'completed'
+  const applyDiscoveryTargets = useEffectEvent((nextTargets: AuthoringTarget[]) => {
+    setDiscoveryError('')
+    setTargets(nextTargets)
+    if (discoveryComplete) setMessage(t('product.authoring.targetsReady'))
+    return onChanged()
+  })
+  useEffect(() => {
+    setDiscoveryError('')
+    if (!rulesReady && !discoveryComplete) return
+    if (!dataset || discoveryJob?.authoring_dataset_id !== dataset.authoring_dataset_id) return
+    const datasetId = dataset.authoring_dataset_id
+    let cancelled = false
+    let timer = 0
+    const syncTargets = async () => {
+      let nextTargets: AuthoringTarget[]
+      try {
+        nextTargets = await api.authoringTargets(datasetId)
+      } catch (cause) {
+        if (cancelled) return
+        setDiscoveryError(cause instanceof Error ? cause.message : String(cause))
+        if (!(cause instanceof ApiRequestError) || cause.status >= 500) timer = window.setTimeout(syncTargets, 2500)
+        return
+      }
+      if (cancelled) return
+      try {
+        const datasets = await applyDiscoveryTargets(nextTargets)
+        const updated = datasets.find(item => item.authoring_dataset_id === datasetId)
+        if (!cancelled && updated) setDataset(updated)
+      } catch (cause) {
+        if (!cancelled) setDiscoveryError(cause instanceof Error ? cause.message : String(cause))
+      }
+    }
+    void syncTargets()
+    return () => { cancelled = true; window.clearTimeout(timer) }
+  }, [dataset?.authoring_dataset_id, discoveryJob?.authoring_dataset_id, discoveryJob?.job_id, rulesReady, discoveryComplete])
   const upload = async (file: File | undefined) => {
     if (!file) return
     if (dataset && (hasUnsavedChanges || anyAuthoringJobActive) && !window.confirm(t('product.authoring.replaceDocxConfirm'))) return
@@ -1537,6 +1543,7 @@ function DocumentAuthoring({ onRegistered, onChanged, onDirtyChange, onJobActive
     {dataset && !workspaceLoading && !needsAnalysis && !analysisJobActive && <section className="source-discovery-controls"><header><div><b>{t('product.authoring.prepareSources')}</b><small>{needsDiscovery ? t('product.authoring.discoveryChooseMethod') : t('product.authoring.discoveryCanRefresh')}</small></div>{targets.length > 0 && <span>{t('product.authoring.discoveryTargetCount', { count: targets.length })}</span>}</header><div>{targets.length > 0 && <Button variant="quiet" disabled={busy || discoveryJobActive} onClick={() => void reassessTargets()}><ShieldCheck size={14} />{legacyTargetCount ? t('product.authoring.migrateTargets', { count: legacyTargetCount }) : t('product.authoring.reassessTargets')}</Button>}<Button variant="primary" disabled={busy || discoveryJobActive} onClick={() => void discover('rule')}><ListTree size={14} />{t('product.authoring.ruleDiscovery')}</Button><Button variant="quiet" disabled={busy || discoveryJobActive} onClick={() => void discover('ollama')}><Sparkles size={14} />{t('product.authoring.modelDiscovery')}</Button></div><p>{t('product.authoring.discoveryExplicitModel')}</p></section>}
     {discoveryJob && <section className="discovery-job-panel" aria-live="polite">
       <div className="discovery-job-panel__header"><b>{t('product.authoring.discoveryJobTitle')}</b><span>{t(`product.authoring.discoveryState.${discoveryJob.state}` as MessageKey)}</span></div>
+      {discoveryError && <ErrorBanner message={discoveryError} />}
       <p>{t(`product.authoring.discoveryPhase.${discoveryJob.phase}` as MessageKey)}</p>
       {discoveryJob.phase_detail && <details className="job-technical-details"><summary>{t('product.authoring.technicalJobDetails')}</summary><code>{discoveryJob.phase_detail}</code></details>}
       <ol className="discovery-job-panel__steps">

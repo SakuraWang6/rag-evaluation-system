@@ -13,6 +13,7 @@
   "nav.compare": "Compare",
   "connection.online": "Platform online",
   "connection.offline": "Disconnected",
+  "connection.reconnecting": "Reconnecting to the platform. Your form is preserved and submissions are paused until the connection returns.",
   "toolbar.openNavigation": "Open navigation",
   "toolbar.closeNavigation": "Close navigation",
   "toolbar.refresh": "Refresh data",

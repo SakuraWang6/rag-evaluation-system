@@ -13,6 +13,7 @@
   "nav.compare": "对比",
   "connection.online": "平台在线",
   "connection.offline": "已断开连接",
+  "connection.reconnecting": "平台连接中断，正在重新连接。已保留表单内容，恢复连接前暂停提交。",
   "toolbar.openNavigation": "打开导航",
   "toolbar.closeNavigation": "关闭导航",
   "toolbar.refresh": "刷新数据",

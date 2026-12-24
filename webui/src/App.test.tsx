@@ -230,3 +230,184 @@ it('updates cancelled jobs directly and never revives one from a pending active 
   expect(mount.textContent).toContain('已取消')
   expect(requests).toEqual(['/jobs/job-a/cancel'])
 })
+
+const profile = {
+  profile_id: 'demo', profile_version: '1.0.0', system_id: 'demo', display_name: 'Demo',
+  is_latest: true, model_binding: 'worker_managed', query_modes: [], managed_credential_keys: [],
+}
+const product: Routes = {
+  '/health': () => ({ status: 'ok', product_layer_enabled: true }),
+  '/product/profiles': () => [profile],
+  '/product/systems': () => [],
+  '/authoring/datasets': () => [],
+}
+
+async function refresh() {
+  await act(async () => mount.querySelector<HTMLButtonElement>('button[aria-label="刷新数据"]')?.click())
+}
+
+async function edit(input: HTMLInputElement, value: string) {
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(input, value)
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+}
+
+it('retains an unsaved system connection across a failed health check and pauses submits until recovery', async () => {
+  let offline = false
+  const writes: unknown[] = []
+  await renderApp({
+    ...product,
+    '/health': () => offline ? Response.json({}, { status: 503 }) : product['/health'](),
+    '/product/systems': init => {
+      if (init?.method === 'POST') writes.push(init.body)
+      return []
+    },
+  }, '#/systems')
+  const input = mount.querySelector('input')
+  if (!input) throw new Error('Missing system name')
+  await edit(input, 'Unsaved trial')
+  offline = true
+  await refresh()
+  expect(mount.textContent).toContain('已断开连接')
+  expect(mount.querySelector('input')?.value).toBe('Unsaved trial')
+  await click('保存系统')
+  expect(writes).toEqual([])
+  offline = false
+  await tick()
+  expect(mount.textContent).toContain('平台在线')
+  expect(mount.querySelector('input')?.value).toBe('Unsaved trial')
+  expect(location.hash).toBe('#/systems')
+  await click('保存系统')
+  expect(writes).toHaveLength(1)
+})
+
+it('retains an initial product route while health is unknown, and leaves only on an authoritative disable', async () => {
+  let state = 'offline'
+  await renderApp({
+    ...product,
+    '/health': () => state === 'offline' ? Response.json({}, { status: 503 })
+      : { status: 'ok', product_layer_enabled: state === 'enabled' },
+    '/product/evaluation-drafts': () => [],
+  }, '#/new-evaluation')
+  expect(location.hash).toBe('#/new-evaluation')
+  state = 'enabled'
+  await tick()
+  expect(mount.textContent).toContain('确认并运行')
+  expect(location.hash).toBe('#/new-evaluation')
+  state = 'disabled'
+  await refresh()
+  await tick(1)
+  expect(location.hash).toBe('#/systems')
+  expect(mount.textContent).not.toContain('确认并运行')
+})
+
+it('detects an interrupted active poll and recovers the final job without rescanning history', async () => {
+  let state = 'active'
+  const requests = await renderApp({
+    ...product,
+    '/health': () => state === 'offline' ? Response.json({}, { status: 503 }) : product['/health'](),
+    '/jobs/active': () => state === 'offline' ? Response.json({}, { status: 503 }) : state === 'active' ? [active] : [],
+    '/jobs/job-a': () => ({ ...active, status: 'completed', run_id: run.run_id, updated_at: '2026-12-01T10:02:00Z' }),
+    '/runs/run-a': () => run,
+  })
+  requests.length = 0
+  state = 'offline'
+  await tick()
+  expect(mount.textContent).toContain('已断开连接')
+  expect(mount.textContent).toContain('Active evaluation')
+  state = 'done'
+  await tick()
+  expect(mount.textContent).toContain('平台在线')
+  expect(mount.textContent).toContain('Trial results')
+  expect(requests).not.toContain('/jobs')
+  expect(requests).not.toContain('/runs')
+  expect(mount.querySelector('[role="alert"]')).toBeNull()
+})
+
+const draft = {
+  mode: 'basic', dataset_release_id: 'release', system_id: 'demo', profile_id: 'demo', profile_version: '1.0.0',
+  display_name: '', case_ids: null, adapter_overrides: {}, query_overrides: {}, metric_overrides: {},
+  seed: 0, repetitions: 1, draft_id: 'draft', draft_digest: 'sha256:' + 'a'.repeat(64), finalized: false,
+}
+function submission(job: object): Routes {
+  return {
+    ...product,
+    '/product/systems': () => [{ ...profile, profile_available: true, readiness_current: true }],
+    '/product/formal-datasets': () => ({ releases: [{ release_id: 'release', name: 'Demo', version: '1.0.0', runnable: true, case_count: 1 }] }),
+    '/product/evaluation-drafts': () => [draft],
+    '/product/evaluation-drafts/draft/preview': () => ({
+      draft_digest: draft.draft_digest, preview_digest: 'sha256:' + 'b'.repeat(64),
+      experiment: { experiment_id: 'Trial', adapter_config: {}, case_ids: null, seed: 0, repetitions: 1 },
+      remote_confirmation_required: false, finalized: false, queue_requested: null, job: null,
+    }),
+    '/product/evaluation-drafts/draft/finalize': () => ({ job, replayed: false }),
+  }
+}
+
+it('publishes the returned job before an older refresh finishes, then polls it to completion', async () => {
+  let slow = false
+  let finish!: (value: typeof emptyPage) => void
+  const delayed = new Promise<typeof emptyPage>(resolve => { finish = resolve })
+  const requests = await renderApp({
+    ...submission(active),
+    '/jobs': () => slow ? delayed : emptyPage,
+    '/jobs/job-a': () => ({ ...active, status: 'completed', run_id: run.run_id, updated_at: '2026-12-01T10:02:00Z' }),
+    '/runs/run-a': () => run,
+  }, '#/new-evaluation')
+  await click('检查配置')
+  slow = true
+  await refresh()
+  requests.length = 0
+  await click('确认并运行')
+  await tick(1)
+  expect(mount.textContent).toContain('Active evaluation')
+  expect(mount.textContent).toContain('1 个活动评测')
+  await act(async () => finish(emptyPage))
+  expect(mount.textContent).toContain('1 个活动评测')
+  await tick()
+  expect(mount.textContent).toContain('Trial results')
+  expect(requests).toContain('/jobs/job-a')
+  expect(requests).not.toContain('/jobs')
+})
+
+it('loads an already finished submission by ID and retains its experiment even after a stale catalog', async () => {
+  const experiment = { ...active.experiment, dataset_release_id: 'release', adapter_id: 'demo', seed: 0, repetitions: 1 }
+  const complete = { ...active, status: 'completed', run_id: run.run_id, experiment }
+  let slow = false
+  let finish!: (value: []) => void
+  const delayed = new Promise<[]>(resolve => { finish = resolve })
+  const requests = await renderApp({
+    ...submission(complete),
+    '/experiments': () => slow ? delayed : [],
+    '/runs/run-a': () => run,
+  }, '#/new-evaluation')
+  await click('检查配置')
+  slow = true
+  await refresh()
+  requests.length = 0
+  await click('确认并运行')
+  await tick(1)
+  expect(mount.textContent).toContain('Trial results')
+  await act(async () => finish([]))
+  await tick()
+  expect(requests).toEqual(['/product/evaluation-drafts/draft/finalize', '/runs/run-a'])
+  await click('实验')
+  await tick(1)
+  expect(mount.textContent).toContain('Active evaluation')
+})
+
+it('retries a failed startup catalog after the first healthy response and shows why controls are paused', async () => {
+  let offline = true
+  const unavailable = () => Response.json({ detail: 'offline' }, { status: 503 })
+  await renderApp({
+    ...product,
+    '/health': () => offline ? unavailable() : product['/health'](),
+    '/runs': () => offline ? unavailable() : { items: [run], next_cursor: null },
+  })
+  expect(mount.querySelector('[role="alert"]')?.textContent).toContain('正在重新连接')
+  offline = false
+  await tick()
+  expect(mount.textContent).toContain('Trial results')
+  expect(mount.querySelector('[role="alert"]')).toBeNull()
+})

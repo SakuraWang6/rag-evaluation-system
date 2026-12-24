@@ -69,7 +69,23 @@ code { font-family: var(--font-mono); font-size: .9em; overflow-wrap: anywhere; 
 .status-badge--unavailable { color: var(--unavailable); background: var(--unavailable-bg); border-color: rgba(115, 115, 121, .14); }
 .status-badge--neutral { color: var(--neutral); background: var(--neutral-bg); border-color: rgba(92, 92, 98, .12); }
 
-.page-content { width: min(100%, 1520px); margin: 0 auto; padding: var(--space-5) max(24px, 3vw); }
+.page-content { min-width: 0; width: min(100%, 1520px); border: 0; margin: 0 auto; padding: var(--space-5) max(24px, 3vw); }
+.connection-interrupted {
+  position: fixed;
+  z-index: 200;
+  top: var(--space-3);
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(90%, 42rem);
+  margin: 0;
+  padding: var(--space-3);
+  border: 1px solid var(--error);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--error);
+  font-size: var(--text-sm);
+  pointer-events: none;
+}
 .page-header { display: flex; justify-content: space-between; gap: var(--space-5); padding: 0 0 var(--space-5); }
 .page-header--actions { justify-content: flex-end; }
 .page-header h2 { margin: 0; font-size: var(--text-xl); font-weight: 650; letter-spacing: -.025em; }

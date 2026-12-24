@@ -102,31 +102,54 @@ function useHashRoute() {
   return { ...route, go, replace }
 }
 
+function usePlatformHealth() {
+  const [connected, setConnected] = useState(false)
+  const [productEnabled, setProductEnabled] = useState<boolean | null>(null)
+  const [healthError, setHealthError] = useState('')
+  const pending = useRef<Promise<void> | null>(null)
+  const checkHealth = useCallback(() => {
+    if (pending.current) return pending.current
+    pending.current = api.health().then(health => {
+      if (health.status !== 'ok') throw new Error(health.status)
+      setConnected(true)
+      setProductEnabled(health.product_layer_enabled === true)
+      setHealthError('')
+    }).catch(cause => {
+      setConnected(false)
+      setHealthError(cause instanceof Error ? cause.message : String(cause))
+    }).finally(() => { pending.current = null })
+    return pending.current
+  }, [])
+  useEffect(() => {
+    if (!healthError) return
+    const timer = window.setInterval(() => void checkHealth(), 3000)
+    return () => window.clearInterval(timer)
+  }, [healthError, checkHealth])
+  return { connected, productEnabled, healthError, checkHealth }
+}
+
 function usePlatformData() {
   const [formalDatasets, setFormalDatasets] = useState<FormalDatasetsResponse>({ releases: [] })
   const [systems, setSystems] = useState<SystemSummary[]>([])
   const [experiments, setExperiments] = useState<ExperimentSpec[]>([])
   const { pollError, refreshHistory, ...history } = useRunHistory()
   const [error, setError] = useState('')
-  const [connected, setConnected] = useState(false)
-  const [productEnabled, setProductEnabled] = useState(false)
+  const { connected, productEnabled, healthError, checkHealth } = usePlatformHealth()
   const [loading, setLoading] = useState(true)
   const refreshInFlight = useRef<Promise<void> | null>(null)
+  const addExperiments = useCallback((records: ExperimentSpec[]) => {
+    setExperiments(current => {
+      const byId = new Map(current.map(item => [item.experiment_id, item]))
+      for (const item of records) byId.set(item.experiment_id, item)
+      return [...byId.values()]
+    })
+  }, [])
 
-  const refresh = useCallback(() => {
-    // A catalog refresh can legitimately take longer than the active-job poll
-    // interval for a large DOCX release.  Starting a new refresh every three
-    // seconds used to invalidate every older response, so a completed worker
-    // could remain displayed as "running" forever.  Coalesce callers onto the
-    // same request and always allow one authoritative snapshot to commit.
+  const refreshCatalogs = useCallback(() => {
+    // Share slow catalog reads without blocking an independent health check.
     if (refreshInFlight.current) return refreshInFlight.current
     const request = (async () => {
       try {
-        const healthRequest = api.health().then((health) => {
-          setConnected(health.status === 'ok')
-          setProductEnabled(health.product_layer_enabled === true)
-          return health
-        })
         const formalDatasetsRequest = api.formalDatasets().then((value) => {
           setFormalDatasets(value)
           return value
@@ -135,21 +158,15 @@ function usePlatformData() {
           setSystems(value)
           return value
         })
-        const experimentsRequest = api.experiments().then((value) => {
-          setExperiments(value)
-          return value
-        })
-        const [healthResult, ...catalogs] = await Promise.allSettled([
-          healthRequest, formalDatasetsRequest, systemsRequest, experimentsRequest, refreshHistory(),
+        const experimentsRequest = api.experiments().then(addExperiments)
+        const catalogs = await Promise.allSettled([
+          formalDatasetsRequest, systemsRequest, experimentsRequest, refreshHistory(),
         ])
-        if (healthResult.status === 'rejected') throw healthResult.reason
         const partialFailures = catalogs
           .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
           .map((result) => result.reason instanceof Error ? result.reason.message : String(result.reason))
         setError(partialFailures.join(' · '))
       } catch (cause) {
-        setConnected(false)
-        setProductEnabled(false)
         setError(cause instanceof Error ? cause.message : String(cause))
       } finally {
         setLoading(false)
@@ -160,13 +177,32 @@ function usePlatformData() {
       if (refreshInFlight.current === request) refreshInFlight.current = null
     })
     return request
-  }, [refreshHistory])
+  }, [addExperiments, refreshHistory])
+
+  const refresh = useCallback(async () => {
+    await Promise.all([checkHealth(), refreshCatalogs()])
+  }, [checkHealth, refreshCatalogs])
 
   useEffect(() => {
     void refresh()
   }, [refresh])
 
-  return { formalDatasets, systems, experiments, ...history, error: error || pollError, connected, productEnabled, loading, refresh }
+  useEffect(() => {
+    if (pollError) void checkHealth()
+  }, [pollError, checkHealth])
+
+  const disconnected = useRef(false)
+  useEffect(() => {
+    if (healthError) disconnected.current = true
+    if (!connected || !disconnected.current || loading) return
+    disconnected.current = false
+    if (error) void refreshCatalogs()
+  }, [connected, error, healthError, loading, refreshCatalogs])
+
+  return {
+    formalDatasets, systems, experiments, addExperiments, ...history, error: error || pollError, healthError,
+    connected, productEnabled: productEnabled === true, loading: loading || productEnabled === null, refresh,
+  }
 }
 
 export default function App() {
@@ -241,10 +277,16 @@ export default function App() {
       </div>
     </Toolbar>}
   >
-    {data.error && <ErrorBanner message={t('common.platformApi', { message: data.error })} />}
-    {data.loading || linked.pending ? <Loading /> : linked.error ? <ErrorBanner message={linked.error} /> : <div className="page-content">
+    {data.healthError
+      ? <p role="alert" className="connection-interrupted">{t('connection.reconnecting')}</p>
+      : data.error && <ErrorBanner message={t('common.platformApi', { message: data.error })} />}
+    {data.loading || linked.pending ? <Loading /> : linked.error ? <ErrorBanner message={linked.error} /> : <fieldset className="page-content" disabled={!data.connected}>
       {availablePage === 'overview' && data.productEnabled && <OverviewPage formalDatasets={data.formalDatasets} systems={productSystems} runs={data.runCount} onNewEvaluation={() => route.go('new-evaluation')} onAddDataset={() => route.go('datasets')} onAddSystem={() => route.go('systems')} />}
-      {availablePage === 'new-evaluation' && data.productEnabled && <NewEvaluationPage formalDatasets={data.formalDatasets} onQueued={() => { void data.refresh(); route.go('runs') }} />}
+      {availablePage === 'new-evaluation' && data.productEnabled && <NewEvaluationPage formalDatasets={data.formalDatasets} onQueued={job => {
+        data.updateJob(job)
+        data.addExperiments([job.experiment])
+        route.go('runs')
+      }} />}
       {availablePage === 'datasets' && data.productEnabled && <ProductDatasetsPage formalDatasets={data.formalDatasets} refresh={data.refresh} authoringDatasets={authoring.datasets} authoringJobs={authoring.snapshots} authoringReconciling={authoring.reconcilingDatasetIds} authoringCatalogError={authoring.catalogError} refreshAuthoring={authoring.refreshCatalog} observeAuthoringJobs={authoring.observeJobLists} setForegroundAuthoringDataset={authoring.setForegroundDatasetId} />}
       {availablePage === 'systems' && (data.productEnabled ? <ProductSystemsPage onChanged={refreshProductSystems} /> : <SystemsPage systems={data.systems} />)}
       {availablePage === 'llm' && data.productEnabled && <LLMConfigurationPage />}
@@ -254,7 +296,7 @@ export default function App() {
       {availablePage === 'cases' && <CasesPage reviewRefresh={reviewRefresh} runs={data.runs} initialRun={route.params.get('run') || ''} go={route.go} replace={route.replace} />}
       {availablePage === 'compare' && <ComparePage runs={data.runs} />}
       {(availablePage === 'runs' || availablePage === 'compare') && <HistoryButton next={data.nextRuns} label="page.runs.moreRuns" />}
-    </div>}
+    </fieldset>}
   </AppShell>
 }
 

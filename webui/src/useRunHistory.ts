@@ -75,7 +75,11 @@ function useJobRuns(jobs: JobRecord[], runs: RunRecordViewV2[], addRuns: (rows: 
     }
     previous.current = active
   }, [jobs, runs, addRuns])
-  return [...errors.values()].join(' · ')
+  // A fast job can already be terminal in the enqueue response.
+  const watchJob = (job: JobRecord) => {
+    if (!previous.current.has(job.job_id)) previous.current.set(job.job_id, null)
+  }
+  return { watchJob, runError: [...errors.values()].join(' · ') }
 }
 
 function useHistoryPages<T>(
@@ -113,7 +117,7 @@ export function useRunHistory() {
   const { items: runs, add: addRuns, refresh: refreshRuns, next: nextRuns } = useHistoryPages(api.runs, mergeRuns)
   const { items: jobs, add: addJobs, refresh: refreshJobs, next: nextJobs } = useHistoryPages(api.jobs, mergeJobs)
   const [pollError, setPollError] = useState('')
-  const runError = useJobRuns(jobs, runs, addRuns)
+  const { watchJob, runError } = useJobRuns(jobs, runs, addRuns)
   const refreshHistory = useCallback(async () => {
     const results = await Promise.allSettled([
       refreshRuns(), refreshJobs(), api.activeJobs().then(addJobs),
@@ -148,7 +152,10 @@ export function useRunHistory() {
   }, [jobs, addJobs])
 
   const runCount = nextRuns ? `${runs.length}+` : runs.length
-  const updateJob = (job: JobRecord) => addJobs([job])
+  const updateJob = (job: JobRecord) => {
+    watchJob(job)
+    addJobs([job])
+  }
   return { jobs, runs, updateJob, addRuns, nextJobs, nextRuns, runCount, pollError: pollError || runError, refreshHistory }
 }
 
