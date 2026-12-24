@@ -60,9 +60,50 @@ function Effect({ method, effect, status }: { method: string | null; effect: str
 
 const evidenceReasons = ['execution_failed', 'no_trace', 'unlocalized'] as const
 
+const hasEvidenceCounts = (version: Report['version']) => version === 'managed-report/3' || version === 'managed-report/4'
+
+function Support({ arms }: { arms: Arm[] }) {
+  const { m, code, percent, t } = useCopy()
+  return <>
+    <h3>{m('supportTitle')}</h3>
+    <p className="muted">{m('supportRule')}</p>
+    <div className="table-scroll evidence-wrap" role="region" tabIndex={0} aria-label={m('supportTitle')}>
+      <table className="evidence-table">
+        <thead><tr>
+          <th>{m('arm')}</th><th>{m('supportEligible')}</th>
+          <th>{m('supportRate')}<small>{m('supportRatio')}</small></th>
+          <th>{m('supportUncertain')}</th><th>{m('supportPending')}</th><th>{m('supportUnavailable')}</th>
+        </tr></thead>
+        <tbody>{arms.map(arm => {
+          const support = arm.answer_support
+          if (!support || arm.queries == null) return <tr key={arm.arm_code}>
+            <th scope="row">{arm.arm_code}</th><td colSpan={5}>{t('common.unavailable')}</td>
+          </tr>
+          const { counts, coverage } = support
+          const pending = coverage.eligible - coverage.judged - counts.needs_review
+          return <tr key={arm.arm_code}>
+            <th scope="row">{arm.arm_code}</th>
+            <td data-label={m('supportEligible')}>{coverage.eligible} / {arm.queries}</td>
+            <td data-label={m('supportRate')} data-ratio={m('supportRatio')}>
+              <strong>{coverage.judged ? percent(coverage.supported_rate) : m('notApplicable')}</strong>
+              <small>{counts.supported} / {coverage.judged}</small>
+            </td>
+            <td data-label={m('supportUncertain')}>{counts.needs_review}</td>
+            <td data-label={m('supportPending')}>{pending}</td>
+            <td data-label={m('supportUnavailable')}>{arm.queries - coverage.eligible}
+              {Object.entries(coverage.unavailable_reasons).map(([reason, count]) =>
+                <small key={reason}>{code(reason)} · {count}</small>)}
+            </td>
+          </tr>
+        })}</tbody>
+      </table>
+    </div>
+  </>
+}
+
 function Evidence({ version, arms }: { version: Report['version']; arms: Arm[] }) {
   const { m, t, percent } = useCopy()
-  const current = version === 'managed-report/3'
+  const current = hasEvidenceCounts(version)
   if (!current && version !== 'managed-report/2') return null
   const unknown = t('common.unknown')
   const ratio = (value: number | null | undefined, numerator?: number, denominator?: number) => <>
@@ -112,7 +153,7 @@ function Comparison({ report, domain }: { report: Report; domain: Domain }) {
   const unknown = t('common.unknown')
   const inference = domain.inference
   const plan = inconsistent(report.inference) ? undefined : report.inference
-  const current = report.version === 'managed-report/3'
+  const current = hasEvidenceCounts(report.version)
   return <>
     {current && <p className="document-scope">
       <span>{m('docs')} <b>{domain.documents}</b></span>
@@ -165,6 +206,7 @@ function Comparison({ report, domain }: { report: Report; domain: Domain }) {
       </table>
     </div>
     <Evidence arms={domain.arms} version={report.version} />
+    {report.version === 'managed-report/4' && <Support arms={domain.arms} />}
     <details>
       <summary><Fingerprint size={17} />{m('identities')}</summary>
       <dl className="identities">
@@ -266,7 +308,7 @@ export function ReportView({ report, grant, onDenied }: {
     </nav>
     {domain && <div key={domain.domain}>
       <Comparison report={report} domain={domain} />
-      <DetailTables domain={domain} current={report.version === 'managed-report/3'} />
+      <DetailTables domain={domain} current={hasEvidenceCounts(report.version)} />
       <Cases report={report} domain={domain.domain} grant={grant} onDenied={onDenied} />
     </div>}
   </article>

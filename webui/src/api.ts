@@ -11,6 +11,7 @@ import type {
   ExperimentSpec,
   JobRecord,
   RunRecordViewV2,
+  ReviewProgress,
   RunReviewSummary,
   SystemSummary,
   SystemProfile,
@@ -99,6 +100,7 @@ export const api = {
   runs: () => request<RunRecordViewV2[]>('/runs'),
   run: (runId: string) => request<RunRecordViewV2>(`/runs/${encodeURIComponent(runId)}`),
   summary: (runId: string) => request<ArtifactOverviewV2>(`/runs/${encodeURIComponent(runId)}/summary`),
+  reviewProgress: (runId: string, signal?: AbortSignal) => request<ReviewProgress>(`/runs/${encodeURIComponent(runId)}/reviews/progress`, { signal }),
   runReviewSummary: (runId: string, signal?: AbortSignal) => request<RunReviewSummary>(`/runs/${encodeURIComponent(runId)}/reviews/summary`, { signal }),
   cases: (runId: string) => request<{ cases: ArtifactCaseViewV2[] }>(`/runs/${encodeURIComponent(runId)}/cases`),
   caseIndex: (runId: string) => request<ArtifactCaseIndexViewV2>(`/runs/${encodeURIComponent(runId)}/cases/index`),
@@ -108,9 +110,11 @@ export const api = {
   semanticReviewCase: (runId: string, caseId: string, repetition: number, remoteConsent = false) => request<import('./types').CaseReview>(`/runs/${encodeURIComponent(runId)}/cases/${encodeURIComponent(caseId)}/semantic-review?repetition=${encodeURIComponent(repetition)}`, { method: 'POST', body: JSON.stringify({ remote_consent: remoteConsent }) }),
   reviewAnswerSupport: (runId: string, caseId: string, repetition: number, payload: { verdict: 'supported' | 'unsupported' | 'needs_review'; reviewer: string; note: string }) => request<import('./types').AnswerSupportReview>(`/runs/${encodeURIComponent(runId)}/cases/${encodeURIComponent(caseId)}/answer-support-review?repetition=${encodeURIComponent(repetition)}`, { method: 'POST', body: JSON.stringify(payload) }),
   semanticReviewAnswerSupport: (runId: string, caseId: string, repetition: number, remoteConsent = false) => request<import('./types').AnswerSupportReview>(`/runs/${encodeURIComponent(runId)}/cases/${encodeURIComponent(caseId)}/semantic-answer-support-review?repetition=${encodeURIComponent(repetition)}`, { method: 'POST', body: JSON.stringify({ remote_consent: remoteConsent }) }),
-  cancelSemanticReview: (runId: string, axis: 'answer-correctness' | 'answer-support') => request<import('./types').SemanticReviewBatchStatus>(`/runs/${encodeURIComponent(runId)}/semantic-reviews/${axis}/cancel`, { method: 'POST' }),
-  startSemanticReviewBatch: async (runId: string, axis: 'answer-correctness' | 'answer-support') => {
-    const response = await requestResponse(`/runs/${encodeURIComponent(runId)}/semantic-reviews/${axis}`, { method: 'POST' })
+  cancelSemanticReview: (runId: string, axis: 'answer-correctness' | 'answer-support', batchId: number) =>
+    request<import('./types').SemanticReviewBatchStatus>(`/runs/${encodeURIComponent(runId)}/semantic-reviews/${axis}/cancel?batch_id=${batchId}`, { method: 'POST' }),
+  startSemanticReviewBatch: async (runId: string, axis: 'answer-correctness' | 'answer-support', retryOf?: number) => {
+    const retry = retryOf === undefined ? '' : `?retry_of=${retryOf}`
+    const response = await requestResponse(`/runs/${encodeURIComponent(runId)}/semantic-reviews/${axis}${retry}`, { method: 'POST' })
     return { accepted: response.status === 202, status: await response.json() as import('./types').SemanticReviewBatchStatus }
   },
   renameRun: (runId: string, payload: { display_name: string; actor?: string; note?: string }) => request<{ run: RunRecordViewV2; presentation: { history: Array<Record<string, unknown>> } }>(`/runs/${encodeURIComponent(runId)}/presentation`, { method: 'PUT', body: JSON.stringify(payload) }),

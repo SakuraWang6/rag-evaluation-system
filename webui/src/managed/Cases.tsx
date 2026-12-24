@@ -28,7 +28,7 @@ function Sources({ locations }: { locations: Location[] }) {
 
 export function CaseView({ detail }: { detail: CaseDetail }) {
   const { m, code, t } = useCopy()
-  const { comparison } = detail
+  const { comparison, answer_support: support } = detail
   return <article className="case">
     <div className="heading"><h3>{detail.case_id} · {detail.arm_code} / {detail.repetition}</h3>
       <b>{m('verdict')} · {code(detail.verdict)}</b></div>
@@ -37,6 +37,11 @@ export function CaseView({ detail }: { detail: CaseDetail }) {
       <div><small>{m('question')}</small><p>{detail.question || t('common.unavailable')}</p></div>
       <div><small>{m('answer')}</small><p>{detail.answer ?? t('common.unavailable')}</p></div>
     </div>
+    {support && <p>
+      <b>{m('supportTitle')}</b> · {code(support.unavailable_reason ?? support.verdict ?? 'not_reviewed')}
+      {support.source && <> · {code(support.source)} · {m('supportRevision')} {support.revision}</>}
+      {detail.evidence_result && <small>{m('caseEvidence')} · {code('evidence.' + detail.evidence_result)}</small>}
+    </p>}
     <p>{m('stageComparison')} · {comparison
       ? code(comparison.status) + ' · ' + m(comparison.shared_index_verified ? 'sharedIndex' : 'noIndex')
       : t('common.unavailable')}</p>

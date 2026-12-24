@@ -1,3 +1,5 @@
+import type { AnswerSupportVerdict, ReviewUnavailableReason, RunReviewSummary } from '../types'
+
 export type Session = { subject_id: string; role: 'researcher' | 'custodian' | 'approver' }
 export type Page<T> = { items: T[]; next_cursor?: string | null }
 export type Job = { job_id: string; run_id: string; status: string; reason_code?: string | null; completed: number; total: number }
@@ -43,6 +45,11 @@ export type CaseDetail = Pin & Coordinate & {
   question: string | null
   answer: string | null
   verdict: string
+  evidence_result?: 'complete' | 'partial' | 'missing' | 'unlocalized' | 'no_trace' | 'execution_failed'
+  answer_support?: {
+    verdict: AnswerSupportVerdict | null; source: 'human' | 'llm' | null
+    revision: number; unavailable_reason: ReviewUnavailableReason | null
+  }
   evidence: (Position & { snippet: string })[]
   stages?: {
     stage: Stage; observation_status: string; completeness: string; item_count: number | null; positions: Position[]
@@ -57,6 +64,7 @@ type Counts = {
   unanswerable: number; correct_refusals: number
 }
 export type Arm = Counts & {
+  answer_support?: Pick<RunReviewSummary['answer_support'], 'counts' | 'coverage'>
   primary?: boolean; adapter_id?: string; config_digest?: string | null; worker_identity_digest?: string | null
   queries?: number; failed?: number; needs_review?: number; unavailable?: number
   query_tokens?: number | null; tokens_per_query?: number | null
@@ -84,7 +92,7 @@ export type Domain = Pairs & {
 }
 export type Report = Pin & {
   classification: string
-  version?: 'managed-report/2' | 'managed-report/3'
+  version?: 'managed-report/2' | 'managed-report/3' | 'managed-report/4'
   protocol_version?: string
   metering_complete?: boolean
   comparison_eligible?: boolean

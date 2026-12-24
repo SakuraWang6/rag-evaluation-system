@@ -265,7 +265,7 @@ export default function App() {
       {availablePage === 'llm' && data.productEnabled && <LLMConfigurationPage />}
       {availablePage === 'experiments' && <ExperimentsPage experiments={data.experiments} />}
       {availablePage === 'runs' && <RunsPage runs={data.runs} jobs={data.jobs} go={route.go} />}
-      {availablePage === 'run-detail' && <RunDetailPage reviewRefresh={reviewRefresh} runId={route.params.get('run') || ''} runs={data.runs} go={route.go} onChanged={data.refresh} />}
+      {availablePage === 'run-detail' && <RunDetailPage key={route.params.get('run')} reviewRefresh={reviewRefresh} runId={route.params.get('run') || ''} runs={data.runs} go={route.go} onChanged={data.refresh} />}
       {availablePage === 'cases' && <CasesPage reviewRefresh={reviewRefresh} runs={data.runs} initialRun={route.params.get('run') || ''} go={route.go} replace={route.replace} />}
       {availablePage === 'compare' && <ComparePage runs={data.runs} />}
     </div>}

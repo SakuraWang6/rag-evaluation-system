@@ -60,6 +60,36 @@ describe('frozen evidence and document denominators', () => {
       arms: [{ ...arm, run_id: 'refusal-run', arm_code: 'A', answerable: 0, correct: 0, judged: 0, pass_rate: null }],
     }],
   }
+  it('separates support eligibility, decisive judgments and Gold evidence on the frozen report', () => {
+    const rows = current.arms.slice(0, 2).map((arm, i) => ({
+      ...arm, queries: 21,
+      answer_support: i === 0
+        ? { counts: { supported: 3, unsupported: 1, needs_review: 1, not_reviewed: 16 },
+            coverage: { eligible: 8, judged: 4, supported_rate: .75, unavailable_reasons: { context_empty: 13 } } }
+        : { counts: { supported: 0, unsupported: 0, needs_review: 0, not_reviewed: 21 },
+            coverage: { eligible: 0, judged: 0, supported_rate: null, unavailable_reasons: { context_content_missing: 21 } } },
+    }))
+    const text = plain(present({ ...report, version: 'managed-report/4', domains: [{ ...current, arms: rows }] }))
+    expect(text).toContain('Complete / observed trials')
+    expect(text).toContain('Supported / judged trials')
+    expect(text).toContain('A 8 / 21 75% 3 / 4 1 3 13 Empty context · 13')
+    expect(text).toContain('B 0 / 21 N/A 0 / 0 0 0 21 Missing context text · 21')
+    expect(plain(modern(current))).not.toContain('Supported / judged trials')
+  })
+  it('shows a frozen decision only where context was available for the case', () => {
+    const detail: CaseDetail = { ...pin, ...item, question: 'Duration?', answer: '42 ms', verdict: 'correct',
+      evidence: [], evidence_result: 'no_trace',
+      answer_support: { verdict: null, source: null, revision: 0, unavailable_reason: 'context_unobserved' } }
+    const absent = plain(render(<CaseView detail={detail} />))
+    expect(absent).toContain('Correct')
+    expect(absent).toContain('Final-context support · No context trace')
+    expect(absent).not.toContain('Supported ·')
+    const reviewed = plain(render(<CaseView detail={{ ...detail, evidence_result: 'unlocalized',
+      answer_support: { verdict: 'supported', source: 'human', revision: 2, unavailable_reason: null },
+    }} />))
+    expect(reviewed).toContain('Final-context support · Supported · Human · Revision 2')
+    expect(reviewed).toContain('Uncertain location')
+  })
   const modern = (value: Domain) => present({ ...report, version: 'managed-report/3', domains: [value] })
 
   it('separates complete, partial, missing and unobservable counts even at 100% observation', () => {

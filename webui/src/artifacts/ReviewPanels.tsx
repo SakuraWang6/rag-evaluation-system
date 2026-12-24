@@ -47,6 +47,15 @@ export function SupportCoverage({ coverage }: { coverage: RunReviewSummary['answ
   </>
 }
 
+export function BatchProgress({ batch }: { batch: SemanticReviewBatchStatus }) {
+  const { t } = useLocale()
+  const label = localizeEnumKey(batch.state)
+  return <p>{t('artifact.review.batchProgress', {
+    state: label ? t(label) : batch.state, processed: batch.processed_count,
+    count: batch.candidate_count, errors: batch.error_count,
+  })}</p>
+}
+
 function BatchControls({ runId, axis, batch, local, remote, onReviewed }: {
   runId: string; axis: 'answer-correctness' | 'answer-support'; batch?: SemanticReviewBatchStatus
   local: boolean; remote: boolean; onReviewed: () => void
@@ -57,22 +66,24 @@ function BatchControls({ runId, axis, batch, local, remote, onReviewed }: {
   const [error, setError] = useState('')
   const active = batch?.state === 'queued' || batch?.state === 'running' || batch?.state === 'cancelling'
   const retry = batch?.state === 'completed_with_errors' || batch?.state === 'cancelled'
-  const mayStart = local && !remote && (retry || batch?.state === 'not_started' || batch?.state === 'not_configured')
+  const id = batch?.batch_id
+  const hasId = typeof id === 'number' && Number.isSafeInteger(id) && id > 0
+  const mayStart = local && !remote && ((retry && hasId) || batch?.state === 'not_started' || batch?.state === 'not_configured')
   const label = axis === 'answer-correctness'
     ? retry ? 'artifact.review.retryCorrectnessBatch' : 'artifact.review.startCorrectnessBatch'
     : retry ? 'artifact.review.retrySupportBatch' : 'artifact.review.startSupportBatch'
 
   const submit = async () => {
-    if (busy || (!active && !mayStart)) return
+    if (busy || (active ? !hasId || batch.state === 'cancelling' : !mayStart)) return
     if (!active && !window.confirm(t(retry ? 'artifact.review.retryLocalConfirm' : 'artifact.review.batchLocalConfirm'))) return
     setBusy(true)
     setNotice(null)
     setError('')
     try {
       if (active) {
-        await api.cancelSemanticReview(runId, axis)
+        if (hasId) await api.cancelSemanticReview(runId, axis, id)
       } else {
-        const { accepted } = await api.startSemanticReviewBatch(runId, axis)
+        const { accepted } = await api.startSemanticReviewBatch(runId, axis, retry && hasId ? id : undefined)
         setNotice(accepted ? 'artifact.review.batchAccepted' : 'artifact.review.batchUnchanged')
       }
       onReviewed()
@@ -86,7 +97,7 @@ function BatchControls({ runId, axis, batch, local, remote, onReviewed }: {
 
   return <>
     {active
-      ? <Button variant="quiet" disabled={busy || batch.state === 'cancelling'} onClick={() => void submit()}>
+      ? <Button variant="quiet" disabled={busy || !hasId || batch.state === 'cancelling'} onClick={() => void submit()}>
         {t(busy || batch.state === 'cancelling' ? 'artifact.review.cancelling' : 'artifact.review.cancelBatch')}
       </Button>
       : <Button variant="quiet" title={remote ? t('artifact.review.batchLocalOnly') : undefined}
@@ -150,7 +161,6 @@ function ReviewPanel({ axis, overlay, summary, onReviewed, assist, reviewer, set
   const cases = correctness ? summary?.correctness.cases : summary?.answer_support.cases
   const canAskModel = canRequestSemanticReview(outcome)
   const pending = cases?.some(canRequestSemanticReview) ?? canAskModel
-  const batchLabel = localizeEnumKey(batch.state)
   const canVote = reviewable && !busy && !!reviewer.trim()
 
   const submit = async (action: 'llm' | 'positive' | 'negative' | 'uncertain') => {
@@ -189,10 +199,7 @@ function ReviewPanel({ axis, overlay, summary, onReviewed, assist, reviewer, set
       <span className="eyebrow">{t(correctness ? 'artifact.review.correctnessTitle' : 'artifact.review.supportTitle')}</span>
       <h4>{reason ? t(reasonLabels[reason]) : <>{t('artifact.review.effectiveVerdict')} <StateMark state={outcome.effective_verdict} /></>}</h4>
       {reason && reason !== 'answer_unavailable' && <p>{t('artifact.review.supportAuditOnly')}</p>}
-      <p>{t('artifact.review.batchProgress', {
-        state: batchLabel ? t(batchLabel) : batch.state, processed: batch.processed_count,
-        count: batch.candidate_count, errors: batch.error_count,
-      })}</p>
+      <BatchProgress batch={batch} />
     </div></header>
     <div className="case-review-panel__form">
       {setReviewer && <label>{t('artifact.review.reviewer')}

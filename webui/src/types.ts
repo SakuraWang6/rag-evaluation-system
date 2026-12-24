@@ -43,7 +43,13 @@ export interface AnswerSupportReview {
   history: AnswerSupportReviewDecision[]
 }
 
+export interface ReviewProgress {
+  run_id: string
+  revision: string
+}
+
 export interface SemanticReviewBatchStatus {
+  batch_id: number | null
   schema_version: number
   run_id: string
   state: 'not_started' | 'not_configured' | 'queued' | 'running' | 'cancelling' | 'cancelled' | 'completed' | 'completed_with_errors' | 'skipped'

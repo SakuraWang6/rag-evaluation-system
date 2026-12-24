@@ -2,8 +2,8 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { Archive, ArrowLeft, ArrowRight, CheckCircle2, Eye, GitCompareArrows, ShieldCheck } from 'lucide-react'
 
 import { api } from '../api'
-import { reasonLabels, ReviewPanels, SupportCoverage } from './ReviewPanels'
-import { useCaseReviews } from './useCaseReviews'
+import { BatchProgress, reasonLabels, ReviewPanels, SupportCoverage } from './ReviewPanels'
+import { useRunReviews } from './useRunReviews'
 import { resolveMetricDescriptor } from './presentation'
 import { ArtifactMetricCell, localizedProofReason, StageObservationPanel } from './metrics'
 import { Empty, ErrorBanner, StateMark } from '../components/feedback'
@@ -175,8 +175,6 @@ export function RunSystemVersions({ profiles }: {
 export function ArtifactRunDetailPage({ runId, runs, go, onChanged, reviewRefresh = 0 }: { reviewRefresh?: number; runId: string; runs: RunRecordViewV2[]; go: Go; onChanged?: () => Promise<unknown> | void }) {
   const { t, formatDate } = useLocale()
   const [overview, setOverview] = useState<ArtifactOverviewV2 | null>(null)
-  const [reviewSummary, setReviewSummary] = useState<RunReviewSummary | null>(null)
-  const [reviewSummaryError, setReviewSummaryError] = useState('')
   const [loadError, setLoadError] = useState('')
   const [presentedName, setPresentedName] = useState('')
   const [nameDraft, setNameDraft] = useState('')
@@ -185,21 +183,21 @@ export function ArtifactRunDetailPage({ runId, runs, go, onChanged, reviewRefres
   const run = runs.find((item) => item.run_id === runId)
   const runState = run?.state
   const artifactDigest = run?.artifact_digest
+  const { summary: reviewSummary, summaryFailed: reviewSummaryError } = useRunReviews(
+    runState === 'completed' ? runId : '', reviewRefresh,
+  )
 
   useEffect(() => {
     if (!runId || !run) return
     const request = ++summaryRequest.current
     setOverview(null)
-    setReviewSummary(null)
     setLoadError('')
-    setReviewSummaryError('')
-    void Promise.allSettled([api.summary(runId), api.runReviewSummary(runId)]).then(([overviewResult, reviewResult]) => {
+    void api.summary(runId).then(result => {
       if (request !== summaryRequest.current) return
-      if (overviewResult.status === 'fulfilled') setOverview(overviewResult.value)
-      else setLoadError(overviewResult.reason instanceof Error ? overviewResult.reason.message : String(overviewResult.reason))
-      if (reviewResult.status === 'fulfilled' && reviewResult.value.run_id === runId && reviewResult.value.schema_version === 'run-review-summary/3') {
-        setReviewSummary(reviewResult.value)
-      } else setReviewSummaryError('unavailable')
+      if (result.run_id !== runId) throw new Error('Overview does not match the selected Run')
+      setOverview(result)
+    }).catch(cause => {
+      if (request === summaryRequest.current) setLoadError(cause instanceof Error ? cause.message : String(cause))
     })
     return () => { summaryRequest.current += 1 }
   }, [runId, runState, artifactDigest, reviewRefresh])
@@ -218,9 +216,18 @@ export function ArtifactRunDetailPage({ runId, runs, go, onChanged, reviewRefres
   const diagnosticMetrics = summary?.metrics.filter((metric) => !required.has(metric.metric_id)) ?? []
   const eligibilityReasons = summary?.leaderboard_eligibility.reasons.map((reason) => localizedEligibilityReason(reason, t)) ?? []
   const allCoreZero = coreMetrics.length > 0 && coreMetrics.every((metric) => metric.status === 'observed' && metric.value === 0)
-  const reviewSourceCounts = (cases: RunReviewSummary['correctness']['cases']) => cases.reduce<Record<string, number>>((counts, item) => ({ ...counts, [item.effective_source]: (counts[item.effective_source] ?? 0) + 1 }), {})
-  const correctnessSources = reviewSummary ? reviewSourceCounts(reviewSummary.correctness.cases) : {}
-  const supportSources = reviewSummary ? reviewSourceCounts(reviewSummary.answer_support.cases) : {}
+  const axisSummary = (axis: RunReviewSummary['correctness'], title: MessageKey) => {
+    const counts: Record<string, number> = {}
+    for (const item of axis.cases) counts[item.effective_source] = (counts[item.effective_source] ?? 0) + 1
+    const labels = (values: Record<string, number>) => Object.entries(values)
+      .map(([key, count]) => `${enumLabel(key, t)} ${count}`).join(' · ')
+    return <>
+      <b>{t(title)}</b>
+      <p>{labels(axis.counts)}</p>
+      <small>{t('artifact.review.effectiveSources', { sources: labels(counts) })}</small>
+      {axis.batch_status.state !== 'not_started' && <BatchProgress batch={axis.batch_status} />}
+    </>
+  }
   const saveName = async () => {
     if (!nameDraft.trim()) return
     setNameBusy(true)
@@ -250,7 +257,19 @@ export function ArtifactRunDetailPage({ runId, runs, go, onChanged, reviewRefres
       {overview?.run_id === run.run_id && overview.availability === 'available' &&
         <RunSystemVersions profiles={overview.manifest?.runtime_profiles ?? []} />}
       {summary && <section className="run-judgment-summary"><div><span>{t('artifact.run.leaderboard')}</span><b>{summary.leaderboard_eligibility.eligible ? t('artifact.run.eligible') : t('artifact.run.ineligible')}</b>{summary.leaderboard_eligibility.eligible ? <small>{t('artifact.run.eligibleReason')}</small> : <><small>{t('artifact.run.ineligibleReasonCount', { count: eligibilityReasons.length })}</small><details className="leaderboard-reasons"><summary>{t('artifact.run.showIneligibleReasons')}</summary><ul>{eligibilityReasons.map((reason) => <li key={reason}>{reason}</li>)}</ul></details></>}</div><div><span>{t('artifact.run.caseCount')}</span><b>{summary.case_count}</b><small>{Object.entries(summary.execution_status_counts).map(([status, count]) => `${enumLabel(status, t)} ${count}`).join(' · ')}</small></div><div><span>{t('artifact.run.coreMetrics')}</span><b>{coreMetrics.filter((metric) => metric.status === 'observed').length}/{coreMetrics.length}</b><small>{t('artifact.run.requiredMetrics')}</small></div></section>}
-      {reviewSummary && <section className="run-effective-reviews"><header><div><h3>{t('artifact.review.effectiveSummary')}</h3><p>{t('artifact.review.effectiveSummaryHint')}</p></div><StatusBadge state={reviewSummary.raw_artifact_metrics_immutable ? 'immutable' : 'warning'} /></header><div><article><b>{t('artifact.review.correctnessTitle')}</b><p>{Object.entries(reviewSummary.correctness.counts).map(([verdict, count]) => `${enumLabel(verdict, t)} ${count}`).join(' · ')}</p><small>{t('artifact.review.effectiveSources', { sources: Object.entries(correctnessSources).map(([source, count]) => `${enumLabel(source, t)} ${count}`).join(' · ') })}</small></article><article><b>{t('artifact.review.supportTitle')}</b><p>{Object.entries(reviewSummary.answer_support.counts).map(([verdict, count]) => `${enumLabel(verdict, t)} ${count}`).join(' · ')}</p><small>{t('artifact.review.effectiveSources', { sources: Object.entries(supportSources).map(([source, count]) => `${enumLabel(source, t)} ${count}`).join(' · ') })}</small><SupportCoverage coverage={reviewSummary.answer_support.coverage} /></article></div></section>}
+      {reviewSummary && <section className="run-effective-reviews">
+        <header>
+          <div><h3>{t('artifact.review.effectiveSummary')}</h3><p>{t('artifact.review.effectiveSummaryHint')}</p></div>
+          <StatusBadge state={reviewSummary.raw_artifact_metrics_immutable ? 'immutable' : 'warning'} />
+        </header>
+        <div>
+          <article>{axisSummary(reviewSummary.correctness, 'artifact.review.correctnessTitle')}</article>
+          <article>
+            {axisSummary(reviewSummary.answer_support, 'artifact.review.supportTitle')}
+            <SupportCoverage coverage={reviewSummary.answer_support.coverage} />
+          </article>
+        </div>
+      </section>}
       {reviewSummaryError && <p className="artifact-unavailable-note">{t('artifact.review.summaryUnavailable')}</p>}
       {!!coreMetrics.length && <section className="run-core-metrics"><h3>{t('artifact.run.formalMetrics')}</h3>{allCoreZero && <p className="artifact-unavailable-note">{t('artifact.run.zeroMetrics')}</p>}<div className="metric-grid">{coreMetrics.map(metricCard)}</div></section>}
       <Button variant="primary" onClick={() => go('cases', { run: run.run_id })}>{t('artifact.run.viewCases')} <ArrowRight size={16} /></Button>
@@ -289,40 +308,43 @@ function RunCases({ run, refresh }: { run: RunRecordViewV2; refresh: number }) {
   const selectedCase = index?.cases.find(item => caseKey(item) === selected)
   const current = detail?.availability === 'available' && detail.artifact_case && caseKey(detail.artifact_case) === selected
     ? detail.artifact_case : null
-  const reviews = useCaseReviews(runId, current, refresh)
+  const reviews = useRunReviews(runId, refresh, current)
   const outcomes = useMemo(() => new Map(reviews.summary?.correctness.cases.map(item => [caseKey(item), item])), [reviews.summary])
   const verdictFor = (item: RunCaseIndexEntryV2) => {
     const result = outcomes.get(caseKey(item))
-    // Apply a newer selected decision immediately while a full scan is pending.
-    if (caseKey(item) === selected && reviews.overlay) {
-      const latest = reviews.overlay.answer_correctness
-      if (!result || (latest.review_revision ?? 0) >= (result.review_revision ?? 0)) {
-        return latest.effective_verdict
-      }
-    }
+    // The selected ledger is independently bound to this case's digest.
+    if (caseKey(item) === selected && reviews.overlay) return reviews.overlay.answer_correctness.effective_verdict
     return result?.effective_verdict
   }
 
   useEffect(() => {
+    if (index) return
     let active = true
+    setError('')
     void api.caseIndex(runId).then(value => {
-      if (!active || value.run_id !== runId) return
+      if (!active) return
+      if (value.run_id !== runId) throw new Error('Index does not match the selected Run')
       setIndex(value)
       setSelected(value.cases[0] ? caseKey(value.cases[0]) : '')
     }).catch(cause => { if (active) setError(cause instanceof Error ? cause.message : String(cause)) })
     return () => { active = false }
-  }, [runId])
+  }, [runId, index, refresh])
 
   useEffect(() => {
-    if (!selectedCase) return
+    if (!selectedCase || current) return
     let active = true
     setDetail(null)
     setError('')
     void api.case(runId, selectedCase.case_id, selectedCase.repetition).then(value => {
-      if (active && value.run_id === runId) setDetail(value)
+      if (!active) return
+      if (value.run_id !== runId || (value.availability === 'available' &&
+          (!value.artifact_case?.case_digest || caseKey(value.artifact_case) !== selected))) {
+        throw new Error('Detail does not match the selected case')
+      }
+      setDetail(value)
     }).catch(cause => { if (active) setError(cause instanceof Error ? cause.message : String(cause)) })
     return () => { active = false }
-  }, [runId, selectedCase])
+  }, [runId, selectedCase, selected, current, refresh])
 
   return <>
     {error && <ErrorBanner message={error} />}
