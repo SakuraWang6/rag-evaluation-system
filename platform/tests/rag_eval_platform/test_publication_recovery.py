@@ -493,7 +493,7 @@ def test_manual_case_and_revised_gold_have_independent_editors(tmp_path: Path) -
 
 
 def test_manual_resolution_cannot_claim_a_model_as_provenance(tmp_path: Path) -> None:
-    platform, client, dataset_id, target = _start(tmp_path)
+    _, client, dataset_id, target = _start(tmp_path)
     root = f"/api/v1/authoring/datasets/{dataset_id}/candidates"
     question = {"target_id": target.target_id, "question": "延迟是多少毫秒？"}
     assert client.post(root, json=question).status_code == 422
@@ -606,9 +606,11 @@ def test_one_publication_reads_each_immutable_revision_once(
         return enumerate_directory
 
     def counted(file, mode="r", *args, **kwargs):
-        if "r" in mode and isinstance(file, Path) and file.suffix == ".json":
-            if file.parent.parent.name in {"cases", "gold"}:
-                reads[file] += 1
+        if (
+            "r" in mode and isinstance(file, Path)
+            and file.suffix == ".json" and file.parent.parent.name in {"cases", "gold"}
+        ):
+            reads[file] += 1
         return io_open(file, mode, *args, **kwargs)
 
     with monkeypatch.context() as probe:
