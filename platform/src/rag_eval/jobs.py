@@ -57,7 +57,12 @@ class JobRecord(BaseModel):
 
     def history_entry(self) -> HistoryEntry:
         active = None if self.status in TERMINAL_JOB_STATUSES else self.status.value
-        return HistoryEntry(self.job_id, self.updated_at, active)
+        return HistoryEntry(
+            self.job_id,
+            self.updated_at,
+            active_state=active,
+            experiment_id=self.experiment.experiment_id if active else None,
+        )
 
     def matches_run(self, record: RunRecordV2) -> bool:
         return (
@@ -90,7 +95,9 @@ _TRANSITIONS: dict[JobStatus, set[JobStatus]] = {
 
 
 class JobStore:
-    def __init__(self, root: Path, run_records: RunRecordStoreV2 | None = None) -> None:
+    def __init__(self, root: Path, run_records: RunRecordStoreV2) -> None:
+        if run_records is None:
+            raise TypeError("run_records is required for Job publication recovery")
         self.root = root
         self.run_records = run_records
         self.root.mkdir(parents=True, exist_ok=True)
@@ -168,11 +175,12 @@ class JobStore:
                     # it reached a terminal state.  Only an explicit new
                     # submission may request a rerun.
                     return existing
-            for current in self.active():
-                if current.experiment.experiment_id != experiment.experiment_id:
-                    continue
+            active_id = self._history.active_for_experiment(experiment.experiment_id)
+            if active_id is not None:
+                current = self.get(active_id)
                 if (
-                    current.experiment != experiment
+                    current.status in TERMINAL_JOB_STATUSES
+                    or current.experiment != experiment
                     or current.resolved_plan_path != resolved_plan.path
                     or current.resolved_plan_digest != resolved_plan.digest
                     or current.execution_provider != execution_provider
@@ -289,7 +297,7 @@ class JobStore:
             return job
 
     def _resolve_run(self, job: JobRecord) -> JobRecord | None:
-        if not job.run_id or self.run_records is None:
+        if not job.run_id:
             return None
         try:
             if not job.matches_run(self.run_records.get(job.run_id)):
@@ -332,8 +340,12 @@ class JobStore:
 
     def recover(self) -> list[JobRecord]:
         recovered: list[JobRecord] = []
-        for job in self.active():
-            if job.status not in {JobStatus.RUNNING, JobStatus.CANCELLING}:
+        started = (JobStatus.RUNNING, JobStatus.CANCELLING)
+        with exclusive_writer(self._writer):
+            candidates = self._history.active_ids(*started)
+        for job_id in candidates:
+            job = self.get(job_id)
+            if job.status not in started:
                 continue
             if job.worker_pid is not None:
                 terminate_verified_worker(job.worker_pid, job.run_id)

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import os
 import shutil
+import sqlite3
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import closing
 from pathlib import Path
 from threading import Event
 
@@ -54,6 +56,88 @@ def count_reads(root: Path, monkeypatch: pytest.MonkeyPatch) -> Counter[Path]:
 
     monkeypatch.setattr(Path, "open", counted)
     return reads
+
+
+def submit(service: PlatformService, experiment_id: str) -> JobRecord:
+    return service.jobs.create_or_get_active(
+        experiment("synthetic-release").model_copy(update={"experiment_id": experiment_id}),
+        resolved_plan=ResolvedRunPlanReferenceV2(
+            path=f"resolved-run-plans/{experiment_id}.json", digest="sha256:" + "a" * 64
+        ),
+        execution_provider="local",
+    )
+
+
+def test_submissions_read_only_the_matching_active_experiment_across_instances(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = with_history(tmp_path)
+    other = PlatformService(service.paths)
+    reads = count_reads(service.paths.jobs, monkeypatch)
+
+    jobs = [submit(service, f"experiment-{i}") for i in range(12)]
+
+    assert reads.total() == 0
+    assert submit(other, "experiment-0") == jobs[0]
+    assert reads == {service.paths.jobs / f"{jobs[0].job_id}.json": 1}
+
+
+def test_missing_index_row_cannot_duplicate_an_active_job_or_skip_the_queue_head(
+    tmp_path: Path,
+) -> None:
+    service = PlatformService(PlatformPaths(tmp_path))
+    head = submit(service, "head")
+    tail = submit(service, "tail")
+    index = service.paths.jobs / ".history" / "positions.sqlite3"
+    stamp = index.stat()
+    with closing(sqlite3.connect(index)) as db, db:
+        db.execute("DELETE FROM positions WHERE id = ?", (head.job_id,))
+    os.utime(index, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+
+    restarted = PlatformService(service.paths)
+
+    assert submit(restarted, "head") == head
+    assert restarted.jobs.claim_next().job_id == head.job_id
+    assert service.jobs.claim_next().job_id == tail.job_id
+    assert service.jobs.claim_next() is None
+
+
+def test_corrupted_index_is_rebuilt_once_before_claiming_a_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = with_history(tmp_path)
+    queued = submit(service, "queued")
+    index = service.paths.jobs / ".history" / "positions.sqlite3"
+    index.write_bytes(b"damaged SQLite file")
+
+    assert service.jobs.claim_next().job_id == queued.job_id
+    reads = count_reads(service.paths.jobs, monkeypatch)
+    restarted = PlatformService(service.paths)
+    assert restarted.jobs.claim_next() is None
+    assert reads.total() == 0
+
+
+def test_restart_reconciles_started_jobs_without_reading_the_waiting_queue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = with_history(tmp_path)
+    running = submit(service, "running")
+    cancelling = submit(service, "cancelling")
+    service.jobs.claim_next()
+    service.jobs.claim_next()
+    service.jobs.request_cancel(cancelling.job_id)
+    queued = [submit(service, f"waiting-{i}") for i in range(12)]
+    reads = count_reads(service.paths.jobs, monkeypatch)
+
+    restarted = PlatformService(service.paths)
+    recovered = restarted.jobs.recover()
+
+    assert {job.job_id: job.status for job in recovered} == {
+        running.job_id: JobStatus.INTERRUPTED,
+        cancelling.job_id: JobStatus.CANCELLED,
+    }
+    assert {path.stem for path in reads} == {running.job_id, cancelling.job_id}
+    assert restarted.jobs.claim_next().job_id == queued[0].job_id
 
 
 def test_active_job_poll_reads_only_current_jobs_across_instances(

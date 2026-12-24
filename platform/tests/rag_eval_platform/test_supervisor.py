@@ -4,6 +4,7 @@ import threading
 from types import SimpleNamespace
 
 import pytest
+
 from rag_eval.artifact_contract import artifact_digest
 from rag_eval.contracts.run import ExperimentSpec
 from rag_eval.evaluation.unified.models import EvaluationProfile
@@ -27,10 +28,11 @@ from rag_eval.supervisor import JobSupervisor
 
 def _idle_supervisor(tmp_path) -> JobSupervisor:
     plans = ResolvedRunPlanStore(tmp_path / "idle-resolved-run-plans")
+    run_records = RunRecordStoreV2(tmp_path / "idle-runs", plans)
     return JobSupervisor(
-        JobStore(tmp_path / "idle-jobs"),
+        JobStore(tmp_path / "idle-jobs", run_records),
         plans,
-        RunRecordStoreV2(tmp_path / "idle-runs", plans),
+        run_records,
         SimpleNamespace(),
         RunExecutor(SimpleNamespace(), SimpleNamespace()),  # type: ignore[arg-type]
         SimpleNamespace(),
@@ -100,8 +102,9 @@ def test_supervisor_keeps_the_formal_release_store_for_queued_runs(tmp_path, mon
     """A formal release validated in preview must remain available at execution."""
 
     benchmark_service = object()
-    jobs = JobStore(tmp_path / "jobs")
     plans = ResolvedRunPlanStore(tmp_path / "resolved-run-plans")
+    run_records = RunRecordStoreV2(tmp_path / "runs", plans)
+    jobs = JobStore(tmp_path / "jobs", run_records)
     experiment = ExperimentSpec(
         experiment_id="formal-supervisor-test",
         dataset_release_id="dataset-release-formal-test",
@@ -181,9 +184,6 @@ def test_supervisor_keeps_the_formal_release_store_for_queued_runs(tmp_path, mon
         SimpleNamespace(),  # type: ignore[arg-type]
     )
     observed: list[tuple[object, object]] = []
-    run_records = SimpleNamespace(
-        get=lambda _run_id: SimpleNamespace(state=RunRecordStateV2.COMPLETED)
-    )
 
     def execute(self, *_args, **_kwargs):
         observed.append(

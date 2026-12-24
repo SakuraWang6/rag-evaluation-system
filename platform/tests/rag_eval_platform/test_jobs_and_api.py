@@ -5,9 +5,12 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import pytest
+
 from rag_eval.contracts.run import ExperimentSpec
 from rag_eval.jobs import JobStatus, JobStore
-from rag_eval.runs.plans import ResolvedRunPlanReferenceV2
+from rag_eval.runs.plans import ResolvedRunPlanReferenceV2, ResolvedRunPlanStore
+from rag_eval.runs.records import RunRecordStoreV2
 from rag_eval.systems import SystemRegistration
 from tests.rag_eval_platform.test_native_formal_cutover import (
     _native_product_service,
@@ -25,8 +28,21 @@ def experiment(release_id: str) -> ExperimentSpec:
     )
 
 
-def test_job_state_machine_cancel_and_restart_recovery(tmp_path: Path) -> None:
-    store = JobStore(tmp_path / "jobs")
+@pytest.mark.parametrize("options", [{}, {"run_records": None}], ids=["omitted", "null"])
+def test_job_store_requires_run_records_for_publication_recovery(
+    tmp_path: Path, options: dict
+) -> None:
+    with pytest.raises(TypeError, match="run_records"):
+        JobStore(tmp_path / "jobs", **options)
+
+
+@pytest.fixture
+def store(tmp_path: Path) -> JobStore:
+    plans = ResolvedRunPlanStore(tmp_path / "resolved-run-plans")
+    return JobStore(tmp_path / "jobs", RunRecordStoreV2(tmp_path / "runs", plans))
+
+
+def test_job_state_machine_cancel_and_restart_recovery(store: JobStore) -> None:
     reference = ResolvedRunPlanReferenceV2(
         path="resolved-run-plans/experiment-1.json",
         digest="sha256:" + "a" * 64,
@@ -54,9 +70,8 @@ def test_job_state_machine_cancel_and_restart_recovery(tmp_path: Path) -> None:
 
 
 def test_active_experiment_job_creation_is_atomic_and_retry_safe(
-    tmp_path: Path,
+    store: JobStore,
 ) -> None:
-    store = JobStore(tmp_path / "jobs")
     spec = experiment("release")
     reference = ResolvedRunPlanReferenceV2(
         path="resolved-run-plans/experiment-1.json",

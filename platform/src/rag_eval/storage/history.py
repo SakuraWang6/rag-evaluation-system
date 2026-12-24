@@ -31,21 +31,23 @@ class HistoryEntry:
     identifier: str
     time: datetime
     active_state: str | None = None
+    experiment_id: str | None = None
 
-    def row(self) -> tuple[str, str, str | None]:
+    def row(self) -> tuple[str, str, str | None, str | None]:
         return (
             self.identifier,
             self.time.astimezone(UTC).isoformat(timespec="microseconds"),
             self.active_state,
+            self.experiment_id,
         )
 
 
 class HistoryIndex:
     """Keep only lookup keys under the record store's writer reservation.
 
-    The dirty marker survives a process exit between atomic JSON installation
-    and index commit. A cold or externally replaced directory also rebuilds
-    from the original files. Never use index rows as displayed records.
+    Only mark a generation ready after both the JSON and its index commit.
+    A missing marker, an atomic file replacement, or an out-of-band index
+    change invalidates even negative lookups. Rows never supply display data.
     """
 
     def __init__(
@@ -54,54 +56,79 @@ class HistoryIndex:
         self.root = root
         self.entries = entries
         self.directory = root / ".history"
-        self.dirty = self.directory / "dirty"
+        self.database = self.directory / "positions.sqlite3"
+
+    def _generation(self) -> Path:
+        stamp = self.database.stat()
+        return self.directory / (
+            f"positions-v2-{self.root.stat().st_ctime_ns}-{stamp.st_ino}-{stamp.st_ctime_ns}.ready"
+        )
 
     @contextmanager
     def _open(self) -> Iterator[sqlite3.Connection]:
         self.directory.mkdir(exist_ok=True)
-        with closing(sqlite3.connect(self.directory / "positions.sqlite3")) as db:
-            db.execute("CREATE TABLE IF NOT EXISTS generation (stamp INTEGER)")
-            last = db.execute("SELECT stamp FROM generation").fetchone()
-            if last != (self.root.stat().st_ctime_ns,) or self.dirty.exists():
-                with db:
-                    db.execute("DROP TABLE IF EXISTS positions")
-                    db.execute(
-                        "CREATE TABLE positions (id TEXT PRIMARY KEY, stamp TEXT NOT NULL, active_state TEXT)"
-                    )
-                    db.execute(
-                        "CREATE INDEX current_records ON positions (active_state, stamp, id) WHERE active_state IS NOT NULL"
-                    )
-                    db.execute("CREATE INDEX chronology ON positions (stamp, id)")
-                    db.executemany(
-                        "INSERT INTO positions VALUES (?,?,?)",
-                        (entry.row() for entry in self.entries()),
-                    )
-                    self._record_generation(db)
-                self.dirty.unlink(missing_ok=True)
+        if not self.database.is_file() or not self._generation().is_file():
+            self._rebuild()
+        with closing(sqlite3.connect(self.database)) as db:
             yield db
 
-    def _record_generation(self, db: sqlite3.Connection) -> None:
-        db.execute("DELETE FROM generation")
-        db.execute("INSERT INTO generation VALUES (?)", (self.root.stat().st_ctime_ns,))
+    def _rebuild(self) -> None:
+        for marker in self.directory.glob("positions-v2-*.ready"):
+            marker.unlink()
+        # A crash may leave SQLite journals alongside a damaged derived file.
+        for suffix in ("", "-journal", "-wal", "-shm"):
+            self.directory.joinpath(self.database.name + suffix).unlink(missing_ok=True)
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute(
+                "CREATE TABLE positions (id TEXT PRIMARY KEY, stamp TEXT NOT NULL, "
+                "active_state TEXT, experiment_id TEXT)"
+            )
+            db.execute(
+                "CREATE INDEX current_records ON positions (active_state, stamp, id) "
+                "WHERE active_state IS NOT NULL"
+            )
+            db.execute(
+                "CREATE INDEX active_experiments ON positions (experiment_id, stamp, id) "
+                "WHERE active_state IS NOT NULL"
+            )
+            db.execute("CREATE INDEX chronology ON positions (stamp, id)")
+            db.executemany(
+                "INSERT INTO positions VALUES (?,?,?,?)",
+                (entry.row() for entry in self.entries()),
+            )
+        self._generation().touch()
 
     @contextmanager
     def publishing(self, entry: HistoryEntry) -> Iterator[None]:
         with self._open() as db:
-            self.dirty.touch()
+            self._generation().unlink()
             yield
             with db:
                 db.execute(
-                    "INSERT OR REPLACE INTO positions VALUES (?,?,?)", entry.row()
+                    "INSERT OR REPLACE INTO positions VALUES (?,?,?,?)", entry.row()
                 )
-                self._record_generation(db)
-            self.dirty.unlink()
+            self._generation().touch()
 
-    def active_ids(self) -> list[str]:
+    def active_ids(self, *states: str) -> list[str]:
+        predicate = "active_state IS NOT NULL"
+        if states:
+            parameters = ",".join("?" for _ in states)
+            predicate = f"active_state IN ({parameters})"
         with self._open() as db:
             rows = db.execute(
-                "SELECT id FROM positions WHERE active_state IS NOT NULL ORDER BY stamp DESC, id DESC"
+                f"SELECT id FROM positions WHERE {predicate} ORDER BY stamp DESC, id DESC",
+                states,
             )
             return [row[0] for row in rows]
+
+    def active_for_experiment(self, experiment_id: str) -> str | None:
+        with self._open() as db:
+            row = db.execute(
+                "SELECT id FROM positions WHERE experiment_id = ? AND active_state IS NOT NULL "
+                "ORDER BY stamp DESC, id DESC LIMIT 1",
+                (experiment_id,),
+            ).fetchone()
+            return row[0] if row else None
 
     def page_ids(self, cursor: str | None, limit: int) -> tuple[list[str], str | None]:
         bounds = _cursor_position(cursor) if cursor is not None else ()
