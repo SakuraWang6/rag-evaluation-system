@@ -9,7 +9,9 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.TreeMap;
 import java.util.UUID;
+import java.util.stream.Collectors;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.event.EventListener;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -115,9 +117,19 @@ public class JobService {
                 ORDER BY j.lease_until, j.job_id LIMIT 100 FOR UPDATE OF j SKIP LOCKED
                 """);
         List<Lease> stops = new ArrayList<>();
+        // All jobs are locked. Order studies consistently before taking their event cursors.
+        var studies = pending.stream().collect(Collectors.groupingBy(Job::studyId, TreeMap::new, Collectors.toList()));
+        studies.forEach((study, jobs) -> sweepStudy(study, jobs, stops));
+        return stops;
+    }
+
+    private void sweepStudy(UUID study, List<Job> pending, List<Lease> stops) {
+        var revoked = new ArrayList<UUID>();
         for (var job : pending) {
-            if (!store.authorized(job.registrationId(), job.grantId())) {
-                store.stop(job, "NEEDS_REVIEW", "GRANT_REVOKED");
+            // A study has one immutable registration. A single expired or revoked
+            // grant invalidates every arm and cannot become valid again.
+            if (!revoked.isEmpty() || !store.authorized(job.registrationId(), job.grantId())) {
+                revoked.add(job.id());
             } else if (job.status().equals("QUEUED")) {
                 // The source is terminal. Rebuilding would violate the registered A/B comparison.
                 store.stop(job, "FAILED", "INDEX_SOURCE_UNAVAILABLE");
@@ -128,7 +140,9 @@ public class JobService {
                 stops.add(new Lease(job.id(), job.planDigest(), job.epoch(), store.mapper.createObjectNode(), job.traceId()));
             }
         }
-        return stops;
+        if (!revoked.isEmpty()) {
+            store.quarantineRevoked(study, revoked);
+        }
     }
 
     public void bind(Lease lease, String runId) {

@@ -221,9 +221,19 @@ class JobStore {
         require(!active.isEmpty(), 409, "NO_ACTIVE_BATCH");
         jdbc.update("INSERT INTO study_cancellations(study_id,requested_by,reason) VALUES (?,?,?)",
                 study, owner, reason);
+        stopSealedBatch(study, active, false);
+    }
+
+    /** The sweeper has locked these jobs and confirmed that their registration is no longer authorized. */
+    void quarantineRevoked(UUID study, List<UUID> active) {
+        stopSealedBatch(study, active, true);
+    }
+
+    private void stopSealedBatch(UUID study, List<UUID> active, boolean revoked) {
         int stopped = jdbc.update("""
                 WITH targets AS MATERIALIZED (
                     SELECT j.job_id, CASE
+                        WHEN ? THEN 'GRANT_REVOKED'
                         WHEN j.status='PUBLISHING' OR EXISTS (
                             SELECT FROM run_events e WHERE e.job_id=j.job_id AND e.event_type='PUBLISHING'
                         ) THEN 'PUBLICATION_REVIEW'
@@ -245,20 +255,32 @@ class JobStore {
                 )
                 INSERT INTO job_audit(actor_id,job_id,action,decision,reason_code,request_id)
                 SELECT 'control-plane',job_id,status,'ALLOW',reason_code,? FROM stopped
-                """, study, new SqlArrayValue("uuid", active.toArray()), requestId());
+                """, revoked, study, new SqlArrayValue("uuid", active.toArray()), requestId());
         require(stopped == active.size(), 409, "PARTIAL_BATCH");
-        appendStopEvents(study, active);
+        appendStopEvents(study, active, revoked);
         active.forEach(cases::remove);
     }
 
-    private void appendStopEvents(UUID study, List<UUID> active) {
-        // A separate statement sees the final statuses. Reserve the entire event range and advance
-        // the sealed cursor just once, even if several jobs need review before the study can stop.
+    private void appendStopEvents(UUID study, List<UUID> active, boolean revoked) {
+        // Concurrent sweepers may hold disjoint jobs. Take a fresh aggregate snapshot
+        // after the preceding cursor writer commits. Only visible changes advance the
+        // public sequence, regardless of how many internal events or sweeps it took.
+        jdbc.queryForObject("SELECT event_seq FROM study_event_cursors WHERE study_id=? FOR UPDATE", Long.class, study);
+        // Use the same admitted job totals as event(). Revocation always leaves work
+        // to review. Owner cancellation can also finish with a clean stop.
         int written = jdbc.update("""
-                WITH cursor AS (
-                    UPDATE study_event_cursors c SET event_seq=c.event_seq+?, progress_seq=c.progress_seq+1,
+                WITH progress AS (
+                    SELECT study_id, sum(completed) AS completed, sum(total) AS total,
+                        CASE WHEN ? THEN 'NEEDS_REVIEW'
+                             WHEN bool_or(status='NEEDS_REVIEW') THEN 'STOPPED_PENDING_REVIEW'
+                             ELSE 'STOPPED' END AS status
+                    FROM eval_jobs WHERE study_id=? GROUP BY study_id
+                ), cursor AS (
+                    UPDATE study_event_cursors c SET event_seq=c.event_seq+?,
+                        progress_seq=c.progress_seq + CASE WHEN (c.last_completed,c.last_status)
+                            IS DISTINCT FROM (p.completed,p.status) THEN 1 ELSE 0 END,
                         last_completed=p.completed, last_status=p.status
-                    FROM study_progress p WHERE c.study_id=p.study_id AND c.study_id=?
+                    FROM progress p WHERE c.study_id=p.study_id
                     RETURNING c.study_id,c.event_seq,c.last_completed,p.total
                 )
                 INSERT INTO run_events(study_id,job_id,seq,event_type,completed,total,visibility,
@@ -266,7 +288,7 @@ class JobStore {
                 SELECT j.study_id,j.job_id,c.event_seq - ? + row_number() OVER (ORDER BY j.job_id),
                        j.status,c.last_completed,c.total,'SEALED_PROGRESS_ONLY',j.status,j.completed,j.total
                 FROM eval_jobs j JOIN cursor c USING(study_id) WHERE j.job_id=ANY(?)
-                """, active.size(), study, active.size(), new SqlArrayValue("uuid", active.toArray()));
+                """, revoked, study, active.size(), active.size(), new SqlArrayValue("uuid", active.toArray()));
         require(written == active.size(), 409, "PARTIAL_BATCH");
     }
 

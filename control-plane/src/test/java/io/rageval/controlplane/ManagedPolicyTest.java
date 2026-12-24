@@ -273,5 +273,17 @@ class ManagedPolicyTest extends ManagedTestSupport {
         assertThat(count("SELECT lease_epoch FROM eval_jobs")).isZero();
         assertThat(count("SELECT count(*) FROM eval_runs")).isZero();
         assertThat(count("SELECT count(*) FROM job_grants")).isEqualTo(2);
+        // This scheduler-only fixture has a job cursor but no owner preview. Revocation
+        // must still publish one coherent event from the admitted job totals.
+        assertThat(count("SELECT count(*) FROM eval_studies WHERE study_id=?", study)).isZero();
+        assertThat(count("""
+                SELECT count(*) FROM run_events e JOIN study_event_cursors c USING(study_id)
+                JOIN job_audit a USING(job_id)
+                WHERE e.job_id=? AND e.seq=2 AND c.event_seq=e.seq AND e.event_type='NEEDS_REVIEW'
+                    AND e.job_status=e.event_type AND c.last_status=e.job_status
+                    AND e.completed=e.job_completed AND e.total=e.job_total AND c.last_completed=e.completed
+                    AND e.visibility='SEALED_PROGRESS_ONLY' AND a.action=e.event_type
+                    AND a.decision='ALLOW' AND a.reason_code='GRANT_REVOKED'
+                """, job)).isOne();
     }
 }

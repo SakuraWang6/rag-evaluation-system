@@ -276,6 +276,77 @@ class StudyLifecycleTest extends GovernanceSupport {
         assertThat(count("SELECT count(*) FROM grant_arms")).isEqualTo(3);
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void invalidGrantFencesTheWholeStudyAndSignalsOnlyHeldLeases(boolean expired) throws Exception {
+        var registration = registerStudy(OWNER, List.of(createSuite("papers", 1), createSuite("finance", 1)));
+        approve(registration);
+        String path = API + "studies/" + registration.remove("study_id").asText();
+        assertThat(write(OWNER, ROLE, path + "/start", registration, "start").status()).isEqualTo(202);
+        var lease = jobs.claim("worker", 1).orElseThrow();
+        jobs.bind(lease, runId(lease.jobId()));
+
+        // Stage one completed sibling and an in-flight checkpoint at the authorization boundary.
+        jdbc.update("""
+                UPDATE eval_jobs SET status='COMPLETED', completed=total
+                WHERE job_id=(SELECT job_id FROM eval_jobs WHERE status='QUEUED' ORDER BY job_id LIMIT 1)
+                """);
+        jdbc.update("UPDATE eval_jobs SET status='RUNNING' WHERE job_id=?", lease.jobId());
+        jdbc.update("""
+                INSERT INTO eval_case_checkpoints(run_pk,repetition,case_id,seed,attempt_id,lease_epoch,
+                                                  binding_digest,status,evidence_digest)
+                SELECT run_pk,1,'question',17,gen_random_uuid(),?,?, 'IN_FLIGHT',?
+                FROM eval_runs WHERE job_id=?
+                """, lease.leaseEpoch(), EVIDENCE, EVIDENCE, lease.jobId());
+        assertThat(jobs.active(lease)).isTrue();
+        UUID other = jdbc.queryForObject("""
+                SELECT grant_id FROM job_grants WHERE grant_id<>(SELECT grant_id FROM eval_jobs WHERE job_id=?)
+                """, UUID.class, lease.jobId());
+        if (expired) {
+            jdbc.update("UPDATE job_grants SET expires_at=now() WHERE grant_id=?", other);
+        } else {
+            var reason = mapper.createObjectNode().put("reason", "stop both domains");
+            assertThat(write("reviewer", "approver", API + "grants/" + other + "/revoke", reason, "revoke")
+                    .status()).isEqualTo(200);
+        }
+        assertThat(jobs.active(lease)).isFalse();
+
+        var stops = jobs.sweep();
+        assertThat(stops).hasSize(1);
+        assertThat(stops.getFirst().jobId()).isEqualTo(lease.jobId());
+        assertThat(stops.getFirst().leaseEpoch()).isEqualTo(lease.leaseEpoch());
+        assertThat(stops.getFirst().traceId()).isEqualTo(lease.traceId());
+        assertThat(jobs.sweep()).isEmpty();
+        assertThat(jobs.claim("no-dispatch", 1)).isEmpty();
+        assertThat(count("SELECT count(*) FROM eval_jobs WHERE status='COMPLETED' AND version=1")).isOne();
+        assertThat(count("SELECT count(*) FROM eval_jobs WHERE lease_owner IS NOT NULL OR lease_until IS NOT NULL"))
+                .isZero();
+        assertThat(count("""
+                SELECT count(*) FROM eval_case_checkpoints WHERE status='UNKNOWN' AND version=2
+                    AND reason_code='GRANT_REVOKED' AND evidence_digest=?
+                """, EVIDENCE)).isOne();
+        assertThat(count("""
+                SELECT count(DISTINCT e.job_id) FROM run_events e JOIN eval_jobs j USING(job_id)
+                JOIN job_audit a USING(job_id)
+                WHERE e.event_type=e.job_status AND e.job_status='NEEDS_REVIEW' AND e.job_status=j.status
+                    AND e.completed=10 AND e.total=60 AND e.job_completed=0 AND e.job_total=10
+                    AND e.visibility='SEALED_PROGRESS_ONLY' AND a.action=j.status AND a.reason_code=j.reason_code
+                    AND a.reason_code='GRANT_REVOKED' AND a.decision='ALLOW'
+                """)).isEqualTo(5);
+        assertThat(count("SELECT count(DISTINCT seq) FROM run_events WHERE seq BETWEEN 1 AND 12")).isEqualTo(12);
+        assertThat(count("""
+                SELECT count(*) FROM study_event_cursors WHERE event_seq=12 AND progress_seq=3
+                    AND last_completed=10 AND last_status='NEEDS_REVIEW'
+                """)).isOne();
+        assertThat(count("SELECT count(*) FROM study_cancellations")).isZero();
+        var progress = read(path).body();
+        assertThat(progress.required("approval_status").asText()).isEqualTo(expired ? "EXPIRED" : "REVOKED");
+        assertThat(progress.required("status").asText()).isEqualTo("NEEDS_REVIEW");
+        assertThat(progress.required("completed").intValue()).isEqualTo(10);
+        assertThat(progress.required("subscription_allowed").booleanValue()).isFalse();
+        assertThat(count("SELECT count(*) FROM grant_arms")).isEqualTo(6);
+    }
+
     @Test
     void failedStopEventsRollBackJobsAuditCursorAndIdempotencyKey() throws Exception {
         var registration = registerStudy(OWNER, List.of(createSuite("papers", 1)));
