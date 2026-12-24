@@ -57,6 +57,28 @@ def _evaluated(case):
     )
 
 
+_EMPTY = {
+    "empty": "",
+    "blank": " \t\n",
+    "missing": None,
+    "zero-width": " \u200b ",
+    "bom": "\ufeff",
+    "format": "\u200e\u2060\u200c\u200d",
+    "nul": "\0",
+    "selector": "\ufe0f",
+    "fillers": "\u115f\u1160\u2800\u3164\uffa0",
+}
+
+
+@pytest.mark.parametrize("text", ["中\u200d文", "👨‍👩‍👧", "a\u0301", "25%", "−"])
+def test_visible_answers_are_not_erased_by_the_blank_check(text):
+    from rag_eval.evaluation.unified.answer_observation import has_complete_answer
+
+    case = _artifact(fx._evaluated_case()[0], text)
+    assert has_complete_answer(case.adapter_result.trace.answer)
+    assert case.adapter_result.trace.answer.content == text
+
+
 def _unavailable(kind):
     benchmark, original = fx._evaluated_case()
     if kind in ("timeout", "unobserved"):
@@ -73,10 +95,8 @@ def _unavailable(kind):
         )
     if kind in ("cancelled", "system_error"):
         return _evaluated(_artifact(benchmark, "25%", status=kind))
-    if kind in ("empty", "blank", "missing"):
-        return _evaluated(
-            _artifact(benchmark, {"empty": "", "blank": " \t\n", "missing": None}[kind])
-        )
+    if kind in _EMPTY:
+        return _evaluated(_artifact(benchmark, _EMPTY[kind]))
     return _evaluated(
         _artifact(benchmark, "25%", completeness=ObservationCompleteness(kind))
     )
@@ -87,9 +107,7 @@ def _unavailable(kind):
     [
         "timeout",
         "unobserved",
-        "empty",
-        "blank",
-        "missing",
+        *_EMPTY,
         "truncated",
         "partial",
         "unknown",
