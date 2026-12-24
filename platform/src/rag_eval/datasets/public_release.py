@@ -192,7 +192,7 @@ def publish_public_release(
     )
     destination = service.authoring_store.workspace(dataset_id)
     with (
-        service.authoring_store.mutation_lock,
+        service.authoring_store.mutation(dataset_id),
         TemporaryDirectory(dir=destination.parent) as temp,
     ):
         store = AuthoringWorkspaceStore(Path(temp))

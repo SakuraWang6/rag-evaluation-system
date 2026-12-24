@@ -343,7 +343,6 @@ class AuthoringWorkflow:
         self.ledger = AuthoringLedger(store)
         self.llm_configuration = llm_configuration
         self.secret_store = secret_store
-        self._candidate_mutation_lock: RLock = store.mutation_lock
         self._generation_job_locks_guard = Lock()
         self._generation_job_locks: dict[str, RLock] = {}
 
@@ -360,7 +359,7 @@ class AuthoringWorkflow:
         # Direct in-process integrations predating the HTTP CAS contract may
         # omit the value.  Public mutation requests always require it at the
         # request-model boundary; when supplied, the domain check is atomic
-        # with the subsequent mutation under ``_candidate_mutation_lock``.
+        # with the subsequent write under the dataset writer reservation.
         if expected_candidate_version is None:
             return
         if candidate.version != expected_candidate_version:
@@ -836,38 +835,44 @@ class AuthoringWorkflow:
         method: DiscoveryMethod = DiscoveryMethod.MANUAL,
         provider_metadata_value: dict[str, Any] | None = None,
         candidate_id: str | None = None,
+        citations: list[str] | None = None,
     ) -> QuestionCandidate:
-        self._require_analyzed(dataset)
-        target = self._require_generation_eligible_target(dataset, target_id)
-        if not question.strip():
-            raise AuthoringWorkflowError("question cannot be empty")
-        candidate_identifier = candidate_id or f"candidate-{uuid.uuid4().hex}"
-        candidate_path = self.store.candidate_path(
-            dataset.authoring_dataset_id, candidate_identifier
-        )
-        if candidate_path.is_file():
-            existing = self.get_candidate(dataset, candidate_identifier)
-            if existing.target_id != target.target_id:
-                raise AuthoringWorkflowError(
-                    "deterministic candidate ID belongs to a different target"
-                )
-            self._ensure_ledger_candidate(dataset, existing)
-            return existing
-        candidate = QuestionCandidate(
-            candidate_id=candidate_identifier,
-            target_id=target.target_id,
-            question=question.strip(),
-            language=language,
-            source_sha256=dataset.source.sha256,
-            canonical_digest=self._canonical_digest(dataset),
-            source_object_ids=target.primary_object_ids or target.source_object_ids,
-            generation_method=method,
-            provider_metadata=provider_metadata_value or {},
-        )
-        self._save_candidate(dataset, candidate)
-        self._create_ledger_case(dataset, candidate)
-        self._advance_state(dataset, AuthoringState.CANDIDATES_READY)
-        return candidate
+        """Commit the cited question and its first Case revision together."""
+        with self._editing(dataset) as current, self.store.decision(dataset.authoring_dataset_id):
+            target = self._require_generation_eligible_target(current, target_id)
+            if not question.strip():
+                raise AuthoringWorkflowError("question cannot be empty")
+            candidate_identifier = candidate_id or f"candidate-{uuid.uuid4().hex}"
+            candidate_path = self.store.candidate_path(
+                current.authoring_dataset_id, candidate_identifier
+            )
+            if candidate_path.is_file():
+                existing = self.get_candidate(current, candidate_identifier)
+                if existing.target_id != target.target_id:
+                    raise AuthoringWorkflowError(
+                        "deterministic candidate ID belongs to a different target"
+                    )
+                self._ensure_ledger_candidate(current, existing)
+                return existing
+            primary = target.primary_object_ids or target.source_object_ids
+            references = primary if citations is None else citations
+            if not references or not set(references).issubset(primary):
+                raise AuthoringWorkflowError("question must cite its current target")
+            candidate = QuestionCandidate(
+                candidate_id=candidate_identifier,
+                target_id=target.target_id,
+                question=question.strip(),
+                language=language,
+                source_sha256=current.source.sha256,
+                canonical_digest=self._canonical_digest(current),
+                source_object_ids=references,
+                generation_method=method,
+                provider_metadata=provider_metadata_value or {},
+            )
+            self._save_candidate(current, candidate)
+            self._create_ledger_case(current, candidate)
+            self._advance_state(current, AuthoringState.CANDIDATES_READY)
+            return candidate
 
     def generate_question(
         self,
@@ -888,7 +893,8 @@ class AuthoringWorkflow:
         direct-evidence targets.  It never approves or freezes the result.
         """
 
-        target = self._require_generation_eligible_target(dataset, target_id)
+        with self._editing(dataset) as current:
+            target = self._require_generation_eligible_target(current, target_id)
         records = {
             str(record["object_id"]): record
             for record in self._records(dataset.authoring_dataset_id)
@@ -923,7 +929,11 @@ class AuthoringWorkflow:
             question = value.get("question")
             if not isinstance(question, str) or not question.strip():
                 raise AuthoringWorkflowError("question proposal is missing a question")
-            if not isinstance(citations, list) or not all(isinstance(item, str) for item in citations):
+            if (
+                not isinstance(citations, list)
+                or not citations
+                or not all(isinstance(item, str) for item in citations)
+            ):
                 raise AuthoringWorkflowError("question proposal must cite canonical object IDs")
             if not set(citations).issubset(set(primary_ids)):
                 raise AuthoringWorkflowError("question proposal cites objects outside its frozen target")
@@ -953,18 +963,15 @@ class AuthoringWorkflow:
                 "task": "question_generation",
             }
             method = DiscoveryMethod.RULE
-        candidate = self.create_question(
+        return self.create_question(
             dataset,
             target_id=target_id,
             question=question,
             method=method,
             provider_metadata_value=metadata,
             candidate_id=candidate_id,
+            citations=citations,
         )
-        candidate = candidate.model_copy(update={"source_object_ids": citations})
-        self._save_candidate(dataset, candidate)
-        self._revise_ledger_case(dataset, candidate, reason="record generated question citations")
-        return candidate
 
     def generate_question_and_answer(
         self,
@@ -1857,7 +1864,7 @@ class AuthoringWorkflow:
         makes repeated UI actions idempotent and avoids duplicate history rows.
         """
 
-        with self._candidate_mutation_lock:
+        with self.store.mutation(dataset.authoring_dataset_id):
             dataset = self.store.get(dataset.authoring_dataset_id)
             self._require_editable(dataset)
             candidate = self.get_candidate(dataset, candidate_id)
@@ -2154,7 +2161,7 @@ class AuthoringWorkflow:
         remote_consent: bool = False,
         timeout_seconds: float = 120.0,
     ) -> AuthoringQualityAssessmentJob:
-        with self.store.mutation_lock:
+        with self.store.mutation(dataset.authoring_dataset_id):
             return self._create_quality_assessment_job_locked(
                 dataset,
                 candidate_ids=candidate_ids,
@@ -2502,7 +2509,7 @@ class AuthoringWorkflow:
     ) -> QuestionCandidate:
         """Apply one review decision against an explicitly read candidate version."""
 
-        with self._candidate_mutation_lock, self.store.decision(dataset.authoring_dataset_id):
+        with self.store.decision(dataset.authoring_dataset_id):
             return self._review_locked(
                 dataset,
                 candidate_id=candidate_id,
@@ -2675,7 +2682,7 @@ class AuthoringWorkflow:
         visible state.
         """
 
-        with self.store.mutation_lock:
+        with self.store.mutation(dataset.authoring_dataset_id):
             return self._create_discovery_job_locked(
                 dataset,
                 provider=provider,
@@ -2992,7 +2999,7 @@ class AuthoringWorkflow:
         can reconnect to the same job and inspect every target's outcome.
         """
 
-        with self.store.mutation_lock:
+        with self.store.mutation(dataset.authoring_dataset_id):
             return self._create_generation_job_locked(
                 dataset,
                 target_ids=target_ids,
@@ -3594,24 +3601,6 @@ class AuthoringWorkflow:
             draft=draft,
             actor=self.ledger.actor_from_candidate(candidate),
             reason="create Case draft from DOCX Authoring question",
-        )
-
-    def _revise_ledger_case(self, dataset: AuthoringDataset, candidate: QuestionCandidate, *, reason: str) -> None:
-        self._ensure_ledger_candidate(dataset, candidate)
-        case_id = self.ledger.case_id_for_candidate(candidate.candidate_id)
-        current = self.ledger.current_case(dataset.authoring_dataset_id, case_id)
-        draft = self.ledger.case_draft_from_candidate(
-            dataset,
-            candidate,
-            case_id=case_id,
-            origin=current.draft.origin,
-        )
-        self.ledger.revise_case(
-            dataset,
-            case_id=case_id,
-            draft=draft,
-            actor=self.ledger.actor_from_candidate(candidate),
-            reason=reason,
         )
 
     def _record_ledger_resolution(
@@ -4649,7 +4638,8 @@ class AuthoringWorkflow:
 
         if target.capability in {"cross_section_relation", "negative_candidate"} or "multi_hop" in target.capability:
             raise AuthoringWorkflowError("this target requires a model or human-authored question")
-        source = [records[item] for item in target.source_object_ids if item in records]
+        citations = target.primary_object_ids or target.source_object_ids
+        source = [records[item] for item in citations if item in records]
         if not source:
             raise AuthoringWorkflowError("rule fallback target has no canonical source")
         table_cells = [item for item in source if item.get("object_type") in {"cell", "logical_cell"}]
@@ -4664,7 +4654,7 @@ class AuthoringWorkflow:
                 question = f"文档表格中“{label}”对应的内容是什么？"
             else:
                 question = "文档表格中该项对应的内容是什么？"
-            return question, list(target.source_object_ids)
+            return question, list(citations)
 
         primary = next(
             (item for item in source if item.get("object_type") in {"block", "text_span"}),
@@ -4677,7 +4667,7 @@ class AuthoringWorkflow:
         topic = re.sub(r"^(?:[一二三四五六七八九十0-9]+[、.．])\s*", "", topic)
         topic = re.sub(r"(?:为|是|有|包括|达到|采用|使用).*$", "", topic).strip()
         topic = topic[:28].strip(" ，,。；;") or "相关事项"
-        return f"关于“{topic}”，文档如何说明？", list(target.source_object_ids)
+        return f"关于“{topic}”，文档如何说明？", list(citations)
 
     def _rule_answer_evidence_proposal(
         self,

@@ -405,7 +405,7 @@ class AuthoringLedger:
     def ensure_dataset(self, dataset: AuthoringDataset, *, actor: str = "authoring-system") -> None:
         root = self._root(dataset.authoring_dataset_id)
         dataset_path = root / "dataset.json"
-        if not dataset_path.exists():
+        if not self.store.exists(dataset_path):
             value = DatasetLedgerRecord(
                 dataset_id=dataset.authoring_dataset_id,
                 source_digest=dataset.source.sha256,

@@ -42,7 +42,7 @@ def staged_import(
 def publication_lock(target: FormalDatasetReleaseService) -> Iterator[None]:
     """Serialize destination checks and installs across independent CLIs."""
     path = target.releases.root / ".public-import.lock"
-    with target.authoring_store.mutation_lock, exclusive_writer(path):
+    with exclusive_writer(path):
         yield
 
 

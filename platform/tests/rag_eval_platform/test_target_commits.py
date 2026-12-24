@@ -13,7 +13,9 @@ import pytest
 from fastapi.testclient import TestClient
 from rag_eval.api import create_app
 from rag_eval.authoring.models import (
+    AnalysisJobPhase,
     AuthoringDataset,
+    AuthoringState,
     DiscoveryJobPhase,
     DiscoveryJobStatus,
     DiscoveryMethod,
@@ -314,3 +316,23 @@ def test_target_review_and_concurrent_correction_both_survive(
         superseded, successor = correction.result(timeout=10)
     latest = flow.list_targets(dataset)
     assert admitted in latest and superseded in latest and successor in latest
+
+
+@pytest.mark.parametrize("aborted", [False, True])
+def test_synchronous_analysis_cannot_reopen_an_archived_workspace(
+    tmp_path: Path, aborted: bool
+) -> None:
+    authoring = AuthoringService(tmp_path)
+    dataset_id = authoring.upload_docx(
+        filename="archived.docx", payload=mini_docx()
+    ).authoring_dataset_id
+
+    def during_analysis(phase: AnalysisJobPhase, detail: str) -> None:
+        if phase == AnalysisJobPhase.SAVING:
+            AuthoringService(tmp_path).archive(dataset_id)
+            if aborted:
+                raise ValueError("analysis aborted")
+
+    with pytest.raises(ValueError, match="analysis aborted" if aborted else "changed"):
+        authoring.analyze(dataset_id, on_progress=during_analysis)
+    assert authoring.get(dataset_id).state == AuthoringState.ARCHIVED

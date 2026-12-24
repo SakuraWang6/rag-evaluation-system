@@ -344,3 +344,26 @@ def test_remote_discovery_honors_the_requested_timeout(tmp_path, upstream):
         finally:
             upstream.resume.set()
     assert response.status_code == 504 and "provider_timeout" in response.text
+
+
+def test_question_reply_cannot_create_a_candidate_after_archive(tmp_path, upstream):
+    client, root, target, _ = _compatible(tmp_path, upstream)
+    upstream.responses.append(_chat(_question(target)))
+    upstream.resume.clear()
+    url = f"{root}/candidates"
+    before = client.get(url)
+    assert before.status_code == 200
+    with ThreadPoolExecutor() as pool:
+        generation = pool.submit(
+            client.post, f"{url}/generate", json={**REMOTE, "target_id": target.target_id}
+        )
+        try:
+            assert upstream.handling.wait(5)
+            archive = client.post(f"{root}/archive")
+            assert archive.status_code == 200, archive.text
+        finally:
+            upstream.resume.set()
+        reply = generation.result(timeout=5)
+    assert reply.status_code in {400, 409} and "editable" in reply.text
+    assert client.get(url).json() == before.json()
+    assert client.get(root).json()["state"] == "archived"

@@ -128,12 +128,6 @@ class AuthoringWorkspaceStore:
     def __init__(self, root: Path) -> None:
         self.root = root
         self.root.mkdir(parents=True, exist_ok=True)
-        # Authoring deliberately spans several immutable-ledger and mutable
-        # projection files.  A single process-local transaction boundary keeps
-        # review/publication decisions from interleaving those writes.  The
-        # lock lives on the shared store so AuthoringService, Workflow, and the
-        # publication route all coordinate on the same boundary.
-        self.mutation_lock = threading.RLock()
         self._local = threading.local()
         self._journals = root / ".pending"
         self._recover_publication: Callable[[str], None] | None = None

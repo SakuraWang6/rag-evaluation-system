@@ -120,6 +120,20 @@ class AuthoringService:
             if should_interrupt is not None and should_interrupt():
                 raise AnalysisInterrupted("document analysis was interrupted")
 
+        def commit(outcome: AuthoringDataset) -> AuthoringDataset:
+            # Parsing and model-free analysis happen outside the writer. A
+            # delayed success or failure must never undo a concurrent archive.
+            with self.store.decision(authoring_dataset_id):
+                current = self.store.get(authoring_dataset_id)
+                if current != dataset:
+                    if outcome.state == AuthoringState.ANALYZED:
+                        raise ValueError("workspace changed during analysis")
+                    return current
+                saved = self.store.save(outcome)
+                if saved.state == AuthoringState.ANALYZED:
+                    self.workflow.ledger.ensure_dataset(saved)
+                return saved
+
         try:
             checkpoint()
             if on_progress is not None:
@@ -150,7 +164,7 @@ class AuthoringService:
                     "正在保存解析结果和诊断信息。",
                 )
             checkpoint()
-            analyzed = self.store.save(
+            return commit(
                 dataset.model_copy(
                     update={
                         "source": source,
@@ -184,10 +198,8 @@ class AuthoringService:
                     }
                 )
             )
-            self.workflow.ledger.ensure_dataset(analyzed)
-            return analyzed
         except (AnalysisCancelled, AnalysisInterrupted):
-            self.store.save(
+            commit(
                 dataset.model_copy(
                     update={
                         "source": source,
@@ -199,7 +211,7 @@ class AuthoringService:
             raise
         except Exception as exc:
             detail = str(exc).strip() or exc.__class__.__name__
-            self.store.save(
+            commit(
                 dataset.model_copy(
                     update={
                         "source": source,
@@ -218,7 +230,7 @@ class AuthoringService:
             raise AnalysisCancelled("document analysis was cancelled")
 
     def create_analysis_job(self, authoring_dataset_id: str) -> AuthoringAnalysisJob:
-        with self.store.mutation_lock:
+        with self.store.mutation(authoring_dataset_id):
             return self._create_analysis_job_locked(authoring_dataset_id)
 
     def _create_analysis_job_locked(
@@ -280,7 +292,7 @@ class AuthoringService:
     def cancel_analysis_job(
         self, authoring_dataset_id: str, *, job_id: str
     ) -> AuthoringAnalysisJob:
-        with self.store.mutation_lock:
+        with self.store.mutation(authoring_dataset_id):
             return self._cancel_analysis_job_locked(
                 authoring_dataset_id, job_id=job_id
             )
@@ -322,7 +334,7 @@ class AuthoringService:
     def retry_analysis_job(
         self, authoring_dataset_id: str, *, job_id: str
     ) -> AuthoringAnalysisJob:
-        with self.store.mutation_lock:
+        with self.store.mutation(authoring_dataset_id):
             job = self.get_analysis_job(authoring_dataset_id, job_id)
             if job.state not in {
                 AnalysisJobStatus.FAILED,
@@ -371,7 +383,7 @@ class AuthoringService:
     ) -> AuthoringAnalysisJob:
         """Run after per-job serialization; cancellation remains concurrent."""
 
-        with self.store.mutation_lock:
+        with self.store.mutation(authoring_dataset_id):
             job = self.get_analysis_job(authoring_dataset_id, job_id)
             if job.state in {
                 AnalysisJobStatus.COMPLETED,
@@ -401,13 +413,11 @@ class AuthoringService:
             )
 
         def cancelled() -> bool:
-            with self.store.mutation_lock:
-                return self.get_analysis_job(
-                    authoring_dataset_id, job_id
-                ).cancel_requested
+            # Job files are atomically replaced. A parser checkpoint only reads.
+            return self.get_analysis_job(authoring_dataset_id, job_id).cancel_requested
 
         def progress(phase: AnalysisJobPhase, detail: str) -> None:
-            with self.store.mutation_lock:
+            with self.store.mutation(authoring_dataset_id):
                 current = self.get_analysis_job(authoring_dataset_id, job_id)
                 if current.cancel_requested:
                     raise AnalysisCancelled("document analysis was cancelled")
@@ -429,7 +439,7 @@ class AuthoringService:
                 should_interrupt=should_interrupt,
             )
         except AnalysisInterrupted:
-            with self.store.mutation_lock:
+            with self.store.mutation(authoring_dataset_id):
                 current = self.get_analysis_job(authoring_dataset_id, job_id)
                 interrupted_at = datetime.now(UTC)
                 return self._save_analysis_job(
@@ -450,7 +460,7 @@ class AuthoringService:
                     )
                 )
         except AnalysisCancelled:
-            with self.store.mutation_lock:
+            with self.store.mutation(authoring_dataset_id):
                 current = self.get_analysis_job(authoring_dataset_id, job_id)
                 completed_at = datetime.now(UTC)
                 return self._save_analysis_job(
@@ -466,7 +476,7 @@ class AuthoringService:
                     )
                 )
         except Exception as exc:  # noqa: BLE001 - persist unexpected parser failures so the job can be retried
-            with self.store.mutation_lock:
+            with self.store.mutation(authoring_dataset_id):
                 current = self.get_analysis_job(authoring_dataset_id, job_id)
                 completed_at = datetime.now(UTC)
                 detail = str(exc).strip() or exc.__class__.__name__
@@ -483,7 +493,7 @@ class AuthoringService:
                         }
                     )
                 )
-        with self.store.mutation_lock:
+        with self.store.mutation(authoring_dataset_id):
             current = self.get_analysis_job(authoring_dataset_id, job_id)
             completed_at = datetime.now(UTC)
             detail = (

@@ -1663,7 +1663,7 @@ def create_app(
             # active-job check therefore protects both sides of the freeze:
             # no queued/running writer can already exist and none can be
             # enqueued between the check and FORMAL_RELEASED transition.
-            with authoring.store.mutation_lock, authoring.store.mutation(authoring_dataset_id):
+            with authoring.store.mutation(authoring_dataset_id):
                 dataset = authoring.get(authoring_dataset_id)
                 if dataset.state in {AuthoringState.ARCHIVED, AuthoringState.DELETED}:
                     raise HTTPException(status_code=409, detail="archived workspaces cannot be published")
