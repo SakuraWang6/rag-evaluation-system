@@ -360,6 +360,8 @@ class PlatformService:
             raise NewRunAdmissionError(
                 "immutable Benchmark Releases are unavailable in this Platform mode"
             )
+        if not experiment.dataset_release_id:
+            raise NewRunAdmissionError("a Benchmark Release is required for execution")
         self.require_active_release(experiment.dataset_release_id)
         try:
             benchmark = self.formal_datasets.resolve_native_benchmark(
