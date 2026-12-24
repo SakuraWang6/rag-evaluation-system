@@ -216,3 +216,21 @@ def test_required_workflow_pins_one_local_toolchain_baseline() -> None:
 
     for section in REQUIRED_PYTEST_SECTIONS:
         assert baseline[section]["python"] == "3.11.15"
+
+
+def test_worker_smoke_provisions_and_selects_python_before_first_use() -> None:
+    workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    steps = workflow["jobs"]["worker-smoke"]["steps"]
+    first_use = next(
+        i
+        for i, step in enumerate(steps)
+        if "ci/run_worker_smoke.py" in step.get("run", "")
+    )
+    # setup-uv selects UV_PYTHON even on a cold runner without that interpreter.
+    versions = {
+        step["uses"].partition("@")[0]: step.get("with", {}).get("python-version")
+        for step in steps[:first_use]
+        if "uses" in step and "if" not in step
+    }
+    assert versions.get("actions/setup-python") == "${{ env.PYTHON_BASELINE }}"
+    assert versions.get("astral-sh/setup-uv") == "${{ env.PYTHON_BASELINE }}"
