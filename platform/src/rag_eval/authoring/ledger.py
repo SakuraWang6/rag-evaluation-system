@@ -21,16 +21,15 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from rag_eval.authoring.models import (
     AnswerEvidenceCandidate,
+    ApprovedCase,
     AuthoringDataset,
     CandidateState,
     DiscoveryMethod,
     QuestionCandidate,
 )
-from rag_eval.authoring.storage import AuthoringWorkspaceStore
 from rag_eval.authoring.quality import CandidateQualityAssessment
-from rag_eval.storage.atomic import atomic_write_json
+from rag_eval.authoring.storage import AuthoringWorkspaceStore
 from rag_eval.storage.ids import safe_id
-
 
 LEDGER_SCHEMA_VERSION = "authoring-ledger/2.0"
 
@@ -41,6 +40,11 @@ class LedgerError(ValueError):
 
 class LedgerModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class ApprovalReceipt(LedgerModel):
+    request_digest: str = Field(pattern=r"^[a-f0-9]{64}$")
+    member: ApprovedCase
 
 
 class LifecycleState(StrEnum):
@@ -826,15 +830,15 @@ class AuthoringLedger:
 
     def case_history(self, dataset_id: str, case_id: str) -> list[CaseRevision]:
         root = self._root(dataset_id) / "cases" / safe_id(case_id)
-        return [CaseRevision.model_validate_json(path.read_text(encoding="utf-8")) for path in sorted(root.glob("*.json"))]
+        return list(self.store.models(root, CaseRevision))
 
     def gold_history(self, dataset_id: str, gold_id: str) -> list[GoldRevision]:
         root = self._root(dataset_id) / "gold" / safe_id(gold_id)
-        return [GoldRevision.model_validate_json(path.read_text(encoding="utf-8")) for path in sorted(root.glob("*.json"))]
+        return list(self.store.models(root, GoldRevision))
 
     def document_history(self, dataset_id: str) -> list[DocumentRevision]:
         root = self._root(dataset_id) / "documents"
-        return [DocumentRevision.model_validate_json(path.read_text(encoding="utf-8")) for path in sorted(root.glob("*.json"))]
+        return list(self.store.models(root, DocumentRevision))
 
     def get_document_revision(self, dataset_id: str, revision_id: str) -> DocumentRevision:
         for item in self.document_history(dataset_id):
@@ -896,25 +900,44 @@ class AuthoringLedger:
         return AuthoringRelease.model_validate_json(path.read_text(encoding="utf-8"))
 
     def list_reviews(self, dataset_id: str) -> list[Review]:
-        return [Review.model_validate_json(path.read_text(encoding="utf-8")) for path in sorted((self._root(dataset_id) / "reviews").glob("*.json"))]
+        return list(self.store.models(self._root(dataset_id) / "reviews", Review))
 
     def reviews_for(self, dataset_id: str, revision_id: str) -> list[Review]:
         return [item for item in self.list_reviews(dataset_id) if item.reviewed_revision_id == revision_id]
 
     def list_adjudications(self, dataset_id: str) -> list[Adjudication]:
-        return [Adjudication.model_validate_json(path.read_text(encoding="utf-8")) for path in sorted((self._root(dataset_id) / "adjudications").glob("*.json"))]
+        return list(self.store.models(self._root(dataset_id) / "adjudications", Adjudication))
+
+    def record_member(self, dataset_id: str, member: ApprovedCase, digest: str) -> None:
+        self._append(
+            self.store.approved_path(dataset_id, member.case_id),
+            ApprovalReceipt(request_digest=digest, member=member),
+        )
+
+    def list_members(self, dataset_id: str) -> list[ApprovedCase]:
+        root = self.store.workspace(dataset_id) / "ledger" / "approved"
+        return [receipt.member for receipt in self.store.models(root, ApprovalReceipt)]
+
+    def matches_approval(
+        self, dataset_id: str, case_id: str, candidate: QuestionCandidate, digest: str
+    ) -> bool:
+        path = self.store.approved_path(dataset_id, case_id)
+        if not path.is_file():
+            return False
+        receipt = self.store.load_model(path, ApprovalReceipt)
+        return receipt.request_digest == digest and receipt.member.candidate == candidate
 
     def list_approvals(self, dataset_id: str) -> list[Approval]:
-        return [Approval.model_validate_json(path.read_text(encoding="utf-8")) for path in sorted((self._root(dataset_id) / "approvals").glob("*.json"))]
+        return list(self.store.models(self._root(dataset_id) / "approvals", Approval))
 
     def list_invalidations(self, dataset_id: str) -> list[Invalidation]:
-        return [Invalidation.model_validate_json(path.read_text(encoding="utf-8")) for path in sorted((self._root(dataset_id) / "invalidations").glob("*.json"))]
+        return list(self.store.models(self._root(dataset_id) / "invalidations", Invalidation))
 
     def list_supersessions(self, dataset_id: str) -> list[Supersession]:
-        return [Supersession.model_validate_json(path.read_text(encoding="utf-8")) for path in sorted((self._root(dataset_id) / "supersessions").glob("*.json"))]
+        return list(self.store.models(self._root(dataset_id) / "supersessions", Supersession))
 
     def list_events(self, dataset_id: str) -> list[LedgerEvent]:
-        return [LedgerEvent.model_validate_json(path.read_text(encoding="utf-8")) for path in sorted((self._root(dataset_id) / "events").glob("*.json"))]
+        return list(self.store.models(self._root(dataset_id) / "events", LedgerEvent))
 
     def project_existing_candidate(self, dataset: AuthoringDataset, candidate: QuestionCandidate) -> tuple[CaseRevision, GoldRevision | None]:
         """One-time, non-destructive projection of existing Authoring files into the ledger."""
@@ -1114,11 +1137,12 @@ class AuthoringLedger:
 
     def _revision_by_id(self, dataset_id: str, target_kind: TargetKind, revision_id: str) -> CaseRevision | GoldRevision:
         root_name = "cases" if target_kind == TargetKind.CASE else "gold"
-        model: type[CaseRevision] | type[GoldRevision] = CaseRevision if target_kind == TargetKind.CASE else GoldRevision
-        for path in (self._root(dataset_id) / root_name).glob("*/*.json"):
-            value = model.model_validate_json(path.read_text(encoding="utf-8"))
-            if (value.case_revision_id if isinstance(value, CaseRevision) else value.gold_revision_id) == revision_id:
-                return value
+        model: type[CaseRevision | GoldRevision] = CaseRevision if target_kind == TargetKind.CASE else GoldRevision
+        for folder in (self._root(dataset_id) / root_name).iterdir():
+            for value in self.store.models(folder, model):
+                current = value.case_revision_id if isinstance(value, CaseRevision) else value.gold_revision_id
+                if current == revision_id:
+                    return value
         raise LedgerError("unknown ledger revision")
 
     @staticmethod
@@ -1145,9 +1169,9 @@ class AuthoringLedger:
         return self._root(dataset_id) / "documents" / f"{revision:06d}.json"
 
     def _append(self, path: Path, value: LedgerModel) -> None:
-        if path.exists():
+        if self.store.exists(path):
             raise LedgerError(f"immutable ledger path already exists: {path.name}")
-        atomic_write_json(path, value.model_dump(mode="json"))
+        self.store.save_model(path, value)
 
     def _event(
         self,

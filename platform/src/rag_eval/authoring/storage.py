@@ -9,7 +9,8 @@ import shutil
 import threading
 import uuid
 import zipfile
-from contextlib import AbstractContextManager
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, TypeVar
@@ -17,6 +18,7 @@ from typing import Any, TypeVar
 from pydantic import BaseModel
 
 from rag_eval.authoring.canonical import CANONICALIZER_VERSION
+from rag_eval.authoring.commit import WorkspaceCommit
 from rag_eval.authoring.models import AuthoringDataset, AuthoringState, SourceManifest
 from rag_eval.storage.atomic import (
     atomic_write_bytes,
@@ -44,7 +46,6 @@ WORKSPACE_DIRECTORIES = (
     "targets",
     "candidates",
     "reviews",
-    "approved",
     "ledger",
     "diagnostics",
     "generation-jobs",
@@ -133,10 +134,46 @@ class AuthoringWorkspaceStore:
         # lock lives on the shared store so AuthoringService, Workflow, and the
         # publication route all coordinate on the same boundary.
         self.mutation_lock = threading.RLock()
+        self._local = threading.local()
+        self._journals = root / ".pending"
+        for journal in self._journals.glob("*.json"):
+            with self.mutation(journal.stem):
+                pass
 
-    def mutation(self, dataset_id: str) -> AbstractContextManager[None]:
-        """Keep the reservation independent of workspace creation and removal."""
-        return exclusive_writer(self.root / ".locks" / f"{safe_id(dataset_id)}.sqlite")
+    @contextmanager
+    def mutation(self, dataset_id: str) -> Iterator[None]:
+        """Complete any interrupted decision before admitting another writer."""
+        key = safe_id(dataset_id)
+        with exclusive_writer(self.root / ".locks" / f"{key}.sqlite"):
+            journal = self._journals / f"{key}.json"
+            if journal.is_file():
+                WorkspaceCommit.model_validate_json(journal.read_bytes()).install(
+                    self.workspace(key), journal
+                )
+            yield
+
+    @contextmanager
+    def decision(self, dataset_id: str) -> Iterator[None]:
+        """Accumulate a synchronous decision in memory until validation passes."""
+        with self.mutation(dataset_id):
+            workspace = self.workspace(dataset_id)
+            if self._writes is not None:
+                raise RuntimeError("cannot nest authoring decisions")
+            writes: dict[Path, BaseModel] = {}
+            self._local.writes = writes
+            try:
+                yield
+            finally:
+                del self._local.writes
+            if writes:
+                commit = WorkspaceCommit.prepare(workspace, writes)
+                journal = self._journals / f"{dataset_id}.json"
+                atomic_write_json(journal, commit.model_dump(mode="json"))
+                commit.install(workspace, journal)
+
+    @property
+    def _writes(self) -> dict[Path, BaseModel] | None:
+        return getattr(self._local, "writes", None)
 
     def workspace(self, authoring_dataset_id: str) -> Path:
         identifier = safe_id(authoring_dataset_id)
@@ -203,7 +240,7 @@ class AuthoringWorkspaceStore:
         if not workspace.is_dir():
             raise FileNotFoundError(dataset.authoring_dataset_id)
         current = dataset.model_copy(update={"updated_at": datetime.now(UTC)})
-        atomic_write_json(workspace / "authoring.json", current.model_dump(mode="json"))
+        self.save_model(workspace / "authoring.json", current)
         return current
 
     def delete_archived(self, authoring_dataset_id: str) -> None:
@@ -310,15 +347,31 @@ class AuthoringWorkspaceStore:
         return self.workspace(authoring_dataset_id) / "reviews" / f"{safe_id(review_id)}.json"
 
     def approved_path(self, authoring_dataset_id: str, case_id: str) -> Path:
-        return self.workspace(authoring_dataset_id) / "approved" / f"{safe_id(case_id)}.json"
+        return self.workspace(authoring_dataset_id) / "ledger" / "approved" / f"{safe_id(case_id)}.json"
+
+    def exists(self, path: Path) -> bool:
+        return (self._writes is not None and path in self._writes) or path.exists()
+
+    def models(self, root: Path, model: type[ModelT]) -> Iterator[ModelT]:
+        """Include validated, not-yet-installed revisions in an active decision."""
+        paths = set(root.glob("*.json"))
+        if self._writes:
+            paths.update(path for path in self._writes if path.parent == root)
+        for path in sorted(paths):
+            yield self.load_model(path, model)
 
     def save_model(self, path: Path, value: BaseModel) -> None:
         workspace = self.workspace_from_path(path)
         if not workspace.is_dir():
             raise FileNotFoundError(workspace.name)
-        atomic_write_json(path, value.model_dump(mode="json"))
+        if self._writes is not None:
+            self._writes[path] = value
+        else:
+            atomic_write_json(path, value.model_dump(mode="json"))
 
     def load_model(self, path: Path, model: type[ModelT]) -> ModelT:
+        if self._writes is not None and path in self._writes:
+            return model.model_validate(self._writes[path])
         if not path.is_file():
             raise FileNotFoundError(path.name)
         return model.model_validate_json(path.read_text(encoding="utf-8"))

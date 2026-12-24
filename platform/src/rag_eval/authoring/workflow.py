@@ -2513,7 +2513,7 @@ class AuthoringWorkflow:
     ) -> QuestionCandidate:
         """Apply one review decision against an explicitly read candidate version."""
 
-        with self._candidate_mutation_lock:
+        with self._candidate_mutation_lock, self.store.decision(dataset.authoring_dataset_id):
             return self._review_locked(
                 dataset,
                 candidate_id=candidate_id,
@@ -2549,7 +2549,22 @@ class AuthoringWorkflow:
         if not reviewer.strip():
             raise AuthoringWorkflowError("reviewer is required")
         reviewer_identity = reviewer.strip()
+        case_id = f"case-{candidate.candidate_id.removeprefix('candidate-')}"
+        digest = _json_digest({
+            "candidate": candidate_id,
+            "version": expected_candidate_version,
+            "decision": decision,
+            "reviewer": reviewer_identity,
+            "note": note,
+            "question": edited_question,
+            "resolution": edited_resolution.model_dump(mode="json") if edited_resolution else None,
+            "quality": quality_decision.model_dump(mode="json") if quality_decision else None,
+        })
         if candidate.state == CandidateState.APPROVED:
+            if self.ledger.matches_approval(
+                dataset.authoring_dataset_id, case_id, candidate, digest
+            ):
+                return candidate
             raise CandidateConflictError(
                 "approved candidates are immutable; create a new candidate for a revision"
             )
@@ -2579,14 +2594,14 @@ class AuthoringWorkflow:
             approved = candidate.model_copy(update={"state": CandidateState.APPROVED})
             self._save_candidate(dataset, approved)
             approved_case = ApprovedCase(
-                case_id=f"case-{approved.candidate_id.removeprefix('candidate-')}",
+                case_id=case_id,
                 candidate_id=approved.candidate_id,
                 candidate_version=approved.version,
                 approved_at=datetime.now(UTC),
                 approved_by=reviewer.strip(),
                 candidate=approved,
             )
-            self.store.save_model(self.store.approved_path(dataset.authoring_dataset_id, approved_case.case_id), approved_case)
+            self.ledger.record_member(dataset.authoring_dataset_id, approved_case, digest)
             updated = approved
             self._advance_state(dataset, AuthoringState.APPROVED)
             edited_fields: list[str] = []
@@ -2647,8 +2662,7 @@ class AuthoringWorkflow:
         return [self.store.load_model(path, ReviewRecord) for path in sorted(root.glob("*.json"))]
 
     def list_approved(self, dataset: AuthoringDataset) -> list[ApprovedCase]:
-        root = self.store.workspace(dataset.authoring_dataset_id) / "approved"
-        return [self.store.load_model(path, ApprovedCase) for path in sorted(root.glob("*.json"))]
+        return self.ledger.list_members(dataset.authoring_dataset_id)
 
     def mark_formal_released(
         self, dataset: AuthoringDataset, *, release_id: str
@@ -4497,7 +4511,7 @@ class AuthoringWorkflow:
         preflighted before the authoritative snapshot is replaced.
         """
 
-        with self._editing(dataset) as dataset:
+        with self._editing(dataset) as current_dataset:
             normalized = [value.strip() for value in target_ids if value.strip()]
             if not normalized:
                 raise AuthoringWorkflowError("at least one target is required")
@@ -4508,7 +4522,7 @@ class AuthoringWorkflow:
             if not reviewer.strip() or not reason.strip():
                 raise AuthoringWorkflowError("target reviewer and reason are required")
 
-            targets = {item.target_id: item for item in self.list_targets(dataset)}
+            targets = {item.target_id: item for item in self.list_targets(current_dataset)}
             selected: list[BenchmarkTargetCandidate] = []
             for target_id in normalized:
                 target = targets.get(target_id)
@@ -4535,7 +4549,7 @@ class AuthoringWorkflow:
                 )
                 targets[target.target_id] = replacement
                 updated.append(replacement)
-            self._save_target_snapshot(dataset, [targets[key] for key in sorted(targets)])
+            self._save_target_snapshot(current_dataset, [targets[key] for key in sorted(targets)])
             return updated
 
     def create_target_revision(
@@ -4548,10 +4562,10 @@ class AuthoringWorkflow:
     ) -> tuple[BenchmarkTargetCandidate, BenchmarkTargetCandidate]:
         """Create a pending successor without rewriting terminal audit history."""
 
-        with self._editing(dataset) as dataset:
+        with self._editing(dataset) as current_dataset:
             if not reviewer.strip() or not reason.strip():
                 raise AuthoringWorkflowError("revision reviewer and reason are required")
-            targets = {item.target_id: item for item in self.list_targets(dataset)}
+            targets = {item.target_id: item for item in self.list_targets(current_dataset)}
             original = targets.get(target_id)
             if original is None:
                 raise AuthoringWorkflowError("unknown target ID")
@@ -4625,7 +4639,7 @@ class AuthoringWorkflow:
             )
             targets[original.target_id] = superseded
             targets[successor_id] = successor
-            self._save_target_snapshot(dataset, [targets[key] for key in sorted(targets)])
+            self._save_target_snapshot(current_dataset, [targets[key] for key in sorted(targets)])
             return superseded, successor
 
     @staticmethod
