@@ -42,6 +42,7 @@ class WorkerClient:
             trust_env=False,
         )
         self._health: WorkerHealthV2 | None = None
+        self._startup_health: WorkerHealthV2 | None = None
         self._gateway: ContextVar[dict[str, str] | None] = ContextVar(
             "worker_gateway", default=None
         )
@@ -69,13 +70,22 @@ class WorkerClient:
         self._health = health
         return health
 
+    @property
+    def startup_health(self) -> WorkerHealthV2:
+        """Return this client's successful readiness handshake. Use health() for live checks."""
+        if self._startup_health is None:
+            raise WorkerProtocolError("worker startup has not completed")
+        return self._startup_health
+
     def wait_until_ready(self, timeout: float = 10.0) -> WorkerHealthV2:
+        self._startup_health = None
         deadline = time.monotonic() + timeout
         last_error: Exception | None = None
         while time.monotonic() < deadline:
             try:
                 report = self.health()
                 if report.ready:
+                    self._startup_health = report
                     return report
                 last_error = WorkerProtocolError(
                     f"worker is not ready: {report.status}"

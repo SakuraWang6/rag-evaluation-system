@@ -145,7 +145,9 @@ def probe_worker(
             ExecutionRequest(command, uuid4().hex, root / "worker.log", source, work)
         )
         try:
-            return handle.client.health()
+            # Both providers wait for this one-use worker to become ready.
+            # Another /health would repeat native imports before stopping it.
+            return handle.client.startup_health
         finally:
             handle.stop()
 
