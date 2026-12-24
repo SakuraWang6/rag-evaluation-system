@@ -2,12 +2,16 @@ package io.rageval.controlplane;
 
 import static java.util.UUID.randomUUID;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.rageval.controlplane.jobs.ReportBarrier;
 import java.nio.file.Files;
+import java.time.Duration;
 import java.time.Instant;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -202,6 +206,114 @@ class StudyLifecycleTest extends GovernanceSupport {
         assertThat(count("SELECT count(*) FROM grant_arms")).isEqualTo(2);
         assertThat(count("SELECT count(*) FROM job_grants")).isOne();
         assertThat(jobs.claim("no-restart", 1)).isEmpty();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void independentApproverCanRetryOnlyTheStopAfterRevocationOrExpiry(boolean expired) throws Exception {
+        var registered = startPair();
+        String study = API + "studies/" + registered.required("study_id").asText();
+        UUID job = jdbc.queryForObject("""
+                SELECT job_id FROM eval_jobs JOIN study_arms USING(arm_id) WHERE arm_code='A'
+                """, UUID.class);
+        interrupt(job, "receipt", 1);
+        assertThat(change(job, "cancel", mapper.createObjectNode()).status()).isEqualTo(200);
+        var reason = mapper.createObjectNode().put("reason", "stop sealed comparison");
+        assertThat(write(OWNER, ROLE, study + "/cancel", reason, "cancel").status()).isEqualTo(200);
+        exhaustStopDeliveries(job);
+        UUID grant = jdbc.queryForObject("SELECT grant_id FROM sealed_test_grants", UUID.class);
+        if (expired) {
+            jdbc.update("UPDATE job_grants SET expires_at=now() WHERE grant_id=?", grant);
+        } else {
+            assertThat(write("reviewer", "approver", API + "grants/" + grant + "/revoke", reason, "revoke")
+                    .status()).isEqualTo(200);
+        }
+        assertThat(read(study).body().path("approval_status").asText()).isEqualTo(expired ? "EXPIRED" : "REVOKED");
+        assertThat(change(job, "resume", mapper.createObjectNode()).status()).isEqualTo(403);
+        assertThat(exchange("GET", JOBS + "/" + job + "/review", null, operator()).status()).isEqualTo(403);
+        retryReviewedStop(job);
+
+        ENGINE.start(home, port);
+        dispatcher.tick();
+        assertStopAudit(registered.required("registration_id").asText(), job);
+        assertThat(mapper.readTree(run(job).resolve("run-record.json").toFile())
+                .required("state").asText()).isEqualTo("cancelled");
+        assertThat(jobs.claim("no-restart", 1)).isEmpty();
+        assertThat(queries(job)).hasSize(1);
+    }
+
+    private void exhaustStopDeliveries(UUID job) {
+        // Advance only the retry clock after each failed request to the offline engine.
+        for (int failure = 1; failure < 5; failure++) {
+            int expected = failure;
+            await().pollInterval(Duration.ofMillis(25)).until(() -> {
+                dispatcher.tick();
+                return jdbc.update("UPDATE eval_runs SET stop_due_at=now() WHERE job_id=? AND stop_failures=?",
+                        job, expected) == 1;
+            });
+        }
+        await().until(() -> {
+            dispatcher.tick();
+            return exchange("GET", JOBS + "/" + job, null, operator()).body().has("stop_review_version");
+        });
+    }
+
+    private void retryReviewedStop(UUID job) throws Exception {
+        String path = JOBS + "/" + job;
+        var paused = exchange("GET", path, null, operator());
+        assertThat(paused.status()).isEqualTo(200);
+        var command = mapper.createObjectNode().put("reason", "checked stop only")
+                .put("stop_review_version", paused.body().required("stop_review_version").longValue());
+        var decision = new HashMap<>(operator());
+        decision.put("Idempotency-Key", "stop-after-loss");
+        decision.put("If-Match", paused.header("ETag"));
+        String retry = path + "/retry-stop";
+        assertStopRequiresCurrentVersion(retry, command, decision);
+        var oldReview = command.deepCopy().put("stop_review_version", 0);
+        assertThat(exchange("POST", retry, oldReview, decision).status()).isEqualTo(409);
+        for (var actor : List.of(headers(OWNER, ROLE), headers(OWNER, "approver"), headers("other", ROLE))) {
+            actor.put("If-Match", paused.header("ETag"));
+            actor.put("Idempotency-Key", "stop-after-loss");
+            var denied = exchange("POST", retry, command, actor);
+            assertThat(denied.status()).isEqualTo(403);
+            assertThat(denied.body().toString()).doesNotContain("stop_review_version", "run_id", "case_id");
+        }
+        var accepted = exchange("POST", retry, command, decision);
+        assertThat(accepted.status()).as(accepted.body().toString()).isEqualTo(200);
+        assertThat(accepted.body().required("status").asText()).isEqualTo("CANCELLED");
+        assertThat(accepted.body().toString()).doesNotContain("stop_review_version", "case_id", "receipt", "artifact");
+        var demoted = new HashMap<>(decision);
+        demoted.put("X-Role", ROLE);
+        assertThat(exchange("POST", retry, command, demoted).status()).isEqualTo(403);
+        assertStopRequiresCurrentVersion(retry, command, decision);
+        var replay = exchange("POST", retry, command, decision);
+        assertThat(replay.status()).as(replay.body().toString()).isEqualTo(200);
+        assertThat(replay.body()).isEqualTo(accepted.body());
+        assertThat(exchange("POST", retry, command.deepCopy().put("reason", "changed"), decision).status())
+                .isEqualTo(409);
+        assertThat(change(job, "retry-stop", command.deepCopy()).status()).isEqualTo(409);
+    }
+
+    private void assertStopRequiresCurrentVersion(String retry, ObjectNode command, Map<String, String> decision)
+            throws Exception {
+        var invalid = new HashMap<>(decision);
+        invalid.remove("If-Match");
+        assertThat(exchange("POST", retry, command, invalid).status()).isEqualTo(428);
+        invalid.put("If-Match", "\"job-v0\"");
+        assertThat(exchange("POST", retry, command, invalid).status()).isEqualTo(412);
+    }
+
+    private void assertStopAudit(String registration, UUID job) throws Exception {
+        String history = API + "audit-logs?registration_id=" + registration;
+        await().untilAsserted(() -> assertThat(exchange("GET", history + "&action=STOP_ACK", null, operator())
+                .body().at("/items/0/resource_id").asText()).isEqualTo(job.toString()));
+        var audit = exchange("GET", history + "&action=retry-stop", null, operator()).body();
+        assertThat(audit.toString()).doesNotContain("checked stop only");
+        assertThat(audit.required("items")).filteredOn(row -> "ALLOW".equals(row.path("decision").asText()))
+                .extracting(row -> row.required("actor_id").asText()).containsExactly("approver-1");
+        assertThat(audit.required("items")).filteredOn(row -> "DENY".equals(row.path("decision").asText()))
+                .extracting(row -> row.required("reason_code").asText())
+                .contains("JOB_FORBIDDEN", "STOP_REVIEW_REQUIRED", "PRECONDITION_FAILED", "IDEMPOTENCY_CONFLICT");
     }
 
     @Test

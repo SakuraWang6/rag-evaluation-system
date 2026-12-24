@@ -12,7 +12,10 @@ import java.time.Duration;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import okhttp3.mockwebserver.MockResponse;
+import okhttp3.mockwebserver.RecordedRequest;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.ApplicationContext;
@@ -106,12 +109,30 @@ class DispatchFairnessTest extends ManagedTestSupport {
     }
 
     @Test
-    void failingFirstPageCannotStarveTheNextStopOnRestart() throws Exception {
-        var plan = python.resolve("one");
+    void staleRunMarkerCannotAuthorizeAStopForAnActiveJob() throws Exception {
+        UUID id = submit(admit("one"));
+        var lease = jobs.claim("active", 1).orElseThrow();
+        jobs.bind(lease, runId(id));
+        // Fault injection: a stale Run alone must never stand in for a terminal Job.
+        jdbc.update("UPDATE eval_runs SET stop_due_at='infinity', stop_failures=5 WHERE job_id=?", id);
+        assertThat(job(id).has("stop_review_version")).isFalse();
+        var decision = mapper.createObjectNode().put("stop_review_version", 1);
+        var denied = change(id, "retry-stop", decision);
+        assertThat(denied.status()).isEqualTo(409);
+        assertThat(denied.body().path("code").asText()).isEqualTo("STOP_REVIEW_REQUIRED");
+        assertThat(jobs.active(lease)).isTrue();
+    }
+
+    private UUID queueThirtyThirdStop(ObjectNode plan) throws Exception {
         for (int i = 0; i < 32; i++) {
             cancelBoundRun(plan);
         }
-        var next = cancelBoundRun(plan);
+        return cancelBoundRun(plan);
+    }
+
+    @Test
+    void failingFirstPageCannotStarveTheNextStopOnRestart() throws Exception {
+        var next = queueThirtyThirdStop(python.resolve("one"));
         String path = "/internal/v1/executions/" + next + "/stop";
         respondToRequest((index, request) -> new MockResponse()
                 .setResponseCode(path.equals(request.getPath()) ? 200 : 503));
@@ -125,6 +146,93 @@ class DispatchFairnessTest extends ManagedTestSupport {
             assertThat(requests).extracting(r -> r.getPath()).containsOnlyOnce(path);
         }
         assertThat(job(next).path("status").asText()).isEqualTo("CANCELLED");
+    }
+
+    @Test
+    void slowStopsShareOneBoundAcrossTicksAndLeaveFreeWorkForAnotherReplica() throws Exception {
+        var plan = python.resolve("one");
+        String next = "/internal/v1/executions/" + queueThirtyThirdStop(plan) + "/stop";
+        String last = "/internal/v1/executions/" + cancelBoundRun(plan) + "/stop";
+        try (var first = replica(); var second = replica(); var engine = new SlowStops(next)) {
+            respondToRequest(engine::respond);
+            first.tick();
+            await().until(() -> engine.active.get() == 32);
+            var ordinary = submit(admit(plan, UUID.randomUUID(), null));
+            long start = System.nanoTime();
+            first.tick();
+            long handoffMs = Duration.ofNanos(engine.handoff.get(3, TimeUnit.SECONDS) - start).toMillis();
+            assertThat(job(ordinary).path("status").asText()).isEqualTo("PREPARING");
+            // Exercise both the periodic scan and the scan on lease completion.
+            var following = submit(admit(plan, UUID.randomUUID(), null));
+            var finished = mapper.createObjectNode().put("phase", "CANCELLED");
+            assertThat(callback(ordinary, "POST", "heartbeat", finished).status()).isEqualTo(200);
+            await().atMost(Duration.ofSeconds(3)).until(() -> {
+                first.tick();
+                return requests.stream().anyMatch(r -> r.getPath().equals("/internal/v1/executions/" + following));
+            });
+            assertThat(engine.peak.get()).isEqualTo(32);
+            assertThat(engine.nextStarted).isNotDone();
+
+            long free = System.nanoTime();
+            engine.releaseOne.complete(null);
+            await().pollInterval(Duration.ofMillis(25)).atMost(Duration.ofSeconds(3)).until(() -> {
+                CompletableFuture.allOf(CompletableFuture.runAsync(first::tick),
+                        CompletableFuture.runAsync(first::tick)).join();
+                return engine.nextStarted.isDone();
+            });
+            long nextMs = Duration.ofNanos(engine.nextStarted.join() - free).toMillis();
+            assertThat(engine.peak.get()).isEqualTo(32);
+            assertThat(requests).extracting(RecordedRequest::getPath).doesNotContain(last);
+            System.out.printf("Terminal stops peak=%d handoffMs=%d nextStopAfterReleaseMs=%d%n",
+                    engine.peak.get(), handoffMs, nextMs);
+            second.tick();
+            await().until(() -> requests.stream().anyMatch(r -> last.equals(r.getPath())));
+            assertThat(requests).extracting(RecordedRequest::getPath).containsOnlyOnce(next, last);
+        }
+    }
+
+    private static final class SlowStops implements AutoCloseable {
+        private final String next;
+        private final AtomicInteger active = new AtomicInteger();
+        private final AtomicInteger peak = new AtomicInteger();
+        private final CompletableFuture<Void> releaseOne = new CompletableFuture<>();
+        private final CompletableFuture<Void> releaseRest = new CompletableFuture<>();
+        private final CompletableFuture<Long> nextStarted = new CompletableFuture<>();
+        private final CompletableFuture<Long> handoff = new CompletableFuture<>();
+
+        SlowStops(String next) {
+            this.next = next;
+        }
+
+        MockResponse respond(int index, RecordedRequest request) {
+            String path = request.getPath();
+            if ("PUT".equals(request.getMethod())) {
+                handoff.complete(System.nanoTime());
+                String id = path.substring(path.lastIndexOf('/') + 1).replace("-", "");
+                return new MockResponse().setBody("{\"run_id\":\"" + id + "\"}");
+            }
+            if (request.getBodySize() == 0) {
+                // An already fenced handoff can trigger a separate, epoch-only signal.
+                return new MockResponse().setResponseCode(204);
+            }
+            peak.accumulateAndGet(active.incrementAndGet(), Math::max);
+            try {
+                if (path.equals(next)) {
+                    nextStarted.complete(System.nanoTime());
+                }
+                (index == 1 ? releaseOne : releaseRest).join();
+                return new MockResponse().setResponseCode(index <= 32 ? 503 : 204);
+            } finally {
+                active.decrementAndGet();
+            }
+        }
+
+        @Override
+        public void close() {
+            releaseOne.complete(null);
+            releaseRest.complete(null);
+            await().during(Duration.ofMillis(250)).until(() -> active.get() == 0);
+        }
     }
 
     @Test

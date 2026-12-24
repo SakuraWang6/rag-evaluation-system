@@ -132,9 +132,10 @@ class JobsController {
                         WHERE principal_id = ? AND operation = ? AND key_digest = ?
                         """, actor.id(), operation, keyDigest);
                 require(requestDigest.equals(prior.get("request_digest")), 409, "IDEMPOTENCY_CONFLICT");
-                job = store.lock(UUID.fromString((String) prior.get("result_ref")));
-                actor.authorize(job.owner(), job.grantId());
-                store.checkGrant(job);
+                job = lockForWrite(UUID.fromString((String) prior.get("result_ref")), actor, action);
+                if (action.equals("retry-stop")) {
+                    requireMatchingVersion(request, job);
+                }
                 if (publication || resolve) {
                     review.authorize(job, actor);
                 }
@@ -151,12 +152,8 @@ class JobsController {
                             """, job.id().toString(), actor.id(), operation, keyDigest);
                 }
             } else {
-                job = store.lock(id);
-                actor.authorize(job.owner(), job.grantId());
-                store.checkGrant(job);
-                String etag = request.getHeader("If-Match");
-                require(etag != null, 428, "PRECONDITION_REQUIRED");
-                require(etag.equals(tag(job)), 412, "PRECONDITION_FAILED");
+                job = lockForWrite(id, actor, action);
+                requireMatchingVersion(request, job);
                 if (publication || resolve) {
                     review.authorize(job, actor);
                 }
@@ -196,6 +193,24 @@ class JobsController {
                     resolve ? digest(body, "evidence_digest") : body.path("artifact_digest").textValue());
             return reply(job, submit);
         });
+    }
+
+    private Job lockForWrite(UUID id, Actor actor, String action) {
+        Job job = store.lock(id);
+        actor.authorize(job.owner(), job.grantId());
+        if (action.equals("retry-stop")) {
+            // An execution grant can lapse while the engine still owes a stop acknowledgement.
+            require(job.failedOrCancelled(), 409, "STOP_REVIEW_REQUIRED");
+        } else {
+            store.checkGrant(job);
+        }
+        return job;
+    }
+
+    private static void requireMatchingVersion(HttpServletRequest request, Job job) {
+        String etag = request.getHeader("If-Match");
+        require(etag != null, 428, "PRECONDITION_REQUIRED");
+        require(etag.equals(tag(job)), 412, "PRECONDITION_FAILED");
     }
 
     private static String tag(Job job) {

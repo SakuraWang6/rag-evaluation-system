@@ -18,6 +18,10 @@ record Job(UUID id, UUID studyId, UUID registrationId, UUID grantId, String owne
         return policy.path("formal_latency").asBoolean();
     }
 
+    boolean failedOrCancelled() {
+        return status.equals("FAILED") || status.equals("CANCELLED");
+    }
+
     int concurrency() {
         return policy.path("concurrency").intValue();
     }

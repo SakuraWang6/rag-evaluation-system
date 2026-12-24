@@ -375,7 +375,14 @@ Worker 按操作接收许可。长时间建库可跨多次心跳，正式研究�
 [V11 迁移](src/main/resources/db/migration/V11__dispatch_retries.sql) 让 PostgreSQL 分别记录引擎交接和终态停止确认的连续失败次数与到期时间。调度器按到期时间领取，首次领取使用入队时间。两类请求连续失败后分别等待 1、2、4、8 秒，第五次失败暂停自动重试。
 
 - 交接请求失联时先向引擎查询同一租约代次。仍未确认且没有待查题次或发布时才退避。耗尽后任务显示 `INTERRUPTED / HANDOFF_RETRY_EXHAUSTED`，核查后通过 `/resume` 重置交接次数或通过 `/cancel` 结束。交接成功也会清零失败次数。
-- 对已取消或失败任务，每轮最多领取 32 个待停止的 Run。30 秒内其他副本跳过该批请求，超时可接管，迟到的确认不生效。耗尽后 `GET /api/v1/jobs/{id}` 返回 `stop_review_version`。核查后以 `If-Match`、`Idempotency-Key` 和请求体 `{"reason":"…","stop_review_version":10}` 调用 `POST /api/v1/jobs/{id}/retry-stop`，版本值取自该次查询。旧版本返回 409。该操作仅重新请求停止，Job 保持终态。
+- 每个控制面副本最多同时处理 32 个终态停止确认。轮询和任务收尾共享这 32 个槽位，与 `JOBS_MAX_ACTIVE` 的执行槽独立。调度器按空闲数领取，无空位时把到期记录留给其他副本。单次 HTTP 请求限时 20 秒，数据库保留领取权 30 秒。超时可接管，迟到的确认不生效。
+- 仅当 Job 为 `CANCELLED` 或 `FAILED`，且原 Run 仍未停止并已耗尽重试时，`GET /api/v1/jobs/{id}` 返回 `stop_review_version`。核查后向 `POST /api/v1/jobs/{id}/retry-stop` 提交 `{"reason":"…","stop_review_version":10}`，版本值取自该次查询。使用该 Job 的 ETag 作为 `If-Match`，另带 `Idempotency-Key`。缺少或不匹配的 ETag 分别返回 428 和 412。新请求引用过时的 Run 复核版本返回 409。
+- 封存研究只允许非所有者的审批者重试停止，即使原执行授权已撤销或到期。开发任务沿用原任务权限。同键同文重放仍核验当前身份、角色和 Job 版本，不会再次重置次数。决定和停止确认均保留审计。Job 保持终态，重试不会续租、重发查询、补发布或授予披露权。
+
+从仓库根目录运行 `./mvnw -f control-plane/pom.xml -Dtest=DispatchFairnessTest,StudyLifecycleTest test` 可复核这两条路径。
+
+- [调度回归](src/test/java/io/rageval/controlplane/DispatchFairnessTest.java) 用回环服务挂起前 32 个停止请求。本机一次合成测试中，第一副本在轮询和任务收尾期间的在途峰值为 32，普通任务从触发调度到送达用时 4 毫秒。放行一个停止请求并返回 503 后，以 25 毫秒间隔并发轮询，第 33 项在 34 毫秒后送达。第二副本单独领取第 34 项。日志中的 `Terminal stops peak` 一行给出当次测量值，实际等待时间还受引擎响应和轮询周期影响。
+- [封存回归](src/test/java/io/rageval/controlplane/StudyLifecycleTest.java) 使用隔离的合成 A/B 研究和真实 Python 引擎。引擎离线期间仅推进重试时钟，五次请求失败后分别模拟撤销和到期。重启引擎后核对 `STOP_ACK`、原 Run 的终态和查询次数。
 
 [V7 迁移](src/main/resources/db/migration/V7__controlled_reviews.sql) 持久化研究取消和执行授权撤销决定。以下写操作也需要幂等键。
 
