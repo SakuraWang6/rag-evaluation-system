@@ -14,13 +14,14 @@ from rag_eval.contracts.observation import (
 )
 
 UnitKey = tuple[str, str, str]
+Intervals = tuple[tuple[int, int], ...]
 
 
 def _key(unit: ExtentUnit) -> UnitKey:
     return (unit.unit_id, unit.coordinate_system, canonical_json(unit.coordinates))
 
 
-def _merge(intervals: Iterable[tuple[int, int]]) -> tuple[tuple[int, int], ...]:
+def _merge(intervals: Iterable[tuple[int, int]]) -> Intervals:
     result: list[list[int]] = []
     for start, end in sorted(intervals):
         if not result or start > result[-1][1]:
@@ -30,26 +31,31 @@ def _merge(intervals: Iterable[tuple[int, int]]) -> tuple[tuple[int, int], ...]:
     return tuple((start, end) for start, end in result)
 
 
-def _interval_measure(intervals: Iterable[tuple[int, int]]) -> int:
-    return sum(end - start for start, end in _merge(intervals))
+def _ranges_by_unit(units: Iterable[ExtentUnit]) -> dict[UnitKey, Intervals]:
+    ranges: dict[UnitKey, list[tuple[int, int]]] = {}
+    for unit in units:
+        if unit.start is not None and unit.end is not None:
+            ranges.setdefault(_key(unit), []).append((unit.start, unit.end))
+    return {key: _merge(value) for key, value in ranges.items()}
 
 
-def _interval_difference_measure(
-    left: Iterable[tuple[int, int]], right: Iterable[tuple[int, int]]
-) -> int:
-    remaining = list(_merge(left))
-    for cut_start, cut_end in _merge(right):
-        next_remaining: list[tuple[int, int]] = []
-        for start, end in remaining:
-            if cut_end <= start or cut_start >= end:
-                next_remaining.append((start, end))
-                continue
-            if start < cut_start:
-                next_remaining.append((start, cut_start))
-            if cut_end < end:
-                next_remaining.append((cut_end, end))
-        remaining = next_remaining
-    return _interval_measure(remaining)
+def _intersection(left: Intervals, right: Intervals) -> Intervals:
+    """Intersect two sorted, disjoint unions without counting gaps."""
+    result = []
+    i = j = 0
+    while i < len(left) and j < len(right):
+        start, end = max(left[i][0], right[j][0]), min(left[i][1], right[j][1])
+        if start < end:
+            result.append((start, end))
+        if left[i][1] < right[j][1]:
+            i += 1
+        else:
+            j += 1
+    return tuple(result)
+
+
+def _measure(intervals: Intervals) -> int:
+    return sum(end - start for start, end in intervals)
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,18 +64,16 @@ class ExtentCoverage:
 
     expected: CanonicalExtent
     mode: str
-    intervals: dict[UnitKey, tuple[tuple[int, int], ...]]
-    expected_intervals: dict[UnitKey, tuple[int, int]]
+    intervals: dict[UnitKey, Intervals]
+    expected_intervals: dict[UnitKey, Intervals]
     covered_atoms: frozenset[str]
     expected_atoms: frozenset[str]
 
     @property
     def fraction(self) -> float:
         if self.mode == "range":
-            denominator = sum(
-                end - start for start, end in self.expected_intervals.values()
-            )
-            numerator = sum(_interval_measure(value) for value in self.intervals.values())
+            denominator = sum(map(_measure, self.expected_intervals.values()))
+            numerator = sum(map(_measure, self.intervals.values()))
             return numerator / denominator if denominator else 0.0
         denominator = len(self.expected_atoms)
         return len(self.covered_atoms) / denominator if denominator else 0.0
@@ -77,14 +81,10 @@ class ExtentCoverage:
     def difference_fraction(self, other: ExtentCoverage) -> float:
         self._require_compatible(other)
         if self.mode == "range":
-            denominator = sum(
-                end - start for start, end in self.expected_intervals.values()
-            )
+            denominator = sum(map(_measure, self.expected_intervals.values()))
             lost = sum(
-                _interval_difference_measure(
-                    self.intervals.get(key, ()), other.intervals.get(key, ())
-                )
-                for key in self.expected_intervals
+                _measure(value) - _measure(_intersection(value, other.intervals[key]))
+                for key, value in self.intervals.items()
             )
             return lost / denominator if denominator else 0.0
         denominator = len(self.expected_atoms)
@@ -110,25 +110,17 @@ def extent_coverage(
     selected = tuple(edges)
     all_edges = tuple(all_object_edges)
     if all(unit.start is not None for unit in expected.units):
-        expected_intervals = {
-            _key(unit): (int(unit.start), int(unit.end))
-            for unit in expected.units
-            if unit.start is not None and unit.end is not None
-        }
-        intervals: dict[UnitKey, list[tuple[int, int]]] = {
-            key: [] for key in expected_intervals
-        }
-        for edge in selected:
-            for unit in edge.covered_extent.units:
-                key = _key(unit)
-                if key not in intervals or unit.start is None or unit.end is None:
-                    continue
-                start, end = expected_intervals[key]
-                intervals[key].append((max(start, unit.start), min(end, unit.end)))
+        expected_intervals = _ranges_by_unit(expected.units)
+        covered = _ranges_by_unit(
+            unit for edge in selected for unit in edge.covered_extent.units
+        )
         return ExtentCoverage(
             expected=expected,
             mode="range",
-            intervals={key: _merge(value) for key, value in intervals.items()},
+            intervals={
+                key: _intersection(value, covered.get(key, ()))
+                for key, value in expected_intervals.items()
+            },
             expected_intervals=expected_intervals,
             covered_atoms=frozenset(),
             expected_atoms=frozenset(),

@@ -6,7 +6,6 @@ from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
-
 from rag_eval.contracts.benchmark import (
     BenchmarkAnswerKindV2,
     BenchmarkAnswerV2,
@@ -53,6 +52,7 @@ from rag_eval.evaluation.unified import (
     FailureKind,
     evaluate_unified_trace,
 )
+from rag_eval.evaluation.unified.extent import extent_coverage
 
 SHA_A = "a" * 64
 SHA_B = "b" * 64
@@ -615,6 +615,55 @@ def test_text_span_union_and_equal_weight_clauses_are_not_chunk_hit_counts() -> 
     assert _metric(result, "ranked_complete_evidence_mrr@5").value == pytest.approx(
         1 / 3
     )
+
+
+def _text_ranges(*ranges: tuple[int, int]) -> CanonicalExtent:
+    return CanonicalExtent.build(
+        extent_kind="canonical_object",
+        units=tuple(_text_extent("gold-a", start, end).units[0] for start, end in ranges),
+    )
+
+
+@pytest.mark.parametrize("selected", [0, 1], ids=["first", "second"])
+def test_disjoint_gold_ranges_at_the_same_coordinate_count_both_halves(selected: int) -> None:
+    expected = _text_ranges((0, 2), (4, 6))
+    chunks = (_chunk("first-half"), _chunk("second-half"))
+    edges = tuple(
+        _edge(chunk, "gold-a", expected, _text_ranges((start, start + 2)))
+        for chunk, start in zip(chunks, (0, 4), strict=True)
+    )
+    candidate = tuple(
+        _item(chunk, rank, (edge,))
+        for rank, (chunk, edge) in enumerate(zip(chunks, edges, strict=True), start=1)
+    )
+    ranked = (_item(chunks[selected], 1, (edges[selected],)),)
+    trace = _trace(
+        chunks=chunks,
+        edges=edges,
+        mapping_statuses={"gold-a": ReverseMappingStatus.COMPLETE},
+        candidate=candidate,
+        ranked=ranked,
+        context=ranked,
+    )
+
+    result = evaluate_unified_trace(_gold(("gold-a",)), trace, profile=_profile(2))
+    assert _metric(result, "candidate_evidence_coverage@2").value == 1.0
+    assert _metric(result, "ranked_evidence_coverage@1").value == 0.5
+    assert _metric(result, "ranked_complete_evidence_recall@1").value == 0.0
+    assert result.pipeline_delta("candidate_to_ranked").loss_fraction == 0.5
+
+
+def test_overlapping_and_touching_ranges_count_their_union_once() -> None:
+    expected = _text_ranges((0, 3), (1, 4), (4, 5), (7, 9))
+    edges = tuple(
+        _edge(_chunk(str(i)), "gold-a", expected, _text_ranges(span))
+        for i, span in enumerate(((0, 3), (0, 3), (1, 4), (4, 5), (7, 9)))
+    )
+
+    def fraction(count: int) -> float:
+        return extent_coverage(expected, edges[:count], all_object_edges=edges).fraction
+
+    assert [fraction(i) for i in range(6)] == [0, 3 / 7, 3 / 7, 4 / 7, 5 / 7, 1]
 
 
 def test_multi_object_abstention_requires_every_negative_scope_clause() -> None:
