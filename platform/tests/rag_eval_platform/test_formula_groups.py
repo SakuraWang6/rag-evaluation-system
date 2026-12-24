@@ -47,3 +47,17 @@ def test_single_token_braces_and_spacing_are_presentation_only(op, token):
     assert canonical_formula(f"x{op}{{{token}2}}") != canonical_formula(
         f"x{op}{{{token}}}2"
     )
+
+
+@pytest.mark.parametrize("expression", ["x_{12}×y", "a_{ij}=b×c", "x^{12}×y"])
+def test_explicit_scalar_products_keep_their_script_groups(tmp_path, expression):
+    for i, scope in enumerate(("标量乘法", "向量乘法")):
+        case = _formula_case(tmp_path / str(i), scope, expression)
+        equivalent = expression.replace("×", "⋅")
+        other = equivalent.replace("{", "").replace("}", "")
+        assert _artifact(case, other).answer_judgment.status == "needs_review"
+        result = _artifact(case, equivalent).answer_judgment
+        if scope == "标量乘法":
+            assert result.value == "correct"
+        else:
+            assert result.status == "needs_review"

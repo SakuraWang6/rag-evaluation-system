@@ -70,7 +70,9 @@ _GREEK_COMMANDS = {
 }
 # Only plain Latin and Greek letters can be scalar variables here. A broad
 # Unicode word class would also admit mathematical bold vector notation.
-_PLAIN_SIDE = re.compile(r"[A-Za-zΑ-Ωα-ω0-9_+*/^().×⋅-]+")
+_PLAIN_SIDE = re.compile(
+    r"(?:[A-Za-zΑ-Ωα-ω0-9_+*/^().×⋅-]|[_^]\{[A-Za-zΑ-Ωα-ω0-9]+\})+"
+)
 _NUMERIC_SIDE = re.compile(r"[0-9+*/^().×⋅-]+")
 
 
