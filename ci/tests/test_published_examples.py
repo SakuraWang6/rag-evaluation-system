@@ -1,11 +1,23 @@
 """Public claims must match the checked-in development records."""
 
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def test_quick_start_reuses_each_run_revision_and_manifest():
+    guide = (ROOT / "platform/docs/QUICK_START.md").read_text()
+    demo = guide.split("## 先跑十道开发演示题", 1)[1].split("### 托管开发演示", 1)[0]
+    assert "runs[].revision" in demo and "verified_cases" in demo
+    assert 'for run in result["runs"]:' in demo
+    assert '"verify-suite", run["suite_key"], str(run["revision"])' in demo
+    assert '"--digest", run["manifest_digest"]' in demo
+    assert '"verify-run", run["run_id"]' in demo
+    assert not re.search(r"修订号(?:为)?\s*\d|quick-demo-(?:qasper|tatqa)\s+\d", demo)
 
 
 def test_synthetic_artifacts_share_the_benchmark_fixtures_and_example_values():
@@ -58,7 +70,7 @@ def test_public_development_counts_and_pending_holdout_are_distinct():
     status = (ROOT / "docs/research/HOLDOUT.md").read_text()
     for name in ("qasper", "tatqa"):
         row = preview[name]
-        assert row["converter"] == "public-docx-projection/5"
+        assert row["converter"] == "public-docx-projection/6"
         assert row["questions"] == row["projected_questions"] + sum(
             row["exclusions"].values()
         )

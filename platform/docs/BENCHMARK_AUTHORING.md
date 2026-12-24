@@ -276,14 +276,14 @@ fails. Use a new revision for changes. Repeating an identical import is safe.
 
 ### Supported projections
 
-The current importer accepts `public-docx-projection/5`. Each dataset ID
+The current importer accepts `public-docx-projection/6`. Each dataset ID
 binds the conversion digest and every complete case, including the question,
 answer, aliases, evidence paths and dependencies. Verification reconstructs
 these from the pinned source. A correction requires a fresh review and suite
 revision even when the DOCX bytes stay the same. Earlier import ledgers and
 public Releases cannot enter new evaluations, including Releases already
 copied to a standalone development catalog. The bundled `quick-demo` freezes
-suite revision 5 for both datasets.
+suite revision 6 for both datasets.
 
 - **QASPER** accepts a paper-ID map, individual record or list with `id`,
   including columnar sections and questions. Supply `question_id`, `question`
@@ -351,7 +351,7 @@ suite revision 5 for both datasets.
 
 ### Score numeric answers
 
-`typed-answer` 1.8 uses the frozen question to check the metric, direction,
+`typed-answer` 1.9 uses the frozen question to check the metric, direction,
 sign, currency and denominator. Before registration, freeze the canonical
 value, unit, accepted alternatives, and any nonzero absolute tolerance.
 For the same currency and denominator the scorer converts supported
@@ -452,6 +452,10 @@ and installation. The raw source, snapshots and workspaces precede the
 import ledger, which precedes each catalog entry. An installation error reverses
 only the current writer's additions. Correct the input and preview it again
 before retrying. A removed version cannot be restored by reimporting it.
+Do not delete the shared `.public-import.lock` while an importer is running.
+After an abrupt process exit, already visible entries can remain. Rerun the
+same reviewed batch to finish publication, then verify the suite. Each visible
+entry has its ledger, but the catalog has no multi-file commit on power loss.
 The [batch tests](../tests/rag_eval_platform/test_public_batch.py) exercise
 both validation failures and a failed second catalog write.
 
@@ -500,7 +504,10 @@ A shared passage may be a quotation. The complete source remains pinned
 for review. The registry records the independent identity of the document
 that quoted it, including uncontested identifiers, title, prose and aliases.
 For example, a paper quoting a financial report can still be recognized
-after its appendix is removed. Section headings remain in the DOCX and
+after its appendix is removed. The comparison includes near matches across
+paragraph breaks and small wording changes. Independent evidence and new
+aliases from later contacts remain in scope after a mistaken link is cleared.
+Section headings remain in the DOCX and
 source map. They do not affect the remaining prose fingerprint. Revisions
 previously observed with that same quote cannot silently reattach it.
 Review a possible match with the remaining body separately. Clearing a
@@ -626,7 +633,7 @@ as `MANIFEST`, the operator's `deployment_digest` as `DEPLOYMENT` and the
 researcher's subject as `OWNER`.
 
 ```bash
-.venv/bin/rag-eval --home "$MANAGED_HOME" create-suite-plans quick-demo-qasper 5 \
+.venv/bin/rag-eval --home "$MANAGED_HOME" create-suite-plans quick-demo-qasper 6 \
   --digest "$MANIFEST" --deployment "$DEPLOYMENT" --owner "$OWNER" \
   --seed 17 --repetitions 1
 ```

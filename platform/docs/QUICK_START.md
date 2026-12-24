@@ -10,31 +10,51 @@
 | --- | --- |
 | `product/` | 编制工作区、正式发布版本、系统连接、模型配置和复核记录 |
 | `product/curation/` | 保管员专用的原始来源、导入账本、套件清单和家族接触历史 |
-| `product/curation-checkpoint.sqlite3` | 与第 4 版登记库同一事务更新的校验记录。停写后[成套备份和恢复](BENCHMARK_AUTHORING.md#restore-a-custody-home)，并与独立审计核对 |
+| `product/curation-checkpoint.sqlite3` | 与第 5 版登记库同一事务更新的校验记录。停写后[成套备份和恢复](BENCHMARK_AUTHORING.md#restore-a-custody-home)，并与独立审计核对 |
 | `experiments/`、`jobs/` | 冻结的评测配置和调度状态 |
 | `resolved-run-plans/` | 运行计划与身份摘要 |
 | `runs/<run_id>/artifact-v2/` | 可校验的案例、指标与观测结果 |
 
-升级前让已有任务结束，保存原目录及控制面的授权、额度和审计记录。公开数据使用 `public-docx-projection/5`，导入时必须以布尔值 `synthetic` 明确标记材料是否为合成数据。套件清单使用 `benchmark-suite/2`。旧投影即使已复制到开发目录，也不能再启动新评测。旧版或不完整的套件库会拒绝打开。由保管员核对来源和历次接触记录，重新审核、导入并冻结新版本。不得删除旧库或另开空库来重置家族归属和已用额度。历史运行保留原始判分。
+升级前让已有任务结束，保存原目录及控制面的授权、额度和审计记录。公开数据使用 `public-docx-projection/6`，导入时必须以布尔值 `synthetic` 明确标记材料是否为合成数据。套件清单使用 `benchmark-suite/2`。旧投影即使已复制到开发目录，也不能再启动新评测。旧版或不完整的套件库会拒绝打开。由保管员核对来源和历次接触记录，重新审核、导入并冻结新版本。不得删除旧库或另开空库来重置家族归属和已用额度。历史运行保留原始判分。
 
 ## 先跑十道开发演示题
 
 在仓库根目录执行以下命令。演示使用独立的合成数据目录，只需要 uv 和 Python 环境，无需私有文档、模型服务或 API 密钥。
 
-```bash
-DEMO_HOME="$HOME/.rag_eval_quick_demo_3"
-uv run --project platform --frozen --python 3.12.12 rag-eval --home "$DEMO_HOME" quick-demo
-```
-
-命令从随包分发的合成论文和财报各构建 5 题，冻结两个修订号为 4 的 `dev` 套件，使用内置 FakeAdapter 各执行一次，再读回并校验两个 Artifact 2.0。`verified_cases` 应为 10，表示完成核验的题数，不代表回答准确率。保留输出的清单摘要和 Run ID，便于独立复验。
+首次演示先在当前终端创建一个空目录。保存输出路径，第二次运行时复用这个目录。
 
 ```bash
-.venv/bin/rag-eval --home "$DEMO_HOME" verify-suite quick-demo-qasper 5
-.venv/bin/rag-eval --home "$DEMO_HOME" verify-suite quick-demo-tatqa 5
-.venv/bin/rag-eval --home "$DEMO_HOME" verify-run RUN_ID
+DEMO_DIR="$(mktemp -d)"
+echo "$DEMO_DIR"
 ```
 
-将 `RUN_ID` 分别替换为输出中两条 `runs[].run_id` 的值。`quick-demo` 每次创建新运行，在同一套件和评分器源码摘要下复用计划。当前回答评分器为 `typed-answer` 1.8，评分器摘要变化会产生新实验 ID。按题预先登记单位、可接受答案和非零绝对容差。同币种、同分母的相容量级自动换算至标准单位，再按容差比较，默认为零。不同币种、每股与总额、百分比与百分点分别判断。旧 Artifact 保留原评分版本与裁决。参见[数值复核示例](BENCHMARK_AUTHORING.md#score-numeric-answers)。仅构建套件可用 `quick-demo --build-only`。同名 `fake-rag` 连接配置冲突时，演示停止并保留原配置。
+以下两段命令可以连续执行两遍。每次从随包分发的合成论文和财报各取 5 题，用内置 FakeAdapter 各执行一次，读回并校验两个 Artifact 2.0。
+
+```bash
+uv run --project platform --frozen --python 3.12.12 rag-eval --home "$DEMO_DIR/home" quick-demo > "$DEMO_DIR/latest.json" &&
+  cat "$DEMO_DIR/latest.json"
+```
+
+顶层 `verified_cases` 应为 10，表示核验题数，不能据此推断回答准确率。复验 `quick-demo-qasper` 和 `quick-demo-tatqa` 时，分别使用本次输出对应的 `runs[].suite_key`、`runs[].revision` 和 `runs[].manifest_digest`。下面的命令直接读取这些值，并逐条用 `runs[].run_id` 复验运行。
+
+```bash
+uv run --project platform --frozen --python 3.12.12 python - "$DEMO_DIR" <<'PY'
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+directory = Path(sys.argv[1])
+result = json.loads((directory / "latest.json").read_text(encoding="utf-8"))
+command = ["rag-eval", "--home", str(directory / "home")]
+for run in result["runs"]:
+    subprocess.run(command + ["verify-suite", run["suite_key"], str(run["revision"]),
+                              "--digest", run["manifest_digest"]], check=True)
+    subprocess.run(command + ["verify-run", run["run_id"]], check=True)
+PY
+```
+
+两次运行应该得到相同的套件修订号和清单摘要，以及四个不同的 Run ID。每条 `verify-run` 结果都应为 `"valid": true`。`quick-demo` 每次创建新运行，在同一套件和评分器源码摘要下复用计划。当前回答评分器为 `typed-answer` 1.9，评分器摘要变化会产生新实验 ID。按题预先登记单位、可接受答案和非零绝对容差。同币种、同分母的相容量级自动换算至标准单位，再按容差比较，默认为零。不同币种、每股与总额、百分比与百分点分别判断。旧 Artifact 保留原评分版本与裁决。参见[数值复核示例](BENCHMARK_AUTHORING.md#score-numeric-answers)。仅构建套件可用 `quick-demo --build-only`。同名 `fake-rag` 连接配置冲突时，演示停止并保留原配置。
 
 ### 托管开发演示
 
@@ -92,9 +112,23 @@ curl --noproxy '*' -fsS http://127.0.0.1:8765/api/v1/product/systems
 
 ### 回答复核
 
-同一次运行、题目和重复轮次中，正确性与支持度各自保存连续的修订序号。写入期间按记录加锁，读取最新历史后再分配序号。人工裁决优先。遇到 HTTP 409 时先重新读取最新历史。多进程服务须共用支持 SQLite 文件锁和原子替换的存储目录。每条复核记录旁的 `.lock` 文件用于协调写入，复核内容仍保存在 JSON 中。服务运行期间请保留锁文件。写入进程意外退出后，重新读取历史再决定是否重试。
+打开已完成运行的“案例”页。左侧索引和右侧详情显示同一次有效裁决，详情另列原始规则判定和复核历史。人工裁决优先于模型。模型只处理尚无裁决的题次，正确性限于规则待复核的文本和公式。只有完整回答和完整、非空、每项均可读的最终上下文才能复核支持度。没有上下文的完整回答仍可由人工判断正确性。参见[资格矩阵、42 ms 示例与统计分母](../../docs/design/02-evaluation.md#回答支持度的裁决依据)。
 
-复核明细和汇总中的 `reviewable` 对应人工入口，`semantic_reviewable` 对应模型入口。超时、未观测、空白或截断的回答不可改判，提交时返回 422。已有历史仍可查阅，原始失败与已冻结的报告不变。完整的待复核回答可交给人工。模型仅复核尚未裁决的项目，正确性限待复核的文本和公式，支持度要求实际观测到最终上下文。
+**读取状态。** 以下路径均以 `/api/v1/runs/{run_id}` 开头。`GET /cases/{case_id}/reviews?repetition=1` 返回明细，`GET /reviews/summary` 返回两轴结果及 `batch_status`。其中 `reviewable` 表示人工资格，`semantic_reviewable` 表示题次是否可向模型提议，实际提交还要检查绑定和并发状态。不可改判的题次返回 422。工作台轮询 `GET /reviews/progress` 的 `revision`，变化时重读对应运行、题号、轮次和原件摘要的裁决。这个标记不含分数，不能作为原件核验结果。
+
+**使用模型。** 在模型配置里为“审核辅助”选择本机 Ollama，检查可用性并保存。自动审核默认关闭，启动前设置 `RAG_EVAL_AUTOMATIC_SEMANTIC_REVIEWS=1` 可在完成运行后调度。调用超时由 `RAG_EVAL_SEMANTIC_REVIEW_TIMEOUT_SECONDS` 设置，默认 120 秒，须大于 0 且不超过 3600。仅允许 `localhost` 或回环 IP 上的 Ollama 进入本机复核，入队及实际调用时各检查一次。请确认本机服务本身不会外发内容。`review_transport=remote` 的提供方只能逐题明确授权，每次都须传 `remote_consent=true`。非回环 Ollama 和当前复核接口不支持的密钥绑定显示为不可用。
+
+**启动和恢复。** 每个运行的正确性 `answer-correctness` 与支持度 `answer-support` 各有独立的 `{axis}` 和 `batch_id`。以下 POST 接口不需要请求体。
+
+| 操作 | 相对路径 | 结果 |
+| --- | --- | --- |
+| 首次提交 | `/semantic-reviews/{axis}` | 仅新受理返回 202。重复提交或没有新工作时返回 200 与当前状态。模型未配置为 `not_configured`，可在修复配置后重新提交。无候选为 `skipped` |
+| 重试失败或取消的批次 | `/semantic-reviews/{axis}?retry_of=7` | 用当前 `completed_with_errors` 或 `cancelled` 批次的实际编号替换 7。只处理仍有资格、没有任何裁决的题次 |
+| 取消 | `/semantic-reviews/{axis}/cancel?batch_id=7` | 当前调用可能完成，之后停止领取新题。已写入的裁决保留。缺少编号返回 422 |
+
+过期的重试或取消只返回当前状态。未完成的运行、原件复验不通过、单题请求仍在处理候选或重试时模型暂不可用均可返回 409，先重读状态再决定是否提交。模型给出 `uncertain` 时保留待人工处理的裁决。格式非法或提供方失败计入 `error_count`，不写假裁决，其他题次继续。异常退出后先对账。默认启动时撤销失去执行者的活动批次，启用自动复核时可恢复未开始的候选。结果不明的在途调用不会自动重放，显式重试可能再次计费。
+
+**存储。** 多进程须共享支持 SQLite 文件锁和原子替换的同一目录。每轴的 `_runs/{run_id}.sqlite3` 保存批次与候选，旁边的 `.owner` 用于认领执行。每题次的 JSON 保存连续修订记录，`.proposal` 控制模型提议，`.lock` 只在写账过程中加锁。每次成功写账都更新运行目录的 `.revision` 提示，提示写入失败时仍保留已提交裁决并使用目录修改时间。运行期间请保留协调文件。
 
 ## 按提交复测
 

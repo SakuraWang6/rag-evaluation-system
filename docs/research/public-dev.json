@@ -6,7 +6,7 @@
     "tatqa_dataset_dev.json": "8da095a819af6db3c14877c6df2d4d29960e41d1a63dd1fa853507bd2a616af5"
   },
   "qasper": {
-    "converter": "public-docx-projection/5",
+    "converter": "public-docx-projection/6",
     "coverage": {
       "logical_cell": 0,
       "negative_scope": 53,
@@ -20,7 +20,7 @@
       "missing_evidence": 28,
       "unmappable_evidence": 68
     },
-    "import_digest": "deda08577e337c38e1b3459986785023e46f33fab7bf9f7666faa462a6e7f653",
+    "import_digest": "d9f5219a9cc204dea0222e84feae0af1e7c9572b1bc0947677b150bcc6a6a23a",
     "inputs": 281,
     "projected_questions": 320,
     "questions": 1005,
@@ -29,12 +29,12 @@
   },
   "scope": "dev_preview_only",
   "tatqa": {
-    "converter": "public-docx-projection/5",
+    "converter": "public-docx-projection/6",
     "coverage": {
       "logical_cell": 0,
       "negative_scope": 0,
       "paragraph": 350,
-      "table": 159
+      "table": 157
     },
     "exclusions": {
       "ambiguous_gold": 231,
@@ -43,6 +43,7 @@
       "conflicting_evidence": 5,
       "dimension_conflict_accounting_sign": 10,
       "dimension_conflict_amount_as_percent": 1,
+      "dimension_conflict_count_scale": 2,
       "dimension_conflict_currency": 28,
       "dimension_conflict_denominator": 5,
       "dimension_conflict_incompatible_operands": 9,
@@ -54,9 +55,9 @@
       "unmappable_evidence": 19,
       "unverifiable_derivation": 39
     },
-    "import_digest": "cfe6fec505e06d1095bc2c6df639eff795f08840b635cbf51f163286356ba064",
+    "import_digest": "c6ae52d9c4b89ccd794520656596d8ea38546f118d50109a9732e1fc399d490d",
     "inputs": 278,
-    "projected_questions": 413,
+    "projected_questions": 411,
     "questions": 1668,
     "review_flags": {
       "unknown_document_family": 278,

@@ -90,7 +90,7 @@ SPRING_PROFILES_ACTIVE=isrc ./mvnw spring-boot:run
 - 迁移在事务内以 `NOWAIT` 独占锁检查队列。并发写入造成锁冲突或仍有未收尾任务时拒绝升级并回滚。唯一例外是已无租约、所在登记授权已撤销或过期而无法恢复的封存 `NEEDS_REVIEW` 记录。它们保留原状态供核查，数据库禁止恢复执行。
 - PostgreSQL 将旧计划归档为只读的 `suite_plans_archive_v8`。新发布写入 `suite_plan_batches` 和 `suite_plans`。新登记须在 `registration_suites` 中以 `(suite_id, batch_id)` 外键绑定已发布批次。旧登记缺少可信批次证据，保留空值，仍可驳回、撤权和审计，禁止推定批次、补发授权或重新入队。套件、成员、额度池、既有占位和审计历史保留。
 - V10 从登记快照和保管员发布的计划共同生成获批矩阵。启动时一次写入整批准入记录和作业。数据库按集合复核授权、执行策略、成员和共享索引来源。缺项、重复或坐标不符会回滚整批。每个作业保留独立的初始事件。
-- Python 只接受当前来源投影 `public-docx-projection/5`、显式布尔值 `synthetic` 及 `benchmark-suite/2`。套件登记库校验 SQLite `user_version=5`，并核对独立的 `product/curation-checkpoint.sqlite3`。校验记录缺失或两库代次不一致时会阻断使用。即使两库代次一致，已有托管批次的套件摘要或已发布的开发副本与登记不符，也会停止准入。请[成套备份和恢复](../platform/docs/BENCHMARK_AUTHORING.md#restore-a-custody-home)，整套回滚还需核对独立审计记录。旧材料保留原件供核查。从经复核的完整输入重新生成，补齐历史开发接触记录后再划分。用 `import-public --managed --record-development-contact` 记录既往接触，不能靠清空登记库或丢弃别名解除隔离。
+- Python 只接受当前来源投影 `public-docx-projection/6`、显式布尔值 `synthetic` 及 `benchmark-suite/2`。套件登记库校验 SQLite `user_version=5`，并核对独立的 `product/curation-checkpoint.sqlite3`。校验记录缺失或两库代次不一致时会阻断使用。即使两库代次一致，已有托管批次的套件摘要或已发布的开发副本与登记不符，也会停止准入。请[成套备份和恢复](../platform/docs/BENCHMARK_AUTHORING.md#restore-a-custody-home)，整套回滚还需核对独立审计记录。旧材料保留原件供核查。从经复核的完整输入重新生成，补齐历史开发接触记录后再划分。用 `import-public --managed --record-development-contact` 记录既往接触，不能靠清空登记库或丢弃别名解除隔离。
 - 发现晚到的同源证据后，保管员可在原受控目录使用 `suite-conflicts --managed` 核对未决项，按[冲突裁决流程](../platform/docs/BENCHMARK_AUTHORING.md#resolve-late-family-conflicts)记录核实结论。未裁决和已确认同源都不能继续使用。多个封存家族要各自核查接触记录。解除一条错误别名关联后，独立接触过的原文、同文改名和其余有效别名仍受约束。`verify-suite KEY REV --managed --history-only` 只查历史摘要。
 - 系统身份覆盖完整配置，包括 `retrieval_supported` 和 `offline_bindings`。更换连接配置时用新的 `connection_id` 重新部署。评分器源码、部署摘要、种子或重复次数改变后重新生成整批计划，新实验 ID 与原记录分开。新封存研究须重新登记和独立审批，不能沿用旧授权。
 
@@ -229,7 +229,7 @@ managed_eval create-suite-plans papers-internal-holdout 1 --digest "$digest" \
 
 首次托管启动会给专用目录写入持久标记。**不要把日常单机数据目录用作 `MANAGED_HOME`。** 普通服务、CLI、审核及导出路径拒绝挂载受控目录。托管重启与 `verify-run` 需原服务密钥。部署时仍须使用隔离账号、文件权限和独立 Worker 文件系统，限制出站访问。
 
-登记、审批和启动在数据库事务外等待远端复验。启动前先核验整批授权，入队时在写事务内重新核对登记摘要、取消状态和全部授权。同键重放同样受当前授权约束。已撤销或过期返回 HTTP 403 `GRANT_REVOKED`，有效授权下引擎不可用才返回 HTTP 503 `ENGINE_UNAVAILABLE`。撤权即时生效，后台分轮清理未结束作业并保留逐作业审计。见[连接池和批量清理实测](../docs/research/CONTROL_PLANE.md#慢复验时的登记和启动)。
+套件创建、登记、审批和启动在数据库事务外等待远端复验。启动前先核验整批授权，入队时在写事务内重新核对登记摘要、取消状态和全部授权。同键重放同样受当前授权约束。已撤销或过期返回 HTTP 403 `GRANT_REVOKED`，有效授权下引擎不可用才返回 HTTP 503 `ENGINE_UNAVAILABLE`。撤权即时生效，后台分轮清理未结束作业并保留逐作业审计。见[连接池和批量清理实测](../docs/research/CONTROL_PLANE.md#慢复验时的套件创建登记和启动)。
 
 #### 审批前核对实际配置
 
@@ -338,9 +338,10 @@ Java 向受控引擎提交的冻结正文上限为 48 MiB。读取完整报告�
 
 #### 判读报告
 
-`managed-report/3` 将文档分母、配对统计、计算结果、诊断和已计量查询成本纳入冻结摘要。每次读取复验整批原始产物。历史报告保留原冻结内容。详见[文档等权分析](../docs/design/02-evaluation.md)和[合成校准记录](../docs/research/inference-calibration.json)。
+`managed-report/4` 将文档分母、配对统计、计算结果、支持度、诊断和已计量查询成本纳入冻结摘要。每次读取复验整批原始产物。历史报告保留原冻结内容。详见[文档等权分析](../docs/design/02-evaluation.md)和[合成校准记录](../docs/research/inference-calibration.json)。
 
 - 每域的 `documents` 包含 `primary_documents` 和 `refusal_only_documents`。每篇文档的 `planned` 只计可答题的预定题次。整篇仅含拒答题时仍保留文档及拒答统计，增益为空，不计缺配对。若全域没有适用文档则显示 `NO_APPLICABLE_DOCUMENTS`。可答题任一侧缺判仍计入 `missing`。
+- `answer_support` 按所有题次列明可复核数、明确裁决数和支持率。单题披露仅返回有效来源、裁决、修订号和不可复核原因，不返回审核笔记。没有上下文轨迹的题次不能贡献支持度裁决。控制面校验单题上下文状态、分母及原因计数。详见[支持度资格与审计](../docs/design/02-evaluation.md#回答支持度的裁决依据)。
 - 各臂 `evidence_observation_rate` 是可判定上下文证据的题次占全部可答题次的比例。两主臂各自须达到预登记的 `minimum_evidence_observation_rate`。这是可观测性条件，命中率不参与资格判断。
 - `evidence_complete_rate` 以可观测题次为分母。完整命中、部分命中和全缺次数分别记作 `evidence_complete`、`evidence_partial`、`evidence_missing`。不可观测次数单列，`evidence_unavailable_reasons` 只披露执行失败 `execution_failed`、上下文轨迹不可用 `no_trace` 和定位不确定 `unlocalized` 的计数。分母为零时比率为 `null`。历史第 2 版的 `evidence_coverage` 只表示可观测率，不反推命中。旧版按原始摘要只读。
 - `classification` 表示执行资格，`inference.data_kind` 标记材料，`domains[].inference.status` 表示分域推断资格。仅对完整的主对照配对计算文档等权差。合成材料、探索执行、主对照缺判、独立文档不足或证据可观测率不足均限制推断。某一域的主对照缺判或可观测率不足只限制该域，C/D 参考组缺判不单独否定 A/B。差值仅有浮点舍入波动等退化情形标为 `DEGENERATE_RESAMPLING`，只作描述。
