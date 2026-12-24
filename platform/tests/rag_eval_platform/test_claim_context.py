@@ -1,9 +1,9 @@
 """Cross-check the subject, literal answer and citations through report statistics."""
 
 import pytest
+
 from rag_eval.service import PlatformService
 from rag_eval.storage.layout import PlatformPaths
-
 from tests.rag_eval_platform.test_answer_claims import _check, _stats
 from tests.rag_eval_platform.test_financial_projection import _report
 from tests.rag_eval_platform.test_financial_release_claims import _publish
@@ -319,6 +319,9 @@ def test_cited_and_negated_labels_are_not_positive_assertions(service, paper, re
         ("部门A", "部门B"),
         ("A分部", "B分部"),
         ("销售部门", "财务部门"),
+        ("产品A", "产品B"),
+        ("组B", "组A"),
+        ("项目组甲", "项目组乙"),
     ],
 )
 def test_chinese_business_unit_stays_attached_to_the_metric(service, scope, other):
@@ -331,6 +334,31 @@ def test_chinese_business_unit_stays_attached_to_the_metric(service, scope, othe
     _check(service, case, f"营业费用（{scope}）增加了1700万美元。", "correct")
     _check(service, case, f"{other}营业费用增加了1700万美元。", "incorrect")
     _check(service, case, "总营业费用增加了1700万美元。", "incorrect")
+
+
+@pytest.mark.parametrize("scope", ["Segment A", "Segment B", "Division A-1", "Segment 12"])
+@pytest.mark.parametrize("gap", ["", " "])
+def test_mixed_script_scope_does_not_require_spaces_around_de(service, scope, gap):
+    report, rows, question = _report()
+    metric = f"{scope}{gap}的{gap}营业费用"
+    rows[2][0] = metric
+    rows.append(["总营业费用", "100", "135"])
+    question["question"] = f"请问{metric}增加了多少百万美元？"
+    case = _publish(service.formal_datasets, report)
+    _check(service, case, f"{scope}的营业费用增加了1700万美元。", "correct")
+    _check(service, case, "Segment C 的营业费用增加了1700万美元。", "incorrect")
+    _check(service, case, "总营业费用增加了1700万美元。", "incorrect")
+    _check(service, case, "1700万美元。", "correct")
+
+
+@pytest.mark.parametrize("scope", ["A", "Production A", "组织X"])
+def test_unknown_owner_before_particle_cannot_be_dropped(service, scope):
+    report, rows, question = _report()
+    rows[2][0] = f"{scope}的营业费用"
+    rows.append(["总营业费用", "100", "135"])
+    question["question"] = f"请问{scope}的营业费用增加了多少百万美元？"
+    case = _publish(service.formal_datasets, report)
+    _check(service, case, "总营业费用增加了1700万美元。", "needs_review")
 
 
 @pytest.mark.parametrize(

@@ -87,17 +87,17 @@ _UNIT = (
 )
 _NAME = rf"(?!{_BOUNDARY}(?![a-z0-9-]))[a-z0-9]+(?:-[a-z0-9]+)*"
 _EN_UNIT = (
-    rf"(?:{_UNIT}[ -](?:{_NAME}|a\b)|[a-z]-{_UNIT}"
+    rf"(?:{_UNIT}[ -](?:{_NAME}|a(?![a-z0-9-]))|[a-z]-{_UNIT}"
     rf"|{_NAME}(?: {_NAME}){{0,2}} {_UNIT})"
 )
-_ZH_UNIT = r"(?:部门|分部|事业部|分公司|子公司)"
+_ZH_UNIT = r"(?:部门|分部|事业部|分公司|子公司|产品线?|项目组|组别?|地区|区域|团队)"
 _ZH_CODE = r"(?:[a-z0-9]{1,16}|[甲乙丙丁戊己庚辛壬癸])"
 _ZH_OWNER = (
     rf"(?:{_ZH_UNIT}\s*{_ZH_CODE}|(?:{_ZH_CODE}|[\u4e00-\u9fff]{{2,6}})\s*{_ZH_UNIT})"
 )
 _OWNER = re.compile(
-    rf"(?<![a-z0-9-])(?P<en>{_EN_UNIT})(?:['’]s)?(?![a-z0-9-])"
-    rf"|(?P<zh>{_ZH_OWNER})(?:的)?"
+    rf"(?:(?<![a-z0-9-])(?P<en>{_EN_UNIT})(?:['’]s)?(?![a-z0-9-])"
+    rf"|(?P<zh>{_ZH_OWNER}))(?:\s*的)?"
 )
 _METRIC_BODY = rf"(?:{_MODIFIER}){{0,12}}{_HEAD}(?![a-z])"
 _METRIC = re.compile(rf"(?<![a-z-]){_METRIC_BODY}")
@@ -123,7 +123,8 @@ _POSTPOSED_OWNER = re.compile(
 )
 _METRIC_SUBJECT = re.compile(
     rf"(?:the )?(?:{_CHANGE_NOUN} in (?:the )?)?"
-    rf"(?:(?:(?:for|in) (?:the )?)?{_EN_UNIT}(?:['’]s)?,? |{_ZH_OWNER}的?\s*)?"
+    rf"(?:(?:(?:for|in) (?:the )?)?{_EN_UNIT}(?:['’]s)?,?(?:\s*的\s*| |(?=[\u4e00-\u9fff]))"
+    rf"|{_ZH_OWNER}(?:\s*的)?\s*)?"
     rf"(?:(?:reported|actual|total) |总)?"
     rf"{_METRIC_BODY}(?: {_CHANGE_NOUN}(?: rate)?|增长率|增幅|降幅)?"
     rf"{_POSTPOSED_OWNER.pattern}?"
@@ -164,7 +165,9 @@ _REPORTING_BASIS = re.compile(
 )
 # In a frozen question, an isolated A can be a label rather than an
 # article ("Product A operating expenses"). Never discard it silently.
-_SUBJECT_START = re.compile(rf"(?:\b(?!a\b){_BOUNDARY}|[的和或与及从为是年总])$")
+# The owner, its Chinese particle 的 and any modifier must be accounted for.
+# A leftover 的 can hide an unknown name in a mixed-script question.
+_SUBJECT_START = re.compile(rf"(?:\b(?!a\b){_BOUNDARY}|[和或与及从为是总]|年的?)$")
 _PREDICATE = re.compile(
     r"(?:is|was|are|were|between|equal(?:s| to)?|amount(?:ed|s)? to|"
     r"total(?:led|ed|s)?|per (?:(?:common|ordinary) )?share)\b|"
