@@ -24,6 +24,7 @@ from rag_eval.evaluation._answer_semantics import (
     AnswerVerdict,
     is_metric_subject,
     matches_target,
+    metric_label_numbers,
     numeric_scope_conflict,
     score_refusal,
 )
@@ -58,26 +59,39 @@ def score_answer(answer: str | None, gold: BenchmarkAnswerV2) -> AnswerScore:
         return AnswerScore(AnswerVerdict.FAIL, "answer is empty")
 
     question = normalize_text(gold.scoring_question or "")
+    claim = _claim_before_references(text)
+    if claim is None:
+        return _REFERENCE_CONFLICT
+    # Only a trailing reference to an existing claim is disposable. Retain
+    # the original as well: a bracketed number may itself be a class label.
+    literal = unicodedata.normalize("NFKC", claim).rstrip()
+    body = _CITATION_NUMBER.sub("", literal).rstrip() or literal
     refusal = score_refusal(
-        normalize_text(text),
+        normalize_text(body),
         question,
         answerable=gold.kind != BenchmarkAnswerKindV2.ABSTAIN,
     )
+    accepted = _accepted_values(gold)
+    if gold.kind == BenchmarkAnswerKindV2.TEXT:
+        # A literal Gold answer such as "Unanswerable" takes precedence over
+        # a potential refusal cue only when the entire assertion matches.
+        score = _score_text(literal, body, accepted, question)
+        return score if score.passed or refusal is None else refusal
     if refusal is not None:
         return refusal
     if gold.kind == BenchmarkAnswerKindV2.NUMERIC:
-        return _score_numeric(text, gold, question)
-
-    accepted = _accepted_values(gold)
-    if gold.kind == BenchmarkAnswerKindV2.TEXT:
-        return _score_text(text, accepted, question)
+        return _score_numeric(body, gold, question)
     if gold.kind == BenchmarkAnswerKindV2.FORMULA:
+        # Brackets may participate in the expression itself.
         return _formula.score_formula(text, accepted, question)
     if gold.kind == BenchmarkAnswerKindV2.SET:
         canonical = (
             list(gold.canonical) if isinstance(gold.canonical, tuple) else accepted
         )
-        return _score_set(text, canonical)
+        exact = _score_set(literal, canonical)
+        if literal == body or exact.passed:
+            return exact
+        return _score_set(body, canonical)
     return AnswerScore(AnswerVerdict.NEEDS_REVIEW, "unsupported answer kind")
 
 
@@ -170,30 +184,46 @@ _REFERENCE_CONFLICT = AnswerScore(
 )
 
 
-def _score_text(answer: str, accepted: list[str], question: str) -> AnswerScore:
+_QUOTES = {'"': '"', "'": "'", "“": "”", "‘": "’", "「": "」"}
+
+
+def _matches_text_value(candidate: str, values: set[str]) -> bool:
+    if candidate in values:
+        return True
+    if candidate.endswith((".", "。", "!")):
+        candidate = candidate[:-1]
+    if candidate in values:
+        return True
+    if len(candidate) > 1 and _QUOTES.get(candidate[0]) == candidate[-1]:
+        return candidate[1:-1] in values
+    # If a complete answer is itself an index, only the *first* index
+    # can supply the answer. Later citations never supply a missing value.
+    first = re.match(_REFERENCE_INDEX, candidate)
+    return bool(
+        first
+        and first[0] in values
+        and _CITATION_NUMBER.fullmatch(candidate[first.end() :])
+    )
+
+
+def _score_text(
+    literal: str, body: str, accepted: list[str], question: str
+) -> AnswerScore:
     values = {normalize_text(value) for value in accepted if value.strip()}
-    if normalize_text(answer) in values:
+    if normalize_text(literal) in values:
         return AnswerScore(AnswerVerdict.PASS, "exact normalized text matched")
 
-    claim = _claim_before_references(answer)
-    if claim is None:
-        return _REFERENCE_CONFLICT
-    body = _CITATION_NUMBER.sub("", normalize_text(claim)).rstrip()
-    # Strip only an assertion's sentence terminator. A question, a second
-    # claim, a qualification or an alternative is not a single assertion.
-    for candidate in (body, _asserted_value(body, question)):
-        if candidate and (
-            candidate in values
-            or (candidate[-1] in ".。!" and candidate[:-1] in values)
-        ):
-            return AnswerScore(
-                AnswerVerdict.PASS, "unambiguous answer statement matched"
-            )
+    # A question, a second claim, a qualification or an alternative is not
+    # a single assertion. Strip only the assertion's sentence terminator.
+    for statement in {normalize_text(literal), normalize_text(body)}:
+        for candidate in (statement, _asserted_value(statement, question)):
+            if candidate and _matches_text_value(candidate, values):
+                return AnswerScore(
+                    AnswerVerdict.PASS, "unambiguous answer statement matched"
+                )
     return AnswerScore(
         AnswerVerdict.NEEDS_REVIEW,
-        "no single affirmative answer matching Gold outside citations"
-        if claim != answer
-        else "text does not establish a single affirmative Gold answer",
+        "text does not establish a single affirmative Gold answer",
     )
 
 
@@ -556,10 +586,7 @@ def numeric_gold_targets(
 
 
 def _score_numeric(answer: str, gold: BenchmarkAnswerV2, question: str) -> AnswerScore:
-    body = _claim_before_references(answer)
-    if body is None:
-        return _REFERENCE_CONFLICT
-    text = normalize_text(body).replace("−", "-")
+    text = normalize_text(answer).replace("−", "-")
     try:
         normalized_unit, expected = numeric_gold_targets(
             gold.canonical, gold.accepted_values, gold.unit
@@ -567,6 +594,9 @@ def _score_numeric(answer: str, gold: BenchmarkAnswerV2, question: str) -> Answe
     except ValueError as error:
         return AnswerScore(AnswerVerdict.NEEDS_REVIEW, f"invalid numeric Gold: {error}")
     matches = list(_NUMBER_RE.finditer(text))
+    if question and normalized_unit != "count" and len(matches) > 1:
+        labels = metric_label_numbers(text)
+        matches = [m for m in matches if m.span() not in labels]
     if not matches:
         return AnswerScore(AnswerVerdict.FAIL, "numeric answer has no parseable value")
     if len(matches) > 32 or any(len(m[1]) > 128 for m in matches):
@@ -631,6 +661,12 @@ def _score_set(answer: str, canonical: str | list[str]) -> AnswerScore:
         return AnswerScore(AnswerVerdict.NEEDS_REVIEW, "gold set is empty")
     if candidate == expected:
         return AnswerScore(AnswerVerdict.PASS, "exact normalized set matched")
+    if len(expected) == 2 and len(candidate) == 1:
+        # Treat a conjunction as a separator only if both members match
+        # in full. A label may itself contain the word "and".
+        left, _, right = next(iter(candidate)).partition(" and ")
+        if {left, right} == expected:
+            return AnswerScore(AnswerVerdict.PASS, "both set members matched")
     if candidate.issuperset(expected):
         return AnswerScore(AnswerVerdict.FAIL, "answer set has extra members")
     if candidate.issubset(expected):

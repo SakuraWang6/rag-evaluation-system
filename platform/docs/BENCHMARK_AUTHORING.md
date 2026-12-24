@@ -408,8 +408,15 @@ the canonical unit only when rounding is intended.
 The scorer uses the frozen question to identify the missing fact in a
 refusal. An explicit refusal on an answerable question is incorrect. A
 citation alone, a rejected option, or a conflicting assertion cannot establish
-the answer. A clear answer can still include a source. For formula questions,
-write out vector or scalar intent. Dot and cross products stay distinct.
+the answer. A clear answer can still include a source. An identifier such
+as `[7]` or a class label such as `Unanswerable` can itself be the complete
+Gold answer. Preserve these tokens in the answer key. A trailing source
+cannot supply a missing assertion. For a financial claim, keep the metric
+and business unit together, even when the unit follows the amount or the
+question names the unit after a dash. An ambiguous scope goes to review.
+
+For formula questions, write out vector or scalar intent. Dot and cross
+products stay distinct.
 Only established scalar multiplication admits equivalent multiplication
 signs. Inspect uncertain claims in the review queue. See the
 [answer examples](../tests/rag_eval_platform/test_answer_claims.py).

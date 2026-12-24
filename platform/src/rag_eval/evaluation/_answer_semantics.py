@@ -70,13 +70,37 @@ _METRICS = {
 # Only after collecting the modifiers do we resolve the longest known head.
 _HEAD = "(?:" + "|".join(f"(?P<{k}>{v})" for k, v in _METRICS.items()) + ")"
 _METRIC_HEAD = re.compile(rf"(?<![a-z-]){_HEAD}$")
-_MODIFIER = (
-    r"(?!(?:a|an|the|is|was|were|are|do|does|did|had|have|has|what|which|how|"
+_BOUNDARY = (
+    r"(?:a|an|the|is|was|were|are|do|does|did|had|have|has|what|which|how|"
     r"much|in|at|by|from|during|for|of|to|on|as|per|and|or|versus|vs|between|"
-    r"reported|actual|total|its|their|our|this|that)\b)[a-z]+(?:-[a-z]+)* "
+    r"reported|actual|total|its|their|our|this|that)"
+)
+_MODIFIER = (
+    rf"(?!{_BOUNDARY}\b)[a-z]+(?:-[a-z]+)* "
     r"|(?![的和或与及从为是年总])[\u4e00-\u9fff]的?"
 )
-_METRIC = re.compile(rf"(?<![a-z-])(?:{_MODIFIER}){{0,12}}{_HEAD}(?![a-z])")
+# Parse a business unit independently of the metric head. In "segment A"
+# the A names the segment, even though a standalone article ends a modifier.
+_UNIT = (
+    r"(?:business unit|business segment|segment|department|dept\.?|division|"
+    r"region|branch|subsidiary|product line|unit)"
+)
+_NAME = rf"(?!{_BOUNDARY}(?![a-z0-9-]))[a-z0-9]+(?:-[a-z0-9]+)*"
+_EN_UNIT = (
+    rf"(?:{_UNIT}[ -](?:{_NAME}|a\b)|[a-z]-{_UNIT}"
+    rf"|{_NAME}(?: {_NAME}){{0,2}} {_UNIT})"
+)
+_ZH_UNIT = r"(?:部门|分部|事业部|分公司|子公司)"
+_ZH_CODE = r"(?:[a-z0-9]{1,16}|[甲乙丙丁戊己庚辛壬癸])"
+_ZH_OWNER = (
+    rf"(?:{_ZH_UNIT}\s*{_ZH_CODE}|(?:{_ZH_CODE}|[\u4e00-\u9fff]{{2,6}})\s*{_ZH_UNIT})"
+)
+_OWNER = re.compile(
+    rf"(?<![a-z0-9-])(?P<en>{_EN_UNIT})(?:['’]s)?(?![a-z0-9-])"
+    rf"|(?P<zh>{_ZH_OWNER})(?:的)?"
+)
+_METRIC_BODY = rf"(?:{_MODIFIER}){{0,12}}{_HEAD}(?![a-z])"
+_METRIC = re.compile(rf"(?<![a-z-]){_METRIC_BODY}")
 _UP = re.compile(
     r"\b(?:increas(?:e[ds]?|ing)|ris(?:e[sn]?|ing)|rose|grew|grow(?:th|n|s|ing)?|"
     r"gain(?:ed|s)?|went up|was up|were up)\b|增长|增加|上升|上涨|提高|增幅"
@@ -93,28 +117,107 @@ _QUALIFIED_DIRECTION = re.compile(
 _CHANGE_NOUN = (
     r"(?:percentage )?(?:increase|rise|growth|decrease|fall|decline|drop|change)"
 )
+_POSTPOSED_OWNER = re.compile(
+    rf"(?:(?: (?:of|for|in|within|at|from|attributable to) | *[-,] *)(?:the )?{_EN_UNIT}(?![a-z0-9-])"
+    rf"|\s*\((?:{_EN_UNIT}|{_ZH_OWNER})\))"
+)
 _METRIC_SUBJECT = re.compile(
     rf"(?:the )?(?:{_CHANGE_NOUN} in (?:the )?)?"
+    rf"(?:(?:(?:for|in) (?:the )?)?{_EN_UNIT}(?:['’]s)?,? |{_ZH_OWNER}的?\s*)?"
     rf"(?:(?:reported|actual|total) |总)?"
-    rf"(?:{_METRIC.pattern})(?: {_CHANGE_NOUN}(?: rate)?|增长率|增幅|降幅)?"
+    rf"{_METRIC_BODY}(?: {_CHANGE_NOUN}(?: rate)?|增长率|增幅|降幅)?"
+    rf"{_POSTPOSED_OWNER.pattern}?"
     r"(?: per (?:(?:common|ordinary) )?share)?"
 )
 
 
 def _metric_text(text: str) -> str:
-    text = re.sub(r"\s*[-‐‑‒–—]\s*", "-", text).replace("营业外", "非营业")
-    return re.sub(r"\bnon[ -]?(?=[a-z]{3})", "non ", text)
+    # A dash between the metric and its owner is a separator. Joining
+    # both tokens would make "expenses – segment" an unrelated compound.
+    text = re.sub(r"[-‐‑‒]", "-", text).replace("营业外", "非营业")
+    text = re.sub(r"\bnon\s*[-–—]?\s*(?=[a-z]{3})", "non ", text)
+    return re.sub(r"\s*[–—]\s*", " - ", text)
 
 
-def _metric_keys(text: str) -> set[tuple[str, str]]:
+def _owner_key(unit: re.Match[str]) -> str:
+    if unit["zh"]:
+        return unit["zh"].replace(" ", "")
+    name = unit["en"].replace("business segment", "segment")
+    if suffix := re.fullmatch(rf"(.+?)[ -]({_UNIT})", name):
+        return f"{suffix[2]} {suffix[1]}"
+    return re.sub(rf"^({_UNIT})-", r"\1 ", name)
+
+
+def metric_label_numbers(text: str) -> set[tuple[int, int]]:
+    """A numbered segment may be part of the subject rather than a quantity."""
+    return {
+        (owner.start() + code.start(), owner.start() + code.end())
+        for owner in _OWNER.finditer(text)
+        for code in re.finditer(r"-?\d+", owner[0])
+    }
+
+
+_REPORTING_BASIS = re.compile(
+    r"(?:in|for|at|from|during|of) (?:the )?(?:fy\s*\d{2,4}|q[1-4]|\d{4}|"
+    r"(?:fiscal |financial |calendar )?(?:years?|quarters?|periods?)|"
+    r"total|thousands?|millions?|billions?|trillions?|usd|eur|dollars?|percent|(?:a |one )share)\b"
+)
+# In a frozen question, an isolated A can be a label rather than an
+# article ("Product A operating expenses"). Never discard it silently.
+_SUBJECT_START = re.compile(rf"(?:\b(?!a\b){_BOUNDARY}|[的和或与及从为是年总])$")
+_PREDICATE = re.compile(
+    r"(?:is|was|are|were|between|equal(?:s| to)?|amount(?:ed|s)? to|"
+    r"total(?:led|ed|s)?|per (?:(?:common|ordinary) )?share)\b|"
+    r"(?:是|为|共|合计|总计|多少)"
+)
+
+
+def _unresolved_qualifier(tail: str, has_owner: bool) -> bool:
+    """Accept only a complete qualifier followed by a known clause boundary."""
+    if has_owner and (scope := _POSTPOSED_OWNER.match(tail)):
+        tail = tail[scope.end() :]
+    elif tail.startswith(" of the company "):
+        tail = tail.removeprefix(" of the company ")
+    rest = tail.lstrip()
+    return bool(rest) and not (
+        rest[0] in ".?:="
+        or _PREDICATE.match(rest)
+        or _REPORTING_BASIS.match(rest)
+        or _UP.match(rest)
+        or _DOWN.match(rest)
+        or _CHANGE.match(rest)
+    )
+
+
+def _metric_keys(text: str) -> set[tuple[str, str, str]] | None:
+    text = _metric_text(text)
+    owner = ""
+    unscoped = text
+    if unit := _OWNER.search(text):
+        tail = text[unit.end() :]
+        if _OWNER.search(tail) or re.match(r"\s*(?:and|or|versus|vs)\b", tail):
+            return None
+        owner = _owner_key(unit)
+        # Keep offsets into the original so unconsumed qualifiers can be
+        # checked even when the unit precedes the metric.
+        unscoped = text[: unit.start()] + " " * len(unit[0]) + tail
     keys = set()
-    for match in _METRIC.finditer(_metric_text(text)):
+    for match in _METRIC.finditer(unscoped):
+        if _unresolved_qualifier(text[match.end() :], bool(owner)):
+            return None
+        prefix = unscoped[: match.start()].rstrip(" ,-" if owner else " ")
+        if prefix and not _SUBJECT_START.search(prefix):
+            return None
         # Keep both sides of the attributive particle together. Recover the
         # same head for 非经营性的支出 and 非经营性支出 before comparing modifiers.
         phrase = match[0].replace("的", "")
         head = _METRIC_HEAD.search(phrase)
         modifier = phrase[: head.start()].strip().replace("非", "non")
-        keys.add((modifier.replace("-", " "), head.lastgroup))
+        keys.add((owner, modifier.replace("-", " "), head.lastgroup))
+    # A unit and its name may consume a metric token ("segment revenue").
+    # The resulting subject is ambiguous, never a bare monetary amount.
+    if owner and not keys:
+        return None
     return keys
 
 
@@ -138,6 +241,8 @@ def numeric_scope_conflict(
     """Check only assertions volunteered in the reply, after unit validation."""
     stated = _metric_keys(claim)
     direction = _directions(claim)
+    if stated is None:
+        return AnswerScore(AnswerVerdict.NEEDS_REVIEW, "unresolved financial subject")
     if stated and missing_denominator:
         return AnswerScore(
             AnswerVerdict.NEEDS_REVIEW,
@@ -147,15 +252,24 @@ def numeric_scope_conflict(
         return AnswerScore(
             AnswerVerdict.NEEDS_REVIEW, "financial metric is not specified"
         )
-    if not stated and not direction and not _CHANGE.search(claim):
+    aggregate = not stated and re.search(r"\btotal\b|总(?:金额|数额|数值|计)", claim)
+    if not stated and not aggregate and not direction and not _CHANGE.search(claim):
         return None
-    requested = _metric_keys(question)
+    requested = _metric_keys(
+        re.sub(r"^请问(?:一?下)?(?:您)?[\s,:]*(?:贵公司(?:的)?)?", "", question)
+    )
+    if aggregate and (
+        requested is None or any(unit or modifier for unit, modifier, _ in requested)
+    ):
+        return AnswerScore(
+            AnswerVerdict.NEEDS_REVIEW, "total does not specify the requested scope"
+        )
     expected = _directions(question)
     if (
         len(direction) > 1
         or len(expected) > 1
         or _QUALIFIED_DIRECTION.search(question)
-        or (stated and (len(requested) != 1 or len(stated) != 1))
+        or (stated and (not requested or len(requested) != 1 or len(stated) != 1))
     ):
         return AnswerScore(
             AnswerVerdict.NEEDS_REVIEW,
@@ -182,7 +296,7 @@ def numeric_scope_conflict(
 # statement, even a correct negation, can be appended to a named answer for credit.
 _SOURCE = (
     r"(?:the |this )?(?:provided |given |available |supplied )?"
-    r"(?:paper|article|report|document|text|context|passage|excerpt|source|material|information)"
+    r"(?:paper|article|study|report|document|text|context|passage|excerpt|source|material|information)"
 )
 _IN_SOURCE = rf"(?: (?:in|by|from|based on) {_SOURCE}| by (?:the )?authors?)?"
 _MISSING = (
@@ -209,7 +323,7 @@ _GENERIC = re.compile(
     rf"|(?:the answer|this|it) (?:cannot|can['’]t) be determined{_IN_SOURCE}"
     rf"|(?:there is )?(?:insufficient|not enough|no) information(?: to answer(?: (?:the|this) question)?)?{_IN_SOURCE}"
     rf"|{_SOURCE} does not provide (?:sufficient|enough) information to answer(?: (?:the|this) question)?"
-    r"|i (?:do not|don['’]t) know(?: the answer)?|unanswerable"
+    r"|i (?:do not|don['’]t) know(?: the answer)?|(?:(?:the|this) (?:answer|question) is )?unanswerable"
     rf"|(?:{_ZH_SOURCE})?{_ZH_MISSING}(?:(?:该|这一|此|相关)信息)?"
     rf"|(?:(?:{_ZH_SOURCE}|信息)(?:不充分|不足|有限)[,， ]*)?(?:我)?(?:无法|不能)(?:从{_ZH_SOURCE})?"
     r"(?:确定|判断|回答|得出)(?:该问题|这个问题|答案|结论)?"
@@ -222,8 +336,18 @@ _TARGETED = tuple(
         rf"{_SOURCE} (?:(?:has|had) )?never {_NEVER_REPORT} (?P<target>.+)",
         rf"{_SOURCE} (?:leaves|left) (?P<target>.+?) {_UNSPECIFIED}",
         rf"{_SOURCE} (?:omits|omitted) (?P<target>.+)",
+        rf"{_SOURCE} (?:is|was|remains|remained) silent (?:on|about|as to|regarding) (?P<target>.+)",
+        rf"{_SOURCE} (?:says|said) nothing (?:on|about|regarding) (?P<target>.+)",
+        rf"it (?:is|was) unclear (?P<target>.+?){_IN_SOURCE}",
+        (
+            r"(?:(?:it (?:is|was) )?(?:impossible|not possible)|there (?:is|was) no way) to "
+            rf"(?:tell|determine|identify|know|establish|ascertain|say|find out) (?P<target>.+?){_IN_SOURCE}"
+        ),
         rf"{_SOURCE} lacks (?:any )?information (?:on|about) (?P<target>.+)",
-        rf"{_SOURCE} (?:gives|provides|contains) no information (?:on|about) (?P<target>.+)",
+        (
+            rf"(?:{_SOURCE} (?:gives|provides|contains)|(?:the )?authors (?:give|gave|provide|provided)) "
+            r"no (?:information|details) (?:on|about) (?P<target>.+)"
+        ),
         rf"{_SOURCE} (?:gives|provides) no (?:indication of )?(?P<target>.+)",
         (
             rf"(?:(?:{_SOURCE} (?:makes?|made|contains)|there (?:is|was)) )?"
@@ -233,7 +357,7 @@ _TARGETED = tuple(
         rf"no information (?:on|about) (?P<target>.+?) (?:is|was) (?:{_MISSING}|available){_IN_SOURCE}",
         rf"no (?P<target>.+?) (?:(?:is|was|has been) )?{_MISSING}{_IN_SOURCE}",
         (
-            r"(?P<target>.+?) (?:(?:is|was) (?:not|never)|isn['’]t|wasn['’]t|"
+            r"(?P<target>.+?) (?:(?:is|was|are|were) (?:not|never)|isn['’]t|wasn['’]t|"
             rf"(?:has|had) (?:not|never) been) {_MISSING}{_IN_SOURCE}"
         ),
         rf"(?P<target>.+?) (?:is|was|remains|remained) {_UNSPECIFIED}{_IN_SOURCE}",
@@ -242,15 +366,17 @@ _TARGETED = tuple(
         rf"{_CANNOT} (?:identify|determine|name|tell|provide) (?P<target>.+?){_IN_SOURCE}",
         rf"(?:i|we) (?:do not|don['’]t) know (?P<target>.+?){_IN_SOURCE}",
         rf"(?:{_ZH_SOURCE})?{_ZH_MISSING}(?P<target>.+)",
+        rf"(?:{_ZH_SOURCE})?(?:对|关于)(?P<target>.+?)(?:只字未提|未作说明|未做说明|没有说明)",
+        rf"(?:从|根据){_ZH_SOURCE}(?:无法|不能)(?:确定|判断|知道|得知|确认|识别)(?P<target>.+)",
         rf"(?:{_ZH_SOURCE})?(?:缺少|缺乏|缺失|没有)(?P<target>.+?)(?:的)?(?:相关)?信息",
         rf"(?P<target>.+?)(?:在{_ZH_SOURCE})?(?:缺失|不详|未知|不明)",
         rf"(?P<target>.+?)(?:在{_ZH_SOURCE})?{_ZH_MISSING}",
         rf"(?P<target>.+?){_ZH_NEGATIVE}在{_ZH_SOURCE}{_ZH_REPORT}",
-        rf"(?:我)?(?:无法|不能)(?:从{_ZH_SOURCE})?(?:确定|判断|知道|得知|给出|识别)(?P<target>.+)",
+        rf"(?:我)?(?:无法|不能)(?:从{_ZH_SOURCE})?(?:确定|判断|知道|得知|给出|确认|识别)(?P<target>.+)",
     )
 )
 _REFUSAL_CUE = re.compile(
-    r"\b(?:no|not|never|cannot|can['’]t|[a-z]+n['’]t|unable|insufficient|"
+    r"\b(?:no|not|never|cannot|can['’]t|[a-z]+n['’]t|unable|insufficient|silent|impossible|nothing|"
     rf"{_UNSPECIFIED}|unavailable|unclear|omits|omitted|fails? to|failed to|lacks)\b"
     r"|未|不|无法|没有|没提|缺少|缺乏|缺失"
 )
@@ -266,7 +392,7 @@ _LOCATION_TARGET = re.compile(
 _ROLES = (
     (
         re.compile(
-            r"manufacturer|maker|producer|manufacturing company|制造商|生产商|生产厂家|厂商|厂家"
+            r"manufacturers?|makers?|producers?|manufacturing company|制造商|生产商|生产厂家|厂商|厂家"
         ),
         re.compile(
             r"(?:who|(?:which|what) (?:company|firm)|(?:company|firm) (?:that|which)) "
@@ -324,6 +450,22 @@ def matches_target(question: str, target: str) -> bool:
         return not place["testing"] or bool(
             re.search(r"\btest(?:s|ing|ed)?\b|测试|试验", question)
         )
+    # An asserted class label belongs to the requested classification
+    # task. A frequency qualifier must itself agree with the question.
+    label = re.fullmatch(
+        r"(?:(most|least) (?:frequent|common) )?(label|category|class|tag)"
+        r"(?: that occurs (most|least) (?:often|frequently))?( in the data(?:set)?)?",
+        target,
+    )
+    if label and re.match(r"^(?:which|what) (?:label|category|class|tag)\b", question):
+        if label[4] and not re.search(r"\bin the data(?:set)?\b", question):
+            return False
+        frequency = label[1] or label[3]
+        if label[1] and label[3]:
+            return False
+        return not frequency or bool(
+            re.search(rf"\b{frequency} (?:often|frequently)\b", question)
+        )
     # A literal interrogative noun must be the requested fact, not merely
     # another word from the source question (e.g. a purchase date).
     direct = re.sub(r"^(?:what|which) (?:(?:is|was|were|are) )?(?:the )?", "", question)
@@ -339,6 +481,10 @@ def matches_target(question: str, target: str) -> bool:
             requested = _role_reference(direct, *role)
         if requested is not None:
             reference = _role_reference(target, *role)
+            if reference and (
+                pronoun := re.fullmatch(r"(?:this|these) ([a-z]+)", reference)
+            ):
+                return requested.endswith(" " + pronoun[1]) or requested == pronoun[1]
             return reference == "" or reference == requested
     return False
 
