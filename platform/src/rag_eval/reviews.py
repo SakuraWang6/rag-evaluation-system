@@ -551,55 +551,77 @@ def answer_support_reviewer_digest() -> str:
 ANSWER_SUPPORT_REVIEWER_DIGEST = answer_support_reviewer_digest()
 
 
-class SemanticAnswerReviewer:
+_Store = TypeVar("_Store", CaseReviewStore, AnswerSupportReviewStore)
+
+
+class _SemanticReviewer(Generic[_Store]):
+    """Resolve one binding at admission and again for every actual proposal."""
+
+    def __init__(
+        self,
+        store: _Store,
+        llm: LLMConfigurationService | None,
+        *,
+        timeout_seconds: float = 120.0,
+    ) -> None:
+        if not isfinite(timeout_seconds) or not 0 < timeout_seconds <= 3600:
+            raise ValueError("semantic-review timeout must be between 0 and 3600 seconds")
+        self.store = store
+        self.llm = llm
+        self.timeout_seconds = timeout_seconds
+
+    def _provider(self, *, remote_consent: bool) -> StructuredProposalProvider:
+        from rag_eval.authoring.providers import (
+            ConfiguredRemoteProvider,
+            LocalOllamaProvider,
+        )
+        from rag_eval.llm import LLMStage, _ollama_generate_endpoint, review_transport
+
+        if self.llm is None:
+            raise SemanticReviewError("LLM review configuration is unavailable")
+        try:
+            config, binding = self.llm.provider_for_stage(LLMStage.REVIEW_ASSIST)
+        except (OSError, ValueError, StopIteration) as exc:
+            raise SemanticReviewError("LLM review configuration is invalid") from exc
+        if not config.enabled or not binding.enabled:
+            raise SemanticReviewError("the semantic-review model binding is disabled")
+        model = (binding.model or config.model).strip()
+        if not model:
+            raise SemanticReviewError("the semantic-review model is not selected")
+        transport = review_transport(config)
+        if transport == "local":
+            return LocalOllamaProvider(
+                endpoint=_ollama_generate_endpoint(config.endpoint),
+                model=model,
+                provider_id=config.provider_id,
+                timeout_seconds=self.timeout_seconds,
+            )
+        if transport == "remote":
+            if remote_consent is not True:
+                raise SemanticReviewError("remote semantic review requires explicit consent")
+            return ConfiguredRemoteProvider(
+                endpoint=config.endpoint,
+                model=model,
+                provider_id=config.provider_id,
+                timeout_seconds=self.timeout_seconds,
+            )
+        raise SemanticReviewError("this endpoint is unavailable for semantic review")
+
+    def automatically_available(self) -> tuple[bool, str]:
+        try:
+            self._provider(remote_consent=False)
+        except SemanticReviewError as exc:
+            return False, str(exc)
+        return True, "local semantic review is available"
+
+
+class SemanticAnswerReviewer(_SemanticReviewer[CaseReviewStore]):
     """Configured LLM second-pass for non-deterministic text answers.
 
     It never replaces numeric, set, abstention, or deterministic-pass rules.
     The response is a proposal recorded in the same append-only ledger; an
     ``uncertain`` proposal keeps the Case in human-review state.
     """
-
-    def __init__(
-        self,
-        store: CaseReviewStore,
-        llm: LLMConfigurationService | None,
-        *,
-        timeout_seconds: float = 120.0,
-    ) -> None:
-        if (
-            not isfinite(timeout_seconds)
-            or timeout_seconds <= 0
-            or timeout_seconds > 3600
-        ):
-            raise ValueError("semantic-review timeout must be between 0 and 3600 seconds")
-        self.store = store
-        self.llm = llm
-        self.timeout_seconds = timeout_seconds
-
-    def automatically_available(self) -> tuple[bool, str]:
-        """Whether this host can safely start local automatic review.
-
-        Remote providers remain an explicit per-user action because their use
-        requires consent. Local requests are still bounded by the configured
-        semantic-review timeout so cancellation and shutdown cannot wait on an
-        unbounded provider call.
-        """
-
-        if self.llm is None:
-            return False, "LLM review configuration is unavailable"
-        try:
-            from rag_eval.llm import LLMProviderKind, LLMStage
-
-            provider, binding = self.llm.provider_for_stage(LLMStage.REVIEW_ASSIST)
-        except (OSError, ValueError):
-            return False, "LLM review configuration is invalid"
-        if not provider.enabled or not binding.enabled:
-            return False, "the semantic-review model binding is disabled"
-        if provider.kind != LLMProviderKind.OLLAMA:
-            return False, "automatic semantic review uses only a local Ollama binding"
-        if not (binding.model or provider.model).strip():
-            return False, "the semantic-review model is not selected"
-        return True, "local semantic review is available"
 
     def eligible(self, run_id: str, case: RunArtifactCaseV2) -> bool:
         """Return whether one Case still needs a first semantic proposal."""
@@ -655,44 +677,7 @@ class SemanticAnswerReviewer:
             raise SemanticReviewError(
                 "the persisted Artifact already contains a final answer verdict"
             )
-        if self.llm is None:
-            raise SemanticReviewError("LLM review configuration is unavailable")
-
-        from rag_eval.authoring.providers import (
-            ConfiguredRemoteProvider,
-            LocalOllamaProvider,
-        )
-        from rag_eval.llm import LLMProviderKind, LLMStage, _ollama_generate_endpoint
-
-        provider_config, binding = self.llm.provider_for_stage(LLMStage.REVIEW_ASSIST)
-        if not provider_config.enabled or not binding.enabled:
-            raise SemanticReviewError("the semantic-review model binding is disabled")
-        model = (binding.model or provider_config.model).strip()
-        if not model:
-            raise SemanticReviewError("the semantic-review model is not selected")
-        if provider_config.kind == LLMProviderKind.OLLAMA:
-            provider = LocalOllamaProvider(
-                endpoint=_ollama_generate_endpoint(provider_config.endpoint),
-                model=model,
-                provider_id=provider_config.provider_id,
-                timeout_seconds=self.timeout_seconds,
-            )
-        elif provider_config.kind == LLMProviderKind.OPENAI_COMPATIBLE:
-            if not remote_consent:
-                raise SemanticReviewError("remote semantic review requires explicit consent")
-            authorization = None
-            if provider_config.api_key_ref is not None:
-                # The secret itself remains server-side and is never returned.
-                raise SemanticReviewError("remote semantic review is not enabled in this local product build")
-            provider = ConfiguredRemoteProvider(
-                endpoint=provider_config.endpoint,
-                model=model,
-                authorization=authorization,
-                provider_id=provider_config.provider_id,
-                timeout_seconds=self.timeout_seconds,
-            )
-        else:  # pragma: no cover - exhaustiveness guard for future providers
-            raise SemanticReviewError("unsupported semantic-review provider")
+        provider = self._provider(remote_consent=remote_consent)
 
         prompt = (
             "You are a strict answer-equivalence adjudicator. Return only one JSON object "
@@ -740,14 +725,14 @@ class SemanticAnswerReviewer:
             artifact_case_digest=case.case_digest,
             verdict=verdict,
             source=CaseReviewSource.LLM,
-            reviewer=provider_config.provider_id,
+            reviewer=provider.provider_id,
             note=reason,
-            model=model,
+            model=provider.model,
             prompt_digest=hashlib.sha256(digest_source.encode("utf-8")).hexdigest(),
         )
 
 
-class SemanticAnswerSupportReviewer:
+class SemanticAnswerSupportReviewer(_SemanticReviewer[AnswerSupportReviewStore]):
     """LLM proposal for whether an answer is supported by final RAG context.
 
     This reviewer intentionally receives no Gold answer.  It judges only the
@@ -755,40 +740,6 @@ class SemanticAnswerSupportReviewer:
     to the generator, which keeps correctness and hallucination independent.
     Human support decisions remain terminal in their own append-only ledger.
     """
-
-    def __init__(
-        self,
-        store: AnswerSupportReviewStore,
-        llm: LLMConfigurationService | None,
-        *,
-        timeout_seconds: float = 120.0,
-    ) -> None:
-        if (
-            not isfinite(timeout_seconds)
-            or timeout_seconds <= 0
-            or timeout_seconds > 3600
-        ):
-            raise ValueError("semantic-review timeout must be between 0 and 3600 seconds")
-        self.store = store
-        self.llm = llm
-        self.timeout_seconds = timeout_seconds
-
-    def automatically_available(self) -> tuple[bool, str]:
-        if self.llm is None:
-            return False, "LLM review configuration is unavailable"
-        try:
-            from rag_eval.llm import LLMProviderKind, LLMStage
-
-            provider, binding = self.llm.provider_for_stage(LLMStage.REVIEW_ASSIST)
-        except (OSError, ValueError):
-            return False, "LLM review configuration is invalid"
-        if not provider.enabled or not binding.enabled:
-            return False, "the semantic-review model binding is disabled"
-        if provider.kind != LLMProviderKind.OLLAMA:
-            return False, "automatic semantic review uses only a local Ollama binding"
-        if not (binding.model or provider.model).strip():
-            return False, "the semantic-review model is not selected"
-        return True, "local semantic review is available"
 
     def eligible(self, run_id: str, case: RunArtifactCaseV2) -> bool:
         if not _can_request_semantic_review(case, support=True):
@@ -829,42 +780,7 @@ class SemanticAnswerSupportReviewer:
             )
         if any(decision.source == CaseReviewSource.LLM for decision in existing.decisions):
             return existing
-        if self.llm is None:
-            raise SemanticReviewError("LLM review configuration is unavailable")
-
-        from rag_eval.authoring.providers import (
-            ConfiguredRemoteProvider,
-            LocalOllamaProvider,
-        )
-        from rag_eval.llm import LLMProviderKind, LLMStage, _ollama_generate_endpoint
-
-        provider_config, binding = self.llm.provider_for_stage(LLMStage.REVIEW_ASSIST)
-        if not provider_config.enabled or not binding.enabled:
-            raise SemanticReviewError("the semantic-review model binding is disabled")
-        model = (binding.model or provider_config.model).strip()
-        if not model:
-            raise SemanticReviewError("the semantic-review model is not selected")
-        if provider_config.kind == LLMProviderKind.OLLAMA:
-            provider = LocalOllamaProvider(
-                endpoint=_ollama_generate_endpoint(provider_config.endpoint),
-                model=model,
-                provider_id=provider_config.provider_id,
-                timeout_seconds=self.timeout_seconds,
-            )
-        elif provider_config.kind == LLMProviderKind.OPENAI_COMPATIBLE:
-            if not remote_consent:
-                raise SemanticReviewError("remote semantic review requires explicit consent")
-            if provider_config.api_key_ref is not None:
-                raise SemanticReviewError("remote semantic review is not enabled in this local product build")
-            provider = ConfiguredRemoteProvider(
-                endpoint=provider_config.endpoint,
-                model=model,
-                authorization=None,
-                provider_id=provider_config.provider_id,
-                timeout_seconds=self.timeout_seconds,
-            )
-        else:  # pragma: no cover - exhaustiveness guard for future providers
-            raise SemanticReviewError("unsupported semantic-review provider")
+        provider = self._provider(remote_consent=remote_consent)
 
         prompt = (
             "You are a strict evidence-support adjudicator. Return only one JSON object "
@@ -918,8 +834,8 @@ class SemanticAnswerSupportReviewer:
             artifact_case_digest=case.case_digest,
             verdict=verdict,
             source=CaseReviewSource.LLM,
-            reviewer=provider_config.provider_id,
+            reviewer=provider.provider_id,
             note=reason,
-            model=model,
+            model=provider.model,
             prompt_digest=hashlib.sha256(digest_source.encode("utf-8")).hexdigest(),
         )

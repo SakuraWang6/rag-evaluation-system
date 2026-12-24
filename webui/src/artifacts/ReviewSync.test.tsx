@@ -111,7 +111,7 @@ beforeEach(() => {
   })) as RunRecordViewV2[])
   vi.spyOn(api, 'llmConfig').mockResolvedValue({
     bindings: [{ stage: 'review_assist', enabled: true, provider_id: 'local' }],
-    providers: [{ enabled: true, health_status: 'healthy', kind: 'ollama', provider_id: 'local', model: 'fixture' }],
+    providers: [{ enabled: true, health_status: 'healthy', kind: 'ollama', review_transport: 'local', provider_id: 'local', model: 'fixture' }],
   } as LLMConfigRevision)
   vi.spyOn(api, 'caseIndex').mockImplementation(async run_id => ({
     run_id, cases: cases.map(item => ({ ...item, status: 'completed', answer_judgment: rule })),
@@ -525,9 +525,23 @@ describe('individual decisions', () => {
     expect(support).toHaveBeenCalledWith(run, 'capital', 2, { reviewer: 'local-reviewer', note: '', verdict: 'unsupported' })
   })
 
+  it('blocks non-local Ollama on both model paths and keeps manual review available', async () => {
+    const config = await api.llmConfig()
+    config.providers[0].endpoint = 'https://remote.example.invalid'
+    config.providers[0].review_transport = 'unavailable'
+    await mount()
+    for (const action of ['批量复核待定答案', '批量复核待定依据', '使用 LLM 语义复核', '使用 LLM 依据复核']) {
+      expect(button(action).disabled).toBe(true)
+    }
+    expect(document.body.textContent).toContain('此端点不支持运行复核')
+    expect(button('人工确认正确').disabled).toBe(false)
+    expect(button('人工确认无依据').disabled).toBe(false)
+  })
+
   it('keeps remote batches disabled and requests fresh consent for each remote single-case decision', async () => {
     const config = await api.llmConfig()
     config.providers[0].kind = 'openai_compatible'
+    config.providers[0].review_transport = 'remote'
     const answer = vi.spyOn(api, 'semanticReviewCase').mockResolvedValue(overlay(run, 'capital', 1).answer_correctness.review)
     const support = vi.spyOn(api, 'semanticReviewAnswerSupport').mockResolvedValue(overlay(run, 'capital', 1).answer_support.review)
     await mount()

@@ -6,12 +6,12 @@ import json
 import os
 from dataclasses import dataclass
 from hashlib import sha256
+from ipaddress import ip_address
 from typing import Any, Protocol
 
 import httpx
 
 from rag_eval.authoring.quality import REQUIRED_QUALITY_DIMENSIONS
-
 
 DEFAULT_OLLAMA_MODEL = "qwen3:4b-instruct"
 
@@ -112,6 +112,17 @@ def _candidate_quality_format(source: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def is_loopback_ollama(endpoint: str) -> bool:
+    """Classify the same URL that the HTTP client uses, without resolving DNS."""
+    try:
+        url = httpx.URL(endpoint)
+        if url.scheme not in {"http", "https"} or url.userinfo:
+            return False
+        return url.host == "localhost" or ip_address(url.host).is_loopback
+    except (ValueError, httpx.InvalidURL):
+        return False
+
+
 class ProposalProviderError(RuntimeError):
     pass
 
@@ -139,6 +150,8 @@ class LocalOllamaProvider:
     timeout_seconds: float | None = 60.0
 
     def propose(self, *, task: str, source: list[dict[str, Any]], prompt: str, seed: int) -> dict[str, Any]:
+        if not is_loopback_ollama(self.endpoint):
+            raise ProposalProviderError("local Ollama requires a loopback endpoint")
         payload = {
             "model": self.model,
             "stream": False,

@@ -1228,6 +1228,18 @@ class LLMConfigurationService:
             )
 
 
+def review_transport(provider: LLMProviderConfig) -> str:
+    """Describe the admissible Run review path independently of health checks."""
+    if provider.kind == LLMProviderKind.OLLAMA:
+        from rag_eval.authoring.providers import is_loopback_ollama
+
+        if is_loopback_ollama(_ollama_generate_endpoint(provider.endpoint)):
+            return "local"
+    elif provider.kind == LLMProviderKind.OPENAI_COMPATIBLE and provider.api_key_ref is None:
+        return "remote"
+    return "unavailable"
+
+
 def provider_api_view(provider: LLMProviderConfig) -> dict[str, Any]:
     return {
         "provider_id": provider.provider_id,
@@ -1235,6 +1247,7 @@ def provider_api_view(provider: LLMProviderConfig) -> dict[str, Any]:
         "kind": provider.kind.value,
         "endpoint": provider.endpoint,
         "logical_endpoint_ref": logical_provider_endpoint_ref(provider.provider_id),
+        "review_transport": review_transport(provider),
         "model": provider.model,
         "embedding_model": provider.embedding_model,
         "enabled": provider.enabled,

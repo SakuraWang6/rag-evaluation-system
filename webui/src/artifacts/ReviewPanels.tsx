@@ -128,12 +128,14 @@ export function ReviewPanels(props: ReviewProps) {
         ? t('artifact.review.llmStageDisabled')
         : !provider?.enabled
           ? t('artifact.review.llmProviderDisabled')
-          : provider.health_status !== 'healthy'
-            ? t('artifact.review.llmProviderUnavailable')
-            : !resolvedModel
-              ? t('artifact.review.llmModelMissing')
-              : ''
-      setReviewAssist({ enabled: !reason, remote: provider?.kind === 'openai_compatible', reason })
+          : provider.review_transport !== 'local' && provider.review_transport !== 'remote'
+            ? t('artifact.review.llmTransportUnavailable')
+            : provider.health_status !== 'healthy'
+              ? t('artifact.review.llmProviderUnavailable')
+              : !resolvedModel
+                ? t('artifact.review.llmModelMissing')
+                : ''
+      setReviewAssist({ enabled: !reason, remote: provider?.review_transport === 'remote', reason })
     }).catch(() => { if (active) setReviewAssist({ enabled: false, remote: false, reason: t('artifact.review.llmConfigUnavailable') }) })
     return () => { active = false }
   }, [t])

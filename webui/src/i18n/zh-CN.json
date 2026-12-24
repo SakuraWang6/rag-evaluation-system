@@ -1102,6 +1102,7 @@
   "artifact.review.llmConfigLoading": "正在检查 LLM 审核配置…",
   "artifact.review.llmStageDisabled": "模型配置中的“审核辅助”已关闭；启用并保存后才能运行 LLM 审核。",
   "artifact.review.llmProviderDisabled": "审核辅助绑定的模型提供方已停用。",
+  "artifact.review.llmTransportUnavailable": "此端点不支持运行复核。请绑定本机回环地址的 Ollama，或使用人工复核。",
   "artifact.review.llmProviderUnavailable": "审核辅助绑定的模型尚未通过可用性检查。",
   "artifact.review.llmModelMissing": "审核辅助尚未选择模型。",
   "artifact.review.llmConfigUnavailable": "无法读取审核辅助配置，请先检查模型配置。",

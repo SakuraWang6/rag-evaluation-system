@@ -601,6 +601,7 @@ export interface LLMProviderConfig {
   provider_id: string
   display_name: string
   kind: LLMProviderKind
+  review_transport: 'local' | 'remote' | 'unavailable'
   endpoint: string
   model: string
   embedding_model: string | null

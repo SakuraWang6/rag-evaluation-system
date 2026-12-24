@@ -275,7 +275,7 @@ class AnswerSupportReviewRequest(APIModel):
 
 
 class SemanticCaseReviewRequest(APIModel):
-    remote_consent: bool = False
+    remote_consent: bool = Field(default=False, strict=True)
 
 
 class RunPresentationRequest(APIModel):

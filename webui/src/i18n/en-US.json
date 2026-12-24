@@ -1102,6 +1102,7 @@
   "artifact.review.llmConfigLoading": "Checking LLM review configuration…",
   "artifact.review.llmStageDisabled": "Review assist is disabled in Model configuration. Enable and save it to run LLM review.",
   "artifact.review.llmProviderDisabled": "The model provider bound to review assist is disabled.",
+  "artifact.review.llmTransportUnavailable": "This endpoint is unavailable for run reviews. Bind a loopback Ollama endpoint or review the case manually.",
   "artifact.review.llmProviderUnavailable": "The model bound to review assist has not passed its availability check.",
   "artifact.review.llmModelMissing": "No model is selected for review assist.",
   "artifact.review.llmConfigUnavailable": "Review-assist configuration could not be loaded. Check Model configuration first.",

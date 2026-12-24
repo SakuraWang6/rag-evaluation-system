@@ -24,6 +24,7 @@ const provider = (patch: Partial<LLMProviderConfig>): LLMProviderConfig => ({
   provider_id: 'local-a',
   display_name: 'Local A',
   kind: 'ollama',
+  review_transport: 'local',
   endpoint: 'http://127.0.0.1:11434',
   model: 'same-model',
   embedding_model: 'same-embedding',

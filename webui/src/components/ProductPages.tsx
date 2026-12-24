@@ -256,6 +256,7 @@ export function LLMConfigurationPage() {
       provider_id: id,
       display_name: providerDraft.display_name.trim(),
       kind: providerDraft.kind,
+      review_transport: 'unavailable',
       endpoint: providerDraft.endpoint.trim().replace(/\/$/, ''),
       model: '',
       embedding_model: null,
