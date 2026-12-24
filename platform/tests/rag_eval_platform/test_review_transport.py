@@ -1,11 +1,12 @@
 """Review consent depends on the actual transport at the time of dispatch."""
 
+import json
 from unittest.mock import patch
 
+import httpx
 import pytest
 
 from rag_eval.authoring.providers import (
-    ConfiguredRemoteProvider,
     LocalOllamaProvider,
     ProposalProviderError,
 )
@@ -80,14 +81,17 @@ def test_remote_single_case_requires_an_explicit_boolean(
         update={"kind": LLMProviderKind.OPENAI_COMPATIBLE, "endpoint": REMOTE}
     )
     assert provider_api_view(remote)["review_transport"] == "remote"
-    with (
-        patch.object(llm, "provider_for_stage", return_value=(remote, binding)),
-        patch.object(
-            ConfiguredRemoteProvider,
-            "propose",
-            side_effect=lambda **kw: _proposal(kw["task"]),
-        ) as propose,
-    ):
+    current = llm.current()
+    llm.save(
+        [remote], current.bindings, actor="test", reason="explicit remote review"
+    )
+    task = "semantic_answer_adjudication" if route == CORRECTNESS else "answer_support"
+    response = httpx.Response(
+        200,
+        request=httpx.Request("POST", REMOTE),
+        json={"choices": [{"message": {"content": json.dumps(_proposal(task))}}]},
+    )
+    with patch("httpx.post", return_value=response) as propose:
         assert client.post(route).json()["state"] == "not_configured"
         for consent in (False, 1, "yes", "true"):
             assert (
@@ -99,6 +103,8 @@ def test_remote_single_case_requires_an_explicit_boolean(
         propose.assert_not_called()
         client.post(fx.CASE + single, json={"remote_consent": True}).raise_for_status()
         propose.assert_called_once()
+        assert propose.call_args.args == (f"{REMOTE}/chat/completions",)
+        assert propose.call_args.kwargs["json"]["model"] == binding.model
     keyed = remote.model_copy(update={"api_key_ref": "synthetic"})
     assert provider_api_view(keyed)["review_transport"] == "unavailable"
 

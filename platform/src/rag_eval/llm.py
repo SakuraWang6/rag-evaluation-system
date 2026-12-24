@@ -251,17 +251,39 @@ def _ollama_generate_endpoint(endpoint: str) -> str:
     return f"{value}/api/generate"
 
 
+def _compatible_endpoint(endpoint: str, route: str) -> str:
+    parts = urlsplit(endpoint)
+    path = parts.path.rstrip("/")
+    for suffix in ("/chat/completions", "/completions", "/embeddings", "/models"):
+        if path.endswith(suffix):
+            path = path.removesuffix(suffix)
+            break
+    return parts._replace(path=f"{path}/{route}").geturl()
+
+
+def _provider_headers(
+    provider: LLMProviderConfig, secret_store: SecretStoreLike | None
+) -> dict[str, str]:
+    """Resolve the bound credential identically for probes and proposals."""
+    if not provider.api_key_ref:
+        if provider.kind == LLMProviderKind.OPENAI_COMPATIBLE:
+            raise ValueError("external provider requires an API key")
+        return {}
+    if secret_store is None:
+        raise ValueError("configured API key is unavailable")
+    try:
+        token = secret_store.get(provider.api_key_ref)
+    except Exception:  # noqa: BLE001 - never expose backend-specific credential errors
+        raise ValueError("configured API key is unavailable") from None
+    if not token or not token.strip() or not token.isascii() or any(ch.isspace() for ch in token):
+        raise ValueError("configured API key is invalid")
+    return {"Authorization": f"Bearer {token}"}
+
+
 def _models_endpoint(provider: LLMProviderConfig) -> str:
-    endpoint = provider.endpoint.rstrip("/")
     if provider.kind == LLMProviderKind.OLLAMA:
-        return f"{_base_endpoint(endpoint)}/api/tags"
-    if endpoint.endswith("/chat/completions"):
-        return endpoint[: -len("/chat/completions")] + "/models"
-    if endpoint.endswith("/completions"):
-        return endpoint[: -len("/completions")] + "/models"
-    if endpoint.endswith("/models"):
-        return endpoint
-    return endpoint + "/models"
+        return f"{_base_endpoint(provider.endpoint)}/api/tags"
+    return _compatible_endpoint(provider.endpoint, "models")
 
 
 def _probe_capability(
@@ -395,12 +417,7 @@ def _openai_compatible_model_catalogues(
     }
     verified: list[str] = []
     deadline = time.monotonic() + capability_timeout_seconds
-    endpoint = provider.endpoint.rstrip("/")
-    for suffix in ("/chat/completions", "/completions", "/embeddings", "/models"):
-        if endpoint.endswith(suffix):
-            endpoint = endpoint[: -len(suffix)]
-            break
-    embedding_endpoint = endpoint + "/embeddings"
+    embedding_endpoint = _compatible_endpoint(provider.endpoint, "embeddings")
     # One runtime embedding binding plus the provider-level compatibility
     # field normally yields one candidate; the hard cap keeps a malformed
     # configuration from turning a health check into an unbounded workload.
@@ -517,18 +534,8 @@ class LLMConfigurationService:
                 embedding_model=embedding_model,
             )
         ]
-        remote_url = os.environ.get("RAG_EVAL_AUTHORING_REMOTE_URL", "").strip()
-        remote_model = os.environ.get("RAG_EVAL_AUTHORING_REMOTE_MODEL", "").strip()
-        if remote_url and remote_model:
-            providers.append(
-                LLMProviderConfig(
-                    provider_id="remote-configured",
-                    display_name="远程 OpenAI 兼容接口",
-                    kind=LLMProviderKind.OPENAI_COMPATIBLE,
-                    endpoint=remote_url,
-                    model=remote_model,
-                )
-            )
+        # RAG_EVAL_AUTHORING_REMOTE_* configures a dedicated proposal gateway.
+        # It has no model catalogue or OpenAI-compatible runtime binding.
         bindings = [
             LLMStageBinding(
                 stage=stage,
@@ -1004,33 +1011,41 @@ class LLMConfigurationService:
             identity=identity,
         )
 
-    def build_provider(self, stage: LLMStage, *, requested: str, remote_consent: bool, secret_store: SecretStoreLike | None = None) -> tuple["StructuredProposalProvider | None", str]:
-        """Build an authoring proposal provider from the stage binding.
-
-        Explicit ``rule``/``manual`` requests remain untouched.  A remote
-        binding is never used without the existing explicit consent gate.
-        """
-
-        try:
-            provider, binding = self.provider_for_stage(stage)
-        except (FileNotFoundError, StopIteration):
-            return None, requested
-        if not provider.enabled or not binding.enabled:
-            return None, requested
+    def build_provider(
+        self,
+        stage: LLMStage,
+        *,
+        requested: str,
+        remote_consent: bool,
+        timeout_seconds: float,
+        secret_store: SecretStoreLike | None = None,
+    ) -> StructuredProposalProvider | None:
+        """Resolve a typed stage. Credentials never move between transports."""
         from rag_eval.authoring.providers import (
-            ConfiguredRemoteProvider,
             LocalOllamaProvider,
+            OpenAIProposalProvider,
         )
 
+        provider, binding = self.provider_for_stage(stage)
+        if not provider.enabled or not binding.enabled:
+            raise ValueError("disabled proposal binding")
+        model = binding.model or provider.model
         if provider.kind == LLMProviderKind.OLLAMA and requested == "ollama":
-            model = binding.model or provider.model
-            return LocalOllamaProvider(endpoint=_ollama_generate_endpoint(provider.endpoint), model=model), "ollama"
-        if provider.kind == LLMProviderKind.OPENAI_COMPATIBLE and requested == "remote" and remote_consent:
-            authorization = None
-            if provider.api_key_ref and secret_store is not None:
-                authorization = secret_store.get(provider.api_key_ref)
-            return ConfiguredRemoteProvider(endpoint=provider.endpoint, model=binding.model or provider.model, authorization=authorization), "remote"
-        return None, requested
+            return LocalOllamaProvider(
+                endpoint=_ollama_generate_endpoint(provider.endpoint),
+                model=model, provider_id=provider.provider_id, timeout_seconds=timeout_seconds,
+            )
+        if provider.kind == LLMProviderKind.OPENAI_COMPATIBLE and requested == "remote":
+            if remote_consent is not True:
+                raise ValueError("remote proposal requires explicit consent")
+            return OpenAIProposalProvider(
+                endpoint=_compatible_endpoint(provider.endpoint, "chat/completions"),
+                model=model,
+                provider_id=provider.provider_id,
+                authorization=_provider_headers(provider, secret_store)["Authorization"],
+                timeout_seconds=timeout_seconds,
+            )
+        return None
 
     def check_provider(self, provider_id: str, *, secret_store: SecretStoreLike | None = None) -> LLMProviderConfig:
         current = self._load_current()
@@ -1049,26 +1064,13 @@ class LLMConfigurationService:
                 message="provider is disabled",
                 expected_health_config_digest=expected_health_digest,
             )
-        if provider.kind == LLMProviderKind.OPENAI_COMPATIBLE and not provider.api_key_ref:
+        try:
+            headers = _provider_headers(provider, secret_store)
+        except ValueError as exc:
             return self.update_health(
-                provider_id,
-                status=LLMHealthStatus.INVALID,
-                models=[],
-                message="external provider requires an API key",
-                expected_health_config_digest=expected_health_digest,
+                provider_id, status=LLMHealthStatus.INVALID, models=[],
+                message=str(exc), expected_health_config_digest=expected_health_digest,
             )
-        headers: dict[str, str] = {}
-        if provider.api_key_ref and secret_store is not None:
-            try:
-                headers["Authorization"] = f"Bearer {secret_store.get(provider.api_key_ref)}"
-            except Exception:
-                return self.update_health(
-                    provider_id,
-                    status=LLMHealthStatus.INVALID,
-                    models=[],
-                    message="configured API key is unavailable",
-                    expected_health_config_digest=expected_health_digest,
-                )
         try:
             # Health checks target an explicit local/remote endpoint.  Do not
             # silently route them through a shell proxy configuration.
@@ -1188,24 +1190,13 @@ class LLMConfigurationService:
                 latency_ms=None,
                 expected_provider_config_digest=expected_provider_digest,
             )
-        if provider.kind == LLMProviderKind.OPENAI_COMPATIBLE and not provider.api_key_ref:
+        try:
+            headers = _provider_headers(provider, secret_store)
+        except ValueError:
             return self.update_latency(
-                provider_id,
-                status=LLMLatencyStatus.INVALID,
-                latency_ms=None,
+                provider_id, status=LLMLatencyStatus.INVALID, latency_ms=None,
                 expected_provider_config_digest=expected_provider_digest,
             )
-        headers: dict[str, str] = {}
-        if provider.api_key_ref and secret_store is not None:
-            try:
-                headers["Authorization"] = f"Bearer {secret_store.get(provider.api_key_ref)}"
-            except Exception:
-                return self.update_latency(
-                    provider_id,
-                    status=LLMLatencyStatus.INVALID,
-                    latency_ms=None,
-                    expected_provider_config_digest=expected_provider_digest,
-                )
         try:
             started_at = time.perf_counter()
             response = httpx.get(_latency_endpoint(provider), headers=headers, timeout=8, trust_env=False)

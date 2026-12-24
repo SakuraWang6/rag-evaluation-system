@@ -572,10 +572,15 @@ class _SemanticReviewer(Generic[_Store]):
 
     def _provider(self, *, remote_consent: bool) -> StructuredProposalProvider:
         from rag_eval.authoring.providers import (
-            ConfiguredRemoteProvider,
             LocalOllamaProvider,
+            OpenAIProposalProvider,
         )
-        from rag_eval.llm import LLMStage, _ollama_generate_endpoint, review_transport
+        from rag_eval.llm import (
+            LLMStage,
+            _compatible_endpoint,
+            _ollama_generate_endpoint,
+            review_transport,
+        )
 
         if self.llm is None:
             raise SemanticReviewError("LLM review configuration is unavailable")
@@ -599,8 +604,8 @@ class _SemanticReviewer(Generic[_Store]):
         if transport == "remote":
             if remote_consent is not True:
                 raise SemanticReviewError("remote semantic review requires explicit consent")
-            return ConfiguredRemoteProvider(
-                endpoint=config.endpoint,
+            return OpenAIProposalProvider(
+                endpoint=_compatible_endpoint(config.endpoint, "chat/completions"),
                 model=model,
                 provider_id=config.provider_id,
                 timeout_seconds=self.timeout_seconds,

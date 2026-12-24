@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 from ipaddress import ip_address
 from typing import Any, Protocol
@@ -124,7 +124,21 @@ def is_loopback_ollama(endpoint: str) -> bool:
 
 
 class ProposalProviderError(RuntimeError):
-    pass
+    """Safe upstream diagnostics, with no request body, URL or credentials."""
+
+    def __init__(self, message: str, code: str = "provider_unavailable", *, status: int | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.status = status
+
+    @property
+    def allows_local_fallback(self) -> bool:
+        if self.status is not None:
+            return self.status == 429 or 500 <= self.status < 600
+        return self.code in {"provider_unavailable", "provider_timeout", "provider_invalid_response"}
+
+    def diagnostics(self) -> dict[str, Any]:
+        return {"failure_code": self.code, "http_status": self.status}
 
 
 class StructuredProposalProvider(Protocol):
@@ -151,7 +165,7 @@ class LocalOllamaProvider:
 
     def propose(self, *, task: str, source: list[dict[str, Any]], prompt: str, seed: int) -> dict[str, Any]:
         if not is_loopback_ollama(self.endpoint):
-            raise ProposalProviderError("local Ollama requires a loopback endpoint")
+            raise ProposalProviderError("local Ollama requires a loopback endpoint", "provider_configuration")
         payload = {
             "model": self.model,
             "stream": False,
@@ -163,24 +177,79 @@ class LocalOllamaProvider:
             "options": {"seed": seed, "temperature": 0},
             "prompt": prompt + "\n\nSOURCE JSON:\n" + json.dumps(source, ensure_ascii=False, sort_keys=True),
         }
+        body = _post_proposal(self.endpoint, None, self.timeout_seconds, payload)
         try:
-            # Do not inherit desktop-shell proxy settings for a loopback-only
-            # provider. They can make a local Ollama request hang even when
-            # the model service is healthy.
-            response = httpx.post(
-                self.endpoint,
-                json=payload,
-                timeout=self.timeout_seconds,
-                trust_env=False,
-            )
-            response.raise_for_status()
-            body = response.json()
-            value = json.loads(str(body["response"]))
-        except (httpx.HTTPError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
-            raise ProposalProviderError(f"local Ollama proposal failed: {exc}") from exc
+            value = json.loads(body["response"])
+        except (KeyError, TypeError, ValueError):
+            raise ProposalProviderError("invalid Ollama proposal", "provider_invalid_response") from None
         if not isinstance(value, dict):
-            raise ProposalProviderError("local Ollama response must be a JSON object")
+            raise ProposalProviderError("Ollama response must be a JSON object", "provider_invalid_response")
         return value
+
+
+@dataclass(frozen=True, slots=True)
+class OpenAIProposalProvider:
+    """Use the chat-completions contract, never the custom proposal gateway."""
+
+    endpoint: str
+    model: str
+    provider_id: str
+    authorization: str | None = field(default=None, repr=False)
+    timeout_seconds: float = 60.0
+
+    def propose(self, *, task: str, source: list[dict[str, Any]], prompt: str, seed: int) -> dict[str, Any]:
+        body = _post_proposal(
+            self.endpoint,
+            self.authorization,
+            self.timeout_seconds,
+            {
+                "model": self.model,
+                "stream": False,
+                "seed": seed,
+                "temperature": 0,
+                "response_format": {"type": "json_object"},
+                "messages": [{
+                    "role": "user",
+                    "content": prompt + "\n\nSOURCE JSON:\n" + json.dumps(source, ensure_ascii=False, sort_keys=True),
+                }],
+            },
+        )
+        try:
+            result = body["choices"][0]
+            if result.get("finish_reason") not in {None, "stop"}:
+                raise ValueError("incomplete proposal")
+            proposal = json.loads(result["message"]["content"])
+        except (AttributeError, KeyError, IndexError, TypeError, ValueError):
+            raise ProposalProviderError("invalid remote chat completion", "provider_invalid_response") from None
+        if not isinstance(proposal, dict):
+            raise ProposalProviderError("remote proposal must be a JSON object", "provider_invalid_response")
+        return proposal
+
+
+def _post_proposal(
+    endpoint: str, authorization: str | None, timeout: float | None, payload: dict[str, Any]
+) -> dict[str, Any]:
+    headers = {"Authorization": authorization} if authorization else {}
+    try:
+        response = httpx.post(
+            endpoint, json=payload, headers=headers, timeout=timeout,
+            trust_env=False, follow_redirects=False,
+        )
+        response.raise_for_status()
+        value = response.json()
+    except httpx.HTTPStatusError as exc:
+        status = exc.response.status_code
+        code = "provider_authentication" if status in {401, 403} else "provider_http_error"
+        raise ProposalProviderError(f"proposal provider returned HTTP {status}", code, status=status) from None
+    except httpx.TimeoutException:
+        raise ProposalProviderError("proposal provider timed out", "provider_timeout") from None
+    except httpx.HTTPError:
+        raise ProposalProviderError("proposal provider unavailable") from None
+    except ValueError:
+        raise ProposalProviderError("invalid proposal response", "provider_invalid_response") from None
+    if not isinstance(value, dict):
+        raise ProposalProviderError("proposal response must be a JSON object", "provider_invalid_response")
+    return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,35 +258,24 @@ class ConfiguredRemoteProvider:
 
     endpoint: str
     model: str
-    authorization: str | None = None
+    authorization: str | None = field(default=None, repr=False)
     provider_id: str = "remote-configured"
     timeout_seconds: float = 60.0
 
     @classmethod
-    def from_environment(cls) -> ConfiguredRemoteProvider:
+    def from_environment(cls, *, timeout_seconds: float) -> ConfiguredRemoteProvider:
         endpoint = os.environ.get("RAG_EVAL_AUTHORING_REMOTE_URL", "")
         model = os.environ.get("RAG_EVAL_AUTHORING_REMOTE_MODEL", "")
         if not endpoint or not model:
-            raise ProposalProviderError("remote authoring provider is not server-configured")
-        return cls(endpoint=endpoint, model=model, authorization=os.environ.get("RAG_EVAL_AUTHORING_REMOTE_AUTH"))
+            raise ProposalProviderError("remote authoring provider is not server-configured", "provider_configuration")
+        return cls(
+            endpoint=endpoint, model=model, timeout_seconds=timeout_seconds,
+            authorization=os.environ.get("RAG_EVAL_AUTHORING_REMOTE_AUTH"),
+        )
 
     def propose(self, *, task: str, source: list[dict[str, Any]], prompt: str, seed: int) -> dict[str, Any]:
-        headers = {"Authorization": self.authorization} if self.authorization else {}
         payload = {"task": task, "model": self.model, "seed": seed, "prompt": prompt, "source": source}
-        try:
-            response = httpx.post(
-                self.endpoint,
-                json=payload,
-                headers=headers,
-                timeout=self.timeout_seconds,
-            )
-            response.raise_for_status()
-            value = response.json()
-        except (httpx.HTTPError, ValueError) as exc:
-            raise ProposalProviderError(f"configured remote proposal failed: {exc}") from exc
-        if not isinstance(value, dict):
-            raise ProposalProviderError("configured remote response must be a JSON object")
-        return value
+        return _post_proposal(self.endpoint, self.authorization, self.timeout_seconds, payload)
 
 
 def provider_metadata(provider: StructuredProposalProvider, *, prompt: str, seed: int) -> dict[str, Any]:

@@ -11,7 +11,7 @@ import uuid
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Lock, RLock
@@ -58,6 +58,7 @@ from rag_eval.authoring.providers import (
     ConfiguredRemoteProvider,
     LocalOllamaProvider,
     ProposalProviderError,
+    StructuredProposalProvider,
     provider_metadata,
 )
 from rag_eval.authoring.publication import PublicationPlan
@@ -451,8 +452,10 @@ class AuthoringWorkflow:
                         timeout_seconds=ollama_timeout_seconds,
                     )
                 )
-            except ProposalProviderError:
-                provider_flags.append("local_model_unavailable_rule_fallback")
+            except ProposalProviderError as exc:
+                if not exc.allows_local_fallback:
+                    raise
+                provider_flags.extend(["local_model_unavailable_rule_fallback", exc.code])
             except AuthoringWorkflowError as exc:
                 # Target discovery is proposal-only. A malformed model target
                 # list must not make an otherwise usable DOCX workspace fail;
@@ -924,12 +927,15 @@ class AuthoringWorkflow:
                 raise AuthoringWorkflowError("question proposal must cite canonical object IDs")
             if not set(citations).issubset(set(primary_ids)):
                 raise AuthoringWorkflowError("question proposal cites objects outside its frozen target")
-        except ProposalProviderError:
+        except ProposalProviderError as exc:
+            if provider != DiscoveryMethod.OLLAMA or not exc.allows_local_fallback:
+                raise
             question, citations = self._rule_question_proposal(target, records)
             metadata = {
                 "provider": "canonical-rule-fallback",
                 "reason": "local_model_unavailable",
                 "task": "question_generation",
+                **exc.diagnostics(),
             }
             method = DiscoveryMethod.RULE
         except AuthoringWorkflowError as exc:
@@ -1010,7 +1016,7 @@ class AuthoringWorkflow:
     ) -> QuestionCandidate:
         """CAS-update one candidate with a source-grounded answer/evidence proposal."""
 
-        with self._candidate_mutation_lock:
+        with self.store.decision(dataset.authoring_dataset_id):
             return self._resolve_answer_evidence_locked(
                 dataset,
                 candidate_id=candidate_id,
@@ -1084,9 +1090,12 @@ class AuthoringWorkflow:
         from a question generator beyond the question itself.
         """
 
-        self._require_editable(dataset)
-        candidate = self.get_candidate(dataset, candidate_id)
-        target = self._require_generation_eligible_target(dataset, candidate.target_id)
+        with self._editing(dataset) as current:
+            candidate = self.get_candidate(current, candidate_id)
+            self._require_expected_candidate_version(candidate, expected_candidate_version)
+            if candidate.state in {CandidateState.APPROVED, CandidateState.REJECTED}:
+                raise CandidateConflictError("reviewed candidates cannot be re-resolved")
+            target = self._require_generation_eligible_target(current, candidate.target_id)
         source_ids = sorted(set(target.source_object_ids + target.distractor_object_ids))
         source = self._source_subset(dataset, source_ids)
         prompt = (
@@ -1128,8 +1137,10 @@ class AuthoringWorkflow:
                 )
             except ValueError as exc:
                 raise AuthoringWorkflowError(f"answer/evidence proposal has invalid schema: {exc}") from exc
-        except ProposalProviderError:
-            resolution = self._rule_answer_evidence_proposal(dataset, candidate, target)
+        except ProposalProviderError as exc:
+            if provider != DiscoveryMethod.OLLAMA or not exc.allows_local_fallback:
+                raise
+            resolution = self._rule_answer_evidence_proposal(dataset, candidate, target, failure=exc)
         except AuthoringWorkflowError as exc:
             # Provider-shaped output is never treated as Gold merely because
             # it was syntactically close.  For a simple direct target, discard
@@ -2015,32 +2026,9 @@ class AuthoringWorkflow:
             "alternative_screenings property keyed by alternative_id. Its judgment may only "
             "be POSSIBLY_SUPPORTS or UNCERTAIN; every screening remains pending human review."
         )
-        configured, configured_method = self._configured_proposal_provider(
-            LLMStage.REVIEW_ASSIST,
-            requested=provider.value,
-            remote_consent=remote_consent,
+        selected = self._configured_proposal_provider(
+            LLMStage.REVIEW_ASSIST, provider, remote_consent=remote_consent, timeout_seconds=timeout_seconds
         )
-        if configured is not None:
-            selected = (
-                replace(configured, timeout_seconds=timeout_seconds)
-                if isinstance(
-                    configured, (LocalOllamaProvider, ConfiguredRemoteProvider)
-                )
-                else configured
-            )
-            # Validate the configured method before sending the candidate for review.
-            DiscoveryMethod(configured_method)
-        elif provider == DiscoveryMethod.OLLAMA:
-            selected = LocalOllamaProvider(timeout_seconds=timeout_seconds)
-        elif provider == DiscoveryMethod.REMOTE:
-            if not remote_consent:
-                raise AuthoringWorkflowError("remote quality assistance requires explicit UI consent")
-            selected = replace(
-                ConfiguredRemoteProvider.from_environment(),
-                timeout_seconds=timeout_seconds,
-            )
-        else:
-            raise AuthoringWorkflowError("semantic quality assistance requires an LLM provider")
         value = selected.propose(
             task="candidate_quality_assessment",
             source=[
@@ -2942,7 +2930,7 @@ class AuthoringWorkflow:
                 )
             detail = str(exc).strip() or exc.__class__.__name__
             code = (
-                "provider_unavailable"
+                exc.code
                 if isinstance(exc, ProposalProviderError)
                 else "target_discovery_failed"
             )
@@ -3461,7 +3449,7 @@ class AuthoringWorkflow:
     def _generation_failure(exc: Exception) -> tuple[str, str]:
         detail = str(exc).strip() or exc.__class__.__name__
         if isinstance(exc, ProposalProviderError):
-            return "provider_unavailable", detail
+            return exc.code, detail
         if isinstance(exc, AuthoringWorkflowError):
             if "not generation-eligible" in detail:
                 return "target_not_generation_eligible", detail
@@ -4079,17 +4067,10 @@ class AuthoringWorkflow:
             "Propose structure-grounded RAG benchmark targets. Return JSON {targets:[{capability,source_object_ids,retrieval_route,distractor_object_ids,confidence,rationale}]}. "
             "Every cited object ID must be from SOURCE JSON. Do not include questions or answers. Do not enforce quotas."
         )
-        provider, _method = self._configured_proposal_provider(
-            LLMStage.TARGET_DISCOVERY,
-            requested="ollama",
-            remote_consent=False,
+        provider = self._configured_proposal_provider(
+            LLMStage.TARGET_DISCOVERY, DiscoveryMethod.OLLAMA,
+            remote_consent=False, timeout_seconds=timeout_seconds,
         )
-        if provider is None:
-            provider = LocalOllamaProvider(timeout_seconds=timeout_seconds)
-        elif isinstance(provider, (LocalOllamaProvider, ConfiguredRemoteProvider)):
-            # Stage configuration supplies the endpoint/model.  Preserve that
-            # configuration while applying the job's finite timeout.
-            provider = replace(provider, timeout_seconds=timeout_seconds)
         value = provider.propose(task="target_discovery", source=source, prompt=prompt, seed=seed)
         return self._proposal_targets(dataset, value, provider=DiscoveryMethod.OLLAMA, metadata=provider_metadata(provider, prompt=prompt, seed=seed))
 
@@ -4103,15 +4084,10 @@ class AuthoringWorkflow:
     ) -> list[BenchmarkTargetCandidate]:
         source = self._source_subset(dataset, [str(record["object_id"]) for record in records if record.get("status") == "supported"][:100])
         prompt = "Propose only source-cited RAG benchmark targets as JSON {targets:[...]}; do not generate answers."
-        provider, _method = self._configured_proposal_provider(
-            LLMStage.TARGET_DISCOVERY,
-            requested="remote",
-            remote_consent=True,
+        provider = self._configured_proposal_provider(
+            LLMStage.TARGET_DISCOVERY, DiscoveryMethod.REMOTE,
+            remote_consent=True, timeout_seconds=timeout_seconds,
         )
-        if provider is None:
-            provider = ConfiguredRemoteProvider.from_environment()
-        if isinstance(provider, ConfiguredRemoteProvider):
-            provider = replace(provider, timeout_seconds=timeout_seconds)
         value = provider.propose(task="target_discovery", source=source, prompt=prompt, seed=seed)
         return self._proposal_targets(dataset, value, provider=DiscoveryMethod.REMOTE, metadata=provider_metadata(provider, prompt=prompt, seed=seed))
 
@@ -4147,63 +4123,42 @@ class AuthoringWorkflow:
         timeout_seconds: float = 60.0,
     ) -> tuple[dict[str, Any], dict[str, Any], DiscoveryMethod]:
         stage = {
-            "target_discovery": LLMStage.TARGET_DISCOVERY,
             "question_generation": LLMStage.QUESTION_GENERATION,
             "answer_evidence_resolution": LLMStage.ANSWER_EVIDENCE,
-        }.get(task)
-        if stage is not None:
-            configured, configured_method = self._configured_proposal_provider(
-                stage,
-                requested=provider.value,
-                remote_consent=remote_consent,
-            )
-            if configured is not None:
-                if isinstance(
-                    configured, (LocalOllamaProvider, ConfiguredRemoteProvider)
-                ):
-                    configured = replace(
-                        configured, timeout_seconds=timeout_seconds
-                    )
-                value = configured.propose(task=task, source=source, prompt=prompt, seed=seed)
-                return value, provider_metadata(configured, prompt=prompt, seed=seed), DiscoveryMethod(configured_method)
-        if provider == DiscoveryMethod.OLLAMA:
-            selected = LocalOllamaProvider(timeout_seconds=timeout_seconds)
-            method = DiscoveryMethod.OLLAMA
-        elif provider == DiscoveryMethod.REMOTE:
-            if not remote_consent:
-                raise AuthoringWorkflowError("remote generation requires explicit UI consent")
-            selected = replace(
-                ConfiguredRemoteProvider.from_environment(),
-                timeout_seconds=timeout_seconds,
-            )
-            method = DiscoveryMethod.REMOTE
-        else:
-            raise AuthoringWorkflowError("model generation requires local Ollama or consented server-configured remote provider")
+        }[task]
+        selected = self._configured_proposal_provider(
+            stage, provider, remote_consent=remote_consent, timeout_seconds=timeout_seconds
+        )
         value = selected.propose(task=task, source=source, prompt=prompt, seed=seed)
-        return value, provider_metadata(selected, prompt=prompt, seed=seed), method
+        return value, provider_metadata(selected, prompt=prompt, seed=seed), provider
 
     def _configured_proposal_provider(
         self,
         stage: LLMStage,
+        method: DiscoveryMethod,
         *,
-        requested: str,
         remote_consent: bool,
-    ) -> tuple[Any | None, str]:
-        if self.llm_configuration is None:
-            return None, requested
-        try:
-            return self.llm_configuration.build_provider(
-                stage,
-                requested=requested,
-                remote_consent=remote_consent,
-                secret_store=self.secret_store,
-            )
-        except (KeyError, RuntimeError, ValueError):
-            # Provider construction failures remain proposal failures. The
-            # existing workflow catches ProposalProviderError for its safe
-            # deterministic fallback; do not turn a settings typo into a
-            # successful-looking proposal.
-            return None, requested
+        timeout_seconds: float,
+    ) -> StructuredProposalProvider:
+        if method not in {DiscoveryMethod.OLLAMA, DiscoveryMethod.REMOTE}:
+            raise AuthoringWorkflowError("model proposals require Ollama or a remote provider")
+        if method == DiscoveryMethod.REMOTE and remote_consent is not True:
+            raise AuthoringWorkflowError("remote generation requires explicit UI consent")
+        if self.llm_configuration is not None:
+            try:
+                bound = self.llm_configuration.build_provider(
+                    stage, requested=method.value, remote_consent=remote_consent,
+                    timeout_seconds=timeout_seconds, secret_store=self.secret_store,
+                )
+            except (KeyError, OSError, RuntimeError, StopIteration, ValueError):
+                raise ProposalProviderError(
+                    "configured proposal provider is unavailable", "provider_configuration"
+                ) from None
+            if bound is not None:
+                return bound
+        if method == DiscoveryMethod.OLLAMA:
+            return LocalOllamaProvider(timeout_seconds=timeout_seconds)
+        return ConfiguredRemoteProvider.from_environment(timeout_seconds=timeout_seconds)
 
     def _target_value(
         self,
@@ -4731,6 +4686,7 @@ class AuthoringWorkflow:
         target: BenchmarkTargetCandidate,
         *,
         fallback_reason: str = "local_model_unavailable",
+        failure: ProposalProviderError | None = None,
     ) -> AnswerEvidenceCandidate:
         """Resolve a direct canonical value as a review-required proposal.
 
@@ -4773,6 +4729,7 @@ class AuthoringWorkflow:
                 "provider": "canonical-rule-fallback",
                 "reason": fallback_reason,
                 "task": "answer_evidence_resolution",
+                **(failure.diagnostics() if failure else {}),
             },
         )
 

@@ -152,7 +152,7 @@ class ComparisonRequest(APIModel):
 class AuthoringDiscoveryRequest(APIModel):
     provider: DiscoveryMethod = DiscoveryMethod.OLLAMA
     seed: int = 0
-    remote_consent: bool = False
+    remote_consent: bool = Field(default=False, strict=True)
     timeout_seconds: float = Field(default=120.0, gt=0, le=3600)
 
 
@@ -176,20 +176,20 @@ class AuthoringQuestionGenerationRequest(APIModel):
     target_id: str
     provider: DiscoveryMethod = DiscoveryMethod.OLLAMA
     seed: int = 0
-    remote_consent: bool = False
+    remote_consent: bool = Field(default=False, strict=True)
 
 
 class AuthoringBatchGenerationRequest(APIModel):
     target_ids: list[str]
     provider: DiscoveryMethod = DiscoveryMethod.OLLAMA
     seed: int = 0
-    remote_consent: bool = False
+    remote_consent: bool = Field(default=False, strict=True)
     timeout_seconds: float = Field(default=120.0, gt=0, le=3600)
 
 
 class AuthoringGenerationRetryRequest(APIModel):
     target_ids: list[str] | None = None
-    remote_consent: bool = False
+    remote_consent: bool = Field(default=False, strict=True)
 
 
 class AuthoringResolutionRequest(APIModel):
@@ -201,7 +201,7 @@ class AuthoringResolutionGenerationRequest(APIModel):
     expected_candidate_version: int = Field(ge=1)
     provider: DiscoveryMethod = DiscoveryMethod.OLLAMA
     seed: int = 0
-    remote_consent: bool = False
+    remote_consent: bool = Field(default=False, strict=True)
 
 
 class AuthoringReviewRequest(APIModel):
@@ -235,17 +235,17 @@ class AuthoringQualityJobRequest(APIModel):
     candidate_ids: list[str]
     provider: DiscoveryMethod = DiscoveryMethod.OLLAMA
     seed: int = 0
-    remote_consent: bool = False
+    remote_consent: bool = Field(default=False, strict=True)
     timeout_seconds: float = Field(default=120.0, gt=0, le=3600)
 
 
 class AuthoringQualityJobRetryRequest(APIModel):
     candidate_ids: list[str] | None = None
-    remote_consent: bool = False
+    remote_consent: bool = Field(default=False, strict=True)
 
 
 class AuthoringDiscoveryRetryRequest(APIModel):
-    remote_consent: bool = False
+    remote_consent: bool = Field(default=False, strict=True)
 
 
 class AuthoringFormalReleaseRequest(APIModel):

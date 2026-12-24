@@ -17,7 +17,12 @@ from urllib.parse import unquote_to_bytes
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    PlainTextResponse,
+)
 from starlette.concurrency import run_in_threadpool
 
 from rag_eval.api_requests import (
@@ -58,6 +63,7 @@ from rag_eval.authoring.models import (
     DiscoveryJobStatus,
     GenerationJobStatus,
 )
+from rag_eval.authoring.providers import ProposalProviderError
 from rag_eval.authoring.quality import AdmissionState
 from rag_eval.authoring.storage import MAX_DOCX_BYTES, AuthoringStorageError
 from rag_eval.authoring.workflow import (
@@ -640,6 +646,13 @@ def create_app(
             return Path(source_name).stem or source_name
         except (AssertionError, FileNotFoundError, OSError, ValueError):
             return item.release_version
+
+    @app.exception_handler(ProposalProviderError)
+    async def proposal_failure(_request: Request, exc: ProposalProviderError) -> JSONResponse:
+        return JSONResponse(
+            status_code=504 if exc.code == "provider_timeout" else 502,
+            content={"detail": f"{exc.code}: {exc}"},
+        )
 
     def require_authoring():
         if not service.product_enabled or service.authoring is None:
@@ -1411,7 +1424,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/v1/authoring/datasets/{authoring_dataset_id}/candidates/generate", status_code=201)
-    async def generate_authoring_question(authoring_dataset_id: str, request: AuthoringQuestionGenerationRequest) -> dict[str, Any]:
+    def generate_authoring_question(authoring_dataset_id: str, request: AuthoringQuestionGenerationRequest) -> dict[str, Any]:
         authoring = require_authoring()
         try:
             candidate = authoring.workflow.generate_question(authoring.get(authoring_dataset_id), target_id=request.target_id, provider=request.provider, seed=request.seed, remote_consent=request.remote_consent)
@@ -1422,7 +1435,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/v1/authoring/datasets/{authoring_dataset_id}/candidates/generate-proposal", status_code=201)
-    async def generate_authoring_question_and_answer(
+    def generate_authoring_question_and_answer(
         authoring_dataset_id: str,
         request: AuthoringQuestionGenerationRequest,
     ) -> dict[str, Any]:
@@ -1567,7 +1580,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/v1/authoring/datasets/{authoring_dataset_id}/candidates/{candidate_id}/resolve/generate")
-    async def generate_authoring_answer_evidence(authoring_dataset_id: str, candidate_id: str, request: AuthoringResolutionGenerationRequest) -> dict[str, Any]:
+    def generate_authoring_answer_evidence(authoring_dataset_id: str, candidate_id: str, request: AuthoringResolutionGenerationRequest) -> dict[str, Any]:
         authoring = require_authoring()
         try:
             candidate = authoring.workflow.generate_answer_evidence(

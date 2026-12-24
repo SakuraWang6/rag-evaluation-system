@@ -4,7 +4,6 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from rag_eval.authoring.models import DiscoveryMethod
 from rag_eval.authoring.service import AuthoringService
 from rag_eval.authoring.workflow import AuthoringWorkflowError, CandidateConflictError
 from rag_eval.datasets.admission import BenchmarkAdmissionService, PolicyResult
@@ -267,7 +266,7 @@ def _semantic_peer_ids(workflow, dataset, candidate):
         patch.object(
             workflow,
             "_configured_proposal_provider",
-            return_value=(provider, DiscoveryMethod.OLLAMA.value),
+            return_value=provider,
         ),
         pytest.raises(RuntimeError, match="captured proposal"),
     ):
