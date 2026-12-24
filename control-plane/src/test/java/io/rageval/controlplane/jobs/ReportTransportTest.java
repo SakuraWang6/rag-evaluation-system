@@ -64,6 +64,12 @@ class ReportTransportTest {
         assertThatThrownBy(() -> ReportProjection.check(scope, result)).hasMessage("ARTIFACT_INVALID");
         support.putNull("verdict").putNull("source").put("revision", 0);
         ReportProjection.check(scope, result);
+        support.put("unavailable_reason", "context_empty");
+        assertThatThrownBy(() -> ReportProjection.check(scope, result)).hasMessage("ARTIFACT_INVALID");
+        result.put("evidence_result", "execution_failed").put("verdict", "unavailable");
+        assertThatThrownBy(() -> ReportProjection.check(scope, result)).hasMessage("ARTIFACT_INVALID");
+        support.put("unavailable_reason", "answer_unavailable");
+        ReportProjection.check(scope, result);
         support.put("unavailable_reason", "private");
         assertThatThrownBy(() -> ReportProjection.check(scope, result)).hasMessage("ARTIFACT_INVALID");
     }
@@ -161,6 +167,26 @@ class ReportTransportTest {
                 assertThatThrownBy(() -> ReportProjection.check(scope, result)).hasMessage("ARTIFACT_INVALID");
                 reasons.remove("private_note");
                 ReportProjection.check(scope, result);
+                // Even two internally consistent histograms cannot count absent
+                // generation traces as eligible for support review.
+                var original = arm.deepCopy();
+                long planned = arm.get("answerable").longValue();
+                arm.put("evidence_observation_rate", 0.0).putNull("evidence_complete_rate")
+                        .put("evidence_complete", 0).put("evidence_partial", 0).put("evidence_missing", 0)
+                        .put("evidence_observed", 0).put("evidence_unavailable", planned);
+                var missing = arm.putObject("evidence_unavailable_reasons").put("no_trace", planned);
+                assertThatThrownBy(() -> ReportProjection.check(scope, result)).hasMessage("ARTIFACT_INVALID");
+                reasons.put("context_unobserved", planned);
+                coverage.put("eligible", arm.get("queries").longValue() - planned);
+                ReportProjection.check(scope, result);
+                missing.remove("no_trace");
+                missing.put("execution_failed", planned);
+                assertThatThrownBy(() -> ReportProjection.check(scope, result)).hasMessage("ARTIFACT_INVALID");
+                reasons.remove("context_unobserved");
+                reasons.put("answer_unavailable", planned);
+                arm.put("unavailable", planned).put("failed", planned);
+                ReportProjection.check(scope, result);
+                arm.setAll(original);
                 arm.put("evidence_observation_rate", 0.5);
                 assertThatThrownBy(() -> ReportProjection.check(scope, result)).hasMessage("ARTIFACT_INVALID");
                 arm.put("evidence_observation_rate", 1.0);

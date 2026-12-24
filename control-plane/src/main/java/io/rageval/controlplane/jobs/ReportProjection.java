@@ -190,11 +190,13 @@ final class ReportProjection {
         rate(arm.path("evidence_observation_rate"), observed, planned);
         rate(arm.path("evidence_complete_rate"), hits, observed);
         if (withSupport) {
-            checkSupportCounts(arm.path("answer_support"), count(arm, "queries"));
+            checkSupportCounts(arm, reasons);
         }
     }
 
-    private static void checkSupportCounts(JsonNode support, long queries) {
+    private static void checkSupportCounts(JsonNode arm, JsonNode evidenceReasons) {
+        long queries = count(arm, "queries");
+        var support = arm.path("answer_support");
         fields(support, Set.of("coverage", "counts"));
         var counts = support.path("counts");
         fields(counts, Set.of(), "supported", "unsupported", "needs_review", "not_reviewed");
@@ -214,6 +216,15 @@ final class ReportProjection {
         require(judged + count(counts, "needs_review") + unreviewed == queries
                 && judged == count(coverage, "judged") && unavailable <= unreviewed
                 && count(coverage, "eligible") + unavailable == queries, 409, "ARTIFACT_INVALID");
+        // Evidence covers answerable trials only. Support covers every trial,
+        // so missing traces and failed executions give lower bounds here.
+        long failed = count(arm, "failed");
+        long noAnswer = reasons.path("answer_unavailable").asLong();
+        long noContext = reasons.path("context_unobserved").asLong();
+        long failedAnswerable = evidenceReasons.path("execution_failed").asLong();
+        long noTrace = evidenceReasons.path("no_trace").asLong();
+        require(failedAnswerable <= failed && failed <= noAnswer && noAnswer == count(arm, "unavailable")
+                && failedAnswerable + noTrace <= noAnswer + noContext, 409, "ARTIFACT_INVALID");
         rate(coverage.path("supported_rate"), supported, judged);
     }
 
@@ -234,12 +245,15 @@ final class ReportProjection {
                     && Set.of("supported", "unsupported", "needs_review").contains(verdict.asText()),
                     409, "ARTIFACT_INVALID");
         }
+        boolean noAnswer = "answer_unavailable".equals(reason.textValue());
+        require(noAnswer == "unavailable".equals(result.path("verdict").asText())
+                && (!"execution_failed".equals(evidence) || noAnswer)
+                && (!"no_trace".equals(evidence) || noAnswer || "context_unobserved".equals(reason.textValue())),
+                409, "ARTIFACT_INVALID");
         if (!reason.isNull()) {
             require(SUPPORT_REASONS.contains(reason.asText()), 409, "ARTIFACT_INVALID");
             return;
         }
-        require(!"no_trace".equals(evidence) && !"execution_failed".equals(evidence)
-                && !"unavailable".equals(result.path("verdict").asText()), 409, "ARTIFACT_INVALID");
         int contexts = 0;
         for (var stage : array(result, "stages")) {
             if ("context".equals(stage.path("stage").asText())) {
