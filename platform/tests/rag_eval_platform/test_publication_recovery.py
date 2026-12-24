@@ -623,3 +623,43 @@ def test_one_publication_reads_each_immutable_revision_once(
     assert max(reads.values()) == 1
     # Preflight and freeze each select one consistent set of current Gold.
     assert 0 < sum(scanned.values()) <= 2
+
+
+def test_aborted_first_gold_cannot_block_an_unrelated_approved_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    platform, client, dataset_id, target = _start(tmp_path)
+    selected = _approve(platform, client, dataset_id, target)
+    root = f"/api/v1/authoring/datasets/{dataset_id}/candidates"
+    draft = client.post(
+        root,
+        json={
+            "target_id": target.target_id,
+            "editor": "writer",
+            "question": "表中的响应延迟为多少毫秒？",
+        },
+    ).json()
+    proposal = f"{root}/{draft['candidate_id']}"
+    with monkeypatch.context() as fault:
+        _interrupt_rename(fault, lambda path: path.parent.name == ".pending")
+        with pytest.raises(OSError, match="interrupted"):
+            client.post(
+                f"{proposal}/resolve",
+                json={
+                    "expected_candidate_version": draft["version"],
+                    "editor": "resolver",
+                    "resolution": {
+                        "answer_kind": "text",
+                        "canonical_answer": "42 ms",
+                        "evidence": [{"source_object_id": target.primary_object_ids[0]}],
+                    },
+                },
+            )
+    restored, after = _open(tmp_path)
+    assert after.get(proposal).json() == draft
+    url, request = _confirmed(after, dataset_id)
+    assert request["case_ids"] == [selected]
+    published = after.post(url, json=request)
+    assert published.status_code == 201, published.text
+    release = restored.formal_datasets.releases.get(published.json()["release_id"])
+    assert [case.case_id for case in release.cases] == [selected]

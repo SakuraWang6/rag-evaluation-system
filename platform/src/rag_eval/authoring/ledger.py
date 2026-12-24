@@ -899,10 +899,13 @@ class AuthoringLedger:
 
     def current_gold_index(self, dataset_id: str) -> CurrentGold:
         root = self._root(dataset_id) / "gold"
+        # A first draft can stop after mkdir but before the commit journal.
+        # Only installed or staged revisions establish an entity. for_case
+        # still requires exactly one current Gold for every selected Case.
         revisions = (
-            self.current_gold(dataset_id, entity.name)
+            history[-1]
             for entity in sorted(root.iterdir())
-            if entity.is_dir()
+            if entity.is_dir() and (history := self.gold_history(dataset_id, entity.name))
         )
         return CurrentGold(revisions, self.list_supersessions(dataset_id))
 
