@@ -734,6 +734,43 @@ async def test_unknown_graph_or_source_coverage_never_scores_as_a_miss(
         assert observed.diagnostics["kg_context"] == kg
 
 
+async def _retrieve_paragraph_prefix(tmp_path, target, *, depth, returned):
+    fragments = ("Reve", "nue", " rose", " by", " 25", "%.")
+    adapter = target(fragments=fragments)
+    document = _document(tmp_path / "source")
+    prepared = await adapter.prepare(
+        document, _config(tmp_path / "work", {"query_mode": "naive"})
+    )
+    query = REQUEST.model_copy(
+        update={"retrieval_candidate_k": depth, "final_context_k": depth}
+    )
+    response = _response(adapter, fragments[:returned])
+    if not returned:
+        response["evaluation_trace"]["kg_context"] = {}
+    adapter._post_json.return_value = response
+    result = await adapter.query(prepared, query)
+    adapter._post_json.assert_awaited_once()
+    return document, result
+
+
+@pytest.mark.asyncio
+async def test_native_retrieval_prefix(
+    tmp_path, target, retrieval_window, check_retrieval_prefix
+):
+    depth, returned = retrieval_window
+    document, result = await _retrieve_paragraph_prefix(
+        tmp_path, target, depth=depth, returned=returned
+    )
+    check_retrieval_prefix(result, _gold(document), adapter_id="lightrag")
+
+
+@pytest.mark.asyncio
+async def test_over_limit_ranked_response_cannot_prove_exhaustion(tmp_path, target):
+    _, result = await _retrieve_paragraph_prefix(tmp_path, target, depth=1, returned=2)
+    assert result.trace.ranked_retrieval.observation_status == ObservationStatus.CORRUPTED
+    assert not result.trace.ranked_retrieval.proves_prefix(5)
+
+
 async def _score_split_paragraph(tmp_path, target, fragments):
     adapter = target(fragments=fragments)
     document = _document(tmp_path / "source")

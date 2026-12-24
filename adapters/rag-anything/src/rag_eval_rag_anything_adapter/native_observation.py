@@ -831,7 +831,6 @@ def _observed_items(
     values: list[Mapping[str, Any]],
     id_field: str,
     configured_cutoff: int | None,
-    completeness: ObservationCompleteness,
 ) -> StageObservation:
     if configured_cutoff is not None and len(values) > configured_cutoff:
         return _corrupted_stage(
@@ -890,20 +889,15 @@ def _observed_items(
             )
         )
         seen.add(native_id)
-    kwargs: dict[str, Any] = {}
-    if completeness == ObservationCompleteness.TRUNCATED:
-        kwargs["proven_prefix_depth"] = len(items)
-    return StageObservation(
+    return StageObservation.observed_output(
         stage=stage,
-        observation_status=ObservationStatus.OBSERVED,
-        completeness=completeness,
+        catalog=snapshot.ingestion_catalog,
         configured_cutoff=configured_cutoff,
         items=tuple(items),
         diagnostics={
             "same_execution": True,
             "reported_item_count": len(items),
         },
-        **kwargs,
     )
 
 
@@ -933,18 +927,12 @@ def _query_stages(
         )
 
     candidates = [dict(item) for item in capture.candidate_items]
-    candidate_completeness = (
-        ObservationCompleteness.TRUNCATED
-        if len(candidates) == cutoff and candidates
-        else ObservationCompleteness.COMPLETE
-    )
     candidate = _observed_items(
         snapshot=snapshot,
         stage=StageName.CANDIDATE,
         values=candidates,
         id_field="id",
         configured_cutoff=cutoff,
-        completeness=candidate_completeness,
     )
     ranked = _observed_items(
         snapshot=snapshot,
@@ -952,7 +940,6 @@ def _query_stages(
         values=candidates,
         id_field="id",
         configured_cutoff=cutoff,
-        completeness=candidate_completeness,
     )
 
     data = capture.query_result.get("data")
@@ -976,7 +963,6 @@ def _query_stages(
         values=context_values,
         id_field="chunk_id",
         configured_cutoff=None,
-        completeness=ObservationCompleteness.COMPLETE,
     )
     if any(
         stage.observation_status != ObservationStatus.OBSERVED

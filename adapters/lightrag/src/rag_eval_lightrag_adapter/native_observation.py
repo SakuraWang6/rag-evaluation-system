@@ -1050,6 +1050,12 @@ def _stage_observation(
             reason=f"lightrag_{stage.value}_stage_is_not_a_list",
             configured_cutoff=configured_cutoff,
         )
+    if configured_cutoff is not None and len(raw_items) > configured_cutoff:
+        return _corrupted_stage(
+            stage,
+            reason=f"lightrag_{stage.value}_cutoff_exceeded",
+            configured_cutoff=configured_cutoff,
+        )
     items: list[ObservedStageItem] = []
     seen: set[str] = set()
     for expected_rank, raw in enumerate(raw_items, start=1):
@@ -1164,18 +1170,13 @@ def _stage_observation(
             )
         )
         seen.add(native_id)
-    return StageObservation(
+    return StageObservation.observed_output(
         stage=stage,
-        observation_status=ObservationStatus.OBSERVED,
+        catalog=snapshot.ingestion_catalog,
         completeness=completeness,
         configured_cutoff=configured_cutoff,
         items=tuple(items),
         diagnostics={
-            "stage_boundary": (
-                "configured_complete_output"
-                if completeness == ObservationCompleteness.COMPLETE
-                else "known_partial_output"
-            ),
             "reported_item_count": len(items),
             "known_non_prefix_omission": (
                 completeness == ObservationCompleteness.PARTIAL

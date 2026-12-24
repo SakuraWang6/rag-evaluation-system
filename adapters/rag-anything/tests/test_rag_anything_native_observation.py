@@ -29,6 +29,7 @@ from rag_eval.contracts.native import (
 from rag_eval.contracts.observation import (
     AdapterRunResultV2,
     MappingDiagnosticStatus,
+    ObservationCompleteness,
     ObservationStatus,
     ReverseMappingStatus,
 )
@@ -507,10 +508,8 @@ async def test_adapter_emits_typed_native_trace_and_unions_split_evidence(
     assert scored.metric("ranked_complete_evidence_mrr@5").value == 0.5
 
 
-def _score_paragraph(
-    document: OriginalDocumentV2, observed: AdapterRunResultV2
-) -> UnifiedEvaluationResult:
-    gold = BenchmarkGoldV2(
+def _paragraph_gold(document: OriginalDocumentV2) -> BenchmarkGoldV2:
+    return BenchmarkGoldV2(
         gold_id="gold-1",
         gold_revision_id="gold-revision-1",
         case_id="case-1",
@@ -558,8 +557,13 @@ def _score_paragraph(
             ),
         ),
     )
+
+
+def _score_paragraph(
+    document: OriginalDocumentV2, observed: AdapterRunResultV2
+) -> UnifiedEvaluationResult:
     return evaluate_unified_trace(
-        gold,
+        _paragraph_gold(document),
         observed.trace,
         profile=EvaluationProfile(
             candidate_cutoff=20,
@@ -568,6 +572,64 @@ def _score_paragraph(
             context_budget=12000,
         ),
     )
+
+
+def _retrieval_result(tmp_path, fragments, *, depth, returned):
+    context, document, ingestion = _write_native_inputs(tmp_path)
+    chunks = {
+        f"part-{index}": {
+            **ingestion.chunks["chunk-a"], "content": text, "chunk_order_index": index
+        }
+        for index, text in enumerate(fragments)
+    }
+    snapshot = build_native_observation_snapshot(
+        document=document,
+        source_dir=Path(context.source_dir),
+        capture=replace(ingestion, chunks=chunks),
+        runtime_config={"query_mode": "naive", "parser": "mineru"},
+        system_version="1.3.1",
+        core_version="1.4.16",
+        adapter_version="0.1.0",
+    )
+    rows = [(key, item["content"]) for key, item in chunks.items()][:returned]
+    capture = RuntimeQueryCapture.observed(
+        answer="42 ms",
+        candidate_items=[{"id": key, "content": text} for key, text in rows],
+        query_result={
+            "data": {"chunks": [{"chunk_id": key, "content": text} for key, text in rows]}
+        },
+        candidate_cutoff=depth,
+        query_parameters={"mode": "naive", "enable_rerank": False},
+    )
+    result = build_native_run_result_v2(
+        snapshot=snapshot,
+        case_id="case-1",
+        capture=capture,
+        generate_answer=True,
+        adapter_version="0.1.0",
+    )
+    return document, result
+
+
+def test_native_retrieval_prefix(tmp_path, retrieval_window, check_retrieval_prefix):
+    depth, returned = retrieval_window
+    document, result = _retrieval_result(
+        tmp_path,
+        ("al", "ph", "a b", "eta", " ga", "mma"),
+        depth=depth,
+        returned=returned,
+    )
+    check_retrieval_prefix(result, _paragraph_gold(document), adapter_id="rag-anything")
+
+
+def test_cutoff_equal_to_the_entire_catalog_can_prove_full_credit(tmp_path):
+    document, result = _retrieval_result(
+        tmp_path, ("alpha beta gamma",), depth=1, returned=1
+    )
+    assert result.trace.ranked_retrieval.completeness == ObservationCompleteness.COMPLETE
+    scored = _score_paragraph(document, result)
+    assert scored.metric("ranked_complete_evidence_recall@5").value == 1
+    assert scored.metric("ranked_complete_evidence_mrr@5").value == 1
 
 
 def _assert_unavailable(scored: UnifiedEvaluationResult) -> None:

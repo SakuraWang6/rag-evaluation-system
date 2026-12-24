@@ -80,10 +80,9 @@ def build_trace(
         edge_ids[edge.native_chunk_id].append(edge.edge_id)
 
     def stage(name: StageName, hits: Sequence[Hit], cutoff: int) -> StageObservation:
-        return StageObservation(
+        return StageObservation.observed_output(
             stage=name,
-            observation_status=ObservationStatus.OBSERVED,
-            completeness=ObservationCompleteness.COMPLETE,
+            catalog=corpus.catalog,
             configured_cutoff=cutoff,
             items=tuple(
                 ObservedStageItem(

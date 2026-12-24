@@ -750,6 +750,47 @@ class StageObservation(ObservationModel):
     reason: str | None = None
     diagnostics: dict[str, Any] = Field(default_factory=dict)
 
+    @classmethod
+    def observed_output(
+        cls,
+        *,
+        stage: StageName,
+        items: tuple[ObservedStageItem, ...],
+        configured_cutoff: int | None,
+        catalog: IngestionCatalogObservation,
+        completeness: ObservationCompleteness = ObservationCompleteness.COMPLETE,
+        diagnostics: dict[str, Any] | None = None,
+    ) -> StageObservation:
+        """Record verified native output, distinguishing a full page from exhaustion.
+
+        Callers check unique membership in the run catalog. A retrieval page
+        filled to its limit proves only that prefix unless it spans the catalog.
+        The final context is the actual output after applying its budget.
+        """
+        enumerated_catalog = (
+            catalog.observation_status == ObservationStatus.OBSERVED
+            and catalog.completeness == ObservationCompleteness.COMPLETE
+            and len(items) == len(catalog.items)
+        )
+        if (
+            stage != StageName.CONTEXT
+            and completeness == ObservationCompleteness.COMPLETE
+            and len(items) == configured_cutoff
+            and not enumerated_catalog
+        ):
+            completeness = ObservationCompleteness.TRUNCATED
+        return cls(
+            stage=stage,
+            observation_status=ObservationStatus.OBSERVED,
+            completeness=completeness,
+            configured_cutoff=configured_cutoff,
+            proven_prefix_depth=(
+                len(items) if completeness == ObservationCompleteness.TRUNCATED else None
+            ),
+            items=items,
+            diagnostics=diagnostics or {},
+        )
+
     @model_validator(mode="after")
     def validate_observation(self) -> StageObservation:
         if self.observation_status != ObservationStatus.OBSERVED:

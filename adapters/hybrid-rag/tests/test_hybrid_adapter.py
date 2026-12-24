@@ -12,7 +12,11 @@ from pydantic import ValidationError
 from rag_eval.adapters.observation_tck import assert_unified_observation_tck
 from rag_eval.adapters.profiles import SystemProfileRegistry
 from rag_eval.contracts.native import NativeQueryV2, ResolvedAdapterConfigV2
-from rag_eval.contracts.observation import ObservationStatus, StageTransitionMode
+from rag_eval.contracts.observation import (
+    ObservationCompleteness,
+    ObservationStatus,
+    StageTransitionMode,
+)
 from rag_eval.runs.plans import digest_json
 from rag_eval_hybrid_rag_adapter.adapter import create_worker_definition
 from rag_eval_hybrid_rag_adapter.config import HybridConfig
@@ -47,6 +51,29 @@ def _query(**overrides) -> NativeQueryV2:
     return NativeQueryV2(
         case_id="private-case-id", question="Revenue Asia", **(defaults | overrides)
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retrieval_depth", (1, 3, 5))
+async def test_hybrid_retrieval_depth_is_proved_by_the_full_fusion_input(
+    staged_docx, retrieval_depth
+) -> None:
+    doc, root = staged_docx
+    adapter = create_worker_definition().adapter
+    prepared = await adapter.prepare(doc, _config(root))
+    query = _query(retrieval_candidate_k=retrieval_depth, final_context_k=1)
+    result = assert_unified_observation_tck(
+        await adapter.query(prepared, query),
+        adapter_id="hybrid-rag",
+        system_id="hybrid-rag",
+        case_id=query.case_id,
+    )
+    await adapter.close()
+    assert len(result.trace.ingestion_catalog.items) == 5
+    for stage in (result.trace.raw_retrieval, result.trace.ranked_retrieval):
+        assert stage.proves_prefix(retrieval_depth)
+        assert stage.proves_prefix(6) == (retrieval_depth == 5)
+    assert result.trace.final_context.completeness == ObservationCompleteness.COMPLETE
 
 
 @pytest.mark.asyncio
