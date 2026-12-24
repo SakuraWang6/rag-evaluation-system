@@ -102,7 +102,12 @@ export function useCandidateReviews(dataset: AuthoringDataset | null, job: Autho
       results => { if (!cancelled) finish(results) },
       cause => { if (!cancelled) finish([], cause instanceof Error ? cause.message : String(cause)) },
     )
-    return () => { cancelled = true }
+    return () => {
+      cancelled = true
+      // A newer batch may have no successful items. Release only this
+      // request's pending candidates so manual loading stays available.
+      finish([])
+    }
   }, [datasetId, job?.job_id, job?.state])
 
   function invalidate(id: string) {

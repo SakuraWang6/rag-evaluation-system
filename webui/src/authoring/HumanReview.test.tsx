@@ -310,6 +310,18 @@ it('reloads a concurrently changed question after a conflict and discards the re
   expect(button('载入质量检查').disabled).toBe(false)
 })
 
+function completedQualityJob(assessmentId: string) {
+  const item = {
+    candidate_id: 'candidate-a', assessment_id: assessmentId, state: 'succeeded' as const, attempts: 1,
+    error_code: null, error_detail: null, started_at: date, completed_at: date,
+  }
+  return {
+    authoring_dataset_id: 'manual', job_id: 'completed-check', state: 'completed' as const,
+    provider: 'ollama', seed: 0, remote_consent: false, cancel_requested: false,
+    requested_at: date, started_at: date, completed_at: date, items: [item],
+  }
+}
+
 it('requires fresh confirmation when a completed quality job brings a new binding for the same candidate version', async () => {
   const updated = {
     ...assessment, assessment_id: 'check-4', assessor_identity: 'new-assessor',
@@ -318,15 +330,7 @@ it('requires fresh confirmation when a completed quality job brings a new bindin
   const load = vi.fn().mockReturnValueOnce(Response.json([assessment])).mockReturnValueOnce(Response.json([updated]))
   await openReview(load)
   await verifyAll()
-  await renderPage({ manual: { quality: {
-    authoring_dataset_id: 'manual', job_id: 'completed-check', state: 'completed',
-    provider: 'ollama', seed: 0, remote_consent: false, cancel_requested: false,
-    requested_at: date, started_at: date, completed_at: date,
-    items: [{
-      candidate_id: 'candidate-a', assessment_id: 'check-4', state: 'succeeded', attempts: 1,
-      error_code: null, error_detail: null, started_at: date, completed_at: date,
-    }],
-  } } })
+  await renderPage({ manual: { quality: completedQualityJob(updated.assessment_id) } })
   expect(mount.querySelector('.quality-technical-details')?.textContent).toContain('new-assessor')
   expect(button('批准答案').disabled).toBe(true)
   expect(field('核验结论').value).toBe('')
@@ -476,4 +480,26 @@ it('loads exact results once per terminal quality job and leaves stale candidate
   expect(reads[0]).toMatch(/\/manual\/quality-jobs\/batch\/assessments$/)
   expect(mount.textContent).toContain('assessor-0')
   expect(mount.textContent).not.toContain('assessor-1')
+})
+
+it('restores manual loading when a cancelled batch supersedes a pending receipt', async () => {
+  let finish!: (response: Response) => void
+  const pending = new Promise<Response>(resolve => { finish = resolve })
+  const manual = { ...assessment, assessor_identity: 'manual-reload' }
+  const load = vi.fn().mockReturnValueOnce(Response.json([]))
+    .mockReturnValueOnce(pending).mockReturnValueOnce(Response.json([manual]))
+  await openReview(load)
+  const job = completedQualityJob(assessment.assessment_id)
+  await renderPage({ manual: { quality: job } })
+  expect(mount.textContent).toContain('正在读取质量评估')
+  await renderPage({ manual: { quality: {
+    ...job, job_id: 'new-batch', state: 'cancelled', cancel_requested: true,
+    requested_at: '2026-12-02T00:00:00Z', items: [{ ...job.items[0], state: 'cancelled', assessment_id: null }],
+  } } })
+  expect(mount.textContent).not.toContain('正在读取质量评估')
+  await click('载入质量检查')
+  await verifyAll()
+  await act(async () => finish(Response.json([assessment])))
+  expect(mount.querySelector('.quality-technical-details')?.textContent).toContain('manual-reload')
+  expect(button('批准答案').disabled).toBe(false)
 })
