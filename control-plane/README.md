@@ -90,7 +90,7 @@ SPRING_PROFILES_ACTIVE=isrc ./mvnw spring-boot:run
 - 迁移在事务内以 `NOWAIT` 独占锁检查队列。并发写入造成锁冲突或仍有未收尾任务时拒绝升级并回滚。唯一例外是已无租约、所在登记授权已撤销或过期而无法恢复的封存 `NEEDS_REVIEW` 记录。它们保留原状态供核查，数据库禁止恢复执行。
 - PostgreSQL 将旧计划归档为只读的 `suite_plans_archive_v8`。新发布写入 `suite_plan_batches` 和 `suite_plans`。新登记须在 `registration_suites` 中以 `(suite_id, batch_id)` 外键绑定已发布批次。旧登记缺少可信批次证据，保留空值，仍可驳回、撤权和审计，禁止推定批次、补发授权或重新入队。套件、成员、额度池、既有占位和审计历史保留。
 - V10 从登记快照和保管员发布的计划共同生成获批矩阵。启动时一次写入整批准入记录和作业。数据库按集合复核授权、执行策略、成员和共享索引来源。缺项、重复或坐标不符会回滚整批。每个作业保留独立的初始事件。
-- Python 只接受当前来源投影 `public-docx-projection/4`、显式布尔值 `synthetic` 及 `benchmark-suite/2`。套件登记库校验 SQLite `user_version=3`。旧材料保留原件供核查。从经复核的完整输入重新生成，补齐历史开发接触记录后再划分。用 `import-public --managed --record-development-contact` 记录既往接触，不能靠清空登记库或丢弃别名解除隔离。
+- Python 只接受当前来源投影 `public-docx-projection/5`、显式布尔值 `synthetic` 及 `benchmark-suite/2`。套件登记库校验 SQLite `user_version=4`，并核对独立的 `product/curation-checkpoint.sqlite3`。缺失、替换或单独恢复旧库都会阻断后续使用。请[成套备份和恢复](../platform/docs/BENCHMARK_AUTHORING.md#restore-a-custody-home)，整套回滚还需核对独立审计记录。旧材料保留原件供核查。从经复核的完整输入重新生成，补齐历史开发接触记录后再划分。用 `import-public --managed --record-development-contact` 记录既往接触，不能靠清空登记库或丢弃别名解除隔离。
 - 发现晚到的同源证据后，保管员可在原受控目录使用 `suite-conflicts --managed` 核对未决项，按[冲突裁决流程](../platform/docs/BENCHMARK_AUTHORING.md#resolve-late-family-conflicts)记录核实结论。未裁决和已确认同源都不能继续使用。`verify-suite KEY REV --managed --history-only` 只查历史摘要。
 - 系统身份覆盖完整配置，包括 `retrieval_supported` 和 `offline_bindings`。更换连接配置时用新的 `connection_id` 重新部署。评分器源码、部署摘要、种子或重复次数改变后重新生成整批计划，新实验 ID 与原记录分开。新封存研究须重新登记和独立审批，不能沿用旧授权。
 
@@ -239,6 +239,10 @@ managed_eval create-suite-plans papers-internal-holdout 1 --digest "$digest" \
 
 #### 披露边界和正式资格
 
+工作台读取 `GET /api/v1/disclosures?study_id=…` 时使用单值条件头 `If-Disclosure-Recipient` 绑定发起读取时的会话主体。按 UTF-8 逐字节编码，只有字母、数字、`-._~` 原样保留，其余写成大写十六进制百分号编码。控制面只按可信代理提供的身份查询。条件不符、重复或格式不规范返回 `412 PRECONDITION_FAILED`。直接调用方可省略条件，仍只能读自己的授权。
+
+**代理配置。** 原样传递工作台的条件头，禁止丢弃、解码、替换成当前身份或记入日志。重复头须拒绝或整组交给服务端检查。先验证代理和控制面，再上线工作台。测试时用两个合成主体交叉提交条件，确认均返回 412，再确认各自的有效请求只列出本人授权。
+
 [V4 迁移](src/main/resources/db/migration/V4__study_disclosures.sql) 将报告摘要与接收人、登记和有效期绑定。Python 在受控目录 `managed/reports/<study_id>/` 冻结版本，包含当次执行、裁决与案例视图的摘要。每次读取均先由 Java 签发一次性请求，Python 回调兑换后复验整批 Artifact 和版本，Java 在返回前复查授权。缺少版本返回 422，越权或失效返回 403，受控内容失配返回 409。任一执行授权撤销或过期，整批已有披露也随即失效。独立撤销某一披露仅阻止该授权继续访问，不影响其余披露或已批准的执行。响应禁止缓存。事件订阅沿用披露边界，导出暂不开放。
 
 运行时再次核验 Worker 健康、实际配置、索引来源与逐题用量。真实适配器在合成材料上也可能通过执行合规检查。执行资格 `CONFIRMATORY` 不能证明真实泛化或显著改善，合成材料仅作描述。模拟 Worker、追加批次和例外登记按探索性执行处理。盲评事件发生前不生成已完成的 `BlindProtocol`。
@@ -252,7 +256,7 @@ managed_eval create-suite-plans papers-internal-holdout 1 --digest "$digest" \
 | `native-context/1` | `["A","B"]` 可追加 C、D，`A:B` | 主对照只改变 `adapter.context_policy`。正式运行须启用 `share_index`。C、D 单列参考 |
 | `hybrid-version/1` | `["baseline","candidate"]`，`baseline:candidate` | `share_index=false`，两套独立安装的 Hybrid 源码版本必须不同。仅允许 `system.system_config_digest` 作为处理因素，安装路径以外的启动控制项与算法配置固定，各自建库 |
 
-运行 `./mvnw -f control-plane/pom.xml -Dtest=HybridVersionTest,StudyMeteringTest test` 可用合成资料验收双版本登记、审批、发布中断恢复、对账和报告冻结。测试把一份临时 Hybrid 实现的 BM25 参数改为 1.5，另一份保留 1.2。每组两轮，核对四次正式回答、十六次实际调用和报告资格。此处的合成模型只检验流程。
+运行 `./mvnw -f control-plane/pom.xml -Dtest=HybridVersionTest,StudyMeteringTest test` 可用合成资料验收双版本登记、审批、发布中断恢复、对账和报告冻结。测试让两个独立构建分别用集合交集和成员判断筛选查询词，固定分词器 `unicode-word-han-punctuation/1`、BM25 的 `k1=1.2` 与 `b=0.75`。平台另测候选把 `k1` 改为 1.5、两臂同时改 `b` 或分词器时均失去严格对照资格。每组两轮，核对四次正式回答、十六次实际调用和报告资格。此处的合成模型只检验流程。
 
 ### 预登记与报告版本
 
@@ -389,7 +393,9 @@ Worker 按操作接收许可。长时间建库可跨多次心跳，正式研究�
 
 开启 `JOBS_GOVERNANCE_ENABLED=true` 后，使用可信代理认证的研究者身份访问下列接口。代理应删除客户端自带的身份和代理密钥头，再按会话注入。关闭 SSE 路由的代理缓冲，禁止共享缓存，空闲超时应长于心跳间隔。
 
-研究所有者可从汇总快照分别读取作业进度 `status` 和执行审批 `approval_status`。后者区分 `UNREGISTERED`、`PENDING`、`APPROVED`、`REJECTED`、`REVOKED`、`EXPIRED` 和 `UNAVAILABLE`。仅当 `can_start=true` 时返回 `start_before`，取所有授权最早的到期时间。批准不会自动创建作业，必须由研究者显式启动，服务端届时重新核验资格。撤权、过期或授权不全时只能查看受限快照，不能继续订阅。
+研究所有者可从汇总快照分别读取作业进度 `status` 和执行审批 `approval_status`。后者区分 `UNREGISTERED`、`PENDING`、`APPROVED`、`REJECTED`、`REVOKED`、`EXPIRED` 和 `UNAVAILABLE`。仅当 `can_start=true` 时返回 `start_before`，取所有授权最早的到期时间。撤权、过期或授权不全时只能查看受限快照，不能继续订阅。
+
+批准记录和可启动性分别核验。有效批准、尚未启动的研究若与现行冻结协议、推断计划或逐组配置冲突，保留 `approval_status=APPROVED`，返回 `can_start=false` 和 `start_conflict`，不返回截止时间。进度快照、事件和预览给出一致原因，预览的 `comparison.conflict` 也保留该原因。遇到 `INVALID_INFERENCE_PLAN` 等冲突，请重新核对设计并独立登记，保留原记录。审批不会自动创建作业。研究者显式启动时，控制面仍需重新核验完整登记、当前授权和执行环境。
 
 | 视图 | 获取快照 | 订阅变化 |
 | --- | --- | --- |

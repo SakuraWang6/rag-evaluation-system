@@ -98,6 +98,13 @@ function Domains({ plan }: { plan: Execution }) {
   </>
 }
 
+export function PlanConflict({ reason }: { reason: NonNullable<StudySnapshot['start_conflict']> }) {
+  const { m } = useCopy()
+  const text = reason === 'INVALID_INFERENCE_PLAN' ? m('plan.inferenceConflict')
+    : reason === 'PROTOCOL_DRIFT' ? m('plan.protocolConflict') : m('plan.registrationConflict')
+  return <p className="notice warning" role="alert">{text} <code>{reason}</code></p>
+}
+
 export function ExecutionComparison({ plan }: { plan: Execution }) {
   const { m, code, percent } = useCopy()
   const missing = m('plan.missing')
@@ -112,7 +119,8 @@ export function ExecutionComparison({ plan }: { plan: Execution }) {
   </>
   if (!plan.supported) return <section className="plan">
     {identity}
-    <p className="notice warning" role="alert">{m('plan.unsupported')}</p>
+    {plan.startConflict ? <PlanConflict reason={plan.startConflict} />
+      : <p className="notice warning" role="alert">{m('plan.unsupported')}</p>}
   </section>
   return <section className="plan">
     {identity}

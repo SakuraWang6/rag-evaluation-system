@@ -1,5 +1,5 @@
 import { api, RequestError, streamPath } from './client'
-import type { Snapshot, StudyApproval, Target } from './types'
+import { startConflicts, type Snapshot, type StudyApproval, type Target } from './types'
 
 type Phase = 'loading' | 'connecting' | 'live' | 'reconnecting' | 'polling' | 'terminal' | 'readonly' | 'denied'
 export type Progress = { phase: Phase; value?: Snapshot }
@@ -22,14 +22,20 @@ export function snapshot(target: Target, raw: Snapshot): Snapshot {
   if (target.kind === 'study' && raw.study_id === target.id
     && (visibility === 'SEALED_PROGRESS_ONLY' || visibility === 'DISCLOSED')
     && typeof raw.subscription_allowed === 'boolean') {
-    const { approval_status, can_start, start_before, subscription_allowed } = raw
+    const { approval_status, can_start, start_before, start_conflict, subscription_allowed } = raw
     const prestart = status === 'PENDING'
     const blocked = ['REVOKED', 'EXPIRED', 'UNAVAILABLE'].includes(approval_status)
     if (!approvals.has(approval_status) || typeof can_start !== 'boolean'
       || (prestart && (completed !== 0 || visibility !== 'SEALED_PROGRESS_ONLY'))
       || (!prestart && ['UNREGISTERED', 'PENDING', 'REJECTED'].includes(approval_status))
-      || (blocked && subscription_allowed)) throw new RequestError(403)
+      || (blocked && subscription_allowed) || (!can_start && start_before !== undefined)) throw new RequestError(403)
     const aggregate = { ...common, visibility, study_id: target.id, subscription_allowed, approval_status, can_start }
+    if (start_conflict !== undefined) {
+      if (!prestart || approval_status !== 'APPROVED' || can_start || !startConflicts.includes(start_conflict)) {
+        throw new RequestError(403)
+      }
+      return { ...aggregate, start_conflict }
+    }
     if (!can_start) return aggregate
     if (!prestart || !subscription_allowed || approval_status !== 'APPROVED' || typeof start_before !== 'string'
       || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z$/.test(start_before)

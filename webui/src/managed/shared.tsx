@@ -1,7 +1,34 @@
-import { useEffect, useState } from 'react'
+import { createContext, useContext, useEffect, useState } from 'react'
 import { AlertTriangle, LoaderCircle, ShieldCheck } from 'lucide-react'
 import { useLocale } from '../i18n/context'
 import type { MessageKey } from '../i18n'
+import { verifySession } from './access'
+import type { Session } from './types'
+
+export type ActiveSession = { session: Session; invalidate: () => void }
+export const SessionContext = createContext<ActiveSession | undefined>(undefined)
+
+export function useDisclosedRead<T>(read: (signal: AbortSignal) => Promise<T>, denied: (error: unknown) => void) {
+  const active = useContext(SessionContext)
+  const [result, set] = useState<{ source: typeof read; owner: ActiveSession; value: T }>()
+  useEffect(() => {
+    if (!active) return
+    const controller = new AbortController()
+    const { signal } = controller
+    async function load(owner: ActiveSession) {
+      try {
+        const value = await read(signal)
+        await verifySession(owner.session, signal)
+        if (!signal.aborted) set({ source: read, owner, value })
+      } catch (error) {
+        if (!signal.aborted) denied(error)
+      }
+    }
+    void load(active)
+    return () => controller.abort()
+  }, [active, read, denied])
+  return result?.source === read && result.owner === active ? result.value : undefined
+}
 
 type ReviewKey = MessageKey extends infer K ? K extends `review.${infer S}` ? S : never : never
 

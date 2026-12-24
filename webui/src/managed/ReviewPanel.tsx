@@ -1,15 +1,16 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useContext, useEffect, useRef, useState } from 'react'
 import { ArrowUpRight, CheckCircle2, Clock3, KeyRound, LockKeyhole, Radio, RefreshCw, X } from 'lucide-react'
-import { sameGrant, watchAccess } from './access'
+import { retainedGrant, sameGrant, watchAccess } from './access'
 import { api, reportError, validGrant, type ReportErrorCode } from './client'
-import { OwnerPreview } from './ExecutionComparison'
+import { OwnerPreview, PlanConflict } from './ExecutionComparison'
 import { watchProgress, type Progress } from './progress'
 import { ReportView } from './ReportView'
-import { Notice, Reference, shortId, useCopy } from './shared'
-import type { Disclosure, Report, Session, Study, StudySnapshot, Target } from './types'
+import { Notice, Reference, SessionContext, shortId, useCopy, useDisclosedRead } from './shared'
+import type { Disclosure, Session, Study, StudySnapshot, Target } from './types'
 
 function startState(approval: StudySnapshot) {
   if (approval.approval_status !== 'APPROVED') return approval.approval_status
+  if (approval.start_conflict) return 'INCOMPATIBLE'
   if (!approval.subscription_allowed || !approval.can_start || !approval.start_before) return 'UNAVAILABLE'
   return Date.parse(approval.start_before) > Date.now() ? 'APPROVED' : 'EXPIRED'
 }
@@ -33,6 +34,7 @@ export function ProgressView({ progress, refresh }: { progress: Progress; refres
       <h2 aria-live="polite">{beforeStart ? m(`approval.${beforeStart}`) : code(status)}</h2>
       <Reference value={dev ? value.run_id : value.study_id} />
       {beforeStart && <p>{m(`start.${beforeStart}`)}</p>}
+      {!dev && beforeStart === 'INCOMPATIBLE' && value.start_conflict && <PlanConflict reason={value.start_conflict} />}
       {!dev && beforeStart === 'APPROVED' && value.start_before &&
         <small>{m('expires')} · <time dateTime={value.start_before}>{formatDate(value.start_before)}</time></small>}
       <div className="counts" aria-live="polite">
@@ -63,14 +65,8 @@ export function ProgressView({ progress, refresh }: { progress: Progress; refres
 }
 
 function OpenReport({ study, grant, close }: { study: string; grant: Disclosure; close: (error?: unknown) => void }) {
-  const [report, set] = useState<Report>()
-  useEffect(() => {
-    const controller = new AbortController()
-    api.report(study, grant, controller.signal)
-      .then(value => { if (!controller.signal.aborted && validGrant(grant)) set(value) })
-      .catch(error => { if (!controller.signal.aborted) close(error) })
-    return () => controller.abort()
-  }, [study, grant, close])
+  const read = useCallback((signal: AbortSignal) => api.report(study, grant, signal), [study, grant])
+  const report = useDisclosedRead(read, close)
   return report && validGrant(grant) ? <ReportView report={report} grant={grant} onDenied={close} /> : <Notice />
 }
 
@@ -78,22 +74,26 @@ function Released({ study, session }: { study: string; session: Session }) {
   const { m, code, formatDate } = useCopy()
   const [grants, set] = useState<Disclosure[]>()
   const [selected, choose] = useState<Disclosure>()
-  const [denied, deny] = useState(false)
+  const sessionLost = useContext(SessionContext)?.invalidate
+  const watch = useRef<ReturnType<typeof watchAccess>>(undefined)
   const [issue, setIssue] = useState<ReportErrorCode>()
   const close = useCallback((error?: unknown) => {
     choose(undefined)
     const reason = reportError(error)
     setIssue(reason)
-    deny(!reason)
-  }, [])
-  useEffect(() => watchAccess(study, session, list => {
-    set(list)
-    choose(current => current && list.some(item => sameGrant(item, current)) ? current : undefined)
-  }), [study, session])
+    if (!reason) watch.current?.denied(error, selected)
+  }, [selected])
+  useEffect(() => {
+    watch.current = watchAccess(study, session, list => {
+      set(list)
+      choose(current => retainedGrant(current, list))
+    }, sessionLost)
+    return watch.current
+  }, [study, session, sessionLost])
 
   if (!grants) return <Notice />
-  if (!grants.length || denied) return <Notice failed text={m('restricted')} />
-  const active = selected && validGrant(selected) && grants.some(item => sameGrant(item, selected)) ? selected : undefined
+  if (!grants.length) return <Notice failed text={m('restricted')} />
+  const active = retainedGrant(selected, grants)
   return <section className="released">
     <div className="heading"><KeyRound size={19} /><h3>{m('approvedVersions')}</h3><b>{m('disclosed')}</b></div>
     {grants.map(item => {

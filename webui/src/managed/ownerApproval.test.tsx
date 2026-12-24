@@ -16,6 +16,7 @@ const rejected: Owner = { ...waiting, approval_status: 'REJECTED' }
 const revoked: Owner = { ...waiting, approval_status: 'REVOKED', subscription_allowed: false }
 const expired: Owner = { ...revoked, approval_status: 'EXPIRED' }
 const draft: Owner = { ...waiting, approval_status: 'UNREGISTERED' }
+const incompatible = fixtures.approvedWithConflict as Owner
 
 const render = (value: Owner) => renderToStaticMarkup(
   <LocaleProvider><ProgressView progress={{ phase: 'polling', value }} /></LocaleProvider>,
@@ -45,6 +46,7 @@ describe('owner execution approval', () => {
     [waiting, 'Awaiting execution approval'],
     [rejected, 'Execution request rejected'],
     [approved, 'Approved · ready for manual start'],
+    [incompatible, 'Approved · cannot start'],
     [revoked, 'Execution permission revoked'],
     [expired, 'Execution permission expired'],
     [{ ...waiting, approval_status: 'APPROVED' }, 'Start unavailable'],
@@ -66,7 +68,28 @@ describe('owner execution approval', () => {
     expect(render(rejected)).toContain('执行申请已驳回')
     expect(render(rejected)).not.toMatch(/待处理|等待执行审批|待手动启动/)
     expect(render(approved)).toContain('可通过控制面手动启动整批研究')
+    expect(render(incompatible)).toContain('已批准，当前无法启动')
+    expect(render(incompatible)).toContain('登记时的统计推断计划不符合当前要求')
+    expect(render(incompatible)).not.toMatch(/待手动启动|可通过控制面手动启动|<time/)
     expect(render(running)).not.toMatch(/等待执行审批|待手动启动|<time/)
+  })
+
+  it('shows a safe, stable conflict after polling, refresh and a fresh owner session', async () => {
+    const { read, updates, opened } = setup()
+    read.mockResolvedValue({ ...incompatible, case_id: 'private' })
+    for (let i = 0; i < 3; i++) {
+      const stop = watchProgress(study, updates)
+      await vi.advanceTimersByTimeAsync(4000)
+      expect(updates).toHaveBeenLastCalledWith({ phase: 'polling', value: incompatible })
+      const html = render(updates.mock.lastCall![0].value as Owner)
+      expect(html).toContain('INVALID_INFERENCE_PLAN')
+      expect(html).toContain('register a new plan')
+      expect(html).not.toMatch(/private|ready for manual start|<time/)
+      stop()
+      expect(vi.getTimerCount()).toBe(0)
+    }
+    expect(read).toHaveBeenCalledTimes(6)
+    expect(opened).not.toHaveBeenCalled()
   })
 
   it('does not open owner-only content for a disclosure recipient', () => {
@@ -173,6 +196,12 @@ describe('owner execution approval', () => {
       { subscription_allowed: false }, { approval_status: 'REJECTED' }, { approval_status: 'REVOKED' },
       { start_before: undefined }, { start_before: '2099' }, { status: 'STOPPED' }, { visibility: 'DISCLOSED' }]) {
       expect(() => snapshot(study, { ...approved, ...fields } as Owner)).toThrow(RequestError)
+    }
+    for (const value of [approved, waiting, rejected, revoked, running, { ...incompatible, start_before: approved.start_before }]) {
+      expect(() => snapshot(study, { ...value, start_conflict: 'PROTOCOL_DRIFT' } as const)).toThrow(RequestError)
+    }
+    for (const reason of ['private-raw-value', 'UNKNOWN', null, {}]) {
+      expect(() => snapshot(study, { ...incompatible, start_conflict: reason } as Owner)).toThrow(RequestError)
     }
   })
 })

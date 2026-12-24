@@ -1,8 +1,8 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useMemo, useState } from 'react'
 import { FileSearch2, MapPin, X } from 'lucide-react'
-import { api, validGrant } from './client'
+import { api, RequestError, validGrant } from './client'
 import { ReportRows } from './ReportRows'
-import { Notice, Reference, shortId, useCopy } from './shared'
+import { Notice, Reference, shortId, useCopy, useDisclosedRead } from './shared'
 import type { CaseDetail, Coordinate, Disclosure, Location, Report, Stage } from './types'
 
 const stages: Stage[] = ['candidate', 'ranked', 'context']
@@ -69,16 +69,12 @@ export function CaseView({ detail }: { detail: CaseDetail }) {
 function Reader({ report, grant, row, onDenied }: {
   report: Report; grant: Disclosure; row: Coordinate; onDenied: (error?: unknown) => void
 }) {
-  const [detail, set] = useState<CaseDetail>()
-  useEffect(() => {
-    const controller = new AbortController()
-    api.inspect(report.study_id, grant, row, controller.signal).then(data => {
-      if (controller.signal.aborted) return
-      if (data.registration_id !== report.registration_id || !validGrant(grant)) return onDenied()
-      set(data)
-    }).catch(error => { if (!controller.signal.aborted) onDenied(error) })
-    return () => controller.abort()
-  }, [report, grant, row, onDenied])
+  const read = useCallback(async (signal: AbortSignal) => {
+    const data = await api.inspect(report.study_id, grant, row, signal)
+    if (data.registration_id !== report.registration_id || !validGrant(grant)) throw new RequestError(403)
+    return data
+  }, [report, grant, row])
+  const detail = useDisclosedRead(read, onDenied)
   return detail && validGrant(grant) ? <CaseView detail={detail} /> : <Notice />
 }
 

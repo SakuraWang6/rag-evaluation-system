@@ -78,6 +78,16 @@ function actions(value: Registration) {
 }
 
 describe('execution eligibility before approval', () => {
+  it('renders the frozen conflict in owner preview and review without exposing arbitrary details', () => {
+    for (const source of [preview, record]) {
+      const view = (conflict: unknown) => render({ ...source, comparison: { version: comparison.version, conflict } })
+      expect(view('INVALID_INFERENCE_PLAN')).toContain('INVALID_INFERENCE_PLAN')
+      expect(view('PROTOCOL_DRIFT')).toContain('registered protocol differs')
+      expect(view('private-raw-value')).not.toContain('private-raw-value')
+      expect(view('UNSUPPORTED_REGISTRATION')).not.toMatch(/ready for manual start|You can start/)
+    }
+  })
+
   it('shows the same frozen design and live exception downgrade to both roles', () => {
     const previewed = { ...preview, design_classification: 'CONFIRMATORY' }
     const pending = { ...record, design_classification: 'CONFIRMATORY', exception_digest: pin('9') }

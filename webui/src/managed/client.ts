@@ -37,9 +37,15 @@ async function failure(response: Response) {
 // Approval, freezing and disclosed reads all revalidate a batch. Allow five
 // minutes beyond the engine's two-hour call deadline, without extending a grant.
 const batchTimeout = 125 * 60_000
-type Options = { body?: object; match?: string; batch?: 'approval' | 'report' }
+type Options = { body?: object; match?: string; recipient?: string; batch?: 'approval' | 'report' }
 
-async function request<T>(route: string, signal?: AbortSignal, { body, match, batch }: Options = {}): Promise<T> {
+// RFC 3986 unreserved characters only, matching UriUtils.encode on the server.
+function recipientCondition(subject: string) {
+  if (!subject) throw new RequestError(401)
+  return encodeURIComponent(subject).replace(/[!'()*]/g, char => '%' + char.charCodeAt(0).toString(16).toUpperCase())
+}
+
+async function request<T>(route: string, signal?: AbortSignal, { body, match, recipient, batch }: Options = {}): Promise<T> {
   const deadline = AbortSignal.timeout(batch ? batchTimeout : body ? 90_000 : 12_000)
   try {
     const response = await fetch(base + route, {
@@ -50,6 +56,7 @@ async function request<T>(route: string, signal?: AbortSignal, { body, match, ba
         Accept: 'application/json',
         ...(body && { 'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID() }),
         ...(match && { 'If-Match': match }),
+        ...(recipient && { 'If-Disclosure-Recipient': recipient }),
       },
       body: body && JSON.stringify(body),
     })
@@ -91,8 +98,8 @@ export const api = {
   },
   run: (id: string, signal?: AbortSignal) => request<Snapshot>(`/runs/${path(id)}/progress`, signal),
   study: (id: string, signal?: AbortSignal) => request<Snapshot>(`/studies/${path(id)}`, signal),
-  disclosures: (study: string, signal?: AbortSignal) =>
-    request<Page<Disclosure>>('/disclosures?study_id=' + path(study), signal),
+  disclosures: (study: string, signal: AbortSignal | undefined, subject: string) =>
+    request<Page<Disclosure>>('/disclosures?study_id=' + path(study), signal, { recipient: recipientCondition(subject) }),
   async report(study: string, grant: Disclosure, signal?: AbortSignal) {
     if (!validGrant(grant)) throw new RequestError(403)
     const data = await request<Report>(`/studies/${path(study)}/report?${pin(grant)}`, signal, { batch: 'report' })

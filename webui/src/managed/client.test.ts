@@ -10,12 +10,15 @@ const grant: Disclosure = {
   expires_at: '2099-01-01T00:00:00Z', scope: 'DISCLOSED',
 }
 const row: Coordinate = { run_id: run, case_id: 'F03-Q02', domain: 'finance', arm_code: 'A', repetition: 1 }
+const recipient = "team +!()'*/%,:@~"
+const encodedRecipient = 'team%20%2B%21%28%29%27%2A%2F%25%2C%3A%40~'
 const payload = {
   ...row, study_id: id, visibility: 'DISCLOSED', registration_id: id, report_digest: grant.report_digest,
   preview_digest: grant.report_digest, registration_digest: grant.report_digest,
 }
 const bodies: Record<string, unknown[]> = {
-  session: [], jobs: [id], studies: [], run: [run], study: [id], disclosures: [id], report: [id, grant],
+  session: [], jobs: [id], studies: [], run: [run], study: [id],
+  disclosures: [id, undefined, recipient], report: [id, grant],
   preview: [{ study_id: id, owned: true }],
   inspect: [id, grant, row], history: [], registration: [id], audit: [id, 0], versions: [id],
   approve: [{}], reject: [id, {}], freeze: [{}], disclose: [{}], revoke: [id, {}],
@@ -50,6 +53,9 @@ describe.each(contract.managed_operations)('trusted API · $id', operation => {
       })
       const headers = new Headers(init.headers)
       expect(headers.has('Idempotency-Key')).toBe(operation.method === 'POST')
+      expect(operation.recipient_header).toBe(operation.id === 'disclosures' ? 'If-Disclosure-Recipient' : undefined)
+      expect(headers.get('If-Disclosure-Recipient')).toBe(operation.recipient_header ? encodedRecipient : null)
+      expect(url).not.toContain(encodedRecipient)
       if (operation.id === 'revoke') expect(headers.get('If-Match')).toBe('"disclosure-v1"')
       for (const key of ['Authorization', 'X-Proxy-Secret', 'X-Role', 'X-Principal-Id']) expect(headers.has(key)).toBe(false)
       route = url
@@ -63,6 +69,17 @@ describe.each(contract.managed_operations)('trusted API · $id', operation => {
       expect(url.searchParams.get('report_digest')).toBe(grant.report_digest)
     }
   })
+})
+
+it('pins disclosure recipients in UTF-8 and never sends an unbound list for an empty subject', async () => {
+  const fetcher = vi.fn(async (_url: string, _init: RequestInit) => Response.json({ items: [] }))
+  vi.stubGlobal('fetch', fetcher)
+  expect(() => api.disclosures(id, undefined, '')).toThrow()
+  expect(fetcher).not.toHaveBeenCalled()
+  await api.disclosures(id, undefined, '李/%2F')
+  const [url, init] = fetcher.mock.calls[0]
+  expect(url).toBe('/api/v1/disclosures?study_id=' + id)
+  expect(new Headers(init.headers).get('If-Disclosure-Recipient')).toBe('%E6%9D%8E%2F%252F')
 })
 
 describe('long batch requests', () => {

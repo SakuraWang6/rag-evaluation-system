@@ -1,4 +1,4 @@
-import type { Preview, Registration } from './types'
+import { startConflicts, type Preview, type Registration } from './types'
 
 // This is a display boundary. Never spread a plan, a policy or an arbitrary
 // nested response into the review. Missing observations remain explicit.
@@ -219,6 +219,7 @@ export function projectExecution(record: Preview | Registration) {
       || Object.keys(object(rules[row.domain ?? ''])).length !== 3 || (data === 'PUBLIC_HOLDOUT' && row.insufficient))
   return {
     digest: digest('registration_digest' in record ? record.registration_digest : record.preview_digest),
+    startConflict: startConflicts.find(reason => reason === frozen.conflict),
     protocol, pair, treatment, controls, arms, suites, totals, supported, conflict: conflict || invalidSuites,
     allowedModels: list(policy.allowed_models).map(model),
     design, classification,

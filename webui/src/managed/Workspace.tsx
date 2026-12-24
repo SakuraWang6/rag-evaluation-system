@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useState } from 'react'
 import { flushSync } from 'react-dom'
 import { Activity, ArrowRight, BookLock, CircleUserRound, Globe2, RefreshCw, ShieldCheck } from 'lucide-react'
-import { sameSubject } from './access'
+import { retryableRead, sameSubject } from './access'
 import { api } from './client'
 import { Approvals, Custody } from './Governance'
 import { ReviewPanel } from './ReviewPanel'
-import { Notice, shortId, useCopy, useRead } from './shared'
+import { Notice, SessionContext, shortId, useCopy, useRead, type ActiveSession } from './shared'
 import type { Job, Session, Study } from './types'
 
 function Development() {
@@ -87,10 +87,11 @@ function Research({ session }: { session: Session }) {
 export function Workspace() {
   const { m, code, t, locale, setLocale } = useCopy()
   const [cycle, reset] = useState(0)
-  const [session, setSession] = useState<Session>()
+  const [active, setActive] = useState<ActiveSession>()
+  const session = active?.session
   const [failed, setFailed] = useState(false)
   function refresh() {
-    setSession(undefined)
+    setActive(undefined)
     setFailed(false)
     reset(previous => previous + 1)
   }
@@ -101,7 +102,14 @@ export function Workspace() {
     function clear() {
       generation++
       clearTimeout(timer)
-      flushSync(() => setSession(undefined))
+      flushSync(() => setActive(undefined))
+    }
+    function invalidate() {
+      if (controller.signal.aborted) return
+      // Supersede any older global check as well as the mounted study.
+      clear()
+      setFailed(true)
+      timer = setTimeout(check, 15000)
     }
     async function check() {
       if (document.hidden) return
@@ -111,13 +119,16 @@ export function Workspace() {
         const me = await api.session(controller.signal)
         if (controller.signal.aborted || seq !== generation) return
         if (!me.subject_id || !['researcher', 'approver', 'custodian'].includes(me.role)) throw new Error()
-        setSession(current => current && sameSubject(current, me) ? current : me)
+        setActive(current => current && sameSubject(current.session, me) ? current : { session: me, invalidate })
         setFailed(false)
         timer = setTimeout(check, 15000)
-      } catch {
+      } catch (error) {
         if (!controller.signal.aborted && seq === generation) {
-          setSession(undefined)
+          setActive(undefined)
           setFailed(true)
+          // A temporary outage drops the entire restricted tree. A fresh
+          // session check can rebuild it, without restoring any open report.
+          if (retryableRead(error)) timer = setTimeout(check, 15000)
         }
       }
     }
@@ -156,7 +167,7 @@ export function Workspace() {
     </div></header>
     <main key={session && JSON.stringify([session.role, session.subject_id, cycle])}>
       {!session ? <Notice failed={failed} text={failed ? m('noSession') : undefined} />
-        : session.role === 'researcher' ? <Research session={session} />
+        : session.role === 'researcher' ? <SessionContext value={active}><Research session={session} /></SessionContext>
           : session.role === 'custodian' ? <Custody /> : <Approvals session={session} />}
     </main>
     <footer><ShieldCheck size={15} />{m('secure')}<span>RAG Evaluation</span></footer>

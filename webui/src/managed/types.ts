@@ -3,10 +3,17 @@ export type Page<T> = { items: T[]; next_cursor?: string | null }
 export type Job = { job_id: string; run_id: string; status: string; reason_code?: string | null; completed: number; total: number }
 export type Study = { study_id: string; owned: boolean }
 export type Target = { kind: 'run' | 'study'; id: string }
+export const startConflicts = [
+  'PROTOCOL_DRIFT', 'INVALID_ANALYSIS', 'INFERENCE_PLAN_REQUIRED', 'INVALID_INFERENCE_PLAN',
+  'INVALID_DOMAIN_RULE', 'INFERENCE_FAMILY_MISMATCH', 'INVALID_PRIMARY_SCOPE', 'INVALID_ARM',
+  'ARM_BINDING_DRIFT', 'CONFIG_DRIFT', 'INCOMPLETE_MATRIX', 'REPORT_CAPACITY_EXCEEDED',
+  'INVALID_REPORT_IDENTIFIER', 'UNVERIFIED_DOMAIN', 'DEPENDENT_DOMAINS', 'UNSUPPORTED_REGISTRATION',
+] as const
 export type StudyApproval = {
   approval_status: 'UNREGISTERED' | 'PENDING' | 'REJECTED' | 'APPROVED' | 'REVOKED' | 'EXPIRED' | 'UNAVAILABLE'
   can_start: boolean
   start_before?: string
+  start_conflict?: typeof startConflicts[number]
 }
 export type Snapshot = {
   schema_version: 1
