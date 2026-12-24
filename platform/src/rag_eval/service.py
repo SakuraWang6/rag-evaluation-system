@@ -453,9 +453,9 @@ class PlatformService:
         """Start independent answer-equivalence and answer-support proposals."""
 
         if self.semantic_review_coordinator is not None:
-            self.semantic_review_coordinator.schedule(run_id)
+            self.semantic_review_coordinator.schedule(run_id, automatic=True)
         if self.semantic_support_review_coordinator is not None:
-            self.semantic_support_review_coordinator.schedule(run_id)
+            self.semantic_support_review_coordinator.schedule(run_id, automatic=True)
 
     def standard_worker_python(self, profile_id: str, fallback: str) -> str:
         """Resolve a local standard-adapter runtime without exposing it in Basic UI."""

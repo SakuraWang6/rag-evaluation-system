@@ -7,7 +7,6 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-
 from rag_eval.api import create_app
 from rag_eval.authoring.providers import LocalOllamaProvider
 from rag_eval.llm import LLMConfigurationService
@@ -24,6 +23,7 @@ from rag_eval.reviews import (
 )
 from rag_eval.service import PlatformService
 from rag_eval.storage.layout import PlatformPaths
+
 from tests.rag_eval_platform.test_answer_support_reviews import _case as support_case
 from tests.rag_eval_platform.test_artifact_presentation_v2 import _write_v2_run
 from tests.rag_eval_platform.test_case_reviews import _semantic_case
@@ -201,7 +201,8 @@ def test_queued_batch_cancels_immediately_and_explicit_start_can_retry(
             "reason": "fixture equivalent",
         },
     )
-    queued = coordinator.schedule("run-retry")
+    queued, accepted = coordinator.schedule("run-retry")
+    assert accepted
     thread = coordinator._threads["run-retry"]
     thread.join(timeout=2)
 
@@ -345,7 +346,10 @@ def test_cancel_api_is_cooperative_and_returns_durable_status_shape(
         "started_at",
         "completed_at",
     }
-    assert payload["state"] == "cancelling"
+    # There is no live owner for this interrupted batch. Cancellation must
+    # finish here instead of leaving a durable state nobody can complete.
+    assert payload["state"] == "cancelled"
+    assert payload["completed_at"] is not None
     assert payload["cancel_requested"] is True
     assert payload["candidate_count"] == 3
     assert payload["processed_count"] == 1
@@ -359,13 +363,13 @@ def test_semantic_batch_starts_only_from_explicit_api_opt_in(
     assert service.semantic_review_coordinator is not None
     calls: list[str] = []
 
-    def schedule(run_id: str) -> SemanticReviewRunStatus:
+    def schedule(run_id: str) -> tuple[SemanticReviewRunStatus, bool]:
         calls.append(run_id)
         return SemanticReviewRunStatus(
             run_id=run_id,
             state=SemanticReviewRunState.QUEUED,
             candidate_count=1,
-        )
+        ), True
 
     monkeypatch.setattr(service.semantic_review_coordinator, "schedule", schedule)
     response = TestClient(create_app(service, start_supervisor=False)).post(

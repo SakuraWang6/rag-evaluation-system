@@ -15,7 +15,7 @@ from threading import Event as ThreadEvent
 from typing import Any, Literal
 from urllib.parse import unquote_to_bytes
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
 from starlette.concurrency import run_in_threadpool
@@ -96,6 +96,7 @@ from rag_eval.reviews import (
     case_review_overlay_api_view,
     run_review_summary_api_view,
 )
+from rag_eval.runs.records import RunRecordStateV2
 from rag_eval.runs.views import (
     RunArtifactCaseCollectionView,
     RunArtifactCaseIndexView,
@@ -2068,10 +2069,18 @@ def create_app(
                 detail="review overlay does not match the immutable Artifact Case",
             ) from exc
 
-    @app.post("/api/v1/runs/{run_id}/semantic-reviews/{axis}", status_code=202)
+    @app.post(
+        "/api/v1/runs/{run_id}/semantic-reviews/{axis}",
+        status_code=202,
+        responses={
+            200: {"description": "Current batch returned without starting new work"},
+            409: {"description": "A completed, verified Artifact is required"},
+        },
+    )
     async def start_run_semantic_reviews(
         run_id: str,
         axis: Literal["answer-correctness", "answer-support"],
+        response: Response,
     ) -> dict[str, object]:
         """Explicitly opt in to one local, bounded post-run review batch."""
 
@@ -2085,11 +2094,15 @@ def create_app(
                 status_code=404, detail="semantic review is unavailable in this Platform mode"
             )
         try:
-            await run_in_threadpool(lambda: service.run_history.get(run_id))
+            record = await run_in_threadpool(service.run_history.get, run_id)
         except (OSError, TypeError, ValueError) as exc:
             raise HTTPException(status_code=404, detail="run does not exist") from exc
+        if record.state != RunRecordStateV2.COMPLETED:
+            raise HTTPException(status_code=409, detail="semantic review requires a completed Run")
         try:
-            return (await run_in_threadpool(lambda: coordinator.schedule(run_id))).api_view()
+            status, accepted = await run_in_threadpool(coordinator.schedule, run_id)
+            response.status_code = 202 if accepted else 200
+            return status.api_view()
         except SemanticReviewError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except ValueError as exc:
