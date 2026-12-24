@@ -4,17 +4,18 @@ from __future__ import annotations
 
 import multiprocessing
 import os
-from threading import Event
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier, Event
 from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
+
 from rag_eval.api import create_app
 from rag_eval.authoring.providers import LocalOllamaProvider, ProposalProviderError
 from rag_eval.reviews import CaseReviewSource, CaseReviewVerdict
 from rag_eval.service import PlatformService
 from rag_eval.storage.layout import PlatformPaths
-
 from tests.rag_eval_platform import test_artifact_presentation_v2 as artifacts
 from tests.rag_eval_platform import test_review_eligibility as fx
 from tests.rag_eval_platform.test_case_reviews import _semantic_case
@@ -61,6 +62,10 @@ def _proposal(task):
         ({"verdict": None}, "verdict"),
         ({"reason": {"private": 1}}, "reason"),
         ({"reason": " \t"}, "reason"),
+        ({"reason": "\u2800"}, "reason"),
+        ({"reason": "\u034f"}, "reason"),
+        ({"reason": "\ufe0f"}, "reason"),
+        ({"reason": "\u115f\u1160\u3164\uffa0"}, "reason"),
         ({"reason": "private" + "a" * 3994}, "reason"),
         ({"reason": "\ud800"}, "reason"),
         ("missing", "reason"),
@@ -103,7 +108,10 @@ def test_invalid_proposal_is_terminal_and_preserves_human_review(
     assert status["adjudicated_count"] == 0
     assert status["completed_at"] and reason in status["detail"].lower()
     assert "private" not in status["detail"]
-    assert reader.post(route + "/cancel").json() == status
+    assert (
+        reader.post(route + "/cancel", params={"batch_id": status["batch_id"]}).json()
+        == status
+    )
     (entry,) = summary["cases"]
     assert entry["reviewable"] and entry["semantic_reviewable"]
     assert entry["review_revision"] is None
@@ -176,8 +184,12 @@ def test_only_explicit_retry_requeues_a_failed_proposal(tmp_path, monkeypatch, r
     coordinator = getattr(restarted, name)
     coordinator.resume_pending()
     assert len(calls) == 1 and _summary(other, axis)["batch_status"] == failed
-    retry = other.post(route)
-    assert retry.status_code == 202 and retry.json()["state"] == "queued"
+    assert other.post(route).json() == failed
+    assert failed["batch_id"] == 1
+    retry = other.post(route, params={"retry_of": failed["batch_id"]})
+    assert retry.status_code == 202
+    assert retry.json()["batch_id"] == 2
+    assert retry.json()["state"] == "queued"
     _join(coordinator)
     final = _summary(client, axis)["batch_status"]
     assert final["state"] == "completed" and final["error_count"] == 0
@@ -219,7 +231,7 @@ def test_partial_failure_retries_only_the_unresolved_case(tmp_path, monkeypatch)
         source=CaseReviewSource.HUMAN,
         reviewer="fixture",
     )
-    coordinator.schedule(fx.RUN)
+    coordinator.schedule(fx.RUN, retry_of=initial.batch_id)
     _join(coordinator)
     final = store.review_run_status(fx.RUN)
     assert final.state == "completed"
@@ -260,7 +272,11 @@ def test_shared_services_deduplicate_and_cancel_inflight_review(
         second.semantic_review_coordinator.resume_pending()
         assert _summary(other)["batch_status"]["state"] == "running"
         if cancel:
-            assert other.post(CORRECTNESS + "/cancel").json()["state"] == "cancelling"
+            target = {"batch_id": duplicate.json()["batch_id"]}
+            assert (
+                other.post(CORRECTNESS + "/cancel", params=target).json()["state"]
+                == "cancelling"
+            )
             retry = first.post(CORRECTNESS)
             assert retry.status_code == 200 and retry.json()["state"] == "cancelling"
     finally:
@@ -332,7 +348,10 @@ def test_owner_exit_and_recovery_are_visible_across_processes(
         coordinator.resume_pending()
         coordinator.cancel_pending()
         if cancel:
-            stopping = other.post(CORRECTNESS + "/cancel")
+            stopping = other.post(
+                CORRECTNESS + "/cancel",
+                params={"batch_id": duplicate.json()["batch_id"]},
+            )
             assert stopping.json()["state"] == "cancelling"
     finally:
         release.set()
@@ -349,7 +368,9 @@ def test_owner_exit_and_recovery_are_visible_across_processes(
     if exit_at == "request":
         # Automatic restart must not repeat a possibly billed model call.
         assert stored["state"] == ("cancelled" if cancel else "completed_with_errors")
-        assert other.post(CORRECTNESS).status_code == 202
+        assert other.post(CORRECTNESS).json() == stored
+        retry = other.post(CORRECTNESS, params={"retry_of": stored["batch_id"]})
+        assert retry.status_code == 202
         _join(coordinator)
         assert calls == ["semantic_answer_adjudication"]
     else:
@@ -400,9 +421,9 @@ def test_restart_continues_unstarted_work_but_ambiguous_call_needs_opt_in(
     calls = []
     review = restarted.semantic_reviewer.review
 
-    def record_call(run, case):
+    def record_call(run, case, **kwargs):
         calls.append(case.case_id)
-        return review(run, case)
+        return review(run, case, **kwargs)
 
     monkeypatch.setattr(
         LocalOllamaProvider, "propose", lambda *a, task, **kw: _proposal(task)
@@ -417,7 +438,8 @@ def test_restart_continues_unstarted_work_but_ambiguous_call_needs_opt_in(
     assert status.adjudicated_count == 2
     assert status.error_count == status.needs_human_count == 1
     assert not coordinator.schedule(fx.RUN, automatic=True).accepted
-    assert coordinator.schedule(fx.RUN).accepted
+    assert not coordinator.schedule(fx.RUN).accepted
+    assert coordinator.schedule(fx.RUN, retry_of=status.batch_id).accepted
     _join(coordinator)
     assert calls == ["case-2", "case-1"]
     final = restarted.case_reviews.review_run_status(fx.RUN)
@@ -483,7 +505,8 @@ def test_worker_start_failure_has_no_owner_and_can_be_retried(tmp_path, monkeypa
     monkeypatch.setattr(
         LocalOllamaProvider, "propose", lambda *a, task, **kw: _proposal(task)
     )
-    assert client.post(CORRECTNESS).status_code == 202
+    retry = client.post(CORRECTNESS, params={"retry_of": status.batch_id})
+    assert retry.status_code == 202
     _join(coordinator)
     assert _summary(client)["counts"]["correct"] == 1
 
@@ -491,8 +514,6 @@ def test_worker_start_failure_has_no_owner_and_can_be_retried(tmp_path, monkeypa
 def test_concurrent_retries_claim_once_while_a_human_can_still_adjudicate(
     tmp_path, monkeypatch
 ):
-    from concurrent.futures import ThreadPoolExecutor
-
     service, client = _publish(tmp_path, monkeypatch)
     second, other = _open(tmp_path)
     entered, release = Event(), Event()
@@ -511,7 +532,11 @@ def test_concurrent_retries_claim_once_while_a_human_can_still_adjudicate(
     _join(service.semantic_review_coordinator)
     try:
         with ThreadPoolExecutor(max_workers=6) as pool:
-            pending = [pool.submit(c.post, CORRECTNESS) for c in (client, other) * 3]
+            retry = {"retry_of": _summary(client)["batch_status"]["batch_id"]}
+            pending = [
+                pool.submit(c.post, CORRECTNESS, params=retry)
+                for c in (client, other) * 3
+            ]
             assert entered.wait(timeout=5)
             statuses = sorted(f.result(timeout=5).status_code for f in pending)
             assert statuses == [200] * 5 + [202]
@@ -533,3 +558,310 @@ def test_concurrent_retries_claim_once_while_a_human_can_still_adjudicate(
     assert summary["cases"][0]["review_revision"] == 1
     assert summary["batch_status"]["needs_human_count"] == 0
     assert summary["batch_status"]["processed_count"] == 1
+
+
+@pytest.mark.parametrize(
+    ("route", "axis", "coordinator"),
+    [
+        (CORRECTNESS, "correctness", "semantic_review_coordinator"),
+        (SUPPORT, "answer_support", "semantic_support_review_coordinator"),
+    ],
+)
+def test_simultaneous_fast_failures_need_a_fresh_persisted_retry_id(
+    tmp_path, monkeypatch, route, axis, coordinator
+):
+    service, first = _publish(tmp_path, monkeypatch)
+    assert _summary(first, axis)["batch_status"]["batch_id"] is None
+    assert first.post(route, params={"retry_of": 0}).status_code == 422
+    stale = first.post(route, params={"retry_of": 1})
+    assert stale.status_code == 200 and stale.json()["state"] == "not_started"
+    calls = []
+
+    def fail(*args, task, **kwargs):
+        calls.append(task)
+        raise ProposalProviderError("temporary")
+
+    monkeypatch.setattr(LocalOllamaProvider, "propose", fail)
+
+    def synchronized_requests(owners, params):
+        ready = Barrier(8)
+
+        def submit(index):
+            ready.wait(timeout=10)
+            return owners[index % 2][1].post(route, params=params)
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            responses = list(pool.map(submit, range(8)))
+        for owner, _ in owners:
+            worker = getattr(owner, coordinator)
+            if fx.RUN in worker._threads:
+                _join(worker)
+        assert sorted(response.status_code for response in responses) == [200] * 7 + [
+            202
+        ]
+        return {response.json()["batch_id"] for response in responses}
+
+    assert synchronized_requests([(service, first), _open(tmp_path)], {}) == {1}
+    failed = _summary(first, axis)["batch_status"]
+    assert failed["state"] == "completed_with_errors" and len(calls) == 1
+    restarted = [_open(tmp_path, automatic=True), _open(tmp_path)]
+    assert synchronized_requests(restarted, {"retry_of": failed["batch_id"]}) == {2}
+    final = _summary(first, axis)["batch_status"]
+    assert final["batch_id"] == 2 and final["state"] == "completed_with_errors"
+    assert (
+        final["candidate_count"]
+        == final["processed_count"]
+        == final["error_count"]
+        == 1
+    )
+    for params in ({}, {"retry_of": 1}, {"retry_of": 3}):
+        duplicate = first.post(route, params=params)
+        assert duplicate.status_code == 200 and duplicate.json() == final
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize(
+    ("route", "axis", "single", "verdict", "coordinator"),
+    [
+        (
+            CORRECTNESS,
+            "correctness",
+            "/semantic-review",
+            "correct",
+            "semantic_review_coordinator",
+        ),
+        (
+            SUPPORT,
+            "answer_support",
+            "/semantic-answer-support-review",
+            "supported",
+            "semantic_support_review_coordinator",
+        ),
+    ],
+)
+@pytest.mark.parametrize("failure", [False, True])
+def test_single_proposal_already_in_flight_prevents_false_batch_errors(
+    tmp_path, monkeypatch, route, axis, single, verdict, coordinator, failure
+):
+    _, first = _publish(tmp_path, monkeypatch)
+    second, other = _open(tmp_path)
+    entered, release = Event(), Event()
+    calls = []
+
+    def delayed(*args, task, **kwargs):
+        calls.append(task)
+        entered.set()
+        assert release.wait(timeout=15)
+        if failure and len(calls) == 1:
+            raise ProposalProviderError("transient")
+        return _proposal(task)
+
+    monkeypatch.setattr(LocalOllamaProvider, "propose", delayed)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        request = pool.submit(first.post, fx.CASE + single, json={})
+        try:
+            assert entered.wait(timeout=5)
+            busy = other.post(route)
+            assert busy.status_code == 409 and "in progress" in busy.json()["detail"]
+            pending = _summary(other, axis)["batch_status"]
+            assert pending["state"] == "not_started" and pending["batch_id"] is None
+            assert not getattr(second, coordinator)._threads
+        finally:
+            release.set()
+        assert request.result(timeout=5).status_code == (422 if failure else 200)
+    start = other.post(route)
+    if failure:
+        assert start.status_code == 202
+        _join(getattr(second, coordinator))
+    else:
+        assert start.status_code == 200 and start.json()["state"] == "skipped"
+    result = _summary(first, axis)
+    assert result["counts"][verdict] == result["cases"][0]["review_revision"] == 1
+    status = result["batch_status"]
+    assert status["error_count"] == status["needs_human_count"] == 0
+    assert status["processed_count"] == status["candidate_count"] == int(failure)
+    assert len(calls) == 1 + int(failure)
+
+
+def test_batch_claims_candidate_before_worker_acquires_its_proposal_lock(
+    tmp_path, monkeypatch
+):
+    service, first = _publish(tmp_path, monkeypatch)
+    _, other = _open(tmp_path)
+    coordinator = service.semantic_review_coordinator
+    review = coordinator.reviewer.review
+    entered, release = Event(), Event()
+    calls = []
+
+    def delayed(*args, **kwargs):
+        entered.set()
+        assert release.wait(timeout=10)
+        return review(*args, **kwargs)
+
+    def proposal(*args, task, **kwargs):
+        calls.append(task)
+        return _proposal(task)
+
+    monkeypatch.setattr(LocalOllamaProvider, "propose", proposal)
+    monkeypatch.setattr(coordinator.reviewer, "review", delayed)
+    try:
+        assert first.post(CORRECTNESS).status_code == 202
+        assert entered.wait(timeout=5)
+        assert other.post(fx.CASE + "/semantic-review", json={}).status_code == 409
+        assert not calls
+    finally:
+        release.set()
+        _join(coordinator)
+    assert _summary(other)["batch_status"]["adjudicated_count"] == 1
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("route", "axis", "name"),
+    [
+        (CORRECTNESS, "correctness", "semantic_review_coordinator"),
+        (SUPPORT, "answer_support", "semantic_support_review_coordinator"),
+    ],
+)
+def test_delayed_cancel_cannot_cancel_a_newer_batch(
+    tmp_path, monkeypatch, route, axis, name
+):
+    service, first = _publish(tmp_path, monkeypatch)
+    reader, other = _open(tmp_path)
+    coordinator = getattr(service, name)
+    started = [Event(), Event()]
+    finish = [Event(), Event()]
+    cancel_started, allow_cancel = Event(), Event()
+    calls = []
+
+    def delayed_model(*args, task, **kwargs):
+        index = len(calls)
+        calls.append(task)
+        started[index].set()
+        assert finish[index].wait(timeout=15)
+        if not index:
+            raise ProposalProviderError("temporary")
+        return _proposal(task)
+
+    get_run = reader.run_history.get
+
+    def delayed_get(*args, **kwargs):
+        cancel_started.set()
+        assert allow_cancel.wait(timeout=15)
+        return get_run(*args, **kwargs)
+
+    monkeypatch.setattr(LocalOllamaProvider, "propose", delayed_model)
+    monkeypatch.setattr(reader.run_history, "get", delayed_get)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first_pass = first.post(route)
+        assert first_pass.status_code == 202
+        batch_id = first_pass.json()["batch_id"]
+        cancel = route + "/cancel"
+        target = {"batch_id": batch_id}
+        try:
+            assert started[0].wait(timeout=5)
+            late = pool.submit(other.post, cancel, params=target)
+            assert cancel_started.wait(timeout=5)
+            assert first.post(cancel, params=target).json()["state"] == "cancelling"
+            finish[0].set()
+            _join(coordinator)
+            assert _summary(first, axis)["batch_status"]["state"] == "cancelled"
+            retry = first.post(route, params={"retry_of": batch_id})
+            assert retry.status_code == 202 and retry.json()["batch_id"] != batch_id
+            assert started[1].wait(timeout=5)
+            allow_cancel.set()
+            stale = late.result(timeout=5)
+            assert stale.status_code == 200 and stale.json()["state"] == "running"
+            assert stale.json()["batch_id"] == retry.json()["batch_id"]
+            assert not stale.json()["cancel_requested"]
+        finally:
+            allow_cancel.set()
+            for event in finish:
+                event.set()
+            _join(coordinator)
+    final = _summary(other, axis)["batch_status"]
+    assert final["state"] == "completed" and not final["cancel_requested"]
+    assert final["adjudicated_count"] == 1 and len(calls) == 2
+
+
+def test_unavailable_binding_does_not_erase_the_explicit_retry_requirement(
+    tmp_path, monkeypatch
+):
+    service, client = _publish(tmp_path, monkeypatch)
+    coordinator = service.semantic_review_coordinator
+    calls = []
+
+    def proposal(*args, task, **kwargs):
+        calls.append(task)
+        if len(calls) == 1:
+            raise ProposalProviderError("temporary")
+        return _proposal(task)
+
+    monkeypatch.setattr(LocalOllamaProvider, "propose", proposal)
+    assert client.post(CORRECTNESS).status_code == 202
+    _join(coordinator)
+    failed = _summary(client)["batch_status"]
+    retry = {"retry_of": failed["batch_id"]}
+    with monkeypatch.context() as disabled:
+        disabled.setattr(
+            coordinator.reviewer, "automatically_available", lambda: (False, "disabled")
+        )
+        assert client.post(CORRECTNESS, params=retry).status_code == 409
+    assert client.post(CORRECTNESS).json() == failed
+    assert len(calls) == 1
+    assert client.post(CORRECTNESS, params=retry).status_code == 202
+    _join(coordinator)
+    assert _summary(client)["batch_status"]["state"] == "completed"
+    assert len(calls) == 2
+
+
+def test_single_completing_during_admission_is_counted_only_in_the_case_ledger(
+    tmp_path, monkeypatch
+):
+    _, first = _publish(tmp_path, monkeypatch)
+    second, other = _open(tmp_path)
+    coordinator = second.semantic_review_coordinator
+    entered, release, stored = Event(), Event(), Event()
+    calls = []
+
+    def delayed(*args, task, **kwargs):
+        calls.append(task)
+        entered.set()
+        assert release.wait(timeout=10)
+        return _proposal(task)
+
+    def single():
+        try:
+            return first.post(fx.CASE + "/semantic-review", json={})
+        finally:
+            stored.set()
+
+    select = coordinator.cases_for_run
+
+    def publish_during_selection(run_id):
+        cases = select(run_id)
+        release.set()
+        assert stored.wait(timeout=5)
+        return cases
+
+    monkeypatch.setattr(LocalOllamaProvider, "propose", delayed)
+    monkeypatch.setattr(coordinator, "cases_for_run", publish_during_selection)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        request = pool.submit(single)
+        try:
+            assert entered.wait(timeout=5)
+            skipped = other.post(CORRECTNESS)
+            assert skipped.status_code == 200 and skipped.json()["state"] == "skipped"
+        finally:
+            release.set()
+        assert request.result(timeout=5).status_code == 200
+    summary = _summary(other)
+    assert summary["counts"]["correct"] == summary["cases"][0]["review_revision"] == 1
+    status = summary["batch_status"]
+    assert (
+        status["error_count"]
+        == status["candidate_count"]
+        == status["processed_count"]
+        == 0
+    )
+    assert len(calls) == 1

@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+
 from rag_eval.api import create_app
 from rag_eval.authoring.providers import LocalOllamaProvider
 from rag_eval.llm import LLMConfigurationService
@@ -23,7 +24,6 @@ from rag_eval.reviews import (
 )
 from rag_eval.service import PlatformService
 from rag_eval.storage.layout import PlatformPaths
-
 from tests.rag_eval_platform.test_answer_support_reviews import _case as support_case
 from tests.rag_eval_platform.test_artifact_presentation_v2 import _write_v2_run
 from tests.rag_eval_platform.test_case_reviews import _semantic_case
@@ -132,7 +132,8 @@ def test_running_batch_cancellation_stops_before_next_case_and_retains_decision(
             del run_id, case
             return True
 
-        def review(self, run_id, case):
+        def review(self, run_id, case, *, batch_id):
+            assert batch_id == 1
             calls.append(case.case_id)
             record = store.append(
                 run_id=run_id,
@@ -201,7 +202,9 @@ def test_queued_batch_cancels_immediately_and_explicit_start_can_retry(
             "reason": "fixture equivalent",
         },
     )
-    queued, accepted = coordinator.schedule("run-retry")
+    assert not coordinator.schedule("run-retry").accepted
+    queued, accepted = coordinator.schedule("run-retry", retry_of=cancelled.batch_id)
+    assert queued.batch_id != cancelled.batch_id
     assert accepted
     thread = coordinator._threads["run-retry"]
     thread.join(timeout=2)
@@ -234,7 +237,7 @@ def test_safe_startup_cancels_nonterminal_batches_without_scheduling_a_model(
         started_at=datetime(2026, 9, 12, tzinfo=UTC),
         completed_at=datetime(2026, 9, 12, tzinfo=UTC),
     )
-    service.case_reviews.save_review_run_status(completed)
+    completed = service.case_reviews.save_review_run_status(completed)
 
     def unexpected_schedule(_run_id: str) -> None:
         raise AssertionError("safe startup must not schedule semantic model work")
@@ -285,9 +288,9 @@ def test_opted_in_startup_resume_does_not_touch_terminal_batches(
                 else None
             ),
         )
-        expected[status.run_id] = status
-        service.case_reviews.save_review_run_status(status)
-        service.answer_support_reviews.save_review_run_status(status)
+        saved = service.case_reviews.save_review_run_status(status)
+        assert service.answer_support_reviews.save_review_run_status(status) == saved
+        expected[status.run_id] = saved
 
     def unexpected_schedule(_run_id: str) -> None:
         raise AssertionError("startup resume must ignore terminal review batches")
@@ -326,15 +329,18 @@ def test_cancel_api_is_cooperative_and_returns_durable_status_shape(
         )
     )
 
-    response = TestClient(create_app(service, start_supervisor=False)).post(
-        "/api/v1/runs/run-1/semantic-reviews/answer-correctness/cancel"
-    )
+    client = TestClient(create_app(service, start_supervisor=False))
+    route = "/api/v1/runs/run-1/semantic-reviews/answer-correctness/cancel"
+    assert client.post(route).status_code == 422
+    assert client.post(route, params={"batch_id": 0}).status_code == 422
+    response = client.post(route, params={"batch_id": 1})
 
     assert response.status_code == 200
     payload = response.json()
     assert set(payload) == {
         "schema_version",
         "run_id",
+        "batch_id",
         "state",
         "candidate_count",
         "processed_count",
@@ -348,6 +354,7 @@ def test_cancel_api_is_cooperative_and_returns_durable_status_shape(
     }
     # There is no live owner for this interrupted batch. Cancellation must
     # finish here instead of leaving a durable state nobody can complete.
+    assert payload["batch_id"] == 1
     assert payload["state"] == "cancelled"
     assert payload["completed_at"] is not None
     assert payload["cancel_requested"] is True
@@ -363,7 +370,10 @@ def test_semantic_batch_starts_only_from_explicit_api_opt_in(
     assert service.semantic_review_coordinator is not None
     calls: list[str] = []
 
-    def schedule(run_id: str) -> tuple[SemanticReviewRunStatus, bool]:
+    def schedule(
+        run_id: str, *, retry_of: int | None
+    ) -> tuple[SemanticReviewRunStatus, bool]:
+        assert retry_of is None
         calls.append(run_id)
         return SemanticReviewRunStatus(
             run_id=run_id,
@@ -395,7 +405,8 @@ def test_semantic_batch_api_distinguishes_missing_run_from_batch_conflict(
     )
     assert missing.status_code == 404
 
-    def conflict(_run_id: str) -> None:
+    def conflict(_run_id: str, *, retry_of: int | None) -> None:
+        assert retry_of is None
         raise ValueError("review ledger belongs to another artifact digest")
 
     monkeypatch.setattr(service.semantic_review_coordinator, "schedule", conflict)

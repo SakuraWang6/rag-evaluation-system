@@ -11,7 +11,7 @@ from __future__ import annotations
 import sqlite3
 import threading
 from collections.abc import Callable, Iterator
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
@@ -33,6 +33,10 @@ if TYPE_CHECKING:
 
 class ReviewConflict(ValueError):
     """The request conflicts with a persisted or in-progress review."""
+
+
+class _IndividualReviewBusy(ReviewConflict):
+    """The batch must wait until a single-case proposal releases its claim."""
 
 
 class SemanticReviewError(RuntimeError):
@@ -57,6 +61,7 @@ class SemanticReviewRunState(StrEnum):
 
 State = SemanticReviewRunState
 _ACTIVE = {State.QUEUED, State.RUNNING, State.CANCELLING}
+_RETRYABLE = {State.CANCELLED, State.COMPLETED_WITH_ERRORS}
 
 
 class SemanticReviewRunStatus(BaseModel):
@@ -65,6 +70,7 @@ class SemanticReviewRunStatus(BaseModel):
     model_config = ConfigDict(extra="forbid")
     schema_version: int = 1
     run_id: str = Field(min_length=1)
+    batch_id: int | None = Field(default=None, ge=1)
     state: State = State.NOT_STARTED
     candidate_count: int = Field(default=0, ge=0)
     processed_count: int = Field(default=0, ge=0)
@@ -166,7 +172,10 @@ class _Batch:
             self.status = SemanticReviewRunStatus(run_id=run_id)
         else:
             self.batch_id, raw = row
-            self.status = SemanticReviewRunStatus.model_validate_json(raw)
+            # The row ID is the generation token for this Run and axis.
+            self.status = SemanticReviewRunStatus.model_validate_json(raw).model_copy(
+                update={"batch_id": self.batch_id}
+            )
             if self.status.run_id != run_id:
                 raise ReviewConflict("batch belongs to a different Run")
 
@@ -176,9 +185,10 @@ class _Batch:
         cases: list[RunArtifactCaseV2] | None = None,
     ) -> SemanticReviewRunStatus:
         self.batch_id = self.db.execute(
-            "INSERT INTO batches(status) VALUES (?)", (status.model_dump_json(),)
+            "INSERT INTO batches(status) VALUES (?)",
+            (status.model_dump_json(exclude={"batch_id"}),),
         ).lastrowid
-        self.status = status
+        self.status = status.model_copy(update={"batch_id": self.batch_id})
         if cases:
             self.db.executemany(
                 "INSERT INTO candidates(batch,position,case_id,repetition,digest) VALUES (?,?,?,?,?)",
@@ -187,7 +197,36 @@ class _Batch:
                     for i, c in enumerate(cases)
                 ),
             )
-        return status
+        return self.status
+
+    def can_start(
+        self, *, automatic: bool, resume_id: int | None, retry_of: int | None
+    ) -> bool:
+        state = self.status.state
+        if resume_id is not None:
+            return self.batch_id == resume_id and state in _ACTIVE
+        if automatic:
+            return state == State.NOT_STARTED
+        if retry_of is not None:
+            return state in _RETRYABLE and self.batch_id == retry_of
+        # A late duplicate must not retry even a very fast provider failure.
+        return state in {State.NOT_STARTED, State.NOT_CONFIGURED} or state in _ACTIVE
+
+    def check_proposal(self, case: RunArtifactCaseV2, batch_id: int | None) -> None:
+        claim = None
+        if self.status.state in _ACTIVE:
+            claim = self.db.execute(
+                """
+                SELECT state FROM candidates
+                WHERE batch=? AND case_id=? AND repetition=? AND state IN ('pending','calling')
+                """,
+                (self.batch_id, case.case_id, case.repetition),
+            ).fetchone()
+        if batch_id is None:
+            if claim is not None:
+                raise ReviewConflict("an active batch is reviewing this case")
+        elif batch_id != self.batch_id or claim != ("calling",):
+            raise ReviewConflict("case is not assigned to this semantic review batch")
 
     def update(self, **changes: object) -> SemanticReviewRunStatus:
         self.status = SemanticReviewRunStatus.model_validate(
@@ -195,7 +234,7 @@ class _Batch:
         )
         self.db.execute(
             "UPDATE batches SET status=? WHERE id=?",
-            (self.status.model_dump_json(), self.batch_id),
+            (self.status.model_dump_json(exclude={"batch_id"}), self.batch_id),
         )
         return self.status
 
@@ -337,6 +376,42 @@ class ReviewBatchStore:
     def _review_run_path(self, run_id: str) -> Path:
         return self.root / "_runs" / f"{safe_id(run_id)}.sqlite3"
 
+    def _path(self, run_id: str, case_id: str, repetition: int) -> Path:
+        return (
+            self.root
+            / safe_id(run_id)
+            / f"rep-{repetition:04d}-{safe_id(case_id)}.json"
+        )
+
+    @contextmanager
+    def reserve_proposal(
+        self, run_id: str, case: RunArtifactCaseV2, *, batch_id: int | None
+    ) -> Iterator[None]:
+        """Admit a single proposal or a queued candidate under the same gate."""
+        ledger = self._path(run_id, case.case_id, case.repetition)
+        with ExitStack() as stack:
+            with _transition(self._review_run_path(run_id)) as batch:
+                batch.check_proposal(case, batch_id)
+                stack.enter_context(review_lock(ledger, proposal=True))
+            # Retain only the per-case proposal reservation during the model call.
+            yield
+
+    def check_individual_reviews(
+        self, run_id: str, cases: list[RunArtifactCaseV2]
+    ) -> None:
+        """Called inside admission, which also gates all new single-case calls."""
+        for case in cases:
+            ledger = self._path(run_id, case.case_id, case.repetition)
+            proposal = ledger.with_suffix(".proposal")
+            if not proposal.exists() or ledger.exists():
+                continue
+            lock = _reserve(proposal)
+            if lock is None:
+                raise _IndividualReviewBusy(
+                    "an individual semantic review is in progress, retry when it finishes"
+                )
+            lock.close()
+
     def review_run_status(self, run_id: str) -> SemanticReviewRunStatus:
         path = self._review_run_path(run_id)
         if not path.exists():
@@ -387,19 +462,27 @@ class SemanticReviewCoordinator:
         # Local handles are useful for joining workers. They confer no ownership.
         self._threads: dict[str, threading.Thread] = {}
 
-    def schedule(self, run_id: str, *, automatic: bool = False) -> Submission:
-        return self._start(run_id, automatic=automatic, resume=False)
+    def schedule(
+        self, run_id: str, *, automatic: bool = False, retry_of: int | None = None
+    ) -> Submission:
+        return self._start(run_id, automatic=automatic, retry_of=retry_of)
 
-    def _start(self, run_id: str, *, automatic: bool, resume: bool) -> Submission:
+    def _start(
+        self,
+        run_id: str,
+        *,
+        automatic: bool,
+        resume_id: int | None = None,
+        retry_of: int | None = None,
+    ) -> Submission:
+        resume = resume_id is not None
         path = self.reviewer.store._review_run_path(run_id)
         owner = None
         try:
             with _transition(path) as batch:
                 state = batch.status.state
-                if (
-                    (resume and state not in _ACTIVE)
-                    or (automatic and state != State.NOT_STARTED)
-                    or state in {State.COMPLETED, State.SKIPPED}
+                if not batch.can_start(
+                    automatic=automatic, resume_id=resume_id, retry_of=retry_of
                 ):
                     return Submission(batch.status, False)
                 owner = _reserve(path.with_suffix(".owner"))
@@ -409,16 +492,23 @@ class SemanticReviewCoordinator:
                     batch.reconcile(self.reviewer.store)
                     if batch.status.cancel_requested or state == State.CANCELLING:
                         return Submission(batch.finish(cancel=True), False)
-                    if not resume:
-                        # Explicit restart opens a new pass. Keep the previous
-                        # counts and interrupted candidate in their original batch.
-                        if batch.finish().state == State.COMPLETED:
-                            return Submission(batch.status, False)
-                    elif batch.status.processed_count == batch.status.candidate_count:
+                    if (
+                        not resume
+                        or batch.status.processed_count == batch.status.candidate_count
+                    ):
+                        # Surface an orphan's outcome before allowing a deliberate
+                        # retry. A duplicate first submission cannot restart it.
                         return Submission(batch.finish(), False)
 
                 available, detail = self.reviewer.automatically_available()
                 if not available:
+                    if state in _RETRYABLE:
+                        # Keep the failed generation until a retry can actually start.
+                        raise ReviewConflict(
+                            "a local review model is required to retry this batch"
+                        )
+                    if state == State.NOT_CONFIGURED and batch.status.detail == detail:
+                        return Submission(batch.status, False)
                     if resume:
                         return Submission(
                             batch.finish(failure="local review model unavailable"),
@@ -439,9 +529,16 @@ class SemanticReviewCoordinator:
                     if resume:
                         candidates = batch.remaining(cases)
                     else:
+                        # Check claims before reading the ledger. If a single request
+                        # just released its lock, its decision is already visible.
+                        self.reviewer.store.check_individual_reviews(run_id, cases)
                         candidates = [
                             c for c in cases if self.reviewer.eligible(run_id, c)
                         ]
+                except _IndividualReviewBusy:
+                    if automatic:
+                        return Submission(batch.status, False)
+                    raise
                 except (OSError, ValueError, TypeError) as exc:
                     detail = "semantic review requires a completed, verified Artifact and matching reviews"
                     if resume:
@@ -491,11 +588,13 @@ class SemanticReviewCoordinator:
         )
 
     def cancel(
-        self, run_id: str, *, orphan_only: bool = False
+        self, run_id: str, *, batch_id: int | None = None, orphan_only: bool = False
     ) -> SemanticReviewRunStatus:
         """Only a live worker may complete cancellation of an in-flight call."""
         path = self.reviewer.store._review_run_path(run_id)
         with _transition(path) as batch:
+            if batch_id is not None and batch_id != batch.batch_id:
+                return batch.status
             if batch.status.state not in _ACTIVE:
                 return batch.status
             owner = _reserve(path.with_suffix(".owner"))
@@ -514,7 +613,7 @@ class SemanticReviewCoordinator:
     def cancel_pending(self) -> list[SemanticReviewRunStatus]:
         """Default startup cannot cancel another executor's live work."""
         return [
-            self.cancel(item.run_id, orphan_only=True)
+            self.cancel(item.run_id, batch_id=item.batch_id, orphan_only=True)
             for item in self.reviewer.store.review_run_statuses()
             if item.state in _ACTIVE
         ]
@@ -522,38 +621,47 @@ class SemanticReviewCoordinator:
     def resume_pending(self) -> list[SemanticReviewRunStatus]:
         """Recheck current ownership after the directory scan under the same lock."""
         return [
-            self._start(item.run_id, automatic=False, resume=True).status
+            self._start(item.run_id, automatic=False, resume_id=item.batch_id).status
             for item in self.reviewer.store.review_run_statuses()
             if item.state in _ACTIVE
         ]
 
     def review_cases(
-        self, run_id: str, cases: list[RunArtifactCaseV2]
+        self,
+        run_id: str,
+        cases: list[RunArtifactCaseV2],
+        *,
+        retry_of: int | None = None,
     ) -> SemanticReviewRunStatus:
         """Run an already-selected pass synchronously with identical exclusion."""
         path = self.reviewer.store._review_run_path(run_id)
         owner = None
         try:
             with _transition(path) as batch:
+                if not batch.can_start(
+                    automatic=False, resume_id=None, retry_of=retry_of
+                ):
+                    return batch.status
                 owner = _reserve(path.with_suffix(".owner"))
                 if owner is None:
                     return batch.status
                 if batch.status.state in _ACTIVE:
                     batch.reconcile(self.reviewer.store)
-                    if batch.status.cancel_requested:
-                        return batch.finish(cancel=True)
-                    batch.finish()
+                    return batch.finish()
+                self.reviewer.store.check_individual_reviews(run_id, cases)
                 batch.create(self._queued(run_id, len(cases)), cases)
             return self._execute(path, cases, owner)
         finally:
             if owner is not None:
                 owner.close()
 
-    def _review_one(self, run_id: str, case: RunArtifactCaseV2) -> _Outcome:
+    def _review_one(
+        self, run_id: str, case: RunArtifactCaseV2, batch_id: int
+    ) -> _Outcome:
         try:
             if not self.reviewer.eligible(run_id, case):
                 return _Outcome("skipped")
-            record = self.reviewer.review(run_id, case)
+            record = self.reviewer.review(run_id, case, batch_id=batch_id)
             return _decision(record)
         except ModelResponseError as exc:
             detail = str(exc)
@@ -586,7 +694,7 @@ class SemanticReviewCoordinator:
                     if batch.status.cancel_requested:
                         break
                     batch.begin_case(case)
-                outcome = self._review_one(path.stem, case)
+                outcome = self._review_one(path.stem, case, batch.batch_id)
                 with _transition(path) as batch:
                     batch.record(outcome)
                     if batch.status.cancel_requested:

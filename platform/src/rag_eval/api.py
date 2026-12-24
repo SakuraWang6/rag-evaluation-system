@@ -15,7 +15,7 @@ from threading import Event as ThreadEvent
 from typing import Any, Literal
 from urllib.parse import unquote_to_bytes
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, Response
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
 from starlette.concurrency import run_in_threadpool
@@ -96,6 +96,7 @@ from rag_eval.reviews import (
     case_review_overlay_api_view,
     run_review_summary_api_view,
 )
+from rag_eval.runs.plans import digest_json
 from rag_eval.runs.records import RunRecordStateV2
 from rag_eval.runs.views import (
     RunArtifactCaseCollectionView,
@@ -2038,6 +2039,30 @@ def create_app(
         except (OSError, TypeError, ValueError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    @app.get("/api/v1/runs/{run_id}/reviews/progress")
+    def review_progress(run_id: str, response: Response) -> dict[str, str]:
+        """Cheap invalidation hint. Scores still require the verified case or summary."""
+        if service.case_reviews is None or service.answer_support_reviews is None:
+            raise HTTPException(status_code=404, detail="case review is unavailable")
+        try:
+            record = service.run_records.get(run_id)
+        except (OSError, TypeError, ValueError) as exc:
+            raise HTTPException(status_code=404, detail="run does not exist") from exc
+        if record.run_id != run_id or record.state != RunRecordStateV2.COMPLETED:
+            raise HTTPException(status_code=409, detail="reviews require a completed Run")
+        axes = []
+        try:
+            for store in (service.case_reviews, service.answer_support_reviews):
+                status = store.review_run_status(run_id)
+                axes.append((status.api_view(), store.ledger_revision(run_id)))
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=409, detail="review progress unavailable") from exc
+        response.headers["Cache-Control"] = "no-store"
+        return {
+            "run_id": run_id,
+            "revision": digest_json([record.artifact_digest, *axes]),
+        }
+
     @app.get("/api/v1/runs/{run_id}/reviews/summary")
     async def run_reviews_summary(run_id: str) -> dict[str, object]:
         """Project effective review outcomes beside immutable raw metrics."""
@@ -2074,15 +2099,16 @@ def create_app(
         status_code=202,
         responses={
             200: {"description": "Current batch returned without starting new work"},
-            409: {"description": "A completed, verified Artifact is required"},
+            409: {"description": "Artifact unavailable or an individual review is in progress"},
         },
     )
     async def start_run_semantic_reviews(
         run_id: str,
         axis: Literal["answer-correctness", "answer-support"],
         response: Response,
+        retry_of: int | None = Query(default=None, ge=1),
     ) -> dict[str, object]:
-        """Explicitly opt in to one local, bounded post-run review batch."""
+        """Start a batch or explicitly retry the current failed or cancelled batch by ID."""
 
         coordinator = (
             service.semantic_review_coordinator
@@ -2100,7 +2126,9 @@ def create_app(
         if record.state != RunRecordStateV2.COMPLETED:
             raise HTTPException(status_code=409, detail="semantic review requires a completed Run")
         try:
-            status, accepted = await run_in_threadpool(coordinator.schedule, run_id)
+            status, accepted = await run_in_threadpool(
+                coordinator.schedule, run_id, retry_of=retry_of
+            )
             response.status_code = 202 if accepted else 200
             return status.api_view()
         except SemanticReviewError as exc:
@@ -2112,8 +2140,9 @@ def create_app(
     async def cancel_run_semantic_reviews(
         run_id: str,
         axis: Literal["answer-correctness", "answer-support"],
+        batch_id: int = Query(ge=1),
     ) -> dict[str, object]:
-        """Request cooperative cancellation of one bounded review batch."""
+        """Cancel only the observed batch. A stale ID returns current progress."""
 
         coordinator = (
             service.semantic_review_coordinator
@@ -2129,7 +2158,8 @@ def create_app(
         except (OSError, TypeError, ValueError) as exc:
             raise HTTPException(status_code=404, detail="run does not exist") from exc
         try:
-            return (await run_in_threadpool(lambda: coordinator.cancel(run_id))).api_view()
+            status = await run_in_threadpool(coordinator.cancel, run_id, batch_id=batch_id)
+            return status.api_view()
         except SemanticReviewError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except ValueError as exc:

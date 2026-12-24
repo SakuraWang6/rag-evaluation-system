@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from datetime import UTC, datetime
 from enum import StrEnum
 from math import isfinite
 from pathlib import Path
 from typing import TYPE_CHECKING, Generic, TypedDict, TypeVar
+from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -29,6 +31,7 @@ from rag_eval._review_batches import (
     review_lock,
 )
 from rag_eval.contracts.benchmark import BenchmarkAnswerKindV2
+from rag_eval.evaluation.unified.answer_observation import has_visible_text
 from rag_eval.review_policy import (
     SupportUnavailable,
     can_review_answer,
@@ -36,7 +39,7 @@ from rag_eval.review_policy import (
     support_unavailable_reason,
 )
 from rag_eval.runs.models import ArtifactAnswerStatus, RunArtifactCaseV2
-from rag_eval.storage.atomic import atomic_write_json
+from rag_eval.storage.atomic import atomic_write_bytes, atomic_write_json
 from rag_eval.storage.ids import safe_id
 
 if TYPE_CHECKING:
@@ -215,6 +218,19 @@ class _ReviewStore(ReviewBatchStore, Generic[_Record, _Verdict]):
         self.root = root
         self.root.mkdir(parents=True, exist_ok=True)
 
+    def ledger_revision(self, run_id: str) -> tuple[int | None, str | None]:
+        """Cheap change hint for every repetition, never a source of decisions."""
+        directory = self.root / safe_id(run_id)
+        try:
+            changed = directory.stat().st_mtime_ns
+        except FileNotFoundError:
+            return None, None
+        try:
+            with (directory / ".revision").open("rb") as stream:
+                return changed, stream.read(16).hex()
+        except FileNotFoundError:
+            return changed, None
+
     def get(
         self,
         run_id: str,
@@ -285,17 +301,14 @@ class _ReviewStore(ReviewBatchStore, Generic[_Record, _Verdict]):
             )
             updated = record.model_copy(update={"decisions": [*record.decisions, decision]})
             atomic_write_json(path, updated.model_dump(mode="json"))
+            # Directory timestamps alone can coincide on fast writes. Each
+            # publisher replaces a tiny hint without locking other repetitions.
+            try:
+                atomic_write_bytes(path.parent / ".revision", uuid4().bytes)
+            except OSError:
+                # The decision is durable. Keep the timestamp as a fallback.
+                logging.getLogger(__name__).warning("review progress hint unavailable")
             return updated
-
-    def _path(self, run_id: str, case_id: str, repetition: int) -> Path:
-        return (
-            self.root
-            / safe_id(run_id)
-            / f"rep-{repetition:04d}-{safe_id(case_id)}.json"
-        )
-
-    def reserve_proposal(self, run_id: str, case: RunArtifactCaseV2):
-        return review_lock(self._path(run_id, case.case_id, case.repetition), proposal=True)
 
 
 class CaseReviewStore(_ReviewStore[CaseReviewRecord, CaseReviewVerdict]):
@@ -518,7 +531,7 @@ def _request_proposal(
     if (
         not isinstance(reason, str)
         or len(reason) > 4000
-        or not any(char.isprintable() and not char.isspace() for char in reason)
+        or not has_visible_text(reason)
         or any(0xD800 <= ord(char) <= 0xDFFF for char in reason)
     ):
         raise ModelResponseError("semantic-review model returned an invalid reason")
@@ -607,6 +620,7 @@ class SemanticAnswerReviewer:
         case: RunArtifactCaseV2,
         *,
         remote_consent: bool = False,
+        batch_id: int | None = None,
     ) -> CaseReviewRecord:
         if not can_review_answer(case):
             raise SemanticReviewError("semantic review requires a complete, observed answer")
@@ -615,7 +629,7 @@ class SemanticAnswerReviewer:
             BenchmarkAnswerKindV2.FORMULA,
         }:
             raise SemanticReviewError("semantic review is limited to text and formula answers")
-        with self.store.reserve_proposal(run_id, case):
+        with self.store.reserve_proposal(run_id, case, batch_id=batch_id):
             return self._propose(run_id, case, remote_consent=remote_consent)
 
     def _propose(
@@ -793,10 +807,11 @@ class SemanticAnswerSupportReviewer:
         case: RunArtifactCaseV2,
         *,
         remote_consent: bool = False,
+        batch_id: int | None = None,
     ) -> AnswerSupportReviewRecord:
         if reason := support_unavailable_reason(case):
             raise SemanticReviewError(f"support review unavailable ({reason})")
-        with self.store.reserve_proposal(run_id, case):
+        with self.store.reserve_proposal(run_id, case, batch_id=batch_id):
             return self._propose(run_id, case, remote_consent=remote_consent)
 
     def _propose(
