@@ -13,6 +13,30 @@ export RAG_EVAL_ADAPTER_MANIFEST_DIR="$PWD/platform/examples/adapters"
 
 从[启动指南](../platform/docs/QUICK_START.md)安装平台和界面后，在仓库根目录运行这些命令。系统连接页会新增 Demo · Synthetic Worker。创建连接、测试以及最终运行的完整示例见[端到端用例](../platform/tests/rag_eval_platform/test_adapter_manifests.py)。
 
+## 本地构建与无模型启动检查
+
+[构建入口](../scripts/build-adapters) 按脚本位置找到评测仓库根目录。可在父目录执行 `./evaluation-system/scripts/build-adapters --check`。构建上下文始终是评测仓库，[白名单](../.dockerignore) 限制可复制的安装材料。运行前检查整批输入，`--check` 不调用 Docker。默认选择 LightRAG 和 RAG-Anything。省略 `--tag` 时使用适配器声明里的本地标签。
+
+使用 Python 3.11+、Docker 和 uv，在评测仓库根目录运行以下命令。构建需要下载公开依赖。启动检查只访问本机回环接口，核对 Worker 2.0 身份、已退役路由和关闭流程，不发送题目或调用模型。
+
+```bash
+./scripts/build-adapters --check
+./scripts/build-adapters --tag local-test lightrag rag-anything hybrid-rag closed-book
+for worker in lightrag rag-anything hybrid-rag closed-book; do
+  uv run ci/run_worker_smoke.py --worker "$worker" \
+    --image "rag-eval-adapter-${worker}:local-test" --pull never || exit 1
+done
+```
+
+| 目标 | 运行时和适用范围 |
+| --- | --- |
+| [LightRAG 安装清单](lightrag/requirements-worker.txt) | 固定 `1.5.7` 的 `6eff0064`，支持原生 DOCX 与 `naive`。图谱查询与阶段观测需另行选择开发源码。 |
+| [LightRAG 开发环境](lightrag/README.md#本地开发与同索引对照) | 同为 `1.5.7` 的 `27c656d4` 声明 1.2 版阶段观测，支持 `local`、`global`、`hybrid`、`mix` 与 `protected_text_kg`。以实际源码摘要和能力探测为准。 |
+| [RAG-Anything 安装清单](rag-anything/requirements-worker.txt) | 固定 `1.3.1` 的 `698e4f17`，使用独立的 LightRAG 1.4.16 和 MinerU 3.4.5。 |
+| Hybrid 和 Closed-Book | 取自当前评测仓库。检查安装版本，Hybrid 同时核对源码摘要。 |
+
+[已发布镜像摘要](../ci/worker-runtime-lock.yaml) 固定历史依赖。旧镜像的健康检查仍要求查询参数，直接用于当前协议会返回 HTTP 422。CI 使用[候选镜像构建文件](../ci/workers/Dockerfile.candidate) 在固定镜像上离线安装当次平台与适配器 wheel，再调用同一启动检查。启动通过只证明生命周期和身份符合预期。
+
 ## 1. 编写适配器包
 
 适配器包放在 `adapters/<id>/` 或独立发行。包内保留 Worker 工厂、原生调用代码、配置校验、依赖清单、测试和观测说明。将 `rag-eval-platform`、适配器包和被测系统所需依赖装到同一 Worker 环境。在环境中验证工厂可以导入并返回 [WorkerDefinition](../platform/src/rag_eval/worker/app.py)。

@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""Build local Worker images from the evaluation repository only."""
+
+import argparse
+import json
+import subprocess
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+PUBLISHED = ("lightrag", "rag-anything")
+WORKERS = (*PUBLISHED, "hybrid-rag", "closed-book")
+
+
+def require_file(path: Path) -> None:
+    if not path.is_file() or path.resolve() != path:
+        raise SystemExit(f"Missing or indirect build input: {path.relative_to(ROOT)}")
+
+
+def build_inputs(worker: str, tag: str | None) -> tuple[Path, str]:
+    adapter = ROOT / "adapters" / worker
+    dockerfile = adapter / "Dockerfile"
+    require_file(dockerfile)
+    require_file(adapter / "README.md")
+    require_file(adapter / "pyproject.toml")
+    package = adapter / "src" / f"rag_eval_{worker.replace('-', '_')}_adapter"
+    require_file(package / "__init__.py")
+    require_file(package / "adapter.py")
+    if worker in PUBLISHED:
+        require_file(adapter / "requirements-worker.txt")
+    manifests = ROOT / "platform/src/rag_eval/adapters/manifests"
+    manifest = manifests / f"{worker}.json"
+    require_file(manifest)
+    image = json.loads(manifest.read_text())["docker_image"]
+    if tag:
+        image = f"{image.rsplit(':', 1)[0]}:{tag}"
+    return dockerfile, image
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--check", action="store_true", help="Validate inputs without starting Docker"
+    )
+    parser.add_argument("--tag", help="Override the local image tag")
+    parser.add_argument("workers", nargs="*", help=f"One or more of {WORKERS}")
+    args = parser.parse_args()
+    workers = args.workers or PUBLISHED
+    for worker in workers:
+        if worker not in WORKERS:
+            parser.error(f"Unknown Worker {worker}")
+    require_file(ROOT / ".dockerignore")
+    require_file(ROOT / "platform/README.md")
+    require_file(ROOT / "platform/pyproject.toml")
+    require_file(ROOT / "platform/src/rag_eval/worker/main.py")
+    builds = [build_inputs(worker, args.tag) for worker in workers]
+    print(f"Build context {ROOT}", flush=True)
+    for dockerfile, image in builds:
+        print(f"{dockerfile.relative_to(ROOT)} -> {image}", flush=True)
+        if not args.check:
+            subprocess.run(
+                ["docker", "build", "--file", dockerfile, "--tag", image, ROOT],
+                check=True,
+            )
+
+
+if __name__ == "__main__":
+    main()

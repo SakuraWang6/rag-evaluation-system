@@ -8,12 +8,14 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import secrets
 import subprocess
 import sys
 import time
+import tomllib
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
@@ -53,6 +55,17 @@ class WorkerSpec:
     adapter_id: str
     system_id: str
     system_version: str
+
+    @property
+    def locked_image(self) -> str | None:
+        return None
+
+    def accepts_version(self, value: object) -> bool:
+        return value == self.system_version
+
+
+@dataclass(frozen=True)
+class PublishedWorker(WorkerSpec):
     source_repository: str
     source_tag: str
     source_revision: str
@@ -66,8 +79,45 @@ class WorkerSpec:
     def locked_image(self) -> str:
         return f"{self.image_repository}@{self.image_digest}"
 
+    def accepts_version(self, value: object) -> bool:
+        # Historical base images predate PEP 610 provenance reporting.
+        return (
+            super().accepts_version(value)
+            or value == f"{self.system_version}+git.{self.source_revision}"
+        )
+
+
+def _project_worker(worker: str) -> WorkerSpec:
+    root = Path(__file__).resolve().parents[1]
+    adapter = root / "adapters" / worker
+    manifests = root / "platform/src/rag_eval/adapters/manifests"
+    try:
+        manifest = json.loads((manifests / f"{worker}.json").read_text())
+        version = tomllib.loads((adapter / "pyproject.toml").read_text())["project"][
+            "version"
+        ]
+        if worker == "hybrid-rag":
+            # Verify the package's +src identity against this checkout, outside Docker.
+            package = adapter / "src/rag_eval_hybrid_rag_adapter"
+            digest = hashlib.sha256()
+            for source in sorted(package.rglob("*.py")):
+                digest.update(source.relative_to(package).as_posix().encode() + b"\0")
+                digest.update(hashlib.sha256(source.read_bytes()).digest())
+            version = f"{version}+src.{digest.hexdigest()}"
+        return WorkerSpec(
+            worker,
+            manifest["adapter_factory"],
+            manifest["adapter_id"],
+            manifest["system_id"],
+            version,
+        )
+    except (OSError, KeyError, ValueError) as error:
+        raise SmokeError(f"Cannot read {worker} build metadata: {error}") from error
+
 
 def load_worker_spec(lock_path: Path, worker: str) -> WorkerSpec:
+    if worker in {"hybrid-rag", "closed-book"}:
+        return _project_worker(worker)
     try:
         loaded = yaml.safe_load(lock_path.read_text(encoding="utf-8"))
     except (OSError, yaml.YAMLError) as exc:
@@ -109,7 +159,7 @@ def load_worker_spec(lock_path: Path, worker: str) -> WorkerSpec:
         or timeout <= 0
     ):
         raise SmokeError("prepare.timeout_seconds must be positive")
-    return WorkerSpec(
+    return PublishedWorker(
         name=worker,
         adapter_factory=_text(value.get("adapter_factory"), "adapter_factory"),
         adapter_id=_text(identity.get("adapter_id"), "expected_identity.adapter_id"),
@@ -158,6 +208,7 @@ def docker_run_arguments(
 ) -> list[str]:
     return [
         "run",
+        "--pull=never",  # The selected pull policy has already been applied.
         "--detach",
         "--rm",
         "--name",
@@ -363,9 +414,13 @@ class WorkerHttpClient:
             except urllib.error.HTTPError as exc:
                 if exc.code == 404:
                     continue
-                raise SmokeError(f"retired route {path} returned HTTP {exc.code}") from exc
+                raise SmokeError(
+                    f"retired route {path} returned HTTP {exc.code}"
+                ) from exc
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
-                raise SmokeError(f"retired route check for {path} failed: {exc}") from exc
+                raise SmokeError(
+                    f"retired route check for {path} failed: {exc}"
+                ) from exc
             raise SmokeError(f"retired Worker route is still reachable: {path}")
 
     def close(self, timeout: float = 10.0) -> Mapping[str, Any]:
@@ -391,10 +446,10 @@ def _validate_health(spec: WorkerSpec, health: Mapping[str, Any]) -> None:
         "system_version": spec.system_version,
     }
     for field, wanted in expected.items():
-        actual = health.get(field) if field == "protocol_version" else identity.get(field)
-        # Published base images built from a local source snapshot report
-        # only the package version. PEP 610 installs also attest a revision.
-        if field == "system_version" and actual == f"{wanted}+git.{spec.source_revision}":
+        actual = (
+            health.get(field) if field == "protocol_version" else identity.get(field)
+        )
+        if field == "system_version" and spec.accepts_version(actual):
             continue
         if actual != wanted:
             raise SmokeError(
@@ -466,7 +521,7 @@ def run_smoke(
 
 def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--worker", required=True, help="Worker key in the runtime lock")
+    parser.add_argument("--worker", required=True, help="Published or local Worker key")
     parser.add_argument(
         "--lock",
         type=Path,
@@ -497,10 +552,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.startup_timeout <= 0:
             raise SmokeError("--startup-timeout must be positive")
         spec = load_worker_spec(args.lock.resolve(), args.worker)
+        image = (
+            spec.locked_image
+            if args.print_locked_image
+            else args.image or spec.locked_image
+        )
+        if image is None:
+            raise SmokeError(
+                f"{spec.name} is built locally. Supply --image and omit --print-locked-image"
+            )
         if args.print_locked_image:
-            print(spec.locked_image)
+            print(image)
             return 0
-        image = args.image or spec.locked_image
         docker = DockerCli(args.docker)
         if args.pull == "always":
             should_pull = True

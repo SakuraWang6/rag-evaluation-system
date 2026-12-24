@@ -28,7 +28,7 @@ uv pip install --python "$RAG_EVAL_RAG_ANYTHING_WORKER_PYTHON" \
 ## 构建托管镜像
 
 ```bash
-docker build -f adapters/rag-anything/Dockerfile -t rag-eval-adapter-rag-anything:0.1.0 .
+./scripts/build-adapters rag-anything
 uv run ci/run_worker_smoke.py --worker rag-anything --image rag-eval-adapter-rag-anything:0.1.0 --pull never
 ```
 

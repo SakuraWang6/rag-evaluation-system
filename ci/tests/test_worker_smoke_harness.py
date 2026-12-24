@@ -189,7 +189,9 @@ def test_runtime_lock_uses_full_source_and_image_pins(
 
 
 @pytest.mark.parametrize("worker", ["lightrag", "rag-anything"])
-def test_adapter_can_be_installed_with_locked_runtime(lock_path: Path, worker: str) -> None:
+def test_adapter_can_be_installed_with_locked_runtime(
+    lock_path: Path, worker: str
+) -> None:
     source = yaml.safe_load(lock_path.read_text())["workers"][worker]["source"]
     project = lock_path.parents[1] / "adapters" / worker / "pyproject.toml"
     requirements = [
@@ -209,7 +211,9 @@ def test_worker_installs_and_publish_matrix_match_runtime_lock(lock_path: Path) 
         row["worker"]: row["image"] for row in publish["strategy"]["matrix"]["include"]
     }
     workers = yaml.safe_load(lock_path.read_text())["workers"]
-    assert images == {key: value["image"]["repository"] for key, value in workers.items()}
+    assert images == {
+        key: value["image"]["repository"] for key, value in workers.items()
+    }
     for name, worker in workers.items():
         spec = MODULE.load_worker_spec(lock_path, name)
         runtime = Requirement(worker["source"]["expected_package"])
@@ -222,7 +226,9 @@ def test_worker_installs_and_publish_matrix_match_runtime_lock(lock_path: Path) 
         target = next(pin for pin in pins if pin.name == runtime.name)
         assert target.url == f"git+{spec.source_repository}@{spec.source_revision}"
         assert spec.system_version in runtime.specifier
-        assert (adapter / "Dockerfile").resolve() == (root / worker["image"]["build_source"]).resolve()
+        assert (adapter / "Dockerfile").resolve() == (
+            root / worker["image"]["build_source"]
+        ).resolve()
         assert "adapter/requirements-worker.txt" in (adapter / "Dockerfile").read_text()
 
 
@@ -231,7 +237,9 @@ def test_worker_provenance_accepts_only_the_locked_git_commit(lock_path: Path) -
     for revision in (spec.source_revision, "0" * 40):
         client = FakeClient(
             spec,
-            identity_override={"system_version": f"{spec.system_version}+git.{revision}"},
+            identity_override={
+                "system_version": f"{spec.system_version}+git.{revision}"
+            },
         )
         if revision == spec.source_revision:
             MODULE._validate_health(spec, client.health())
@@ -254,6 +262,7 @@ def test_docker_command_has_ephemeral_loopback_and_tmpfs(lock_path: Path) -> Non
     arguments = MODULE.docker_run_arguments(
         spec, "candidate:local", "secret-token", "run-id", "safe-name"
     )
+    assert "--pull=never" in arguments
     assert f"127.0.0.1::{MODULE.CONTAINER_PORT}" in arguments
     assert arguments.count("--tmpfs") == 2
     assert "RAG_EVAL_WORKER_ALLOW_CONTAINER_BIND=1" in arguments
@@ -358,3 +367,33 @@ def test_print_locked_image_does_not_invoke_docker(
             "@sha256:c1b5391b0a113a54a9c9773b70fcab466ae295da97f3866a74b4e66de5c93a94"
         )
     )
+
+
+@pytest.mark.parametrize("worker", ["hybrid-rag", "closed-book"])
+def test_project_worker_requires_an_explicit_image_and_checks_identity(
+    lock_path: Path, worker: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    spec = MODULE.load_worker_spec(lock_path, worker)
+    assert spec.adapter_id == spec.system_id == worker
+    assert MODULE.main(["--worker", worker, "--print-locked-image"]) == 1
+    assert "--image" in capsys.readouterr().err
+    options = {
+        "image": "candidate:local",
+        "pull": False,
+        "startup_timeout": 10,
+        "docker": FakeDocker(),
+    }
+    result = MODULE.run_smoke(
+        spec, client_factory=lambda *_: FakeClient(spec), **options
+    )
+    assert result["result"] == "PASS"
+    if worker == "hybrid-rag":
+        version, digest = result["system_version"].split("+src.")
+        assert len(digest) == 64
+    else:
+        version = result["system_version"]
+    metadata = SCRIPT.parents[1] / "adapters" / worker / "pyproject.toml"
+    assert version == tomllib.loads(metadata.read_text())["project"]["version"]
+    stale = FakeClient(spec, identity_override={"system_version": "stale"})
+    with pytest.raises(MODULE.SmokeError, match="system_version mismatch"):
+        MODULE.run_smoke(spec, client_factory=lambda *_: stale, **options)

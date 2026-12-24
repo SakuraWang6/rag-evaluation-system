@@ -96,7 +96,7 @@ registration = IndexRegistration(
 ## 构建托管镜像
 
 ```bash
-docker build -f adapters/lightrag/Dockerfile -t rag-eval-adapter-lightrag:0.1.0 .
+./scripts/build-adapters lightrag
 uv run ci/run_worker_smoke.py --worker lightrag --image rag-eval-adapter-lightrag:0.1.0 --pull never
 ```
 
