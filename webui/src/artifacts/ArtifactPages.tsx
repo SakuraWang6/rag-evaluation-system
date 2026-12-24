@@ -1,15 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Archive, ArrowLeft, ArrowRight, CheckCircle2, CircleAlert, Eye, GitCompareArrows, ShieldCheck } from 'lucide-react'
+import { Archive, ArrowLeft, ArrowRight, CheckCircle2, Eye, GitCompareArrows, ShieldCheck } from 'lucide-react'
 
 import { api } from '../api'
-import { canRequestSemanticReview, resolveMetricDescriptor, reviewForCase } from './presentation'
+import { reasonLabels, ReviewPanels, SupportCoverage } from './ReviewPanels'
+import { useCaseReviews } from './useCaseReviews'
+import { resolveMetricDescriptor } from './presentation'
 import { ArtifactMetricCell, localizedProofReason, StageObservationPanel } from './metrics'
 import { Empty, ErrorBanner, StateMark } from '../components/feedback'
 import { localizeEnumKey, type MessageKey } from '../i18n'
 import { useLocale } from '../i18n/context'
 import type {
   AnswerSupportReviewDecision,
-  AnswerSupportVerdict,
   ArtifactCaseIndexViewV2,
   ArtifactCaseViewV2,
   ArtifactOverviewV2,
@@ -96,12 +97,6 @@ function localizedEligibilityReason(reason: string, t: Translate): string {
   return reason
 }
 
-function ReviewHistory({ decisions }: { decisions: ReviewDecision[] }) {
-  const { t, formatDate } = useLocale()
-  if (!decisions.length) return null
-  return <details className="case-review-history"><summary>{t('artifact.review.history', { count: decisions.length })}</summary><ol>{[...decisions].reverse().map((decision) => <li key={decision.revision}><div><StateMark state={decision.verdict} /><b>{decision.source === 'human' ? t('artifact.review.sourceHuman') : t('artifact.review.sourceLlm')}</b><time>{formatDate(decision.created_at)}</time></div>{decision.note && <p>{decision.note}</p>}<small>{decision.reviewer}{decision.model ? ` · ${decision.model}` : ''}</small></li>)}</ol></details>
-}
-
 type GoldEvidence = RunArtifactCaseV2['benchmark_case']['gold']['evidence'][number]
 
 function EvidenceRoleGroup({ evidence, title, tone, sourceBusy, onOpen }: { evidence: GoldEvidence[]; title: string; tone: 'supporting' | 'warning'; sourceBusy: boolean; onOpen: (items: GoldEvidence[]) => void }) {
@@ -177,7 +172,7 @@ export function RunSystemVersions({ profiles }: {
   </section>
 }
 
-export function ArtifactRunDetailPage({ runId, runs, go, onChanged }: { runId: string; runs: RunRecordViewV2[]; go: Go; onChanged?: () => Promise<unknown> | void }) {
+export function ArtifactRunDetailPage({ runId, runs, go, onChanged, reviewRefresh = 0 }: { reviewRefresh?: number; runId: string; runs: RunRecordViewV2[]; go: Go; onChanged?: () => Promise<unknown> | void }) {
   const { t, formatDate } = useLocale()
   const [overview, setOverview] = useState<ArtifactOverviewV2 | null>(null)
   const [reviewSummary, setReviewSummary] = useState<RunReviewSummary | null>(null)
@@ -202,11 +197,12 @@ export function ArtifactRunDetailPage({ runId, runs, go, onChanged }: { runId: s
       if (request !== summaryRequest.current) return
       if (overviewResult.status === 'fulfilled') setOverview(overviewResult.value)
       else setLoadError(overviewResult.reason instanceof Error ? overviewResult.reason.message : String(overviewResult.reason))
-      if (reviewResult.status === 'fulfilled') setReviewSummary(reviewResult.value)
-      else setReviewSummaryError(reviewResult.reason instanceof Error ? reviewResult.reason.message : String(reviewResult.reason))
+      if (reviewResult.status === 'fulfilled' && reviewResult.value.run_id === runId && reviewResult.value.schema_version === 'run-review-summary/3') {
+        setReviewSummary(reviewResult.value)
+      } else setReviewSummaryError('unavailable')
     })
     return () => { summaryRequest.current += 1 }
-  }, [runId, runState, artifactDigest])
+  }, [runId, runState, artifactDigest, reviewRefresh])
 
   useEffect(() => {
     const name = run ? displayRunTitle(run) : ''
@@ -254,7 +250,7 @@ export function ArtifactRunDetailPage({ runId, runs, go, onChanged }: { runId: s
       {overview?.run_id === run.run_id && overview.availability === 'available' &&
         <RunSystemVersions profiles={overview.manifest?.runtime_profiles ?? []} />}
       {summary && <section className="run-judgment-summary"><div><span>{t('artifact.run.leaderboard')}</span><b>{summary.leaderboard_eligibility.eligible ? t('artifact.run.eligible') : t('artifact.run.ineligible')}</b>{summary.leaderboard_eligibility.eligible ? <small>{t('artifact.run.eligibleReason')}</small> : <><small>{t('artifact.run.ineligibleReasonCount', { count: eligibilityReasons.length })}</small><details className="leaderboard-reasons"><summary>{t('artifact.run.showIneligibleReasons')}</summary><ul>{eligibilityReasons.map((reason) => <li key={reason}>{reason}</li>)}</ul></details></>}</div><div><span>{t('artifact.run.caseCount')}</span><b>{summary.case_count}</b><small>{Object.entries(summary.execution_status_counts).map(([status, count]) => `${enumLabel(status, t)} ${count}`).join(' · ')}</small></div><div><span>{t('artifact.run.coreMetrics')}</span><b>{coreMetrics.filter((metric) => metric.status === 'observed').length}/{coreMetrics.length}</b><small>{t('artifact.run.requiredMetrics')}</small></div></section>}
-      {reviewSummary && <section className="run-effective-reviews"><header><div><h3>{t('artifact.review.effectiveSummary')}</h3><p>{t('artifact.review.effectiveSummaryHint')}</p></div><StatusBadge state={reviewSummary.raw_artifact_metrics_immutable ? 'immutable' : 'warning'} /></header><div><article><b>{t('artifact.review.correctnessTitle')}</b><p>{Object.entries(reviewSummary.correctness.counts).map(([verdict, count]) => `${enumLabel(verdict, t)} ${count}`).join(' · ')}</p><small>{t('artifact.review.effectiveSources', { sources: Object.entries(correctnessSources).map(([source, count]) => `${enumLabel(source, t)} ${count}`).join(' · ') })}</small></article><article><b>{t('artifact.review.supportTitle')}</b><p>{Object.entries(reviewSummary.answer_support.counts).map(([verdict, count]) => `${enumLabel(verdict, t)} ${count}`).join(' · ')}</p><small>{t('artifact.review.effectiveSources', { sources: Object.entries(supportSources).map(([source, count]) => `${enumLabel(source, t)} ${count}`).join(' · ') })}</small></article></div></section>}
+      {reviewSummary && <section className="run-effective-reviews"><header><div><h3>{t('artifact.review.effectiveSummary')}</h3><p>{t('artifact.review.effectiveSummaryHint')}</p></div><StatusBadge state={reviewSummary.raw_artifact_metrics_immutable ? 'immutable' : 'warning'} /></header><div><article><b>{t('artifact.review.correctnessTitle')}</b><p>{Object.entries(reviewSummary.correctness.counts).map(([verdict, count]) => `${enumLabel(verdict, t)} ${count}`).join(' · ')}</p><small>{t('artifact.review.effectiveSources', { sources: Object.entries(correctnessSources).map(([source, count]) => `${enumLabel(source, t)} ${count}`).join(' · ') })}</small></article><article><b>{t('artifact.review.supportTitle')}</b><p>{Object.entries(reviewSummary.answer_support.counts).map(([verdict, count]) => `${enumLabel(verdict, t)} ${count}`).join(' · ')}</p><small>{t('artifact.review.effectiveSources', { sources: Object.entries(supportSources).map(([source, count]) => `${enumLabel(source, t)} ${count}`).join(' · ') })}</small><SupportCoverage coverage={reviewSummary.answer_support.coverage} /></article></div></section>}
       {reviewSummaryError && <p className="artifact-unavailable-note">{t('artifact.review.summaryUnavailable')}</p>}
       {!!coreMetrics.length && <section className="run-core-metrics"><h3>{t('artifact.run.formalMetrics')}</h3>{allCoreZero && <p className="artifact-unavailable-note">{t('artifact.run.zeroMetrics')}</p>}<div className="metric-grid">{coreMetrics.map(metricCard)}</div></section>}
       <Button variant="primary" onClick={() => go('cases', { run: run.run_id })}>{t('artifact.run.viewCases')} <ArrowRight size={16} /></Button>
@@ -263,47 +259,86 @@ export function ArtifactRunDetailPage({ runId, runs, go, onChanged }: { runId: s
   </>
 }
 
-export function ArtifactCasesPage({ runs, initialRun, go, replace = go }: { runs: RunRecordViewV2[]; initialRun: string; go: Go; replace?: Go }) {
+export function ArtifactCasesPage({ runs, initialRun, go, replace = go, reviewRefresh = 0 }: {
+  runs: RunRecordViewV2[]; initialRun: string; go: Go; replace?: Go; reviewRefresh?: number
+}) {
   const { t } = useLocale()
-  const resolvedRunId = resolveCasesRunId(runs, initialRun)
-  const [runId, setRunId] = useState(resolvedRunId)
-  const [index, setIndex] = useState<ArtifactCaseIndexViewV2 | null>(null)
-  const [selected, setSelected] = useState('')
-  const [detail, setDetail] = useState<ArtifactCaseViewV2 | null>(null)
-  const [reviewSummary, setReviewSummary] = useState<RunReviewSummary | null>(null)
-  const [error, setError] = useState('')
-  const run = runs.find((item) => item.run_id === runId)
-  const selectedCase = index?.cases.find((item) => `${item.repetition}:${item.case_id}` === selected)
-  const effectiveVerdicts = useMemo(() => new Map((reviewSummary?.correctness.cases ?? []).map((item) => [`${item.repetition}:${item.case_id}`, item.effective_verdict])), [reviewSummary])
-  const reloadReviewSummary = () => {
-    if (!runId || !run) return
-    void api.runReviewSummary(runId).then(setReviewSummary).catch(() => setReviewSummary(null))
-  }
-
+  const runId = resolveCasesRunId(runs, initialRun)
+  const run = runs.find(item => item.run_id === runId)
   useEffect(() => {
-    if (resolvedRunId !== runId) setRunId(resolvedRunId)
-    if (initialRun && resolvedRunId && initialRun !== resolvedRunId) replace('cases', { run: resolvedRunId })
-  }, [initialRun, replace, resolvedRunId, runId])
-  useEffect(() => {
-    if (!runId || !run) return
-    let active = true
-    setIndex(null); setDetail(null); setReviewSummary(null); setSelected(''); setError('')
-    void api.caseIndex(runId).then((value) => { if (!active) return; setIndex(value); setSelected(value.cases[0] ? `${value.cases[0].repetition}:${value.cases[0].case_id}` : '') }).catch((cause) => { if (active) setError(cause instanceof Error ? cause.message : String(cause)) })
-    void api.runReviewSummary(runId).then((value) => { if (active) setReviewSummary(value) }).catch(() => { if (active) setReviewSummary(null) })
-    return () => { active = false }
-  }, [runId, run?.run_id])
-  useEffect(() => {
-    if (!runId || !run || !selectedCase) return
-    let active = true
-    setDetail(null)
-    void api.case(runId, selectedCase.case_id, selectedCase.repetition).then((value) => { if (active) setDetail(value) }).catch((cause) => { if (active) setError(cause instanceof Error ? cause.message : String(cause)) })
-    return () => { active = false }
-  }, [runId, run?.run_id, selectedCase?.case_id, selectedCase?.repetition])
+    if (initialRun && runId && initialRun !== runId) replace('cases', { run: runId })
+  }, [initialRun, replace, runId])
 
   return <>
     <ResultPageIntro title={t('artifact.cases.title')} description={t('artifact.cases.description')} actions={run ? <Button onClick={() => go('run-detail', { run: run.run_id })}><ArrowLeft size={16} />{t('artifact.cases.back')}</Button> : undefined} />
+    {run
+      ? <RunCases key={JSON.stringify([runId, run.state, run.artifact_digest])} run={run} refresh={reviewRefresh} />
+      : <Empty>{t('artifact.cases.noRuns')}</Empty>}
+  </>
+}
+
+const caseKey = (item: Pick<RunCaseIndexEntryV2, 'case_id' | 'repetition'>) => `${item.repetition}:${item.case_id}`
+
+function RunCases({ run, refresh }: { run: RunRecordViewV2; refresh: number }) {
+  const { t } = useLocale()
+  const runId = run.run_id
+  const [index, setIndex] = useState<ArtifactCaseIndexViewV2 | null>(null)
+  const [selected, setSelected] = useState('')
+  const [detail, setDetail] = useState<ArtifactCaseViewV2 | null>(null)
+  const [error, setError] = useState('')
+  const selectedCase = index?.cases.find(item => caseKey(item) === selected)
+  const current = detail?.availability === 'available' && detail.artifact_case && caseKey(detail.artifact_case) === selected
+    ? detail.artifact_case : null
+  const reviews = useCaseReviews(runId, current, refresh)
+  const outcomes = useMemo(() => new Map(reviews.summary?.correctness.cases.map(item => [caseKey(item), item])), [reviews.summary])
+  const verdictFor = (item: RunCaseIndexEntryV2) => {
+    const result = outcomes.get(caseKey(item))
+    // Apply a newer selected decision immediately while a full scan is pending.
+    if (caseKey(item) === selected && reviews.overlay) {
+      const latest = reviews.overlay.answer_correctness
+      if (!result || (latest.review_revision ?? 0) >= (result.review_revision ?? 0)) {
+        return latest.effective_verdict
+      }
+    }
+    return result?.effective_verdict
+  }
+
+  useEffect(() => {
+    let active = true
+    void api.caseIndex(runId).then(value => {
+      if (!active || value.run_id !== runId) return
+      setIndex(value)
+      setSelected(value.cases[0] ? caseKey(value.cases[0]) : '')
+    }).catch(cause => { if (active) setError(cause instanceof Error ? cause.message : String(cause)) })
+    return () => { active = false }
+  }, [runId])
+
+  useEffect(() => {
+    if (!selectedCase) return
+    let active = true
+    setDetail(null)
+    setError('')
+    void api.case(runId, selectedCase.case_id, selectedCase.repetition).then(value => {
+      if (active && value.run_id === runId) setDetail(value)
+    }).catch(cause => { if (active) setError(cause instanceof Error ? cause.message : String(cause)) })
+    return () => { active = false }
+  }, [runId, selectedCase])
+
+  return <>
     {error && <ErrorBanner message={error} />}
-    {!runId ? <Empty>{t('artifact.cases.noRuns')}</Empty> : !index ? <p>{t('artifact.cases.loading')}</p> : !index.cases.length ? <Empty>{t('artifact.cases.empty')}</Empty> : <div className="case-layout"><aside className="case-index">{index.cases.map((item) => <CaseIndexButton key={`${item.repetition}:${item.case_id}`} item={item} judgment={effectiveVerdicts.get(`${item.repetition}:${item.case_id}`)} active={selected === `${item.repetition}:${item.case_id}`} onClick={() => setSelected(`${item.repetition}:${item.case_id}`)} />)}</aside><div className="case-detail">{detail ? <ArtifactCaseDetail value={detail} run={run} onReviewed={reloadReviewSummary} /> : <p>{t('artifact.cases.loadingCase')}</p>}</div></div>}
+    {reviews.summaryFailed && <p className="artifact-unavailable-note">{t('artifact.review.summaryUnavailable')}</p>}
+    {!index ? <p>{t('artifact.cases.loading')}</p> : !index.cases.length ? <Empty>{t('artifact.cases.empty')}</Empty> :
+      <div className="case-layout">
+        <aside className="case-index">{index.cases.map(item => <CaseIndexButton key={caseKey(item)} item={item}
+          judgment={verdictFor(item)} active={selected === caseKey(item)} onClick={() => setSelected(caseKey(item))} />)}</aside>
+        <div className="case-detail">
+          {reviews.overlayFailed && <p className="artifact-unavailable-note">{t('artifact.review.overlayUnavailable')}</p>}
+          {current
+            ? <PersistedCaseDetail key={selected} value={current} run={run} reviewOverlay={reviews.overlay} reviewSummary={reviews.summary} onReviewed={reviews.reload} />
+            : detail && detail.availability !== 'available' ? <AvailabilityNotice value={detail} />
+              : <p>{t('artifact.cases.loadingCase')}</p>}
+        </div>
+      </div>}
   </>
 }
 
@@ -312,32 +347,19 @@ function CaseIndexButton({ item, judgment: effectiveJudgment, active, onClick }:
   return <button className={active ? 'active' : ''} onClick={onClick}><span>R{item.repetition}</span><b>{item.question}</b>{item.status === 'completed' ? <StateMark state={judgment} /> : <StateMark state={item.status} />}</button>
 }
 
-function ArtifactCaseDetail({ value, run, onReviewed }: { value: ArtifactCaseViewV2; run?: RunRecordViewV2; onReviewed?: () => void }) {
-  if (value.availability !== 'available' || !value.artifact_case) return <AvailabilityNotice value={value} />
-  return <PersistedCaseDetail value={value.artifact_case} run={run} onReviewed={onReviewed} />
-}
-
-function PersistedCaseDetail({ value, run, onReviewed }: { value: RunArtifactCaseV2; run?: RunRecordViewV2; onReviewed?: () => void }) {
+function PersistedCaseDetail({ value, run, reviewOverlay, reviewSummary, onReviewed }: {
+  value: RunArtifactCaseV2; run: RunRecordViewV2; reviewOverlay: CaseReviewOverlay | null; reviewSummary: RunReviewSummary | null; onReviewed: () => void
+}) {
   const { t } = useLocale()
   const answer = value.benchmark_case.gold.answer.canonical
   const gold = value.benchmark_case.gold
   const trace = value.adapter_result?.trace
-  const [loadedReview, setReviewOverlay] = useState<CaseReviewOverlay | null>(null)
-  const reviewOverlay = reviewForCase(run?.run_id, value, loadedReview)
   const reviewable = reviewOverlay?.answer_correctness.reviewable === true
   const supportReviewable = reviewOverlay?.answer_support.reviewable === true
-  const semanticReviewable = canRequestSemanticReview(reviewOverlay?.answer_correctness)
-  const semanticSupportReviewable = canRequestSemanticReview(reviewOverlay?.answer_support)
   const unavailable = reviewOverlay?.answer_correctness.reviewable === false
-  const [reviewer, setReviewer] = useState('local-reviewer')
-  const [correctnessNote, setCorrectnessNote] = useState('')
-  const [supportNote, setSupportNote] = useState('')
-  const [reviewBusy, setReviewBusy] = useState<'human' | 'llm' | ''>('')
-  const [supportReviewBusy, setSupportReviewBusy] = useState<'human' | 'llm' | ''>('')
-  const [cancellingAxis, setCancellingAxis] = useState<'answer-correctness' | 'answer-support' | ''>('')
-  const [batchBusyAxis, setBatchBusyAxis] = useState<'answer-correctness' | 'answer-support' | ''>('')
-  const [reviewAssist, setReviewAssist] = useState<{ enabled: boolean; remote: boolean; reason: string }>({ enabled: false, remote: false, reason: t('artifact.review.llmConfigLoading') })
-  const [reviewError, setReviewError] = useState('')
+  const supportUnavailable = reviewOverlay?.answer_support.reviewable === false
+  const supportReason = reviewOverlay?.answer_support.unavailable_reason
+  const supportMessage = t(supportReason ? reasonLabels[supportReason] : 'artifact.review.overlayUnavailable')
   const [sourceDocument, setSourceDocument] = useState<FormalDocumentView | null>(null)
   const [sourceIds, setSourceIds] = useState<string[]>([])
   const [sourceTitle, setSourceTitle] = useState('')
@@ -346,77 +368,6 @@ function PersistedCaseDetail({ value, run, onReviewed }: { value: RunArtifactCas
   const [sourceBusy, setSourceBusy] = useState(false)
   const [sourceError, setSourceError] = useState('')
 
-  useEffect(() => {
-    setReviewOverlay(null); setReviewError(''); setSourceDocument(null); setSourceIds([]); setSourceHighlightGroups([]); setSourceOpen(false); setSourceError('')
-    if (!run) return
-    let active = true
-    void api.caseReviews(run.run_id, value.case_id, value.repetition).then((overlay) => { if (active) setReviewOverlay(overlay) }).catch((cause) => { if (active) setReviewError(cause instanceof Error ? cause.message : String(cause)) })
-    return () => { active = false }
-  }, [run?.run_id, value.case_id, value.repetition])
-  useEffect(() => {
-    let active = true
-    void api.llmConfig().then((config) => {
-      if (!active) return
-      const binding = config.bindings.find((item) => item.stage === 'review_assist')
-      const provider = config.providers.find((item) => item.provider_id === binding?.provider_id)
-      const resolvedModel = binding?.model || provider?.model
-      const reason = !binding?.enabled
-        ? t('artifact.review.llmStageDisabled')
-        : !provider?.enabled
-          ? t('artifact.review.llmProviderDisabled')
-          : provider.health_status !== 'healthy'
-            ? t('artifact.review.llmProviderUnavailable')
-            : !resolvedModel
-              ? t('artifact.review.llmModelMissing')
-              : ''
-      setReviewAssist({ enabled: !reason, remote: provider?.kind === 'openai_compatible', reason })
-    }).catch(() => { if (active) setReviewAssist({ enabled: false, remote: false, reason: t('artifact.review.llmConfigUnavailable') }) })
-    return () => { active = false }
-  }, [t])
-  useEffect(() => {
-    if (!run) return
-    const activeStates = [reviewOverlay?.answer_correctness.batch_status.state, reviewOverlay?.answer_support.batch_status.state]
-    if (!activeStates.some((state) => state === 'queued' || state === 'running' || state === 'cancelling')) return
-    let active = true
-    const timer = window.setInterval(() => {
-      void api.caseReviews(run.run_id, value.case_id, value.repetition)
-        .then((overlay) => { if (active) setReviewOverlay(overlay) })
-        .catch((cause) => { if (active) setReviewError(cause instanceof Error ? cause.message : String(cause)) })
-    }, 1500)
-    return () => { active = false; window.clearInterval(timer) }
-  }, [run?.run_id, value.case_id, value.repetition, reviewOverlay?.answer_correctness.batch_status.state, reviewOverlay?.answer_support.batch_status.state])
-
-  const reloadReviews = async () => { if (run) setReviewOverlay(await api.caseReviews(run.run_id, value.case_id, value.repetition)) }
-  const submitHumanReview = async (verdict: 'correct' | 'incorrect' | 'needs_review') => {
-    if (!run || !reviewable || !reviewer.trim()) return
-    setReviewBusy('human'); setReviewError('')
-    try { await api.reviewCase(run.run_id, value.case_id, value.repetition, { verdict, reviewer: reviewer.trim(), note: correctnessNote }); setCorrectnessNote(''); await reloadReviews(); onReviewed?.() } catch (cause) { setReviewError(cause instanceof Error ? cause.message : String(cause)) } finally { setReviewBusy('') }
-  }
-  const submitSemanticReview = async () => {
-    if (!run || !semanticReviewable || !reviewAssist.enabled || !window.confirm(t(reviewAssist.remote ? 'artifact.review.llmRemoteConfirm' : 'artifact.review.llmLocalConfirm'))) return
-    setReviewBusy('llm'); setReviewError('')
-    try { await api.semanticReviewCase(run.run_id, value.case_id, value.repetition, reviewAssist.remote); await reloadReviews(); onReviewed?.() } catch (cause) { setReviewError(cause instanceof Error ? cause.message : String(cause)) } finally { setReviewBusy('') }
-  }
-  const submitHumanSupportReview = async (verdict: AnswerSupportVerdict) => {
-    if (!run || !supportReviewable || !reviewer.trim()) return
-    setSupportReviewBusy('human'); setReviewError('')
-    try { await api.reviewAnswerSupport(run.run_id, value.case_id, value.repetition, { verdict, reviewer: reviewer.trim(), note: supportNote }); setSupportNote(''); await reloadReviews(); onReviewed?.() } catch (cause) { setReviewError(cause instanceof Error ? cause.message : String(cause)) } finally { setSupportReviewBusy('') }
-  }
-  const submitSemanticSupportReview = async () => {
-    if (!run || !semanticSupportReviewable || !reviewAssist.enabled || !window.confirm(t(reviewAssist.remote ? 'artifact.review.llmRemoteConfirm' : 'artifact.review.llmLocalConfirm'))) return
-    setSupportReviewBusy('llm'); setReviewError('')
-    try { await api.semanticReviewAnswerSupport(run.run_id, value.case_id, value.repetition, reviewAssist.remote); await reloadReviews(); onReviewed?.() } catch (cause) { setReviewError(cause instanceof Error ? cause.message : String(cause)) } finally { setSupportReviewBusy('') }
-  }
-  const cancelSemanticReview = async (axis: 'answer-correctness' | 'answer-support') => {
-    if (!run) return
-    setCancellingAxis(axis); setReviewError('')
-    try { await api.cancelSemanticReview(run.run_id, axis); await reloadReviews() } catch (cause) { setReviewError(cause instanceof Error ? cause.message : String(cause)) } finally { setCancellingAxis('') }
-  }
-  const startSemanticReviewBatch = async (axis: 'answer-correctness' | 'answer-support') => {
-    if (!run || !reviewAssist.enabled || reviewAssist.remote || !window.confirm(t('artifact.review.batchLocalConfirm'))) return
-    setBatchBusyAxis(axis); setReviewError('')
-    try { await api.startSemanticReviewBatch(run.run_id, axis); await reloadReviews() } catch (cause) { setReviewError(cause instanceof Error ? cause.message : String(cause)) } finally { setBatchBusyAxis('') }
-  }
   const roleTone = (role: GoldEvidence['role']): 'required' | 'context' | 'near-miss' | 'negative' => role === 'supporting' ? 'context' : role === 'conflicting' || role === 'near_miss' ? 'near-miss' : role === 'negative_scope' ? 'negative' : 'required'
   const goldHighlightGroups = (items: GoldEvidence[]) => items.map((item) => ({ id: item.evidence_id, label: t(`artifact.source.role.${item.role}` as MessageKey), tone: roleTone(item.role), objectIds: [item.canonical_object_id] }))
   const openSource = async (objectIds: string[], title: string, highlightGroups: typeof sourceHighlightGroups = []) => {
@@ -438,8 +389,6 @@ function PersistedCaseDetail({ value, run, onReviewed }: { value: RunArtifactCas
     : null
   const correctnessBatch = reviewOverlay?.answer_correctness.batch_status
   const supportBatch = reviewOverlay?.answer_support.batch_status
-  const correctnessBatchActive = correctnessBatch?.state === 'queued' || correctnessBatch?.state === 'running' || correctnessBatch?.state === 'cancelling'
-  const supportBatchActive = supportBatch?.state === 'queued' || supportBatch?.state === 'running' || supportBatch?.state === 'cancelling'
   const supportingGoldEvidence = gold.evidence.filter((item) => item.role === 'required' || item.role === 'supporting')
   const nonSupportingGoldEvidence = gold.evidence.filter((item) => item.role !== 'required' && item.role !== 'supporting')
   const goldSourceIds = supportingGoldEvidence.map((item) => item.canonical_object_id)
@@ -456,7 +405,7 @@ function PersistedCaseDetail({ value, run, onReviewed }: { value: RunArtifactCas
     <section className="question-block"><span>{t('artifact.case.repetitionSeed', { repetition: value.repetition, seed: value.seed })}</span><h2>{value.benchmark_case.question}</h2></section>
     {value.error && <ErrorBanner message={`${value.error.code}: ${value.error.message}`} />}
     <section className="case-judgments" aria-label={t('artifact.review.threeLayers')}><Surface className="case-judgment-card case-judgment-card--answer"><span>{t('artifact.review.rule')}</span><StateMark state={value.answer_judgment.value ?? value.answer_judgment.status} /><p>{localizedRuleReason(value.answer_judgment.reason, t)}</p></Surface><Surface className="case-judgment-card"><span>{t('artifact.review.llm')}</span><StateMark state={unavailable ? 'unavailable' : llmDecision?.verdict ?? correctnessBatch?.state ?? 'not_started'} /><p>{unavailable ? t('artifact.review.noAnswer') : llmDecision ? `${enumLabel(llmDecision.verdict, t)} · ${llmDecision.note || t('artifact.review.noNote')}` : correctnessBatch?.detail || t('artifact.review.llmPending')}</p></Surface><Surface className="case-judgment-card"><span>{t('artifact.review.human')}</span><StateMark state={unavailable ? 'unavailable' : humanDecision?.verdict ?? 'not_started'} /><p>{unavailable ? t('artifact.review.noAnswer') : humanDecision ? `${enumLabel(humanDecision.verdict, t)} · ${humanDecision.note || t('artifact.review.noNote')}` : t('artifact.review.humanPending')}</p></Surface></section>
-    <section className="case-judgments case-judgments--diagnostics"><Surface className="case-judgment-card case-judgment-card--evidence"><span>{t('artifact.case.evidenceCoverage')}</span><StateMark state={value.evidence_judgment.value ?? value.evidence_judgment.status} /><p>{localizedProofReason(value.evidence_judgment.reason, t) || t('artifact.case.evidenceCoverageNote')}</p></Surface><Surface className="case-judgment-card case-judgment-card--support"><span>{t('artifact.review.support')}</span><StateMark state={supportDecision?.verdict ?? supportBatch?.state ?? 'not_started'} /><p>{supportDecision ? `${enumLabel(supportDecision.verdict, t)} · ${supportDecision.note || t('artifact.review.noNote')}` : supportBatch?.detail || t('artifact.review.supportPending')}</p></Surface><Surface className="case-judgment-card"><span>{t('artifact.case.failureAttribution')}</span><StateMark state={value.evaluation.failure?.kind ?? 'complete'} /><p>{localizedFailureReason(value.evaluation.failure?.kind, value.evaluation.failure?.reason, t)}</p></Surface></section>
+    <section className="case-judgments case-judgments--diagnostics"><Surface className="case-judgment-card case-judgment-card--evidence"><span>{t('artifact.case.evidenceCoverage')}</span><StateMark state={value.evidence_judgment.value ?? value.evidence_judgment.status} /><p>{localizedProofReason(value.evidence_judgment.reason, t) || t('artifact.case.evidenceCoverageNote')}</p></Surface><Surface className="case-judgment-card case-judgment-card--support"><span>{t('artifact.review.support')}</span><StateMark state={supportUnavailable ? 'unavailable' : supportDecision?.verdict ?? supportBatch?.state ?? 'not_started'} /><p>{supportUnavailable ? supportMessage : supportDecision ? `${enumLabel(supportDecision.verdict, t)} · ${supportDecision.note || t('artifact.review.noNote')}` : supportBatch?.detail || t('artifact.review.supportPending')}</p></Surface><Surface className="case-judgment-card"><span>{t('artifact.case.failureAttribution')}</span><StateMark state={value.evaluation.failure?.kind ?? 'complete'} /><p>{localizedFailureReason(value.evaluation.failure?.kind, value.evaluation.failure?.reason, t)}</p></Surface></section>
     <div className="answer-pair"><Surface tone="inset"><span>{t('page.cases.goldAnswer')}</span><p>{Array.isArray(answer) ? answer.join(' · ') : answer ?? '—'} {gold.answer.unit ?? ''}</p></Surface><Surface><span>{t('page.cases.generatedAnswer')}</span><p>{generatedAnswerPreview}</p>{generatedAnswerIsLong && <details className="generated-answer-full"><summary>{t('artifact.case.showFullAnswer', { count: generatedAnswer.length })}</summary><p>{generatedAnswer}</p></details>}<small>{trace ? `${enumLabel(trace.answer.observation_status, t)} · ${enumLabel(trace.answer.completeness, t)}` : enumLabel(value.trace_validation.status, t)}</small></Surface></div>
     {value.evaluation.failure && <details className="case-diagnostics" open><summary>{t('artifact.case.zeroDiagnosis')}</summary><p>{localizedFailureReason(value.evaluation.failure.kind, value.evaluation.failure.reason, t)}</p><small>{t('artifact.case.exactEvidenceNote')}</small>{value.evaluation.failure.proof_subjects.map((subject) => <small key={subject}><code>{subject}</code></small>)}</details>}
     <details className="case-audit-details" open><summary>{t('artifact.case.auditDetails')}</summary><div className="case-audit-details__body">
@@ -466,8 +415,7 @@ function PersistedCaseDetail({ value, run, onReviewed }: { value: RunArtifactCas
         <EvidenceRoleGroup evidence={supportingGoldEvidence} title={t('artifact.source.supportingEvidence')} tone="supporting" sourceBusy={sourceBusy} onOpen={(items) => void openSource(items.map((item) => item.canonical_object_id), t('artifact.source.supportingEvidence'), goldHighlightGroups(items))} />
         {nonSupportingGoldEvidence.length > 0 && <EvidenceRoleGroup evidence={nonSupportingGoldEvidence} title={t('artifact.source.nonSupportingEvidence')} tone="warning" sourceBusy={sourceBusy} onOpen={(items) => void openSource(items.map((item) => item.canonical_object_id), t('artifact.source.nonSupportingEvidence'), goldHighlightGroups(items))} />}
       </Surface>
-      {run && <><Surface className="case-review-panel" tone="inset"><header><div><span className="eyebrow">{t('artifact.review.correctnessTitle')}</span><h4>{reviewOverlay ? t('artifact.review.overlayLoaded') : t('artifact.review.overlayLoading')}</h4>{correctnessBatch && <p>{t('artifact.review.batchProgress', { state: enumLabel(correctnessBatch.state, t), processed: correctnessBatch.processed_count, count: correctnessBatch.candidate_count, errors: correctnessBatch.error_count })}</p>}</div></header><div className="case-review-panel__form"><label>{t('artifact.review.reviewer')}<input disabled={!reviewable && !supportReviewable} value={reviewer} onChange={(event) => setReviewer(event.target.value)} /></label><label>{t('artifact.review.note')}<input disabled={!reviewable} value={correctnessNote} onChange={(event) => setCorrectnessNote(event.target.value)} placeholder={t('artifact.review.notePlaceholder')} /></label></div><div className="case-review-panel__actions"><Button variant="quiet" title={reviewAssist.remote ? t('artifact.review.batchLocalOnly') : undefined} disabled={!reviewAssist.enabled || reviewAssist.remote || Boolean(batchBusyAxis) || correctnessBatchActive} onClick={() => void startSemanticReviewBatch('answer-correctness')}>{batchBusyAxis === 'answer-correctness' ? t('artifact.review.llmRunning') : t('artifact.review.startCorrectnessBatch')}</Button><Button variant="quiet" disabled={!semanticReviewable || !reviewAssist.enabled || !!reviewBusy} onClick={() => void submitSemanticReview()}>{reviewBusy === 'llm' ? t('artifact.review.llmRunning') : t('artifact.review.llmCorrectness')}</Button>{correctnessBatchActive && <Button variant="quiet" disabled={Boolean(cancellingAxis)} onClick={() => void cancelSemanticReview('answer-correctness')}>{cancellingAxis === 'answer-correctness' ? t('artifact.review.cancelling') : t('artifact.review.cancelBatch')}</Button>}<Button disabled={!reviewable || !!reviewBusy || !reviewer.trim()} onClick={() => void submitHumanReview('correct')}>{t('artifact.review.markCorrect')}</Button><Button disabled={!reviewable || !!reviewBusy || !reviewer.trim()} onClick={() => void submitHumanReview('incorrect')}>{t('artifact.review.markIncorrect')}</Button><Button variant="quiet" disabled={!reviewable || !!reviewBusy || !reviewer.trim()} onClick={() => void submitHumanReview('needs_review')}>{t('artifact.review.markUncertain')}</Button></div>{!reviewAssist.enabled && <p className="llm-review-availability"><CircleAlert size={13} />{reviewAssist.reason}</p>}<ReviewHistory decisions={correctnessHistory} /></Surface>
-      <Surface className="case-review-panel" tone="inset"><header><div><span className="eyebrow">{t('artifact.review.supportTitle')}</span><h4>{unavailable ? t('artifact.review.noAnswer') : supportDecision ? `${supportDecision.source === 'human' ? t('artifact.review.sourceHuman') : t('artifact.review.sourceLlm')} · ${enumLabel(supportDecision.verdict, t)}` : t('artifact.review.supportPending')}</h4>{supportBatch && <p>{t('artifact.review.batchProgress', { state: enumLabel(supportBatch.state, t), processed: supportBatch.processed_count, count: supportBatch.candidate_count, errors: supportBatch.error_count })}</p>}{supportDecision?.note && <p>{supportDecision.note}</p>}</div></header><div className="case-review-panel__form"><label>{t('artifact.review.note')}<input disabled={!supportReviewable} value={supportNote} onChange={(event) => setSupportNote(event.target.value)} placeholder={t('artifact.review.notePlaceholder')} /></label></div><div className="case-review-panel__actions"><Button variant="quiet" title={reviewAssist.remote ? t('artifact.review.batchLocalOnly') : undefined} disabled={!reviewAssist.enabled || reviewAssist.remote || Boolean(batchBusyAxis) || supportBatchActive} onClick={() => void startSemanticReviewBatch('answer-support')}>{batchBusyAxis === 'answer-support' ? t('artifact.review.llmRunning') : t('artifact.review.startSupportBatch')}</Button><Button variant="quiet" disabled={!semanticSupportReviewable || !reviewAssist.enabled || !!supportReviewBusy} onClick={() => void submitSemanticSupportReview()}>{supportReviewBusy === 'llm' ? t('artifact.review.llmRunning') : t('artifact.review.llmSupport')}</Button>{supportBatchActive && <Button variant="quiet" disabled={Boolean(cancellingAxis)} onClick={() => void cancelSemanticReview('answer-support')}>{cancellingAxis === 'answer-support' ? t('artifact.review.cancelling') : t('artifact.review.cancelBatch')}</Button>}<Button disabled={!supportReviewable || !!supportReviewBusy || !reviewer.trim()} onClick={() => void submitHumanSupportReview('supported')}>{t('artifact.review.markSupported')}</Button><Button disabled={!supportReviewable || !!supportReviewBusy || !reviewer.trim()} onClick={() => void submitHumanSupportReview('unsupported')}>{t('artifact.review.markUnsupported')}</Button><Button variant="quiet" disabled={!supportReviewable || !!supportReviewBusy || !reviewer.trim()} onClick={() => void submitHumanSupportReview('needs_review')}>{t('artifact.review.markUncertain')}</Button></div>{!reviewAssist.enabled && <p className="llm-review-availability"><CircleAlert size={13} />{reviewAssist.reason}</p>}<ReviewHistory decisions={supportReview?.history ?? []} /></Surface>{reviewError && <ErrorBanner message={reviewError} />}</>}
+      <ReviewPanels overlay={reviewOverlay} summary={reviewSummary} onReviewed={onReviewed} />
       {!trace && <p className="artifact-unavailable-note">{value.trace_validation.reason ?? t('artifact.case.traceUnavailable')}</p>}
       {trace && <><Surface tone="inset"><span className="eyebrow">{t('artifact.case.ingestionCatalog')}</span><p>{enumLabel(trace.ingestion_catalog.observation_status, t)} · {enumLabel(trace.ingestion_catalog.completeness, t)} · {t('artifact.case.runtimeItems', { count: trace.presentation_proof_counts?.ingestion_catalog_items ?? trace.ingestion_catalog.items.length })}</p>{trace.ingestion_catalog.reason && <small>{trace.ingestion_catalog.reason}</small>}</Surface><StageObservationPanel title={t('artifact.pipeline.stageCandidate')} observation={trace.raw_retrieval} onOpenSource={(ids) => void openSource(ids, t('artifact.pipeline.stageCandidate'))} /><StageObservationPanel title={t('artifact.pipeline.stageRanked')} observation={trace.ranked_retrieval} onOpenSource={(ids) => void openSource(ids, t('artifact.pipeline.stageRanked'))} /><StageObservationPanel title={t('artifact.pipeline.stageContext')} observation={trace.final_context} onOpenSource={(ids) => void openSource(ids, t('artifact.pipeline.stageContext'))} /><Surface tone="inset"><span className="eyebrow">{t('artifact.case.transformations')}</span><p>{t('artifact.case.transformationSummary', { transformations: trace.presentation_proof_counts?.transformations ?? trace.transformations.length, mappings: trace.presentation_proof_counts?.mapping_diagnostics ?? trace.mapping_diagnostics.length })}</p><small>{t('artifact.case.traceDigest', { digest: trace.trace_digest })}</small></Surface></>}
       <section className="metric-breakdown"><h4>{t('artifact.case.persistedMetrics')}</h4><p className="semantic-note">{t('artifact.case.metricMeaning')}</p><div className="metric-grid">{value.evaluation.metrics.map((metric) => <ArtifactMetricCell key={metric.metric_id} metric={metric} descriptor={metric.descriptor} />)}</div></section>

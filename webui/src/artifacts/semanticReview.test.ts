@@ -16,10 +16,10 @@ describe('semantic case reviews', () => {
   it('retains the history of an unavailable answer without enabling edits', () => {
     const identity = { case_id: 'case-1', repetition: 1, case_digest: 'before' }
     const overlay = {
-      schema_version: 'case-review-overlay/2', run_id: 'run-1', case_id: 'case-1',
+      schema_version: 'case-review-overlay/3', run_id: 'run-1', case_id: 'case-1',
       repetition: 1, artifact_case_digest: 'before',
       answer_correctness: {
-        reviewable: false, semantic_reviewable: false, effective_verdict: 'unavailable', effective_source: 'rule',
+        reviewable: false, semantic_reviewable: false, unavailable_reason: 'answer_unavailable', effective_verdict: 'unavailable', effective_source: 'rule',
         review_revision: null, review: { history: [{ verdict: 'correct' }] },
       },
     } as CaseReviewOverlay

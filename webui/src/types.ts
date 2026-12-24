@@ -58,7 +58,15 @@ export interface SemanticReviewBatchStatus {
   completed_at: string | null
 }
 
-interface ReviewOutcome {
+export type ReviewUnavailableReason =
+  | 'answer_unavailable'
+  | 'context_unobserved'
+  | 'context_incomplete'
+  | 'context_empty'
+  | 'context_content_missing'
+
+export interface ReviewOutcome {
+  unavailable_reason: ReviewUnavailableReason | null
   reviewable: boolean
   semantic_reviewable: boolean
   effective_verdict: string
@@ -67,7 +75,7 @@ interface ReviewOutcome {
 }
 
 export interface CaseReviewOverlay {
-  schema_version: 'case-review-overlay/2'
+  schema_version: 'case-review-overlay/3'
   run_id: string
   case_id: string
   repetition: number
@@ -90,7 +98,7 @@ export interface RunReviewSummaryCase extends ReviewOutcome {
 }
 
 export interface RunReviewSummary {
-  schema_version: 'run-review-summary/2'
+  schema_version: 'run-review-summary/3'
   run_id: string
   raw_artifact_metrics_immutable: true
   correctness: {
@@ -99,6 +107,12 @@ export interface RunReviewSummary {
     batch_status: SemanticReviewBatchStatus
   }
   answer_support: {
+    coverage: {
+      eligible: number
+      judged: number
+      supported_rate: number | null
+      unavailable_reasons: Partial<Record<ReviewUnavailableReason, number>>
+    }
     counts: Record<string, number>
     cases: RunReviewSummaryCase[]
     batch_status: SemanticReviewBatchStatus

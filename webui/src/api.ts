@@ -51,7 +51,7 @@ export class ApiRequestError extends Error {
 // before storing the original source name.
 const uploadFilenameHeader = (filename: string) => `utf-8''${encodeURIComponent(filename)}`
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+async function requestResponse(path: string, init?: RequestInit): Promise<Response> {
   let response: Response
   try {
     response = await fetch(`${API_ROOT}${path}`, {
@@ -73,6 +73,11 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     }
     throw new ApiRequestError(response.status, message)
   }
+  return response
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await requestResponse(path, init)
   if (response.status === 204) return undefined as T
   return response.json() as Promise<T>
 }
@@ -94,17 +99,20 @@ export const api = {
   runs: () => request<RunRecordViewV2[]>('/runs'),
   run: (runId: string) => request<RunRecordViewV2>(`/runs/${encodeURIComponent(runId)}`),
   summary: (runId: string) => request<ArtifactOverviewV2>(`/runs/${encodeURIComponent(runId)}/summary`),
-  runReviewSummary: (runId: string) => request<RunReviewSummary>(`/runs/${encodeURIComponent(runId)}/reviews/summary`),
+  runReviewSummary: (runId: string, signal?: AbortSignal) => request<RunReviewSummary>(`/runs/${encodeURIComponent(runId)}/reviews/summary`, { signal }),
   cases: (runId: string) => request<{ cases: ArtifactCaseViewV2[] }>(`/runs/${encodeURIComponent(runId)}/cases`),
   caseIndex: (runId: string) => request<ArtifactCaseIndexViewV2>(`/runs/${encodeURIComponent(runId)}/cases/index`),
   case: (runId: string, caseId: string, repetition: number) => request<ArtifactCaseViewV2>(`/runs/${encodeURIComponent(runId)}/cases/${encodeURIComponent(caseId)}/presentation?repetition=${encodeURIComponent(repetition)}`),
-  caseReviews: (runId: string, caseId: string, repetition: number) => request<import('./types').CaseReviewOverlay>(`/runs/${encodeURIComponent(runId)}/cases/${encodeURIComponent(caseId)}/reviews?repetition=${encodeURIComponent(repetition)}`),
+  caseReviews: (runId: string, caseId: string, repetition: number, signal?: AbortSignal) => request<import('./types').CaseReviewOverlay>(`/runs/${encodeURIComponent(runId)}/cases/${encodeURIComponent(caseId)}/reviews?repetition=${encodeURIComponent(repetition)}`, { signal }),
   reviewCase: (runId: string, caseId: string, repetition: number, payload: { verdict: 'correct' | 'incorrect' | 'needs_review'; reviewer: string; note: string }) => request<import('./types').CaseReview>(`/runs/${encodeURIComponent(runId)}/cases/${encodeURIComponent(caseId)}/review?repetition=${encodeURIComponent(repetition)}`, { method: 'POST', body: JSON.stringify(payload) }),
   semanticReviewCase: (runId: string, caseId: string, repetition: number, remoteConsent = false) => request<import('./types').CaseReview>(`/runs/${encodeURIComponent(runId)}/cases/${encodeURIComponent(caseId)}/semantic-review?repetition=${encodeURIComponent(repetition)}`, { method: 'POST', body: JSON.stringify({ remote_consent: remoteConsent }) }),
   reviewAnswerSupport: (runId: string, caseId: string, repetition: number, payload: { verdict: 'supported' | 'unsupported' | 'needs_review'; reviewer: string; note: string }) => request<import('./types').AnswerSupportReview>(`/runs/${encodeURIComponent(runId)}/cases/${encodeURIComponent(caseId)}/answer-support-review?repetition=${encodeURIComponent(repetition)}`, { method: 'POST', body: JSON.stringify(payload) }),
   semanticReviewAnswerSupport: (runId: string, caseId: string, repetition: number, remoteConsent = false) => request<import('./types').AnswerSupportReview>(`/runs/${encodeURIComponent(runId)}/cases/${encodeURIComponent(caseId)}/semantic-answer-support-review?repetition=${encodeURIComponent(repetition)}`, { method: 'POST', body: JSON.stringify({ remote_consent: remoteConsent }) }),
   cancelSemanticReview: (runId: string, axis: 'answer-correctness' | 'answer-support') => request<import('./types').SemanticReviewBatchStatus>(`/runs/${encodeURIComponent(runId)}/semantic-reviews/${axis}/cancel`, { method: 'POST' }),
-  startSemanticReviewBatch: (runId: string, axis: 'answer-correctness' | 'answer-support') => request<import('./types').SemanticReviewBatchStatus>(`/runs/${encodeURIComponent(runId)}/semantic-reviews/${axis}`, { method: 'POST' }),
+  startSemanticReviewBatch: async (runId: string, axis: 'answer-correctness' | 'answer-support') => {
+    const response = await requestResponse(`/runs/${encodeURIComponent(runId)}/semantic-reviews/${axis}`, { method: 'POST' })
+    return { accepted: response.status === 202, status: await response.json() as import('./types').SemanticReviewBatchStatus }
+  },
   renameRun: (runId: string, payload: { display_name: string; actor?: string; note?: string }) => request<{ run: RunRecordViewV2; presentation: { history: Array<Record<string, unknown>> } }>(`/runs/${encodeURIComponent(runId)}/presentation`, { method: 'PUT', body: JSON.stringify(payload) }),
   verify: (runId: string) => request<{ valid: boolean; missing: string[]; unexpected: string[]; mismatched: string[]; invalid_models: string[] }>(`/runs/${encodeURIComponent(runId)}/artifacts/verify`),
   compare: (runIds: string[], tier: string) => request<ComparisonResponse>('/comparisons/validate', {

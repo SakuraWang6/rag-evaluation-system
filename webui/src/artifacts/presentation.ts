@@ -13,7 +13,7 @@ export function reviewForCase(
   current: Pick<RunArtifactCaseV2, 'case_id' | 'repetition' | 'case_digest'>,
   overlay: CaseReviewOverlay | null,
 ) {
-  if (!runId || overlay?.schema_version !== 'case-review-overlay/2' ||
+  if (!runId || overlay?.schema_version !== 'case-review-overlay/3' ||
       overlay.run_id !== runId || overlay.case_id !== current.case_id ||
       overlay.repetition !== current.repetition ||
       overlay.artifact_case_digest !== current.case_digest) return null

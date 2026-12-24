@@ -192,6 +192,7 @@ export default function App() {
   const data = usePlatformData()
   const authoring = useAuthoringBackground(data.productEnabled)
   const { locale, setLocale, t } = useLocale()
+  const [reviewRefresh, setReviewRefresh] = useState(0)
   const [mobileNav, setMobileNav] = useState(false)
   const [productSystems, setProductSystems] = useState<ProductSystemSummary[]>([])
   const refreshProductSystems = useCallback(async () => {
@@ -244,7 +245,10 @@ export default function App() {
         <span className="toolbar-stat">{t('toolbar.runs', { count: data.runs.length })}</span>
         <span className="toolbar-stat">{t('toolbar.activeEvaluations', { count: activeJobs })}</span>
         {authoring.activeCount > 0 && <span className="toolbar-stat toolbar-stat--authoring">{t('toolbar.activeAuthoringJobs', { count: authoring.activeCount })}</span>}
-        <IconButton label={t('toolbar.refresh')} onClick={() => { void Promise.allSettled([data.refresh(), authoring.refreshCatalog(true)]) }}><RefreshCw size={16} /></IconButton>
+        <IconButton label={t('toolbar.refresh')} onClick={() => {
+          setReviewRefresh(current => current + 1)
+          void Promise.allSettled([data.refresh(), authoring.refreshCatalog(true)])
+        }}><RefreshCw size={16} /></IconButton>
         <SegmentedControl label={t('toolbar.language')} value={locale} onChange={setLocale} options={[
           { value: 'zh-CN', label: t('toolbar.chinese') },
           { value: 'en-US', label: t('toolbar.english') },
@@ -261,8 +265,8 @@ export default function App() {
       {availablePage === 'llm' && data.productEnabled && <LLMConfigurationPage />}
       {availablePage === 'experiments' && <ExperimentsPage experiments={data.experiments} />}
       {availablePage === 'runs' && <RunsPage runs={data.runs} jobs={data.jobs} go={route.go} />}
-      {availablePage === 'run-detail' && <RunDetailPage runId={route.params.get('run') || ''} runs={data.runs} go={route.go} onChanged={data.refresh} />}
-      {availablePage === 'cases' && <CasesPage runs={data.runs} initialRun={route.params.get('run') || ''} go={route.go} replace={route.replace} />}
+      {availablePage === 'run-detail' && <RunDetailPage reviewRefresh={reviewRefresh} runId={route.params.get('run') || ''} runs={data.runs} go={route.go} onChanged={data.refresh} />}
+      {availablePage === 'cases' && <CasesPage reviewRefresh={reviewRefresh} runs={data.runs} initialRun={route.params.get('run') || ''} go={route.go} replace={route.replace} />}
       {availablePage === 'compare' && <ComparePage runs={data.runs} />}
     </div>}
   </AppShell>
