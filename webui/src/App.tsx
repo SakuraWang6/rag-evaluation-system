@@ -213,7 +213,7 @@ export default function App() {
   const [reviewRefresh, setReviewRefresh] = useState(0)
   const requestedRun = route.page === 'cases' || route.page === 'run-detail' ? route.params.get('run') : null
   const missingRun = !data.loading && requestedRun && !data.runs.some(run => run.run_id === requestedRun)
-  const linked = useLinkedRun(missingRun ? requestedRun : null, reviewRefresh, data.addRuns)
+  const linked = useLinkedRun(missingRun ? requestedRun : null, reviewRefresh, data.loadRun)
   const [mobileNav, setMobileNav] = useState(false)
   const [productSystems, setProductSystems] = useState<ProductSystemSummary[]>([])
   const refreshProductSystems = useCallback(async () => {
@@ -282,17 +282,21 @@ export default function App() {
       : data.error && <ErrorBanner message={t('common.platformApi', { message: data.error })} />}
     {data.loading || linked.pending ? <Loading /> : linked.error ? <ErrorBanner message={linked.error} /> : <fieldset className="page-content" disabled={!data.connected}>
       {availablePage === 'overview' && data.productEnabled && <OverviewPage formalDatasets={data.formalDatasets} systems={productSystems} runs={data.runCount} onNewEvaluation={() => route.go('new-evaluation')} onAddDataset={() => route.go('datasets')} onAddSystem={() => route.go('systems')} />}
-      {availablePage === 'new-evaluation' && data.productEnabled && <NewEvaluationPage formalDatasets={data.formalDatasets} onQueued={job => {
-        data.updateJob(job)
-        data.addExperiments([job.experiment])
-        route.go('runs')
-      }} />}
+      {availablePage === 'new-evaluation' && data.productEnabled && <NewEvaluationPage
+        formalDatasets={data.formalDatasets}
+        jobs={data.jobs}
+        onJobObserved={job => {
+          data.updateJob(job)
+          data.addExperiments([job.experiment])
+        }}
+        onQueued={() => route.go('runs')}
+      />}
       {availablePage === 'datasets' && data.productEnabled && <ProductDatasetsPage formalDatasets={data.formalDatasets} refresh={data.refresh} authoringDatasets={authoring.datasets} authoringJobs={authoring.snapshots} authoringReconciling={authoring.reconcilingDatasetIds} authoringCatalogError={authoring.catalogError} refreshAuthoring={authoring.refreshCatalog} observeAuthoringJobs={authoring.observeJobLists} setForegroundAuthoringDataset={authoring.setForegroundDatasetId} />}
       {availablePage === 'systems' && (data.productEnabled ? <ProductSystemsPage onChanged={refreshProductSystems} /> : <SystemsPage systems={data.systems} />)}
       {availablePage === 'llm' && data.productEnabled && <LLMConfigurationPage />}
       {availablePage === 'experiments' && <ExperimentsPage experiments={data.experiments} />}
       {availablePage === 'runs' && <RunsPage runs={data.runs} jobs={data.jobs} nextJobs={data.nextJobs} updateJob={data.updateJob} go={route.go} />}
-      {availablePage === 'run-detail' && <RunDetailPage key={route.params.get('run')} reviewRefresh={reviewRefresh} runId={route.params.get('run') || ''} runs={data.runs} go={route.go} onChanged={data.refresh} />}
+      {availablePage === 'run-detail' && <RunDetailPage key={route.params.get('run')} reviewRefresh={reviewRefresh} runId={route.params.get('run') || ''} runs={data.runs} go={route.go} onRenamed={data.updateRunName} />}
       {availablePage === 'cases' && <CasesPage reviewRefresh={reviewRefresh} runs={data.runs} initialRun={route.params.get('run') || ''} go={route.go} replace={route.replace} />}
       {availablePage === 'compare' && <ComparePage runs={data.runs} />}
       {(availablePage === 'runs' || availablePage === 'compare') && <HistoryButton next={data.nextRuns} label="page.runs.moreRuns" />}

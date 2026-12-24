@@ -18,18 +18,27 @@ function mergeJobs(current: JobRecord[], incoming: JobRecord[]) {
   return [...jobs.values()].sort((a, b) => b.updated_at.localeCompare(a.updated_at))
 }
 
-function mergeRuns(current: RunRecordViewV2[], incoming: RunRecordViewV2[]) {
+type RunSnapshot = RunRecordViewV2 & { nameVersion: number }
+type LoadRun = (id: string, isCancelled: () => boolean) => Promise<void>
+
+function mergeRuns(current: RunSnapshot[], incoming: RunSnapshot[]) {
   const runs = new Map(current.map(run => [run.run_id, run]))
   for (const run of incoming) {
     const previous = runs.get(run.run_id)
-    if (previous?.completed_at && !run.completed_at) continue
-    runs.set(run.run_id, run)
+    const record = previous?.completed_at && !run.completed_at ? previous : run
+    const presentation = previous && previous.nameVersion > run.nameVersion ? previous : run
+    runs.set(run.run_id, record === presentation ? record : {
+      ...record,
+      display_name: presentation.display_name,
+      display_name_source: presentation.display_name_source,
+      nameVersion: presentation.nameVersion,
+    })
   }
   return [...runs.values()].sort((a, b) => b.created_at.localeCompare(a.created_at))
 }
 
 /** Run reads have a separate lifetime: a Job can finish before its Run request returns. */
-function useJobRuns(jobs: JobRecord[], runs: RunRecordViewV2[], addRuns: (rows: RunRecordViewV2[]) => void) {
+function useJobRuns(jobs: JobRecord[], runs: RunRecordViewV2[], loadRun: LoadRun) {
   const previous = useRef(new Map<string, string | null>())
   const pending = useRef(new Map<string, () => void>())
   const [errors, setErrors] = useState(new Map<string, string>())
@@ -55,10 +64,9 @@ function useJobRuns(jobs: JobRecord[], runs: RunRecordViewV2[], addRuns: (rows: 
       pending.current.set(id, () => { cancelled = true; window.clearTimeout(timer) })
       const read = async () => {
         try {
-          const run = await api.run(id)
+          await loadRun(id, () => cancelled)
           if (cancelled) return
           pending.current.delete(id)
-          addRuns([run])
           setErrors(current => {
             const next = new Map(current)
             next.delete(id)
@@ -74,7 +82,7 @@ function useJobRuns(jobs: JobRecord[], runs: RunRecordViewV2[], addRuns: (rows: 
       void read()
     }
     previous.current = active
-  }, [jobs, runs, addRuns])
+  }, [jobs, runs, loadRun])
   // A fast job can already be terminal in the enqueue response.
   const watchJob = (job: JobRecord) => {
     if (!previous.current.has(job.job_id)) previous.current.set(job.job_id, null)
@@ -113,11 +121,35 @@ function useHistoryPages<T>(
   return { items, add, refresh, next: cursor ? { more, busy, error } : null }
 }
 
+function useRunRecords() {
+  // Only a rename returns the append-only revision history. Capture the known
+  // revisions when a read starts so a late page cannot undo a later save.
+  const nameVersions = useRef<ReadonlyMap<string, number>>(new Map())
+  const readRuns = useCallback(async (cursor?: string) => {
+    const versions = nameVersions.current
+    const page = await api.runs(cursor)
+    return { ...page, items: page.items.map(run => ({ ...run, nameVersion: versions.get(run.run_id) ?? 0 })) }
+  }, [])
+  const { items: runs, add: addSnapshots, refresh: refreshRuns, next: nextRuns } = useHistoryPages(readRuns, mergeRuns)
+  const loadRun: LoadRun = useCallback(async (id, isCancelled) => {
+    const nameVersion = nameVersions.current.get(id) ?? 0
+    const run = await api.run(id)
+    if (run.run_id !== id) throw new Error('Run does not match the requested ID')
+    if (!isCancelled()) addSnapshots([{ ...run, nameVersion }])
+  }, [addSnapshots])
+  const updateRunName = (run: RunRecordViewV2, nameVersion: number) => {
+    if (nameVersion < (nameVersions.current.get(run.run_id) ?? 0)) return
+    nameVersions.current = new Map(nameVersions.current).set(run.run_id, nameVersion)
+    addSnapshots([{ ...run, nameVersion }])
+  }
+  return { runs, loadRun, updateRunName, refreshRuns, nextRuns }
+}
+
 export function useRunHistory() {
-  const { items: runs, add: addRuns, refresh: refreshRuns, next: nextRuns } = useHistoryPages(api.runs, mergeRuns)
+  const { runs, loadRun, updateRunName, refreshRuns, nextRuns } = useRunRecords()
   const { items: jobs, add: addJobs, refresh: refreshJobs, next: nextJobs } = useHistoryPages(api.jobs, mergeJobs)
   const [pollError, setPollError] = useState('')
-  const { watchJob, runError } = useJobRuns(jobs, runs, addRuns)
+  const { watchJob, runError } = useJobRuns(jobs, runs, loadRun)
   const refreshHistory = useCallback(async () => {
     const results = await Promise.allSettled([
       refreshRuns(), refreshJobs(), api.activeJobs().then(addJobs),
@@ -156,26 +188,23 @@ export function useRunHistory() {
     watchJob(job)
     addJobs([job])
   }
-  return { jobs, runs, updateJob, addRuns, nextJobs, nextRuns, runCount, pollError: pollError || runError, refreshHistory }
+  return { jobs, runs, updateJob, loadRun, updateRunName, nextJobs, nextRuns, runCount, pollError: pollError || runError, refreshHistory }
 }
 
 /** Do not let the case page replace a valid link while its history page is still unloaded. */
-export function useLinkedRun(id: string | null, refresh: number, addRuns: (runs: RunRecordViewV2[]) => void) {
+export function useLinkedRun(id: string | null, refresh: number, loadRun: LoadRun) {
   const [failure, setFailure] = useState<{ id: string; refresh: number; message: string }>()
   useEffect(() => {
     if (!id) return
     let cancelled = false
-    void api.run(id).then(run => {
-      if (run.run_id !== id) throw new Error('Run does not match the requested ID')
-      if (!cancelled) addRuns([run])
-    }).catch(cause => {
+    void loadRun(id, () => cancelled).catch(cause => {
       if (cancelled) return
       // Only a confirmed missing Run may use the existing case-page fallback.
       const missing = cause instanceof ApiRequestError && cause.status === 404
       setFailure({ id, refresh, message: missing ? '' : cause instanceof Error ? cause.message : String(cause) })
     })
     return () => { cancelled = true }
-  }, [id, refresh, addRuns])
+  }, [id, refresh, loadRun])
   if (!id) return { pending: false, error: '' }
   if (failure?.id === id && failure.refresh === refresh) return { pending: false, error: failure.message }
   return { pending: true, error: '' }

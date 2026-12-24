@@ -392,7 +392,12 @@ export function LLMConfigurationPage() {
   </>
 }
 
-export function NewEvaluationPage({ formalDatasets, onQueued }: { formalDatasets: FormalDatasetsResponse; onQueued: (job: JobRecord) => void }) {
+export function NewEvaluationPage({ formalDatasets, jobs, onJobObserved, onQueued }: {
+  formalDatasets: FormalDatasetsResponse
+  jobs: JobRecord[]
+  onJobObserved: (job: JobRecord) => void
+  onQueued: (job: JobRecord) => void
+}) {
   const { t } = useLocale()
   const [profiles, setProfiles] = useState<SystemProfile[]>([])
   const [systems, setSystems] = useState<ProductSystemSummary[]>([])
@@ -501,7 +506,8 @@ export function NewEvaluationPage({ formalDatasets, onQueued }: { formalDatasets
   const system = systems.find((item) => connectionKey(item) === systemId && !productSystemUnavailabilityMessageKey(item))
   const profile = configuredProfile(profiles, system)
   const readOnly = draft && (draft.finalized || (!edited && requiresReadOnlyDraft(draft, profile)))
-  const originalJob = preview?.job
+  const savedJob = preview?.job
+  const originalJob = savedJob && (jobs.find(job => job.job_id === savedJob.job_id) ?? savedJob)
   const originalStatus = originalJob && localizeEnumKey(originalJob.status)
   const retry = Boolean(preview && (error || (preview.queue_requested && !originalJob)))
   const busy = !systemsLoaded || previewBusy || runBusy
@@ -640,6 +646,7 @@ export function NewEvaluationPage({ formalDatasets, onQueued }: { formalDatasets
       }
       setDraft({ ...saved, finalized: result.finalized })
       setPreview(result)
+      if (result.job) onJobObserved(result.job)
       if (!result.finalized) setMessage(t('product.wizard.ready'))
       setError('')
     } catch (cause) {
@@ -659,9 +666,9 @@ export function NewEvaluationPage({ formalDatasets, onQueued }: { formalDatasets
       const result = await api.finalizeEvaluationDraft(draft.draft_id, preview.preview_digest, preview.remote_confirmation_required)
       setDraft({ ...draft, finalized: true })
       setPreview({ ...preview, finalized: true, queue_requested: true, job: result.job })
+      onJobObserved(result.job)
       if (result.replayed) return
-      setMessage(t('product.wizard.queued'))
-      setError('')
+      if (result.job.status === 'queued') setMessage(t('product.wizard.queued'))
       onQueued(result.job)
     } catch (cause) {
       if (cause instanceof ApiRequestError && cause.status === 409) {

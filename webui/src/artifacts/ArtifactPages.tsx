@@ -172,15 +172,21 @@ export function RunSystemVersions({ profiles }: {
   </section>
 }
 
-export function ArtifactRunDetailPage({ runId, runs, go, onChanged, reviewRefresh = 0 }: { reviewRefresh?: number; runId: string; runs: RunRecordViewV2[]; go: Go; onChanged?: () => Promise<unknown> | void }) {
+export function ArtifactRunDetailPage({ runId, runs, go, onRenamed, reviewRefresh = 0 }: {
+  reviewRefresh?: number
+  runId: string
+  runs: RunRecordViewV2[]
+  go: Go
+  onRenamed: (run: RunRecordViewV2, revision: number) => void
+}) {
   const { t, formatDate } = useLocale()
   const [overview, setOverview] = useState<ArtifactOverviewV2 | null>(null)
   const [loadError, setLoadError] = useState('')
-  const [presentedName, setPresentedName] = useState('')
   const [nameDraft, setNameDraft] = useState('')
   const [nameBusy, setNameBusy] = useState(false)
   const summaryRequest = useRef(0)
   const run = runs.find((item) => item.run_id === runId)
+  const presentedName = run ? displayRunTitle(run) : ''
   const runState = run?.state
   const artifactDigest = run?.artifact_digest
   const { summary: reviewSummary, summaryFailed: reviewSummaryError } = useRunReviews(
@@ -203,10 +209,8 @@ export function ArtifactRunDetailPage({ runId, runs, go, onChanged, reviewRefres
   }, [runId, runState, artifactDigest, reviewRefresh])
 
   useEffect(() => {
-    const name = run ? displayRunTitle(run) : ''
-    setPresentedName(name)
-    setNameDraft(name)
-  }, [runId, run?.display_name, run?.experiment_id])
+    setNameDraft(presentedName)
+  }, [runId, presentedName])
 
   if (!run) return <><ResultPageIntro title={t('artifact.run.title')} description={t('artifact.run.description')} actions={<Button onClick={() => go('runs')}><ArrowLeft size={16} />{t('artifact.common.back')}</Button>} /><Empty>{t('artifact.run.notFound')}</Empty></>
 
@@ -233,9 +237,8 @@ export function ArtifactRunDetailPage({ runId, runs, go, onChanged, reviewRefres
     setNameBusy(true)
     try {
       const result = await api.renameRun(run.run_id, { display_name: nameDraft.trim() })
-      setPresentedName(displayRunTitle(result.run))
       setNameDraft(displayRunTitle(result.run))
-      await onChanged?.()
+      onRenamed(result.run, result.presentation.history.length)
       setLoadError('')
     } catch (cause) {
       setLoadError(cause instanceof Error ? cause.message : String(cause))

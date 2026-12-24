@@ -253,6 +253,124 @@ async function edit(input: HTMLInputElement, value: string) {
   })
 }
 
+async function openRun(name: string) {
+  const row = Array.from(mount.querySelectorAll('button')).find(item => item.textContent.includes(name))
+  if (!row) throw new Error('Missing run ' + name)
+  await act(async () => row.click())
+  await tick(1)
+  expect(mount.querySelector('h2')?.textContent).toBe(name)
+}
+
+async function renameRun(name: string) {
+  const editor = Array.from(mount.querySelectorAll('summary')).find(item => item.textContent === '重命名运行')
+  if (!editor) throw new Error('Missing rename control')
+  await act(async () => editor.click())
+  const input = mount.querySelector('input')
+  if (!input) throw new Error('Missing display name')
+  await edit(input, name)
+  await click('保存名称')
+}
+
+function renamed(record: typeof run, display_name: string) {
+  return { run: { ...record, display_name, display_name_source: 'override' }, presentation: { history: [{ revision: 1 }] } }
+}
+
+it('keeps the saved name of a second-page run in the list and reopened detail without reloading catalogs', async () => {
+  const older = { ...run, run_id: 'older', display_name: 'Older result', state: 'failed' }
+  const requests = await renderApp({
+    '/runs': () => ({ items: [run], next_cursor: 'more' }),
+    '/runs?cursor=more': () => ({ items: [older], next_cursor: null }),
+    '/runs/older/summary': () => ({ run_id: 'older', availability: 'unavailable' }),
+    '/runs/older/presentation': init => init?.method === 'PUT' && JSON.parse(String(init.body)).display_name === 'New title'
+      ? renamed(older, 'Saved title') : Response.error(),
+  })
+  await click('加载更多运行')
+  await openRun('Older result')
+  requests.length = 0
+  await renameRun('New title')
+  expect(mount.querySelector('h2')?.textContent).toBe('Saved title')
+  await click('返回')
+  await tick(1)
+  expect(mount.textContent).toContain('Saved title')
+  expect(mount.textContent).toContain('Trial results')
+  expect(mount.textContent).not.toContain('Older result')
+  await openRun('Saved title')
+  expect(requests).toEqual(['/runs/older/presentation', '/runs/older/summary'])
+})
+
+it('ignores names read before a rename while still accepting later refreshes and other runs', async () => {
+  const original = { ...run, state: 'failed', display_name_source: 'override' }
+  const page = { items: [original], next_cursor: null }
+  let finish!: (value: typeof page) => void
+  const pending = new Promise<typeof page>(resolve => { finish = resolve })
+  let response: typeof page | Promise<typeof page> = page
+  await renderApp({
+    '/runs': () => response,
+    '/runs/run-a/summary': () => ({ run_id: 'run-a', availability: 'unavailable' }),
+    '/runs/run-a/presentation': () => renamed(original, 'My change'),
+  }, '#/runs?run=run-a')
+  response = pending
+  await refresh()
+  await renameRun('My change')
+  await act(async () => finish({
+    items: [original, { ...original, run_id: 'another', display_name: 'Additional result' }], next_cursor: null,
+  }))
+  await click('返回')
+  await tick(1)
+  expect(mount.textContent).toContain('My change')
+  expect(mount.textContent).toContain('Additional result')
+  response = { items: [{ ...original, display_name: 'Later change' }], next_cursor: null }
+  await refresh()
+  expect(mount.textContent).toContain('Later change')
+  expect(mount.textContent).not.toContain('My change')
+})
+
+it('accepts a delayed terminal run status without undoing a name saved during the read', async () => {
+  const original = { ...run, state: 'running' }
+  const job = { ...active, status: 'running', run_id: original.run_id }
+  const terminal = { ...original, state: 'cancelled', completed_at: '2026-12-01T10:02:00Z' }
+  let live = true
+  let finish!: (value: typeof terminal) => void
+  const pending = new Promise<typeof terminal>(resolve => { finish = resolve })
+  const requests = await renderApp({
+    '/runs': () => ({ ...emptyPage, items: [original] }),
+    '/jobs/active': () => live ? [job] : [],
+    '/jobs/job-a': () => ({ ...job, status: 'cancelled', updated_at: terminal.completed_at }),
+    '/runs/run-a': () => pending,
+    '/runs/run-a/summary': () => ({ run_id: 'run-a', availability: 'unavailable' }),
+    '/runs/run-a/presentation': () => renamed(original, 'Renamed trial'),
+  }, '#/runs?run=run-a')
+  live = false
+  await tick()
+  expect(requests).toContain('/runs/run-a')
+  await renameRun('Renamed trial')
+  await act(async () => finish(terminal))
+  expect(mount.querySelector('h2')?.textContent).toBe('Renamed trial')
+  expect(mount.textContent).toContain('已取消')
+})
+
+it('keeps the newer saved revision when a rename from a previous visit returns last', async () => {
+  const original = { ...run, state: 'failed' }
+  const first = renamed(original, 'First name')
+  let finish!: (value: typeof first) => void
+  const pending = new Promise<typeof first>(resolve => { finish = resolve })
+  await renderApp({
+    '/runs': () => ({ ...emptyPage, items: [original] }),
+    '/runs/run-a/summary': () => ({ run_id: 'run-a', availability: 'unavailable' }),
+    '/runs/run-a/presentation': init => JSON.parse(String(init?.body)).display_name === 'First name' ? pending : {
+      run: { ...original, display_name: 'Second name' }, presentation: { history: [{ revision: 1 }, { revision: 2 }] },
+    },
+  }, '#/runs?run=run-a')
+  await renameRun('First name')
+  await click('返回')
+  await tick(1)
+  await openRun(original.display_name)
+  await renameRun('Second name')
+  expect(mount.querySelector('h2')?.textContent).toBe('Second name')
+  await act(async () => finish(first))
+  expect(mount.querySelector('h2')?.textContent).toBe('Second name')
+})
+
 it('retains an unsaved system connection across a failed health check and pauses submits until recovery', async () => {
   let offline = false
   const writes: unknown[] = []
@@ -330,17 +448,18 @@ const draft = {
   display_name: '', case_ids: null, adapter_overrides: {}, query_overrides: {}, metric_overrides: {},
   seed: 0, repetitions: 1, draft_id: 'draft', draft_digest: 'sha256:' + 'a'.repeat(64), finalized: false,
 }
+const draftPreview = {
+  draft_digest: draft.draft_digest, preview_digest: 'sha256:' + 'b'.repeat(64),
+  experiment: { experiment_id: 'Trial', adapter_config: {}, case_ids: null, seed: 0, repetitions: 1 },
+  remote_confirmation_required: false, finalized: false, queue_requested: null, job: null,
+}
 function submission(job: object): Routes {
   return {
     ...product,
     '/product/systems': () => [{ ...profile, profile_available: true, readiness_current: true }],
     '/product/formal-datasets': () => ({ releases: [{ release_id: 'release', name: 'Demo', version: '1.0.0', runnable: true, case_count: 1 }] }),
     '/product/evaluation-drafts': () => [draft],
-    '/product/evaluation-drafts/draft/preview': () => ({
-      draft_digest: draft.draft_digest, preview_digest: 'sha256:' + 'b'.repeat(64),
-      experiment: { experiment_id: 'Trial', adapter_config: {}, case_ids: null, seed: 0, repetitions: 1 },
-      remote_confirmation_required: false, finalized: false, queue_requested: null, job: null,
-    }),
+    '/product/evaluation-drafts/draft/preview': () => draftPreview,
     '/product/evaluation-drafts/draft/finalize': () => ({ job, replayed: false }),
   }
 }
@@ -369,6 +488,65 @@ it('publishes the returned job before an older refresh finishes, then polls it t
   expect(mount.textContent).toContain('Trial results')
   expect(requests).toContain('/jobs/job-a')
   expect(requests).not.toContain('/jobs')
+})
+
+it.each([
+  ['queued', '已排队'],
+  ['running', '运行中'],
+])('tracks a replayed %s job after a lost response even when no other jobs are active', async (status, label) => {
+  let lost = true
+  let running = false
+  const requests = await renderApp({
+    ...submission(active),
+    '/product/evaluation-drafts/draft/finalize': () => {
+      if (lost) throw new Error('Response lost')
+      return { replayed: true, job: { ...active, status } }
+    },
+    '/jobs/active': () => running ? [{ ...active, status: 'running', updated_at: '2026-12-01T10:01:00Z' }] : [],
+    '/jobs/job-a': () => ({ ...active, status: 'cancelled', updated_at: '2026-12-01T10:02:00Z' }),
+  }, '#/new-evaluation')
+  await click('检查配置')
+  await click('确认并运行')
+  expect(mount.querySelector('[role="alert"]')?.textContent).toContain('Response lost')
+  lost = false
+  await click('重试原提交')
+  await tick(1)
+  expect(mount.textContent).toContain(`原任务 job-a · ${label}`)
+  expect(mount.textContent).not.toContain('评测已加入队列')
+  expect(mount.textContent).toContain('1 个活动评测')
+  requests.length = 0
+  running = true
+  await tick()
+  expect(mount.textContent).toMatch(/原任务.*job-a.*运行中/)
+  running = false
+  await tick()
+  expect(mount.textContent).toMatch(/原任务.*job-a.*已取消/)
+  await click('运行记录')
+  await tick(9000)
+  expect(mount.textContent).toContain('Active evaluation')
+  expect(mount.textContent).toContain('已取消')
+  expect(mount.textContent).toContain('0 个活动评测')
+  expect(requests).toEqual(['/jobs/active', '/jobs/active', '/jobs/job-a'])
+})
+
+it('reconciles the original job from a restored draft when the initial history is older', async () => {
+  const cancelled = { ...active, status: 'cancelled', updated_at: '2026-12-01T10:02:00Z' }
+  const requests = await renderApp({
+    ...submission(active),
+    '/jobs': () => ({ ...emptyPage, items: [active] }),
+    '/product/evaluation-drafts': () => [{ ...draft, finalized: true }],
+    '/product/evaluation-drafts/draft/preview': () => ({
+      ...draftPreview, finalized: true, queue_requested: true, job: cancelled,
+    }),
+  }, '#/new-evaluation')
+  expect(mount.textContent).toMatch(/原任务.*job-a.*已取消/)
+  expect(mount.textContent).not.toContain('评测已加入队列')
+  expect(mount.textContent).toContain('0 个活动评测')
+  requests.length = 0
+  await click('运行记录')
+  await tick(6000)
+  expect(mount.textContent).toContain('已取消')
+  expect(requests).toEqual([])
 })
 
 it('loads an already finished submission by ID and retains its experiment even after a stale catalog', async () => {

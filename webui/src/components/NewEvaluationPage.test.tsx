@@ -91,7 +91,7 @@ async function renderDraft({
     throw new Error('Unexpected request ' + path)
   })
   await act(async () => {
-    root.render(<LocaleProvider><NewEvaluationPage formalDatasets={{ releases: [release] }} onQueued={onQueued} /></LocaleProvider>)
+    root.render(<LocaleProvider><NewEvaluationPage formalDatasets={{ releases: [release] }} jobs={[]} onJobObserved={vi.fn()} onQueued={onQueued} /></LocaleProvider>)
   })
   return { onQueued, submissions, saves }
 }
@@ -175,6 +175,17 @@ it('presents the current status of the original Job after an uncertain response,
   expect(submissions).toEqual(Array(2).fill({ queue: true, preview_digest: snapshot.preview_digest, confirm_remote: false }))
   expect(onQueued).not.toHaveBeenCalled()
   expect(mount.textContent).toMatch(/原任务.*job-a.*已取消/)
+  expect(mount.textContent).not.toContain('评测已加入队列')
+})
+
+it('shows the terminal status without announcing a pending job when a new submission finishes immediately', async () => {
+  await renderDraft({
+    snapshot: { ...preview, remote_confirmation_required: false },
+    finalize: () => Response.json({ replayed: false, job: { ...job, status: 'completed' }, experiment: job.experiment }),
+  })
+  await click('检查配置')
+  await click('确认并运行')
+  expect(mount.textContent).toMatch(/原任务.*job-a.*已完成/)
   expect(mount.textContent).not.toContain('评测已加入队列')
 })
 
