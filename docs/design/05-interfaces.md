@@ -6,7 +6,7 @@
 
 ## 5.1 单机入口与托管入口
 
-### 现有行为（基线 4727497）
+### 单机工作台
 
 单机 WebUI 使用 Python [FastAPI 路由](../../platform/src/rag_eval/api.py)。下表省略 `/api/v1` 前缀。
 
@@ -15,10 +15,23 @@
 | `GET /product/profiles`、`GET /product/systems` | 分别列出适配器能力和已保存的连接 |
 | `GET /product/evaluation-drafts/{draft_id}/preview`、`POST /product/evaluation-drafts/{draft_id}/finalize` | 预览和提交一份评测草稿，按请求决定是否入队 |
 | `POST /experiments/{experiment_id}/runs` | 通过准入后返回 Job 并通知本地调度器 |
-| `GET /jobs/{job_id}`、`POST /jobs/{job_id}/cancel` | 查询或请求取消本地任务 |
+| `GET /jobs`、`GET /runs` | 按 `limit`（1 至 100，默认 100）和可选 `cursor` 翻页，返回 `items` 和 `next_cursor`。游标只在同一类目录使用 |
+| `GET /jobs/active`、`GET /jobs/{job_id}`、`POST /jobs/{job_id}/cancel` | 轮询活跃任务，按编号补读状态或请求取消。取消响应中的状态以发布核验结果为准 |
 | `GET /runs/{run_id}/summary`、`GET /runs/{run_id}/cases/{case_id}`、`GET /runs/{run_id}/artifacts/verify` | 读取已发布的结果或校验信息 |
 
-单机 [JobStore](../../platform/src/rag_eval/jobs.py) 在重启后把活跃任务标为中断。[RunExecutor](../../platform/src/rag_eval/execution.py) 每轮启动 Worker 并执行准备，轮内逐题处理，收齐后发布。以下给出托管协议设计，已实现的接口和本地验收步骤见[控制面说明](../../control-plane/README.md)。单机客户端继续使用现有协议。
+**先预览，再提交。** 保存草稿后核对 `draft_digest`。预览返回实验、`preview_digest`、`remote_confirmation_required` 和已提交状态。预览摘要同时绑定草稿内容、已测试连接版本、运行计划和远程确认要求。提交时携带原值，例如以下本地任务。将占位值替换为刚刚核对的预览摘要。
+
+```json
+{"preview_digest":"<preview_digest>","queue":true,"confirm_remote":false}
+```
+
+首次入队时，如涉及远程模型，须核对本次配置并显式设置 `confirm_remote=true`。另一页改稿、连接重测或解析计划变化会让旧预览返回 409。重读后重新确认。若存储暂不可用返回 503，先重读同一草稿。重试使用原摘要和相同 `queue`，已受理时返回 `replayed=true` 及原 Job 当前状态，已取消也不重跑。重跑须创建新草稿。见[双页和恢复验收](../../platform/tests/rag_eval_platform/test_draft_preview.py)。
+
+**本地发布与取消。** [RunExecutor](../../platform/src/rag_eval/execution.py) 每轮启动 Worker，准备完成后逐题处理。取消先于原子发布生效时，暂存内容不能变成已完成结果。发布后，[JobStore](../../platform/src/rag_eval/jobs.py) 核验同一运行、计划和原件，再让 Run 与 Job 收敛到完成。重启时同样复核，原件冲突或损坏会被隔离。恢复不触发模型补跑。见[发布窗口测试](../../platform/tests/rag_eval_platform/test_job_publication.py)。
+
+**目录与结果。** 首屏读取任务和运行各自的第一页，另查活动任务。任务从活动列表消失时按 ID 查终态，按需补读新绑定、刚结束或已加载但与任务状态矛盾的运行。列表使用本地可重建索引。案例、报告和比较在单次请求内共用已验原件，每次新请求重新验证。制题的版本、选题请求和归档约束见[编制规范](../../platform/docs/BENCHMARK_AUTHORING.md#6-publish-and-use-a-release)。
+
+以下为托管协议。已实现的接口和本地验收步骤见[控制面说明](../../control-plane/README.md)。
 
 ### 托管入口的共同规则
 
@@ -204,6 +217,8 @@ PostgreSQL 事务不跨越模型调用或整次评测。预算预占与任务派
 **发布顺序。** Python 把逐题结果写入受控存储并校验后，再通知 Java。发布器只接受当前许可，按 Run 暂存、校验和一次性提交，保留原始 Artifact 2.0。Java 只在确认计划绑定和发布回执后写入索引、完成任务。研究报告另以冻结分析和获准复核快照为输入，不能由浏览器或 Java 重算指标。
 
 ## 5.5 任务中断、恢复与发布
+
+交接与终态停止确认使用各自的到期时间、失败计数和人工处置入口。`admit` 只预留 Run，本代交接需经同租约响应、对账查询或心跳确认。连续五次失败后，交接暂停，停止确认则等待有权人员核查 `stop_review_version` 后用 `POST /api/v1/jobs/{id}/retry-stop` 单独重试。后者不续约，也不推理。详见[调度与停止回归](../../control-plane/README.md)和[版本决策](../decisions/0006-evaluation-integrity.md)。
 
 正常路径为 `QUEUED → PREPARING → RUNNING → PUBLISHING → COMPLETED`。准备、执行或发布失联时进入 `INTERRUPTED`。接管时提升代次并进入 `RECOVERING`，对账后回到必要阶段。在途调用结果不明则进入 `NEEDS_REVIEW`。确认不可恢复时进入 `FAILED`，取消已生效时进入 `CANCELLED`。终态不可借恢复接口重跑。
 

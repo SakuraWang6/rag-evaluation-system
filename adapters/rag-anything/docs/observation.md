@@ -45,14 +45,15 @@ The pinned runtime does not expose OOXML structural lineage through parsed
 text chunks. The Adapter therefore uses the last formal fallback tier: exact,
 unique parser-stream text mapped to a canonical witness.
 
-- paragraph, heading and text-span witnesses must each have a unique exact
-  parser-stream position;
-- interval intersection creates partial or complete edges;
-- several chunks may union one canonical extent;
-- one chunk may map to several canonical objects;
-- duplicate/ambiguous text fails closed;
-- absent text is missing; and
-- table/cell evidence remains unsupported without topology lineage.
+- Paragraph, heading and text-span witnesses must each have a unique exact
+  parser-stream position.
+- Interval intersection creates partial or complete edges. Several chunks
+  may jointly cover one extent. A chunk may map to multiple objects.
+- A block and its verified full-span child describe a single source location.
+  Distinct locations with the same text remain ambiguous.
+- A complete parser stream and a verified absence can prove that a witness
+  is missing. A missing stream or an unplaced chunk can leave coverage unknown.
+- Table and cell evidence requires topology lineage.
 
 No outcome changes Canonical Gold eligibility.
 
@@ -63,9 +64,13 @@ or malformed receipts preserve the native answer when possible while marking
 affected stages `unsupported`, `unobserved`, `failed` or `corrupted`.
 
 The recorded cutoff is the value actually passed to the native vector query.
-If the trace cannot prove a metric's required prefix, Unified Evaluation marks
-that metric unavailable rather than enlarging the observation or assigning
-zero.
+At the cutoff, the trace proves only its prefix unless the complete catalog
+is exhausted. When unseen ranks could change a metric, the score is
+unavailable. An already proved full hit retains credit.
+
+The pinned model client discards the provider's completion reason on the
+plain-text path. Matching text alone cannot distinguish a length limit from
+a normal stop. See [answer eligibility](../README.md#观测边界).
 
 RAG-Anything imports no scorer and adds no Dataset, Run, Artifact, API or
 WebUI branch. Its output passes the same shared Adapter TCK as LightRAG.

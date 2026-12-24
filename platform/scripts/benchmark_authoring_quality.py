@@ -4,8 +4,9 @@ Run from a checkout with the platform and its test helpers on PYTHONPATH:
 
     PYTHONPATH=platform/src:platform python platform/scripts/benchmark_authoring_quality.py
 
-To compare another checkout, run this same script there by absolute path. The
-source guard checks that both implementation and fixture come from that checkout.
+Use the matching fixture contract in each checkout. See docs/audit/REVIEW_68_86.md
+for the two editor arguments introduced after 683a419. The source guard checks
+that both implementation and fixture come from the selected checkout.
 Each measurement starts with a fresh copy of the same pre-job dataset. HTTP
 requests stop at a local httpx stub. No model, listener or API key is needed.
 """

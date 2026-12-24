@@ -77,6 +77,20 @@
 | #66 | 首次和复用目录各运行两组演示，按每个运行的实际修订号校验套件及结果。演示和压测使用同一份[清单](../demo/fixtures.json) | [快速入门](../platform/docs/QUICK_START.md#先跑十道开发演示题) · [发布示例](../ci/tests/test_published_examples.py) |
 | #67 | `42 ms` 回答完整但本次最终上下文缺失时，可以复核正确性。人工和模型都不能判定支持度。缺失、截断和空上下文按原因计入覆盖统计，历史不合格裁决仅供审计 | [资格与分母](design/02-evaluation.md#回答支持度的裁决依据) · [单题与汇总](../platform/tests/rag_eval_platform/test_support_eligibility.py) · [托管报告核对](../control-plane/src/test/java/io/rageval/controlplane/jobs/ReportTransportTest.java) |
 
+## 2026-12-25 第六轮复审
+
+以 `683a419` 为基线复现 #68 至 #86，分别执行规划、测试、开发和独立复核。接口与数据切换见 [ADR 0006](decisions/0006-evaluation-integrity.md)，[验收记录](audit/REVIEW_68_86.md)列出逐项证据、性能代价和复测命令。
+
+| 问题 | 已验证的行为 | 入口 |
+| --- | --- | --- |
+| #68、#69、#71、#75、#77、#80 | 发现、修订、独立审批和发布使用当前版本。中断后按已选清单恢复。远程错误保留来源，读取不会撤销归档 | [制题与发布](../platform/docs/BENCHMARK_AUTHORING.md#confirm-the-selected-questions) |
+| #70、#73、#74、#78 | 区分未观测和真实缺失。统一排名前缀、区间并集、回答停止证据与可复核范围 | [评分协议](design/02-evaluation.md#24-分开判定回答证据与归因--r09) |
+| #72、#76、#79、#83 | 预览绑定入队版本，取消和重启按原件对账。单机断连不清空表单。托管交接和停止分别退避 | [本地接口](design/05-interfaces.md#单机工作台) · [托管恢复](../control-plane/README.md) |
+| #81、#82 | 批量质评复用输入并复核改版，稀疏表映射与收据逐项对照，历史按页加载，每次请求重验原件 | [测量与限制](audit/REVIEW_68_86.md#optimization) |
+| #84、#85、#86 | 四类 Worker 独立安装与导入，构建入口核对上下文。必过汇总包含 JDK 21、控制面集成、普通及托管 WebUI | [工作流](../.github/workflows/required.yml) · [镜像入口](../scripts/build-adapters) |
+
+#13 保持封存。财报原报告家族映射和独立授权仍待落实。这里的工程验收不支持任何真实留出上的质量结论。
+
 ## 2026-12-24 开发验收记录
 
 以下结果来自本地开发验收。公开开发数据只进行转换和复验。执行、故障注入与披露测试使用合成材料。各行有交叉覆盖，不能相加作为独立用例总数。

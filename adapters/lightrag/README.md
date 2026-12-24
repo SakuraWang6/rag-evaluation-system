@@ -71,6 +71,10 @@ uv pip install --python "$RAG_EVAL_LIGHTRAG_WORKER_PYTHON" \
 
 `verified` 表示执行符合声明。`conflict` 和 `unverified` 分别表示执行冲突和缺少必要证明。后两类保留实际回答供诊断，但不能充当已验证的处理组。仅某个检索阶段缺测时，单独按该阶段的观测状态解释。
 
+`response_truncated=true` 的文本保留作诊断，不能判为正确。直连服务需明确给出布尔值 `false` 才能证明回答完整。托管网关另核对本次唯一回答调用的 `finish_reason` 和正文。只有正常 `stop` 且正文与实际交付内容逐字一致才提供完成证明。长度耗尽或原生明确截断优先，缺失、冲突或多次回答无法证明完成。直连旧服务若只给文本，正确性与支持度均不可用。见[网关回归](tests/test_gateway_bridge.py)。
+
+仅取 Top-1 且没有耗尽证明时，只能确认第一名。更大的 K 可以采用已经证明的完整命中，其余未知名次可能改变结论时，指标不可用。稀疏表与合并单元格按[同一证据规则](../../docs/architecture/UNIFIED_EVALUATION_V2.md)核验。
+
 ### Native Mix 与 Protected Text + KG
 
 两组都选择 `query_mode="mix"`，固定目标源码摘要、模型、提示、切分、检索深度、种子和总预算。A 设 `context_policy="native"`，B 设 `context_policy="protected_text_kg"`。两组可显式设置相同的 `max_entity_tokens` 和 `max_relation_tokens`。在 `adapter_config` 和实际 `query_config` 中核对 `max_context_tokens`。

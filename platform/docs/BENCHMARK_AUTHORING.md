@@ -133,6 +133,17 @@ The answer-correctness Judge change is deliberately deferred until such a
 successor passes these gates, so first-phase quality changes remain attributable
 to Target Admission and Candidate/Gold admission rather than scorer changes.
 
+### Edit and review a candidate
+
+These routes are relative to `/api/v1/authoring/datasets/{dataset_id}`.
+
+1. Supply a nonblank `editor` on `POST /candidates` and on `POST /candidates/{candidate_id}/resolve`. The second request also needs the saved `expected_candidate_version`. If only the second step fails, retry that step against the saved question. Manual answers cannot claim a model origin.
+2. An edit through `/candidates/{candidate_id}/review` records the reviewer as the editor of the changed revision. The current Case and Gold retain separate authors. Repeating the same payload does not transfer authorship. A new model answer records its own provider and configuration. The reviewer who approves must be independent of both current authors. A local identity is an audit label supplied by the operator. Use a trusted identity boundary when separate people must be authenticated.
+3. Read `/candidates/{candidate_id}/quality-assessments` for history. The batch route `/quality-jobs/{job_id}/assessments` returns the successful receipts from that terminal job in item order. Check job status for individual failures. Both routes mark an assessment stale when its target is superseded. Refresh the current revision before making a new decision. Changing the editor's inputs, assessment binding or reviewer clears pending human checks, alternative decisions and reasons.
+4. A semantic batch reads current revisions, targets and peers from a common snapshot. The platform checks the cohort again before saving. A newer edit, even to a peer used for duplicate detection, can invalidate the result. Review the affected item and explicitly request a new assessment.
+
+For a remote proposal, confirm `remote_consent=true` for that action. The configured chat provider uses its own tested endpoint and credentials. A dedicated `RAG_EVAL_AUTHORING_REMOTE_URL` accepts a separate task envelope. A missing credential does not switch routes. A remote 401 is reported as a 502 with `provider_authentication` and creates no proposal. If local generation uses the allowed rule fallback, check for `generation_method=rule`, `canonical-rule-fallback` and the original failure in `provider_metadata`. See [transport and revision tests](../tests/rag_eval_platform/test_authoring_transport.py).
+
 ## 3. Separate responsibilities
 
 - Models may propose candidate questions, rewrites, answers, evidence and
@@ -198,6 +209,14 @@ post-hoc experiment.
 The Authoring workflow must finish source, case and Gold validation before it
 seals an immutable Benchmark Release. The Release pins one Original DOCX,
 Canonical identities, reviewed cases, Gold and validation reports.
+
+### Confirm the selected questions
+
+Read `GET /api/v1/authoring/datasets/{dataset_id}/publication-plan`. The response lists approved members, eligibility, exclusion reasons, successor targets, replacement Case IDs and a `selection_digest`. The history can contain an approved question whose target has since been revised. Inspect its successor or explicitly exclude it in the workbench. A replacement needs its own approval.
+
+Send `POST /api/v1/authoring/datasets/{dataset_id}/formal-releases` with `release_version`, `actor`, the exact `selection_digest` from that plan and a nonempty `case_ids` list. Each ID must be unique, approved and eligible. Check the receipt's `case_ids`, `case_count` and `gold_count` against the confirmed selection. The API rejects stale selections, ineligible members and a changed input for an already reserved version with HTTP 409. It never adds a replacement on its own.
+
+If the client lost the response, repeat the same request. The stored publication intent pins the parent, including an absent first parent. An intervening version does not change that choice. A matching replay verifies or resumes that publication. If the selection changed, inspect the plan and choose a new version. Keep the workspace and its review ledger for rebuild verification. Listing an archive preserves it. Deleting an archived workspace leaves the immutable Release available for evaluation, but rebuilding its review history requires the retained workspace. See [recovery tests](../tests/rag_eval_platform/test_publication_recovery.py).
 
 Run admission consumes that Release without regenerating or filtering Gold.
 Each RAG receives the same Original DOCX and decides its own parse, chunk and

@@ -51,8 +51,8 @@ completeness:
 
 - `observed` carries `items`; an empty tuple is a proved empty result.
 - `complete` covers the declared stage boundary.
-- `truncated` is a correct ordered prefix and records configured cutoff plus
-  `proven_prefix_depth`.
+- For a ranked stage, `truncated` is a correct ordered prefix and records
+  the configured cutoff plus `proven_prefix_depth`.
 - `partial` means a known non-prefix omission.
 - `unknown` means completeness cannot be proved.
 - every non-observed status has `completeness=unknown`.
@@ -62,6 +62,15 @@ completeness:
 An observed Top-5 prefix is enough for an `@5` metric even when the remaining
 ranking is unknown. A missing stage is never normalized to an observed empty
 result.
+
+An answer can be observed while its completeness is `unknown`. Keep the
+delivered text and the available termination evidence from that call.
+`ContentObservation.generated` accepts an explicit native boolean or a
+recognized provider reason. A positive truncation flag or a length limit
+precludes scoring. When the adapter compares provider output to native
+output, a provider stop can certify only that same answer. A missing or
+ambiguous completion signal prevents correctness scoring and support review.
+The retrieval stages retain their own proofs.
 
 ## Provenance
 

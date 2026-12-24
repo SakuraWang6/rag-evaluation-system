@@ -10,6 +10,10 @@ superseded.
 admission, quota accounting, recovery and disclosure. The two deployments
 share an evaluator and keep their data directories separate.
 
+[ADR 0006](../decisions/0006-evaluation-integrity.md) records the evidence
+scorer 2.1 decision, explicit confirmation of draft and publication inputs,
+and the recovery boundaries for local and managed jobs.
+
 ## Current authority
 
 | Document | Owner and scope |

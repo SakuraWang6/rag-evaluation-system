@@ -19,9 +19,10 @@ DECISION_DOCUMENTS = {
     "0003-native-document-evaluation-v2.md",
     "0004-native-v2-only-convergence.md",
     "0005-managed-evaluation.md",
+    "0006-evaluation-integrity.md",
 }
 PLATFORM_GUIDES = {"BENCHMARK_AUTHORING.md", "QUICK_START.md"}
-AUDIT_DOCUMENTS = {"FINAL_NATIVE_V2_AUDIT.md"}
+AUDIT_DOCUMENTS = {"FINAL_NATIVE_V2_AUDIT.md", "REVIEW_68_86.md"}
 ENTRY_DOCUMENTS = {
     Path("README.md"),
     Path("control-plane/README.md"),
@@ -29,6 +30,7 @@ ENTRY_DOCUMENTS = {
     Path("diagnosis/README.md"),
     Path("benchmarks/README.md"),
     Path("docs/ROADMAP.md"),
+    Path("docs/audit/REVIEW_68_86.md"),
     Path("docs/research/PUBLIC_DEV.md"),
     Path("docs/research/HOLDOUT.md"),
     Path("platform/README.md"),

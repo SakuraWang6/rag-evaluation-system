@@ -109,8 +109,8 @@ flowchart TD
 
 | 适配器 | 接入方式 | 观测边界 |
 | --- | --- | --- |
-| [LightRAG](adapters/lightrag/README.md) | 托管 Worker，或本地桥接已有服务 | 1.1.0 配置支持 `naive/local/global/hybrid/mix`。图谱模式需目标提供同次查询观测，可登记同索引的原生与原文保护对照。直连仅评回答 |
-| [RAG-Anything](adapters/rag-anything/README.md) | 托管 Worker | 原生 Office 解析依赖 LibreOffice 和 MinerU。文本检索观测受查询模式、视觉处理和重排配置限制 |
+| [LightRAG](adapters/lightrag/README.md) | 托管 Worker，或本地桥接已有服务 | 1.1.0 配置支持 `naive/local/global/hybrid/mix`。图谱模式需目标提供同次查询观测，可登记同索引的原生与原文保护对照。直连仅在有明确完整性标记时能评回答 |
+| [RAG-Anything](adapters/rag-anything/README.md) | 托管 Worker | 原生 Office 解析依赖 LibreOffice 和 MinerU。文本检索观测受查询模式、视觉处理和重排配置限制。固定版只返回纯文本时，无法证明回答完整，答案仅供诊断 |
 | [C · Hybrid](adapters/hybrid-rag/README.md) | 托管 Worker | 无图 BM25 与向量融合、可选重排、原文和合并单元格映射，支持离线复现 |
 | [D · Closed-Book](adapters/closed-book/README.md) | 托管 Worker | 只核验文档身份，生成模型仅接收指令和问题，七项检索指标均不可用 |
 | [演示适配器](platform/examples/adapters/fake.json) | 显式加载的本地 Worker | 无需模型，用于检验接入流程和结果完整性 |
@@ -193,6 +193,6 @@ check_dir="$(mktemp -d)"
 diff -ru platform/schemas/2.0 "$check_dir/schemas"
 ```
 
-Java 与跨语言回归需要 JDK 21 和 Docker，见[控制面验证](control-plane/README.md#本地验证)。共享开发环境服务于测试。正式 Worker 各自安装指定的目标版本。CI 使用 Python 3.11.15 和 Node.js 24.12.0，另检查 Ruff 增量、独立安装包和 Linux ARM64 Worker。详见[检查基线](ci/known-baseline.yaml)。
+Java 与跨语言回归需要 JDK 21 和 Docker，见[控制面验证](control-plane/README.md#本地验证)。共享开发环境服务于测试。正式 Worker 各自安装指定的目标版本。CI 使用 Python 3.11.15 和 Node.js 24.12.0，另检查 Ruff 增量、独立安装包和 Linux ARM64 Worker。[必过工作流](.github/workflows/required.yml)同时核验实际执行的控制面单测与集成用例，并构建普通和托管两套 WebUI。详见[检查基线](ci/known-baseline.yaml)和[#68 至 #86 验收记录](docs/audit/REVIEW_68_86.md)。
 
 许可见 [Platform LICENSE](platform/LICENSE)、[Adapters LICENSE](adapters/LICENSE) 和 [WebUI LICENSE](webui/LICENSE)。第三方运行时、解析器和模型分别遵循各自的许可。
