@@ -13,6 +13,7 @@ import java.time.ZoneOffset;
 import java.time.format.DateTimeParseException;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
@@ -40,24 +41,68 @@ class GrantService {
         return exceptions.request(registrationId, actor, body, replay);
     }
 
-    ObjectNode decide(UUID registrationId, String actor, JsonNode body, boolean approve, boolean replay) {
-        int fields = approve ? 4 : 2;
-        if (approve && body.has("exception_digest")) {
-            fields++;
+    record Registration(UUID id, UUID study, String owner, String digest) {}
+
+    interface ApprovalRequest {
+        Registration verify();
+    }
+
+    private Registration binding(UUID id, String actor, String expected, List<Map<String, Object>> rows) {
+        require(!rows.isEmpty(), 404, "REGISTRATION_NOT_FOUND");
+        var row = rows.getFirst();
+        String owner = (String) row.get("registered_by");
+        require(!actor.equals(owner), 403, "SELF_APPROVAL");
+        require(expected.equals(row.get("registration_digest")), 409, "REGISTRATION_DRIFT");
+        return new Registration(id, (UUID) row.get("study_id"), owner, expected);
+    }
+
+    /** Read the immutable registration, then release the connection before checking the live plans. */
+    @Transactional(readOnly = true)
+    ApprovalRequest prepare(String actor, JsonNode body) {
+        UUID id = uuid(body, "registration_id");
+        require(body.size() == (body.has("exception_digest") ? 5 : 4), 422, "INVALID_REQUEST");
+        field(body, "reason");
+        String expected = digest(body, "registration_digest");
+        var rows = jdbc.queryForList("""
+                SELECT study_id, registered_by, registration_digest, manifest,
+                       EXISTS(SELECT FROM registration_decisions WHERE registration_id = r.registration_id) AS decided
+                FROM experiment_registrations r WHERE registration_id = ?
+                """, id);
+        var registration = binding(id, actor, expected, rows);
+        if ((boolean) rows.getFirst().get("decided")) {
+            // A concurrent replica may have committed this key. Let the final transaction resolve the replay.
+            return () -> null;
         }
-        require(body.size() == fields && (!approve || registrationId.equals(uuid(body, "registration_id"))),
-                422, "INVALID_REQUEST");
+        expiry(field(body, "expires_at"));
+        String frozen = rows.getFirst().get("manifest").toString();
+        return () -> {
+            JsonNode manifest = store.json(frozen);
+            require(StudyManifest.fingerprint(manifest).equals(expected), 409, "REGISTRATION_DRIFT");
+            manifests.revalidate(manifest);
+            return registration;
+        };
+    }
+
+    ObjectNode approve(UUID id, String actor, JsonNode body, boolean replay, Registration checked) {
+        require(id.equals(uuid(body, "registration_id")), 422, "INVALID_REQUEST");
+        return decide(id, actor, body, true, replay, checked);
+    }
+
+    ObjectNode reject(UUID id, String actor, JsonNode body, boolean replay) {
+        require(body.size() == 2, 422, "INVALID_REQUEST");
+        return decide(id, actor, body, false, replay, null);
+    }
+
+    private ObjectNode decide(UUID registrationId, String actor, JsonNode body, boolean approve, boolean replay,
+                              Registration checked) {
         String expected = digest(body, "registration_digest");
         String reason = field(body, "reason");
         String decision = approve ? "APPROVED" : "REJECTED";
         var registrations = jdbc.queryForList("""
-                SELECT study_id, registered_by, registration_digest, manifest FROM experiment_registrations
+                SELECT study_id, registered_by, registration_digest FROM experiment_registrations
                 WHERE registration_id = ? FOR UPDATE
                 """, registrationId);
-        require(!registrations.isEmpty(), 404, "REGISTRATION_NOT_FOUND");
-        var registration = registrations.getFirst();
-        require(!actor.equals(registration.get("registered_by")), 403, "SELF_APPROVAL");
-        require(expected.equals(registration.get("registration_digest")), 409, "REGISTRATION_DRIFT");
+        var registration = binding(registrationId, actor, expected, registrations);
 
         // Use a fresh statement after acquiring the lock to see a racing decision's commit.
         var prior = jdbc.queryForList("""
@@ -69,15 +114,10 @@ class GrantService {
             return result(registrationId, decision);
         }
         require(prior.isEmpty(), 409, "DECISION_CONFLICT");
+        require(!approve || registration.equals(checked), 409, "REGISTRATION_DRIFT");
         int suites = jdbc.queryForObject("SELECT count(*) FROM registration_suites WHERE registration_id = ?",
                 Integer.class, registrationId);
         require(suites > 0, 409, "INVALID_SEALED_REGISTRATION");
-        if (approve) {
-            JsonNode manifest = store.json(registration.get("manifest").toString());
-            require(StudyManifest.fingerprint(manifest).equals(expected), 409, "REGISTRATION_DRIFT");
-            // Check live metadata before taking pool locks. A stale registration must not spend a slot.
-            manifests.revalidate(manifest);
-        }
         var pools = approve ? lockPools(registrationId) : List.<Pool>of();
         require(!approve || pools.size() == suites, 409, "INVALID_SEALED_REGISTRATION");
 
@@ -88,9 +128,8 @@ class GrantService {
         if (approve) {
             OffsetDateTime expires = expiry(field(body, "expires_at"));
             boolean exception = exceptions.approveIfRequested(registrationId, actor, body);
-            UUID study = (UUID) registration.get("study_id");
             for (Pool pool : pools) {
-                allocate(registrationId, study, pool, expires, exception);
+                allocate(registrationId, registration.study(), pool, expires, exception);
             }
         }
         return result(registrationId, decision);

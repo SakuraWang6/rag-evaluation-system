@@ -1,7 +1,6 @@
 package io.rageval.controlplane.jobs;
 
 import static io.rageval.controlplane.jobs.Job.require;
-import static io.rageval.controlplane.jobs.Job.uuid;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -115,7 +114,7 @@ class GovernanceController {
     @PostMapping("/registrations/{id}/reject")
     ObjectNode reject(HttpServletRequest request, @PathVariable UUID id, @RequestBody JsonNode body) {
         return requests.run(request, "approver", "registration.reject", id, body,
-                (actor, target, replay) -> grants.decide(target, actor, body, false, replay));
+                (actor, target, replay) -> grants.reject(target, actor, body, replay));
     }
 
     @PostMapping("/registrations/{id}/exceptions")
@@ -126,8 +125,9 @@ class GovernanceController {
 
     @PostMapping("/grants")
     ObjectNode approve(HttpServletRequest request, @RequestBody JsonNode body) {
-        return requests.run(request, "approver", "grant.approve", registrationId(body), body,
-                (actor, target, replay) -> grants.decide(uuid(body, "registration_id"), actor, body, true, replay));
+        return requests.runPrepared(request, "approver", "grant.approve", registrationId(body), body,
+                actor -> grants.prepare(actor, body).verify(),
+                (actor, target, replay, checked) -> grants.approve(target, actor, body, replay, checked));
     }
 
     static UUID registrationId(JsonNode body) {

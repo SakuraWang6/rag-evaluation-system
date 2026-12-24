@@ -15,7 +15,9 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.function.Supplier;
+import java.util.function.Function;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
 import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Component;
@@ -25,6 +27,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 /** Commit the resource, idempotency key and allow event together. Record denials after rollback. */
 @Component
 class GovernanceRequests {
+    private static final Logger LOG = LoggerFactory.getLogger(GovernanceRequests.class);
     private final TrustedIdentity identity;
     private final JobStore store;
     private final TransactionTemplate transactions;
@@ -53,7 +56,7 @@ class GovernanceRequests {
 
     /** Run slow preparation outside the transaction. Only the final transaction may publish a result. */
     <T> ObjectNode runPrepared(HttpServletRequest request, String role, String operation, UUID target, JsonNode body,
-                               Supplier<T> prepare, PreparedOperation<T> work) {
+                               Function<String, T> prepare, PreparedOperation<T> work) {
         var actor = identity.read(request);
         String hash = RequestDigest.sha256(request.getMethod() + " " + request.getRequestURI(),
                 body == null ? new byte[0] : CanonicalJson.bytes(body));
@@ -73,7 +76,7 @@ class GovernanceRequests {
                     prior.join();
                 }
             }
-            T prepared = prepare == null || committed(pending) ? null : prepare.get();
+            T prepared = prepare == null || committed(pending) ? null : prepare.apply(actor.id());
             return transactions.execute(tx -> {
                 UUID id = target;
                 boolean replay = false;
@@ -177,7 +180,14 @@ class GovernanceRequests {
     }
 
     void deny(String actor, String operation, UUID id, String reason, String hash) {
-        transactions.executeWithoutResult(tx -> audit(actor, operation, id, "DENY", reason, hash));
+        try {
+            transactions.executeWithoutResult(tx -> audit(actor, operation, id, "DENY", reason, hash));
+        } catch (DataAccessException | TransactionException unavailable) {
+            // The policy store itself can fail. Keep a correlation signal without SQL, parameters or payloads.
+            LOG.error("GOVERNANCE_AUDIT_WRITE_FAILED action={} trace_id={} reason={}",
+                    operation, MDC.get("trace_id"), reason);
+            throw unavailable;
+        }
     }
 
     void audit(String actor, String action, UUID target, String verdict, String reason, String hash) {

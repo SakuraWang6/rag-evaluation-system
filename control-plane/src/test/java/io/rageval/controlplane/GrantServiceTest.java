@@ -2,23 +2,45 @@ package io.rageval.controlplane;
 
 import static java.util.UUID.randomUUID;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.zaxxer.hikari.HikariDataSource;
+import java.io.IOException;
+import java.net.SocketTimeoutException;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 class GrantServiceTest extends GovernanceSupport {
     private static final String GRANTS = "/api/v1/grants";
     private static final String REVIEWER = "approver-1";
+    @Autowired HikariDataSource db;
 
     private ObjectNode approval(ObjectNode registration) {
         return mapper.createObjectNode().put("registration_id", registration.required("registration_id").asText())
@@ -70,6 +92,151 @@ class GrantServiceTest extends GovernanceSupport {
         assertThat(count("SELECT count(*) FROM grant_arms")).isEqualTo(suites * 3);
         assertThat(count("SELECT count(*) FROM eval_jobs")).isZero();
         assertThat(count("SELECT count(*) FROM eval_runs")).isZero();
+    }
+
+    private List<ObjectNode> batch(List<String> ids) {
+        return ids.stream().map(id -> plans.get(id).deepCopy()).toList();
+    }
+
+    private void assertNoDatabaseLease() {
+        assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+        assertThat(TransactionSynchronizationManager.hasResource(db)).isFalse();
+    }
+
+    @Test
+    void slowApprovalAndSameKeyRetriesLeaveProgressAndAuditAvailable() throws Exception {
+        var registration = registerStudy("owner", List.of(createSuite("papers", 1)));
+        var body = approval(registration);
+        String path = "/api/v1/studies/" + registration.required("study_id").asText();
+        var owner = headers("owner", "researcher");
+        var inside = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        clearInvocations(stubPython);
+        doAnswer(call -> {
+            assertNoDatabaseLease();
+            return suites.get(call.getArgument(0, String.class)).deepCopy();
+        }).when(stubPython).resolveSuite(anyString(), anyInt(), anyString());
+        doAnswer(call -> {
+            assertNoDatabaseLease();
+            inside.countDown();
+            assertThat(release.await(8, TimeUnit.SECONDS)).isTrue();
+            return batch(call.getArgument(0));
+        }).when(stubPython).resolveBatch(anyList(), anyList());
+
+        assertThat(exchange("GET", path, null, owner).status()).isEqualTo(200);
+        int pool = db.getMaximumPoolSize();
+        var calls = new ArrayList<Future<Exchange>>();
+        try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
+            try {
+                calls.add(threads.submit(() -> approve(body, "same")));
+                assertThat(inside.await(5, TimeUnit.SECONDS)).isTrue();
+                var issued = new CountDownLatch(pool - 1);
+                for (int i = 1; i < pool; i++) {
+                    calls.add(threads.submit(() -> {
+                        issued.countDown();
+                        return approve(body, "same");
+                    }));
+                }
+                assertThat(issued.await(5, TimeUnit.SECONDS)).isTrue();
+                int peak = 0;
+                long until = System.nanoTime() + Duration.ofMillis(500).toNanos();
+                while (System.nanoTime() < until) {
+                    peak = Math.max(peak, db.getHikariPoolMXBean().getActiveConnections());
+                    Thread.sleep(10);
+                }
+                assertThat(peak).isLessThan(pool);
+                assertThat(calls).noneMatch(Future::isDone);
+                long start = System.nanoTime();
+                var progress = exchange("GET", path, null, owner);
+                long latency = Duration.ofNanos(System.nanoTime() - start).toMillis();
+                System.out.printf("Pending approval requests=%d peakConnections=%d progressMs=%d%n", pool, peak, latency);
+                assertThat(progress.status()).isEqualTo(200);
+                assertThat(latency).isLessThan(db.getConnectionTimeout());
+            } finally {
+                release.countDown();
+            }
+            var first = calls.getFirst().get();
+            accepted(first, "APPROVED", 1);
+            for (var call : calls) {
+                assertThat(call.get().body()).isEqualTo(first.body());
+            }
+        }
+        assertThat(exchange("GET", path, null, owner).status()).isEqualTo(200);
+        verify(stubPython).resolveBatch(anyList(), anyList());
+        assertAllocations(1);
+        assertThat(count("SELECT count(*) FROM registration_decisions")).isOne();
+        assertThat(count("SELECT count(*) FROM audit_logs WHERE action='study.progress' AND decision='ALLOW'"))
+                .isEqualTo(3);
+        assertThat(count("SELECT count(*) FROM audit_logs WHERE action='grant.approve' AND reason_code='OK'")).isOne();
+        assertThat(count("SELECT count(*) FROM audit_logs WHERE action='grant.approve' AND reason_code='REPLAY'"))
+                .isEqualTo(pool - 1);
+    }
+
+    @Test
+    void remoteFailuresLeaveTheKeyRetryableAndEachAttemptAudited() throws Exception {
+        var body = approval(registerStudy("owner", List.of(createSuite("papers", 1))));
+        doThrow(new SocketTimeoutException(), new CancellationException(), new IOException())
+                .doAnswer(call -> batch(call.getArgument(0))).when(stubPython).resolveBatch(anyList(), anyList());
+        for (int i = 0; i < 3; i++) {
+            denied(approve(body, "retry"), 503, "ENGINE_UNAVAILABLE");
+            assertAllocations(0);
+        }
+        assertThat(count("SELECT count(*) FROM registration_decisions")).isZero();
+        assertThat(count("SELECT count(*) FROM idempotency_records WHERE operation='grant.approve'")).isZero();
+        assertThat(count("""
+                SELECT count(*) FROM audit_logs WHERE action='grant.approve' AND decision='DENY'
+                AND reason_code='ENGINE_UNAVAILABLE'
+                """)).isEqualTo(3);
+        accepted(approve(body, "retry"), "APPROVED", 1);
+        assertAllocations(1);
+    }
+
+    @Test
+    void approvalCannotOverrideRejectionCommittedDuringRemoteChecks() throws Exception {
+        var registration = registerStudy("owner", List.of(createSuite("papers", 1)));
+        doAnswer(call -> {
+            accepted(reject(registration, "reject"), "REJECTED", 0);
+            return batch(call.getArgument(0));
+        }).when(stubPython).resolveBatch(anyList(), anyList());
+        denied(approve(approval(registration), "approve"), 409, "DECISION_CONFLICT");
+        assertAllocations(0);
+        assertThat(count("SELECT count(*) FROM registration_decisions WHERE decision='REJECTED'")).isOne();
+    }
+
+    @Test
+    void expiryIsRecheckedAfterTheRemoteCall() throws Exception {
+        var body = approval(registerStudy("owner", List.of(createSuite("papers", 1))));
+        var expiry = Instant.now().plusSeconds(1);
+        doAnswer(call -> {
+            await().atMost(Duration.ofSeconds(5)).until(() -> Instant.now().isAfter(expiry));
+            return batch(call.getArgument(0));
+        }).when(stubPython).resolveBatch(anyList(), anyList());
+        clearInvocations(stubPython);
+        denied(approve(body.put("expires_at", expiry.toString()), "approve"), 422, "INVALID_EXPIRY");
+        verify(stubPython).resolveBatch(anyList(), anyList());
+        assertAllocations(0);
+        assertThat(count("SELECT count(*) FROM registration_decisions")).isZero();
+    }
+
+    @Test
+    @ExtendWith(OutputCaptureExtension.class)
+    void failedAuditRollsBackApprovalAndEmitsOnlyACorrelationSignal(CapturedOutput output) throws Exception {
+        var body = approval(registerStudy("owner", List.of(createSuite("papers", 1))));
+        jdbc.execute("ALTER TABLE audit_logs ADD CONSTRAINT fail_audit CHECK (action <> 'grant.approve')");
+        try {
+            var result = approve(body, "sensitive-key");
+            denied(result, 503, "POLICY_STORE_UNAVAILABLE");
+            assertThat(result.body().has("grant_ids")).isFalse();
+            String trace = result.body().required("trace_id").asText();
+            assertThat(output.getAll()).contains(
+                    "GOVERNANCE_AUDIT_WRITE_FAILED action=grant.approve trace_id=" + trace + " reason=POLICY_STORE_ERROR")
+                    .doesNotContain("sensitive-key", body.required("reason").asText(), body.required("registration_id").asText());
+            assertThat(count("SELECT count(*) FROM registration_decisions")).isZero();
+            assertAllocations(0);
+        } finally {
+            jdbc.execute("ALTER TABLE audit_logs DROP CONSTRAINT fail_audit");
+        }
+        accepted(approve(body, "sensitive-key"), "APPROVED", 1);
     }
 
     @Test
@@ -182,10 +349,13 @@ class GrantServiceTest extends GovernanceSupport {
     @Test
     void selfApprovalDriftAndInvalidExpiryDoNotDecideOrReserve() throws Exception {
         var body = approval(registerStudy("researcher-1", List.of(createSuite("finance", 1))));
+        clearInvocations(stubPython);
+        denied(write("researcher-1", "researcher", GRANTS, body, "role"), 403, "ROLE_FORBIDDEN");
         denied(write("researcher-1", "approver", GRANTS, body, "self"), 403, "SELF_APPROVAL");
         denied(approve(body.deepCopy().put("registration_digest", EVIDENCE), "drift"), 409, "REGISTRATION_DRIFT");
         denied(approve(body.deepCopy().put("expires_at", Instant.EPOCH.toString()), "expired"), 422, "INVALID_EXPIRY");
         denied(approve(body.deepCopy().put("expires_at", "tomorrow"), "invalid"), 422, "INVALID_EXPIRY");
+        verifyNoInteractions(stubPython);
         assertThat(count("SELECT count(*) FROM registration_decisions")).isZero();
         assertAllocations(0);
         accepted(approve(body, "valid"), "APPROVED", 1);

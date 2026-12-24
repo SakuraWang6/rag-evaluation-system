@@ -23,7 +23,6 @@ import org.springframework.transaction.annotation.Transactional;
 
 /** Freeze verified catalog references. No caller-supplied membership, pool or plan bytes. */
 @Component
-@Transactional(propagation = Propagation.MANDATORY)
 class SuiteCatalog {
     private static final Set<String> ARM_CODES = StudyProtocol.knownCodes();
     private final JobStore store;
@@ -36,6 +35,7 @@ class SuiteCatalog {
         this.python = python;
     }
 
+    @Transactional(propagation = Propagation.MANDATORY)
     ObjectNode create(UUID batchId, JsonNode body, boolean replay) {
         if (replay) {
             return receipt(batchId);
@@ -212,6 +212,7 @@ class SuiteCatalog {
 
     // Re-resolve the complete suite so a newly discovered historical link cannot be bypassed
     // through an already published plan or an older registration.
+    // Published catalog rows are immutable. Approval checks can release JDBC before calling Python.
     void verify(JsonNode frozen, boolean rehearsal) throws IOException {
         UUID id = Job.uuid(frozen, "suite_id");
         UUID batch = Job.uuid(frozen, "batch_id");
@@ -300,6 +301,7 @@ class SuiteCatalog {
         return ids;
     }
 
+    @Transactional(propagation = Propagation.MANDATORY)
     ObjectNode available() {
         var result = store.mapper.createObjectNode();
         var items = result.putArray("items");
@@ -317,6 +319,7 @@ class SuiteCatalog {
         return result;
     }
 
+    @Transactional(propagation = Propagation.MANDATORY)
     ObjectNode summary(UUID id) {
         var summary = details(id);
         var batches = summary.putArray("batch_ids");

@@ -18,6 +18,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.UUID;
+import java.util.concurrent.CancellationException;
 import org.springframework.stereotype.Component;
 
 /** Build the full matrix from the custodian's catalog. No caller-supplied release or plan bytes. */
@@ -194,7 +195,7 @@ class StudyManifest {
             plans.forEach(item -> ids.add(field(item.required("expected"), "experiment_id")));
             python.resolveEach(ids, suiteDigests, (index, actual) ->
                     require(actual.equals(plans.get(index).required("expected")), 409, "PLAN_DRIFT"));
-        } catch (IOException unavailable) {
+        } catch (IOException | CancellationException unavailable) {
             throw new GatewayException(503, "ENGINE_UNAVAILABLE");
         }
     }
