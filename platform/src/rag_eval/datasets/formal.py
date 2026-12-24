@@ -296,6 +296,8 @@ class _Publication(FormalModel):
 
     input_digest: str
     release_digest: str
+    selection_digest: str | None
+    case_ids: tuple[str, ...]
 
 
 class _FrozenPayload(TypedDict):
@@ -1745,6 +1747,7 @@ class FormalDatasetReleaseService:
         quality_profile: QualityProfile = "standard",
         known_p0_regressions: tuple[str, ...] = (),
         close_workspace: bool = False,
+        selection_digest: str | None = None,
     ) -> DatasetRelease:
         release_version = release_version.strip()
         if not release_version or not actor.strip() or not case_ids:
@@ -1766,6 +1769,7 @@ class FormalDatasetReleaseService:
                     parent_release_id=parent_release_id,
                     quality_profile=quality_profile,
                     known_p0_regressions=tuple(sorted(set(known_p0_regressions))),
+                    selection_digest=selection_digest,
                 )
             if close_workspace:
                 atomic_write_json(self._closing / f"{dataset_id}.json", release.release_id)
@@ -1785,6 +1789,7 @@ class FormalDatasetReleaseService:
         parent_release_id: str | None,
         quality_profile: QualityProfile,
         known_p0_regressions: tuple[str, ...],
+        selection_digest: str | None,
     ) -> tuple[DatasetRelease, _FrozenPayload]:
         dataset_id = dataset.authoring_dataset_id
         marker_id = f"formal-{dataset_id}-{_canonical_digest({'release_version': release_version})[:16]}"
@@ -1796,6 +1801,7 @@ class FormalDatasetReleaseService:
             "actor": actor,
             "parent": parent_release_id,
             "cases": case_ids,
+            "selection": selection_digest,
             "source": dataset.source.sha256,
             "canonical": dataset.canonical_digest,
             "validator": FORMAL_VALIDATOR_VERSION,
@@ -1862,7 +1868,12 @@ class FormalDatasetReleaseService:
             payload_snapshot_digest=self.releases.payload_snapshot_digest(**payload),
             quality_profile=quality_profile,
         )
-        intent = _Publication(input_digest=binding, release_digest=release.release_digest)
+        intent = _Publication(
+            input_digest=binding,
+            release_digest=release.release_digest,
+            selection_digest=selection_digest,
+            case_ids=case_ids,
+        )
         if previous is not None and intent != previous:
             raise LedgerConflictError("release version already pins different revisions or audit inputs")
         if existing is not None and existing.release_digest != release.release_digest:

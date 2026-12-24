@@ -1625,12 +1625,23 @@ def create_app(
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail="authoring dataset not found") from exc
 
+    @app.get("/api/v1/authoring/datasets/{authoring_dataset_id}/publication-plan")
+    def authoring_publication_plan(authoring_dataset_id: str) -> dict[str, Any]:
+        authoring = require_authoring()
+        try:
+            dataset = authoring.get(authoring_dataset_id)
+            return authoring.workflow.publication_plan(dataset).model_dump(mode="json")
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="authoring dataset not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
     @app.post("/api/v1/authoring/datasets/{authoring_dataset_id}/formal-releases", status_code=201)
     def publish_authoring_formal_release(
         authoring_dataset_id: str,
         request: AuthoringFormalReleaseRequest,
     ) -> dict[str, Any]:
-        """Freeze all currently approved Cases as one immutable Dataset Release."""
+        """Publish exactly the approved selection verified under the dataset lock."""
 
         authoring = require_authoring()
         if service.formal_datasets is None:
@@ -1653,9 +1664,8 @@ def create_app(
                             + ", ".join(active)
                         ),
                     )
-                approved = authoring.workflow.list_approved(dataset)
-                if not approved:
-                    raise AuthoringWorkflowError("at least one approved question is required before publication")
+                plan = authoring.workflow.publication_plan(dataset)
+                selected = plan.select(request.selection_digest, request.case_ids)
                 predecessors = [
                     item
                     for item in service.formal_datasets.releases.list(include_removed=True)
@@ -1674,18 +1684,20 @@ def create_app(
                     authoring_dataset_id,
                     display_name=request.display_name,
                     release_version=request.release_version,
-                    case_ids=tuple(item.case_id for item in approved),
+                    case_ids=selected,
                     actor=request.actor,
                     parent_release_id=parent_release_id,
                     quality_profile=request.quality_profile,
                     known_p0_regressions=tuple(request.known_p0_regressions),
                     close_workspace=True,
+                    selection_digest=plan.selection_digest,
                 )
                 return {
                     "release_id": release.release_id,
                     "dataset_id": release.dataset_id,
                     "name": release.display_name,
                     "version": release.release_version,
+                    "case_ids": [case.case_id for case in release.cases],
                     "case_count": len(release.cases),
                     "gold_count": len(release.gold),
                 }

@@ -60,6 +60,7 @@ from rag_eval.authoring.providers import (
     ProposalProviderError,
     provider_metadata,
 )
+from rag_eval.authoring.publication import PublicationPlan
 from rag_eval.authoring.quality import (
     AUTHORING_QUALITY_POLICY_VERSION,
     REQUIRED_QUALITY_DIMENSIONS,
@@ -2663,6 +2664,11 @@ class AuthoringWorkflow:
 
     def list_approved(self, dataset: AuthoringDataset) -> list[ApprovedCase]:
         return self.ledger.list_members(dataset.authoring_dataset_id)
+
+    def publication_plan(self, dataset: AuthoringDataset) -> PublicationPlan:
+        return PublicationPlan.build(
+            dataset.authoring_dataset_id, self.list_approved(dataset), self.list_targets(dataset)
+        )
 
     def create_discovery_job(
         self,

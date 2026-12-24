@@ -249,6 +249,8 @@ class AuthoringDiscoveryRetryRequest(APIModel):
 
 
 class AuthoringFormalReleaseRequest(APIModel):
+    case_ids: list[str] | None = None
+    selection_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     display_name: str | None = None
     release_version: str
     actor: str
