@@ -20,6 +20,7 @@ from typing import Literal
 from lxml import etree
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from rag_eval.authoring.disclosure import disclosed_answers
 from rag_eval.authoring.ledger import (
     LEDGER_SCHEMA_VERSION,
     Adjudication,
@@ -1273,12 +1274,15 @@ class FormalDatasetValidator:
             case = by_case.get(item.case_id)
             if case is None or item.payload.answer.kind == "abstain":
                 continue
-            canonical = item.payload.answer.canonical
-            values = canonical if isinstance(canonical, tuple) else (canonical,)
-            question = re.sub(r"\s+", "", case.draft.question).casefold()
-            if any(isinstance(value, str) and len(re.sub(r"\s+", "", value)) >= 3 and re.sub(r"\s+", "", value).casefold() in question for value in values):
+            answer = item.payload.answer
+            if disclosed_answers(case.draft.question, answer.canonical, answer.accepted_values, answer.unit):
                 leaked.append(case.case_id)
-        return self._fail_or_pass("case.answer_leakage", RuleSeverity.ERROR, ["question contains its Gold answer" for _ in leaked], "No Case question leaks its canonical Gold answer", affected=tuple(sorted(leaked)))
+        return self._fail_or_pass(
+            "case.answer_leakage", RuleSeverity.ERROR,
+            ["question contains the Gold answer or an accepted alias" for _ in leaked],
+            "No Case question discloses a Gold answer or an accepted alias",
+            affected=tuple(sorted(leaked)),
+        )
 
     def _ambiguity(self, gold: list[GoldRevision]) -> ValidationFinding:
         errors: list[str] = []

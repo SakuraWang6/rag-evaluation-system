@@ -604,10 +604,11 @@ def test_count_aliases_require_a_complete_noun_phrase(
     _check(case, str(value), True)
 
 
-def _approved_amount(
+def _resolved_amount(
     tmp_path,
     aliases,
     *,
+    question="表格中的营收指标对应的金额是多少？",
     tolerance=None,
     unit="million USD",
     canonical="17",
@@ -631,7 +632,7 @@ def _approved_amount(
     candidate = authoring.workflow.create_question(
         authoring.get(dataset_id),
         target_id=target.target_id,
-        question="表格中的营收指标对应的金额是多少？",
+        question=question,
     )
     resolved = authoring.workflow.resolve_answer_evidence(
         authoring.get(dataset_id),
@@ -645,7 +646,13 @@ def _approved_amount(
             evidence=[CandidateEvidence(source_object_id=target.primary_object_ids[0])],
         ),
     )
-    assert resolved.state.value == "review_required"
+    return authoring, dataset, resolved
+
+
+def _approved_amount(tmp_path, aliases, **options):
+    authoring, dataset, candidate = _resolved_amount(tmp_path, aliases, **options)
+    dataset_id = dataset.authoring_dataset_id
+    assert candidate.state.value == "review_required"
     _approve(authoring, dataset, candidate)
     formal = FormalDatasetReleaseService(
         authoring_store=authoring.store, release_root=tmp_path / "formal-releases"

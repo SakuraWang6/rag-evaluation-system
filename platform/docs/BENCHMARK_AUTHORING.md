@@ -28,6 +28,14 @@ Create questions from verified Canonical evidence backwards. A case must not
 depend on filenames, internal IDs, author hints or answer leakage. Its answer
 must be fully supported by one or more minimal sufficient evidence paths.
 
+The leakage gate checks both the proposed answer and every registered
+`accepted_values` alias at creation, after edits, at admission and at freeze.
+For example, a hint of `0.017 billion USD` discloses a registered equivalent
+of `17 million USD`. The gate identifies the matching value so the author
+can revise the question. A short number in a date or a page reference is
+allowed. An explicit answer hint or the complete amount with its unit
+still triggers the gate.
+
 For each case record:
 
 - natural question wording and requested answer form;

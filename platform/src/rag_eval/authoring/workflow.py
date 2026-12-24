@@ -60,6 +60,7 @@ from rag_eval.authoring.quality import (
     TargetAdmissionAssessment,
     canonical_digest,
 )
+from rag_eval.authoring.disclosure import disclosed_answers
 from rag_eval.authoring.ledger import (
     ActorRole,
     AuthoringLedger,
@@ -4636,12 +4637,16 @@ class AuthoringWorkflow:
         cue_values = [filename, Path(filename).stem, candidate.candidate_id.casefold(), dataset.document_id or ""] + candidate.source_object_ids
         leakage = [item for item in cue_values if item and _normalize(item) in question_norm]
         gates.append(self._gate("title_file_object_id_leakage", GateStatus.FAIL if leakage else GateStatus.PASS, "question exposes title/file/object identity" if leakage else "question contains no file or object-ID cue", {"matches": leakage}))
-        if answer.answer_kind != "abstain" and answer.canonical_answer not in (None, "", []):
-            values = answer.canonical_answer if isinstance(answer.canonical_answer, list) else [answer.canonical_answer]
-            leaked_answers = [str(value) for value in values if len(_normalize(str(value))) >= 3 and _normalize(str(value)) in question_norm]
-            gates.append(self._gate("answer_leakage", GateStatus.FAIL if leaked_answers else GateStatus.PASS, "question contains its proposed answer" if leaked_answers else "question does not contain proposed answer", {"matches": leaked_answers}))
-        else:
-            gates.append(self._gate("answer_leakage", GateStatus.PASS, "abstention has no proposed answer string"))
+        leaked_answers = disclosed_answers(
+            candidate.question, answer.canonical_answer, answer.accepted_values, answer.unit
+        )
+        gates.append(self._gate(
+            "answer_leakage",
+            GateStatus.FAIL if leaked_answers else GateStatus.PASS,
+            "question contains the proposed answer or an accepted alias"
+            if leaked_answers else "no direct answer or alias in the question",
+            {"matches": leaked_answers},
+        ))
         all_questions = [
             item
             for item in self.list_candidates(dataset)
