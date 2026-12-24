@@ -293,6 +293,20 @@ def test_approval_rejects_divergent_formal_payload(tmp_path, edited):
     ledger = authoring.workflow.ledger
     case_id = ledger.case_id_for_candidate(candidate.candidate_id)
     revision = {"actor": "fixture-author", "reason": "independent formal revision"}
+    workflow = authoring.workflow
+    draft_question = workflow.create_question(
+        authoring.get(did),
+        target_id=candidate.target_id,
+        question="财报所列的实际营收规模为多少？",
+    )
+    other = workflow.resolve_answer_evidence(
+        authoring.get(did),
+        candidate_id=draft_question.candidate_id,
+        resolution=candidate.answer_evidence,
+    )
+    assert _semantic_peer_ids(workflow, authoring.get(did), other) == [
+        candidate.candidate_id
+    ]
     if edited == "case":
         draft = ledger.current_case(did, case_id).draft
         ledger.revise_case(
@@ -303,20 +317,6 @@ def test_approval_rejects_divergent_formal_payload(tmp_path, edited):
         )
         ledger.propose_case(dataset, case_id=case_id, **revision)
     else:
-        workflow = authoring.workflow
-        draft_question = workflow.create_question(
-            authoring.get(did),
-            target_id=candidate.target_id,
-            question="财报所列的实际营收规模为多少？",
-        )
-        other = workflow.resolve_answer_evidence(
-            authoring.get(did),
-            candidate_id=draft_question.candidate_id,
-            resolution=candidate.answer_evidence,
-        )
-        assert _semantic_peer_ids(workflow, authoring.get(did), other) == [
-            candidate.candidate_id
-        ]
         gold = ledger.current_gold_for_case(did, case_id)
         answer = gold.payload.answer.model_copy(update={"accepted_values": (ALIAS,)})
         ledger.revise_gold(
@@ -326,7 +326,7 @@ def test_approval_rejects_divergent_formal_payload(tmp_path, edited):
             **revision,
         )
         ledger.propose_gold(dataset, gold_id=gold.gold_id, **revision)
-        assert _semantic_peer_ids(workflow, authoring.get(did), other) == []
+    assert _semantic_peer_ids(workflow, authoring.get(did), other) == []
     with pytest.raises(CandidateConflictError, match="current Case or Gold"):
         _approve(authoring, dataset, candidate)
     assert ledger.list_reviews(did) == []

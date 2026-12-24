@@ -103,6 +103,17 @@ def _stable_id(prefix: str, payload: object) -> str:
     return f"{prefix}-{_json_digest(payload)[:20]}"
 
 
+def _matches_case(candidate: QuestionCandidate, case: CaseRevision) -> bool:
+    """Only the matching prompt and scope may be used for model assessment."""
+    draft = case.draft
+    return (
+        draft.question == candidate.question
+        and draft.target_id == candidate.target_id
+        and draft.language == candidate.language
+        and draft.source_object_ids == tuple(candidate.source_object_ids)
+    )
+
+
 def _alternative_id(
     candidate: QuestionCandidate, binding: QualityInputBinding, object_id: str
 ) -> str:
@@ -1345,10 +1356,7 @@ class AuthoringWorkflow:
         else:
             if (
                 candidate.answer_evidence is None
-                or case.draft.question != candidate.question
-                or case.draft.target_id != candidate.target_id
-                or case.draft.language != candidate.language
-                or case.draft.source_object_ids != tuple(candidate.source_object_ids)
+                or not _matches_case(candidate, case)
                 or gold.payload != self.ledger.gold_payload_from_candidate(candidate.answer_evidence)
             ):
                 raise CandidateConflictError(
@@ -1956,6 +1964,9 @@ class AuthoringWorkflow:
             ):
                 continue
             peer_case_id = self.ledger.case_id_for_candidate(peer.candidate_id)
+            peer_case = self.ledger.current_case(dataset.authoring_dataset_id, peer_case_id)
+            if not _matches_case(peer, peer_case):
+                continue
             peer_gold = self.ledger.current_gold_for_case(
                 dataset.authoring_dataset_id, peer_case_id
             )
