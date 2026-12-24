@@ -66,7 +66,9 @@ class LLMConfigurationRequest(APIModel):
 
 
 class EvaluationFinalizeRequest(APIModel):
-    queue: bool = True
+    preview_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    queue: bool = Field(default=True, strict=True)
+    confirm_remote: bool = Field(default=False, strict=True)
 
 
 class NativeEvaluationDraftRequest(APIModel):

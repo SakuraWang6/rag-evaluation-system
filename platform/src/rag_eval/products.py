@@ -11,9 +11,8 @@ import hashlib
 import json
 import re
 import sys
-import threading
 import uuid
-from contextlib import contextmanager
+from contextlib import AbstractContextManager
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
@@ -25,12 +24,18 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from rag_eval.adapters.model_binding import bind_adapter_models
 from rag_eval.adapters.profiles import SystemProfile, SystemProfileRegistry
 from rag_eval.adapters.target import validate_query_policy
+from rag_eval.artifact_contract import artifact_digest
 from rag_eval.contracts.benchmark import benchmark_case_selection_id
 from rag_eval.contracts.run import ExperimentSpec, RuntimeModelSelection
 from rag_eval.evaluation.unified.scorer import scorer_source_digest
+from rag_eval.runs.plans import (
+    ResolvedRunPlanReferenceV2,
+    ResolvedRunPlanV2,
+    digest_json,
+)
 from rag_eval.runtime_admission import require_no_public_corpus_selector
 from rag_eval.secrets import SAFE_ENVIRONMENT_KEYS
-from rag_eval.storage.atomic import atomic_write_json
+from rag_eval.storage.atomic import atomic_write_json, exclusive_writer
 from rag_eval.storage.ids import safe_id
 
 
@@ -55,6 +60,7 @@ _FORBIDDEN_ADAPTER_ROUTE_KEYS = frozenset(
         "llm_host",
         "query_llm_api_key",
         "query_llm_host",
+        "service_url",
     }
 )
 
@@ -336,8 +342,51 @@ class EvaluationDraft(ProductModel):
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
+    @model_validator(mode="after")
+    def validate_adapter_route(self) -> EvaluationDraft:
+        _require_server_owned_route(self.adapter_overrides)
+        return self
 
-class EvaluationSubmission(ProductModel):
+
+class EvaluationPreview(ProductModel):
+    draft_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    preview_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    experiment: ExperimentSpec
+    remote_confirmation_required: bool
+
+    def require_confirmation(self, digest: str, *, queue: bool, confirm_remote: bool) -> None:
+        if self.preview_digest != digest:
+            raise ValueError("evaluation inputs changed; preview the draft again")
+        if queue and self.remote_confirmation_required and not confirm_remote:
+            raise ValueError("confirm remote model use for this preview before queueing")
+
+    @classmethod
+    def for_draft(
+        cls,
+        draft: EvaluationDraft,
+        connection: SystemConnection,
+        experiment: ExperimentSpec,
+        plan: ResolvedRunPlanV2,
+        *,
+        remote_confirmation_required: bool,
+    ) -> EvaluationPreview:
+        draft_digest = artifact_digest(draft)
+        return cls(
+            draft_digest=draft_digest,
+            preview_digest=digest_json(
+                {
+                    "draft_digest": draft_digest,
+                    "connection_revision": artifact_digest(connection),
+                    "resolved_plan_digest": artifact_digest(plan),
+                    "remote_confirmation_required": remote_confirmation_required,
+                }
+            ),
+            experiment=experiment,
+            remote_confirmation_required=remote_confirmation_required,
+        )
+
+
+class EvaluationSubmission(EvaluationPreview):
     """Durable, idempotent result of finalizing one editable draft.
 
     The frozen Experiment is stored with the mapping so a retry never
@@ -345,14 +394,17 @@ class EvaluationSubmission(ProductModel):
     run request must therefore start from a new draft/submission identity.
     """
 
-    schema_version: Literal["1.0"] = "1.0"
+    schema_version: Literal["2.0"] = "2.0"
     submission_id: str = Field(pattern=r"^[A-Za-z0-9_-]+$")
     draft_id: str = Field(pattern=r"^[A-Za-z0-9_-]+$")
-    draft_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
-    experiment: ExperimentSpec
+    resolved_plan: ResolvedRunPlanReferenceV2
     queue_requested: bool
     job_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]+$")
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+    def require_retry(self, digest: str, *, queue: bool) -> None:
+        if self.preview_digest != digest or self.queue_requested != queue:
+            raise ValueError("retry requires the original preview and queue choice")
 
 
 def _nested_keys(value: Any) -> set[str]:
@@ -367,6 +419,15 @@ def _nested_keys(value: Any) -> set[str]:
             keys.update(_nested_keys(nested))
         return keys
     return set()
+
+
+def _require_server_owned_route(overrides: dict[str, Any]) -> None:
+    forbidden = sorted(_nested_keys(overrides) & _FORBIDDEN_ADAPTER_ROUTE_KEYS)
+    if forbidden:
+        raise ValueError(
+            "physical endpoints and credentials are server-owned; "
+            "unsupported adapter override key(s): " + ", ".join(forbidden)
+        )
 
 
 def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
@@ -543,11 +604,14 @@ class ProductResources:
             EvaluationSubmission,
         )
         self.profiles = SystemProfileRegistry()
-        self._connection_lock = threading.RLock()
-        self._submission_lock = threading.RLock()
+        self._admission_lock = drafts.parent / ".evaluation.lock"
+
+    def mutation(self) -> AbstractContextManager[None]:
+        """Serialize product configuration and admission across a shared home."""
+        return exclusive_writer(self._admission_lock)
 
     def save_draft(self, draft: EvaluationDraft) -> EvaluationDraft:
-        with self._submission_lock:
+        with self.mutation():
             try:
                 previous = self.get_draft(draft.draft_id)
             except FileNotFoundError:
@@ -560,13 +624,7 @@ class ProductResources:
                     "updated_at": datetime.now(UTC),
                 }
             )
-            try:
-                self.get_submission(draft.draft_id)
-            except FileNotFoundError:
-                submission_exists = False
-            else:
-                submission_exists = True
-            if submission_exists:
+            if self.find_submission(draft.draft_id) is not None:
                 if previous is None or (
                     previous.model_dump(exclude={"updated_at"})
                     != candidate.model_dump(exclude={"updated_at"})
@@ -578,17 +636,33 @@ class ProductResources:
             return self.drafts.save(candidate, candidate.draft_id)  # type: ignore[return-value]
 
     def get_draft(self, draft_id: str) -> EvaluationDraft:
-        return self.drafts.get(draft_id)  # type: ignore[return-value]
+        draft = self.drafts.get(draft_id)
+        if not isinstance(draft, EvaluationDraft) or draft.draft_id != draft_id:
+            raise ValueError("stored draft ID does not match its key")
+        return draft
 
-    @contextmanager
-    def submission_transaction(self):
-        """Serialize finalize/retry materialization in this Platform process."""
-
-        with self._submission_lock:
-            yield
+    def draft_view(self, draft: EvaluationDraft) -> dict[str, Any]:
+        return {
+            **draft.model_dump(mode="json"),
+            "draft_digest": artifact_digest(draft),
+            "finalized": self.find_submission(draft.draft_id) is not None,
+        }
 
     def get_submission(self, draft_id: str) -> EvaluationSubmission:
-        return self.submissions.get(draft_id)  # type: ignore[return-value]
+        submission = self.submissions.get(draft_id)
+        if (
+            not isinstance(submission, EvaluationSubmission)
+            or submission.submission_id != draft_id
+            or submission.draft_id != draft_id
+        ):
+            raise ValueError("stored evaluation submission does not match its draft")
+        return submission
+
+    def find_submission(self, draft_id: str) -> EvaluationSubmission | None:
+        try:
+            return self.get_submission(draft_id)
+        except FileNotFoundError:
+            return None
 
     def create_submission(
         self,
@@ -596,19 +670,16 @@ class ProductResources:
     ) -> EvaluationSubmission:
         """Create the immutable draft mapping, accepting only exact retries."""
 
-        try:
-            existing = self.get_submission(submission.draft_id)
-        except FileNotFoundError:
-            return self.submissions.save(  # type: ignore[return-value]
-                submission,
-                submission.draft_id,
-            )
-        if existing != submission:
-            raise ValueError("evaluation draft already has a different submission")
-        return existing
+        with self.mutation():
+            existing = self.find_submission(submission.draft_id)
+            if existing is None:
+                self.submissions.save(submission, submission.draft_id)
+            elif existing != submission:
+                raise ValueError("evaluation draft already has a different submission")
+            return submission
 
     def save_connection(self, connection: SystemConnection) -> SystemConnection:
-        with self._connection_lock:
+        with self.mutation():
             candidate = self.validate_connection_candidate(connection)
             try:
                 previous = self.get_connection(candidate.key)
@@ -661,7 +732,7 @@ class ProductResources:
     ) -> SystemConnection:
         """Persist only a server-produced result for the exact configuration."""
 
-        with self._connection_lock:
+        with self.mutation():
             candidate = self.validate_connection_candidate(connection)
             try:
                 current = self.get_connection(candidate.key)
@@ -738,17 +809,7 @@ class ProductResources:
                 "environment keys cannot be both secret and non-secret: "
                 + ", ".join(overlap)
             )
-        forbidden_route_keys = sorted(
-            _nested_keys(connection.adapter_overrides).intersection(
-                _FORBIDDEN_ADAPTER_ROUTE_KEYS
-            )
-        )
-        if forbidden_route_keys:
-            raise ValueError(
-                "physical endpoints and credentials are server-owned; "
-                "unsupported adapter override key(s): "
-                + ", ".join(forbidden_route_keys)
-            )
+        _require_server_owned_route(connection.adapter_overrides)
         require_no_public_corpus_selector(connection.adapter_overrides)
         effective_query_settings(connection, profile)
         return connection
@@ -761,6 +822,6 @@ class ProductResources:
 
     def delete_connection(self, system_id: str) -> SystemConnection:
         """Remove one editable connection without changing immutable experiments."""
-        with self._connection_lock:
+        with self.mutation():
             self.get_connection(system_id)
             return self.connections.delete(system_id)  # type: ignore[return-value]

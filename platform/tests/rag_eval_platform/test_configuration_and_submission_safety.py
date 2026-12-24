@@ -320,16 +320,20 @@ def test_finalize_is_durable_and_idempotent_even_after_job_terminal_state(
         "/api/v1/product/evaluation-drafts", json=draft_payload
     )
     draft_id = created.json()["draft_id"]
+    url = f"/api/v1/product/evaluation-drafts/{draft_id}"
+    preview = client.get(f"{url}/preview")
+    assert preview.status_code == 200, preview.text
 
     def finalize():
         return client.post(
-            f"/api/v1/product/evaluation-drafts/{draft_id}/finalize"
+            f"{url}/finalize", json={"preview_digest": preview.json()["preview_digest"]}
         )
 
     with ThreadPoolExecutor(max_workers=6) as pool:
         responses = list(pool.map(lambda _index: finalize(), range(12)))
 
     assert {response.status_code for response in responses} == {200}
+    assert sum(not response.json()["replayed"] for response in responses) == 1
     first = responses[0]
     assert {
         response.json()["submission"]["submission_id"]
@@ -341,10 +345,9 @@ def test_finalize_is_durable_and_idempotent_even_after_job_terminal_state(
     assert len(service.jobs.list()) == 1
     service.jobs.request_cancel(first.json()["job"]["job_id"])
 
-    terminal_retry = client.post(
-        f"/api/v1/product/evaluation-drafts/{draft_id}/finalize"
-    )
+    terminal_retry = finalize()
     assert terminal_retry.status_code == 200
+    assert terminal_retry.json()["replayed"] is True
     assert terminal_retry.json()["job"]["job_id"] == first.json()["job"]["job_id"]
     assert terminal_retry.json()["job"]["status"] == "cancelled"
     assert len(service.jobs.list()) == 1
@@ -360,10 +363,15 @@ def test_finalize_is_durable_and_idempotent_even_after_job_terminal_state(
     rerun_draft = client.post(
         "/api/v1/product/evaluation-drafts", json=draft_payload
     )
+    rerun_url = f"/api/v1/product/evaluation-drafts/{rerun_draft.json()['draft_id']}"
+    rerun_preview = client.get(f"{rerun_url}/preview")
+    assert rerun_preview.status_code == 200, rerun_preview.text
     rerun = client.post(
-        f"/api/v1/product/evaluation-drafts/{rerun_draft.json()['draft_id']}/finalize"
+        f"{rerun_url}/finalize",
+        json={"preview_digest": rerun_preview.json()["preview_digest"]},
     )
     assert rerun.status_code == 200
+    assert rerun.json()["replayed"] is False
     assert rerun.json()["submission"]["submission_id"] != draft_id
     assert rerun.json()["job"]["job_id"] != first.json()["job"]["job_id"]
     assert len(service.jobs.list()) == 2
@@ -396,6 +404,9 @@ def test_finalize_rechecks_typed_healthy_model_catalogues(
     }
     created = client.post("/api/v1/product/evaluation-drafts", json=payload)
     assert created.status_code == 200
+    url = f"/api/v1/product/evaluation-drafts/{created.json()['draft_id']}"
+    preview = client.get(f"{url}/preview")
+    assert preview.status_code == 200, preview.text
 
     service.llm.update_health(
         provider.provider_id,
@@ -406,10 +417,10 @@ def test_finalize_rechecks_typed_healthy_model_catalogues(
         message=None,
     )
     finalized = client.post(
-        f"/api/v1/product/evaluation-drafts/{created.json()['draft_id']}/finalize"
+        f"{url}/finalize", json={"preview_digest": preview.json()["preview_digest"]}
     )
 
-    assert finalized.status_code == 400
+    assert finalized.status_code == 409
     assert f"{missing_role} model" in finalized.text
     assert service.jobs.list() == []
     assert service.experiments.list() == []

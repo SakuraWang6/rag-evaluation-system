@@ -66,8 +66,11 @@ def test_demo_manifest_runs_through_product_api_without_model_or_engine(
         json={**ids, "dataset_release_id": release.release_id},
     )
     assert draft.status_code == 200, draft.text
+    url = f"/api/v1/product/evaluation-drafts/{draft.json()['draft_id']}"
+    preview = client.get(f"{url}/preview")
+    assert preview.status_code == 200, preview.text
     result = client.post(
-        f"/api/v1/product/evaluation-drafts/{draft.json()['draft_id']}/finalize"
+        f"{url}/finalize", json={"preview_digest": preview.json()["preview_digest"]}
     )
     assert result.status_code == 200, result.text
     assert "model" not in result.json()["experiment"]["adapter_config"]

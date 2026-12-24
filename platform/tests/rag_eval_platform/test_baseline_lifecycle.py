@@ -153,7 +153,18 @@ def _execute(
         },
     )
     assert draft.status_code == 200, draft.text
-    admission = client.post(f"{root}/{draft.json()['draft_id']}/finalize")
+    url = f"{root}/{draft.json()['draft_id']}"
+    preview = client.get(f"{url}/preview")
+    assert preview.status_code == 200, preview.text
+    uses_gateway = "generation_provider_id" in options
+    assert preview.json()["remote_confirmation_required"] is uses_gateway
+    admission = client.post(
+        f"{url}/finalize",
+        json={
+            "preview_digest": preview.json()["preview_digest"],
+            "confirm_remote": uses_gateway,
+        },
+    )
     assert admission.status_code == 200, admission.text
     if "generation_provider_id" not in options:
         assert (

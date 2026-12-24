@@ -54,7 +54,12 @@ def demo_job(
     drafts = "/api/v1/product/evaluation-drafts"
     draft = client.post(drafts, json={**ids, "dataset_release_id": release.release_id})
     assert draft.status_code == 200, draft.text
-    result = client.post(f"{drafts}/{draft.json()['draft_id']}/finalize")
+    url = f"{drafts}/{draft.json()['draft_id']}"
+    preview = client.get(f"{url}/preview")
+    assert preview.status_code == 200, preview.text
+    result = client.post(
+        f"{url}/finalize", json={"preview_digest": preview.json()["preview_digest"]}
+    )
     assert result.status_code == 200, result.text
     return service, result.json()["job"]["job_id"]
 

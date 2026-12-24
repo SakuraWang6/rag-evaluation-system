@@ -51,7 +51,6 @@ from rag_eval.api_requests import (
     SemanticCaseReviewRequest,
     SystemConnectionRequest,
 )
-from rag_eval.artifact_contract import artifact_digest
 from rag_eval.authoring.ledger import LedgerConflictError
 from rag_eval.authoring.models import (
     AnalysisJobStatus,
@@ -83,10 +82,10 @@ from rag_eval.llm import (
 )
 from rag_eval.products import (
     ConnectionComponentStatus,
+    EvaluationPreview,
     EvaluationSubmission,
     SystemConnection,
     SystemConnectionReadiness,
-    canonical_experiment,
     readiness_api_view,
 )
 from rag_eval.review_policy import can_review_answer, support_unavailable_reason
@@ -2434,7 +2433,7 @@ def create_app(
         return [revision_api_view(item) for item in configuration.revisions()]
 
     @app.put("/api/v1/product/llm/config")
-    async def save_llm_configuration(request: LLMConfigurationRequest) -> dict[str, Any]:
+    def save_llm_configuration(request: LLMConfigurationRequest) -> dict[str, Any]:
         configuration = require_llm()
         assert service.secrets is not None
         try:
@@ -2652,7 +2651,7 @@ def create_app(
         return values
 
     @app.post("/api/v1/product/systems")
-    async def save_product_system(request: SystemConnectionRequest) -> dict[str, Any]:
+    def save_product_system(request: SystemConnectionRequest) -> dict[str, Any]:
         require_product()
         assert service.products is not None and service.secrets is not None
         try:
@@ -2742,7 +2741,7 @@ def create_app(
         return _product_system_api_view(service, saved)
 
     @app.delete("/api/v1/product/systems/{system_id}/secrets/{environment_key}")
-    async def remove_product_system_secret(
+    def remove_product_system_secret(
         system_id: str,
         environment_key: str,
         expected_updated_at: datetime,
@@ -2789,7 +2788,7 @@ def create_app(
         return _product_system_api_view(service, saved)
 
     @app.delete("/api/v1/product/systems/{system_id}")
-    async def delete_product_system(
+    def delete_product_system(
         system_id: str,
         expected_updated_at: datetime,
     ) -> dict[str, Any]:
@@ -2907,7 +2906,9 @@ def create_app(
                 readiness, adapter_id, execution_provider = await run_in_threadpool(
                     lambda: _run_product_system_readiness(service, connection)
                 )
-                service.products.record_connection_readiness(connection, readiness)
+                await run_in_threadpool(
+                    service.products.record_connection_readiness, connection, readiness
+                )
             except (KeyError, OSError, RuntimeError, ValueError) as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
         return _system_readiness_response(
@@ -2922,10 +2923,10 @@ def create_app(
     async def evaluation_drafts() -> list[dict[str, Any]]:
         require_product()
         assert service.products is not None
-        return [item.model_dump(mode="json") for item in service.products.drafts.list()]
+        return [service.products.draft_view(item) for item in service.products.drafts.list()]
 
     @app.post("/api/v1/product/evaluation-drafts")
-    async def save_evaluation_draft(
+    def save_evaluation_draft(
         draft: NativeEvaluationDraftRequest,
     ) -> dict[str, Any]:
         require_product()
@@ -2970,140 +2971,62 @@ def create_app(
             except (OSError, RuntimeError, ValueError) as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
         try:
-            return service.products.save_draft(
+            saved = service.products.save_draft(
                 draft.to_stored_draft(
                     runtime_model_selection=runtime_model_selection,
                 )
-            ).model_dump(mode="json")
+            )
+            return service.products.draft_view(saved)
         except (OSError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/v1/product/evaluation-drafts/{draft_id}/preview")
     def preview_evaluation_draft(draft_id: str) -> dict[str, Any]:
         require_product()
+        assert service.products is not None
         try:
-            experiment = _canonical_draft(service, draft_id)
-            service.resolve_new_public_experiment(experiment)
-            return experiment.model_dump(mode="json")
+            preview, job = service.preview_evaluation(draft_id)
+            finalized = isinstance(preview, EvaluationSubmission)
+            return {
+                **preview.model_dump(mode="json", include=set(EvaluationPreview.model_fields)),
+                "finalized": finalized,
+                "queue_requested": preview.queue_requested if finalized else None,
+                "job": job.model_dump(mode="json") if job else None,
+            }
         except (OSError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    default_evaluation_finalize = EvaluationFinalizeRequest()
 
     @app.post("/api/v1/product/evaluation-drafts/{draft_id}/finalize")
     def finalize_evaluation_draft(
         draft_id: str,
-        request: EvaluationFinalizeRequest = default_evaluation_finalize,
+        request: EvaluationFinalizeRequest,
     ) -> dict[str, Any]:
         require_product()
         assert service.products is not None
         try:
-            # Keep editable runtime configuration stable from canonicalization
-            # through Job admission, and serialize concurrent retries of the
-            # same draft.  Both locks are re-entrant for the service calls
-            # below.
-            with (
-                service.configuration_mutation_lock,
-                service.products.submission_transaction(),
-            ):
-                try:
-                    submission = service.products.get_submission(draft_id)
-                except FileNotFoundError:
-                    draft = service.products.get_draft(draft_id)
-                    spec = _canonical_draft(service, draft_id)
-                    submission = EvaluationSubmission(
-                        submission_id=draft.draft_id,
-                        draft_id=draft.draft_id,
-                        draft_digest=artifact_digest(draft),
-                        experiment=spec,
-                        queue_requested=request.queue,
-                        job_id=(
-                            service.jobs.idempotent_job_id(draft.draft_id)
-                            if request.queue
-                            else None
-                        ),
-                    )
-                spec = submission.experiment
-                job = service.submit_evaluation(submission)
-                response: dict[str, Any] = {
-                    "submission": submission.model_dump(mode="json"),
-                    "experiment": spec.model_dump(mode="json"),
-                }
-                if job is not None:
-                    if job.job_id != submission.job_id:
-                        raise ValueError(
-                            "evaluation submission resolved to an unexpected Job"
-                        )
-                    response["job"] = job.model_dump(mode="json")
-            if submission.queue_requested:
-                service.supervisor.notify()
+            submission, job, replayed = service.submit_evaluation(
+                draft_id,
+                preview_digest=request.preview_digest,
+                queue=request.queue,
+                confirm_remote=request.confirm_remote,
+            )
+            response = {
+                "submission": submission.model_dump(mode="json"),
+                "experiment": submission.experiment.model_dump(mode="json"),
+                "replayed": replayed,
+            }
+            if job is not None:
+                response["job"] = job.model_dump(mode="json")
             return response
-        except (OSError, ValueError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="submission storage unavailable; reload this draft before retrying",
+            ) from exc
 
     return app
-
-
-def _canonical_draft(service: PlatformService, draft_id: str) -> ExperimentSpec:
-    if service.products is None:
-        raise ValueError("product layer is disabled")
-    draft = service.products.get_draft(draft_id)
-    if (
-        not draft.dataset_release_id
-        or not draft.system_id
-        or not draft.profile_id
-        or not draft.profile_version
-    ):
-        raise ValueError(
-            "Benchmark Release, System, and profile version are required "
-            "before creating an evaluation"
-        )
-    if service.formal_datasets is None:
-        raise ValueError(
-            "formal Dataset Releases are unavailable in this Platform mode"
-        )
-    benchmark = service.formal_datasets.resolve_native_benchmark(
-        draft.dataset_release_id,
-        case_ids=None if draft.case_ids is None else tuple(draft.case_ids),
-        seed=draft.seed,
-    )
-    connection = service.products.get_connection(draft.connection_id or draft.system_id)
-    if not connection.readiness_is_current:
-        raise ValueError(
-            "selected System must pass a current Worker, generation-model, "
-            "and embedding-model connection test before evaluation"
-        )
-    profile = service.products.profiles.get(draft.profile_id, draft.profile_version)
-    if draft.runtime_model_selection is not None:
-        if service.llm is None:
-            raise ValueError("runtime LLM configuration is unavailable")
-        frozen = draft.runtime_model_selection
-        current = service.llm.runtime_model_selection(
-            generation_provider_id=frozen.generation.provider_id,
-            generation_model=frozen.generation.model,
-            embedding_provider_id=frozen.embedding.provider_id,
-            embedding_model=frozen.embedding.model,
-            require_checked_catalogue=True,
-        )
-        if current != frozen:
-            raise ValueError(
-                "selected generation/embedding provider route changed after the "
-                "draft was saved; create or resave a draft from the current catalogue"
-            )
-    system_identity = service.system_resolver.plan_identity(
-        connection.key,
-        expected_adapter_id=profile.adapter_id,
-        provider=connection.execution_provider,
-        runtime_model_selection=draft.runtime_model_selection,
-    )
-    experiment = canonical_experiment(
-        draft,
-        connection,
-        profile,
-        case_ids=list(benchmark.case_ids),
-        system_config_digest=system_identity.system_config_digest,
-    )
-    return experiment
 
 
 def uuid4_hex() -> str:

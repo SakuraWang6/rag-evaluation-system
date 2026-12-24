@@ -39,7 +39,7 @@ def _native_experiment(
         f"/api/v1/product/evaluation-drafts/{created.json()['draft_id']}/preview"
     )
     assert preview.status_code == 200
-    experiment = ExperimentSpec.model_validate(preview.json())
+    experiment = ExperimentSpec.model_validate(preview.json()["experiment"])
     assert service.formal_datasets is not None
     benchmark = service.formal_datasets.resolve_native_benchmark(
         experiment.dataset_release_id,
@@ -253,7 +253,7 @@ def test_builtin_rag_anything_low_depth_profile_is_a_valid_plan(
 
     assert created.status_code == 200
     assert preview.status_code == 200
-    experiment = ExperimentSpec.model_validate(preview.json())
+    experiment = ExperimentSpec.model_validate(preview.json()["experiment"])
     reference = service.admit_new_public_experiment(experiment)
     plan = service.resolved_run_plans.get(reference)
     assert plan.system.worker_profile_id == "rag-anything"

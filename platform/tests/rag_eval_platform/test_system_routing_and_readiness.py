@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sys
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 from threading import Event, Thread
 from types import SimpleNamespace
@@ -1180,7 +1181,7 @@ def _naive_lightrag_preview(client, release_id, version):
         f"/api/v1/product/evaluation-drafts/{draft.json()['draft_id']}/preview"
     )
     assert preview.status_code == 200, preview.text
-    spec = preview.json()
+    spec = preview.json()["experiment"]
     assert spec["adapter_config"]["query_mode"] == "naive"
     return spec
 
@@ -1352,25 +1353,96 @@ def test_lightrag_queue_rechecks_changed_target_requirements_only(
         },
     )
     assert draft.status_code == 200, draft.text
-    response = client.post(
-        f"/api/v1/product/evaluation-drafts/{draft.json()['draft_id']}/finalize",
-        json={"queue": True},
-    )
+    url = f"/api/v1/product/evaluation-drafts/{draft.json()['draft_id']}"
+    preview = client.get(f"{url}/preview")
+    assert len(checks) == checks_expected
     if error:
-        assert response.status_code in (400, 422), response.text
-        assert error in response.json()["detail"]
+        assert preview.status_code in (400, 422), preview.text
+        assert error in preview.json()["detail"]
+        response = client.post(
+            f"{url}/finalize",
+            json={"queue": True, "preview_digest": "sha256:" + "0" * 64},
+        )
+        assert response.status_code == 409, response.text
         assert service.jobs.list() == []
         assert service.experiments.list() == []
         with pytest.raises(FileNotFoundError):
             service.products.get_submission(draft.json()["draft_id"])
     else:
+        assert preview.status_code == 200, preview.text
+        response = client.post(
+            f"{url}/finalize",
+            json={"queue": True, "preview_digest": preview.json()["preview_digest"]},
+        )
         assert response.status_code == 200, response.text
         assert response.json()["job"]["status"] == "queued"
         settings = response.json()["experiment"]["adapter_config"]
         for key, value in {**saved_overrides, **draft_overrides}.items():
             assert settings[key] == value
         assert len(service.jobs.list()) == 1
-    assert len(checks) == checks_expected
+    # Only a validated preview can trigger another capability probe at admission.
+    assert len(checks) == (checks_expected if error else 1 + 2 * (checks_expected - 1))
     assert (
         service.products.get_connection("lightrag").adapter_overrides == saved_overrides
     )
+
+
+def test_stale_submission_does_not_probe_a_new_worker_target(tmp_path, monkeypatch):
+    service, client, release_id, checks = _ready_lightrag_service(
+        tmp_path, monkeypatch, _mix_target(), "1.1.0", {}
+    )
+    drafts = "/api/v1/product/evaluation-drafts"
+    payload = {**_native_draft(release_id), "profile_version": "1.1.0"}
+    saved = client.post(drafts, json=payload).json()
+    url = f"{drafts}/{saved['draft_id']}"
+    first = client.get(f"{url}/preview").json()
+    assert len(checks) == 1
+    changed = client.post(
+        drafts,
+        json={
+            **payload,
+            "draft_id": saved["draft_id"],
+            "adapter_overrides": {"query_mode": "mix"},
+        },
+    )
+    assert changed.status_code == 200
+
+    stale = client.post(f"{url}/finalize", json={"preview_digest": first["preview_digest"]})
+
+    assert stale.status_code == 409
+    assert len(checks) == 1
+    assert service.jobs.list() == []
+
+
+def test_edit_during_worker_probe_wins_and_requires_another_preview(tmp_path, monkeypatch):
+    service, client, release_id, checks = _ready_lightrag_service(
+        tmp_path, monkeypatch, _mix_target(), "1.1.0", {}
+    )
+    drafts = "/api/v1/product/evaluation-drafts"
+    payload = {
+        **_native_draft(release_id),
+        "profile_version": "1.1.0",
+        "adapter_overrides": {"query_mode": "mix"},
+    }
+    saved = client.post(drafts, json=payload).json()
+    url = f"{drafts}/{saved['draft_id']}"
+    preview = client.get(f"{url}/preview").json()
+    provider = service.providers.get("local")
+    start = provider.start
+    attempts = []
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        def edit_while_starting(request):
+            updated = {**payload, "draft_id": saved["draft_id"], "repetitions": 2}
+            attempts.append(pool.submit(client.post, drafts, json=updated))
+            wait(attempts, timeout=0.75)
+            return start(request)
+
+        monkeypatch.setattr(provider, "start", edit_while_starting)
+        stale = client.post(f"{url}/finalize", json={"preview_digest": preview["preview_digest"]})
+
+    assert len(attempts) == 1
+    assert attempts[0].result().status_code == 200
+    assert stale.status_code == 409
+    assert len(checks) == 3
+    assert service.jobs.list() == []
+    assert service.experiments.list() == []

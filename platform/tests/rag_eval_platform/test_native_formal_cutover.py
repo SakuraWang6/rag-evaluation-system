@@ -109,7 +109,7 @@ def _preview_native_experiment(client: TestClient, release_id: str) -> Experimen
         f"/api/v1/product/evaluation-drafts/{created.json()['draft_id']}/preview"
     )
     assert preview.status_code == 200
-    return ExperimentSpec.model_validate(preview.json())
+    return ExperimentSpec.model_validate(preview.json()["experiment"])
 
 
 def test_immutable_plan_requires_the_exact_admitted_profile(tmp_path: Path) -> None:
@@ -482,7 +482,7 @@ def test_named_connections_survive_restart_and_bind_historical_experiments(tmp_p
         assert response.status_code == 200, response.text
         preview = client.get(f"{drafts}/{response.json()['draft_id']}/preview")
         assert preview.status_code == 200, preview.text
-        experiment = ExperimentSpec.model_validate(preview.json())
+        experiment = ExperimentSpec.model_validate(preview.json()["experiment"])
         assert experiment.system_id == "lightrag"
         assert experiment.connection_id == key
         assert experiment.connection_digest == rows[key]["configuration_digest"]

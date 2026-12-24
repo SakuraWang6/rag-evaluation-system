@@ -684,12 +684,14 @@ def test_wizard_draft_uses_a_lossless_formal_release_without_an_authoring_worksp
     assert created.status_code == 200
     preview = client.get(f"/api/v1/product/evaluation-drafts/{created.json()['draft_id']}/preview")
     assert preview.status_code == 200
-    assert preview.json()["dataset_release_id"] == release.release_id
-    assert "evaluation_corpus" not in preview.json()["adapter_config"]
-    assert "bundle_id" not in preview.json()
+    experiment = preview.json()["experiment"]
+    assert experiment["dataset_release_id"] == release.release_id
+    assert "evaluation_corpus" not in experiment["adapter_config"]
+    assert "bundle_id" not in experiment
     assert client.get("/api/v1/datasets").status_code == 404
     finalized = client.post(
-        f"/api/v1/product/evaluation-drafts/{created.json()['draft_id']}/finalize"
+        f"/api/v1/product/evaluation-drafts/{created.json()['draft_id']}/finalize",
+        json={"preview_digest": preview.json()["preview_digest"]},
     )
     assert finalized.status_code == 200
     assert finalized.json()["job"]["execution_provider"] == "local"

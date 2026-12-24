@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import os
 import sqlite3
-import threading
-from contextlib import suppress
+from collections.abc import Callable
+from contextlib import AbstractContextManager, suppress
 from math import isfinite
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -14,20 +14,28 @@ from uuid import uuid4
 from rag_eval.adapters.profiles import SystemProfile
 from rag_eval.adapters.target import check_lightrag_target
 from rag_eval.authoring import AuthoringService
-from rag_eval.contracts.run import ExperimentSpec
+from rag_eval.authoring.providers import is_loopback_ollama
+from rag_eval.contracts.benchmark import NativeBenchmarkReleaseV2
+from rag_eval.contracts.run import ExperimentSpec, RuntimeModelSelection
 from rag_eval.datasets.admission import BenchmarkAdmissionService
 from rag_eval.datasets.formal import FormalDatasetReleaseService
 from rag_eval.datasets.portfolio import BenchmarkPortfolioService
 from rag_eval.datasets.registry_checkpoint import has_history, is_projection
 from rag_eval.datasets.suites import BenchmarkSuiteStore
 from rag_eval.execution import RunExecutor
-from rag_eval.execution_provider import ExecutionProviderRegistry, ExecutionRequest
+from rag_eval.execution_provider import (
+    ExecutionProviderRegistry,
+    ExecutionRequest,
+    runtime_endpoint,
+)
 from rag_eval.jobs import JobRecord, JobStore
 from rag_eval.llm import LLMConfigurationService
 from rag_eval.products import (
+    EvaluationPreview,
     EvaluationSubmission,
     ProductResources,
     SystemConnection,
+    canonical_experiment,
     effective_query_settings,
 )
 from rag_eval.reviews import (
@@ -44,6 +52,7 @@ from rag_eval.runs.plans import (
     ResolvedRunPlanReferenceV2,
     ResolvedRunPlanStore,
     ResolvedRunPlanV2,
+    ResolvedSystemIdentityV2,
 )
 from rag_eval.runs.records import RunRecordStoreV2
 from rag_eval.runtime_admission import (
@@ -51,6 +60,7 @@ from rag_eval.runtime_admission import (
     admit_new_public_experiment,
 )
 from rag_eval.secrets import DeferredSecretStore, create_secret_store
+from rag_eval.storage.atomic import exclusive_writer
 from rag_eval.storage.experiments import ExperimentStore
 from rag_eval.storage.home_access import HomeAccess
 from rag_eval.storage.layout import PlatformPaths
@@ -107,10 +117,6 @@ class PlatformService:
             if self.product_enabled
             else None
         )
-        # Admission and editable runtime configuration share this lock.  It
-        # closes the race where a save observes no active Job while a queue
-        # operation is simultaneously freezing the prior System/LLM route.
-        self.configuration_mutation_lock = threading.RLock()
         self.experiments = ExperimentStore(paths.experiments)
         self.resolved_run_plans = ResolvedRunPlanStore(paths.resolved_run_plans)
         self.run_records = RunRecordStoreV2(
@@ -287,12 +293,12 @@ class PlatformService:
                 with suppress(Exception):
                     handle.stop()
 
-    def _verify_query_target(
+    def _query_target_probe(
         self, experiment: ExperimentSpec, profile: SystemProfile
-    ) -> None:
-        """Validate a standalone experiment against its actual selected profile."""
+    ) -> Callable[[], None] | None:
+        """Capture the exact Worker configuration, leaving slow checks to the caller."""
         if profile.adapter_id != "lightrag":
-            return
+            return None
         assert self.products is not None
         connection = self.products.get_connection(experiment.connection_key)
         selected = experiment.adapter_config
@@ -318,16 +324,23 @@ class PlatformService:
             tested.get(key, default) == selected.get(key, default)
             for key, default in defaults.items()
         ):
-            return
+            return None
         try:
             system = self.system_resolver.resolve_candidate(
                 connection, runtime_model_selection=experiment.runtime_model_selection
             )
-            self.check_product_worker(connection, system, selected)
         except Exception as exc:
             raise NewRunAdmissionError(
                 "LightRAG Worker capability check failed"
             ) from exc
+
+        def probe() -> None:
+            try:
+                self.check_product_worker(connection, system, selected)
+            except Exception as exc:
+                raise NewRunAdmissionError("LightRAG Worker capability check failed") from exc
+
+        return probe
 
     def admit_new_public_experiment(
         self,
@@ -398,6 +411,18 @@ class PlatformService:
             raise NewRunAdmissionError(
                 "selected System/Adapter worker profile is unavailable or invalid"
             ) from exc
+        plan = self._resolve_plan(experiment, benchmark, system_identity, profile)
+        if profile is not None and (probe := self._query_target_probe(experiment, profile)):
+            probe()
+        return plan
+
+    def _resolve_plan(
+        self,
+        experiment: ExperimentSpec,
+        benchmark: NativeBenchmarkReleaseV2,
+        system_identity: ResolvedSystemIdentityV2,
+        profile: SystemProfile | None,
+    ) -> ResolvedRunPlanV2:
         plan = admit_new_public_experiment(
             experiment,
             benchmark,
@@ -405,9 +430,14 @@ class PlatformService:
             profile=profile,
         )
         self.resolved_run_plans.check_binding(plan)
-        if profile is not None:
-            self._verify_query_target(experiment, profile)
         return plan
+
+    @property
+    def configuration_mutation_lock(self) -> AbstractContextManager[None]:
+        """Freeze editable inputs through the durable admission of the Job."""
+        if self.products is not None:
+            return self.products.mutation()
+        return exclusive_writer(self.paths.home / ".evaluation.lock")
 
     def queue_new_public_experiment(
         self,
@@ -422,20 +452,202 @@ class PlatformService:
             reference = self.admit_new_public_experiment(experiment)
             return self._enqueue(experiment, reference, submission_id)
 
-    def submit_evaluation(self, submission: EvaluationSubmission) -> JobRecord | None:
-        """Resolve once before persisting the immutable draft or queueing its job."""
+    def preview_evaluation(
+        self, draft_id: str
+    ) -> tuple[EvaluationPreview, JobRecord | None]:
+        if self.products is None:
+            raise ValueError("product layer is disabled")
+        with self.configuration_mutation_lock:
+            submission = self.products.find_submission(draft_id)
+            if submission is not None:
+                return submission, self._submitted_job(submission)
+            preview, _, profile = self._resolve_draft_preview(draft_id)
+            probe = self._query_target_probe(preview.experiment, profile)
+        if probe is not None:
+            probe()
+        return preview, None
+
+    def _submitted_job(self, submission: EvaluationSubmission) -> JobRecord | None:
+        expected_id = (
+            self.jobs.idempotent_job_id(submission.draft_id)
+            if submission.queue_requested
+            else None
+        )
+        if submission.job_id != expected_id:
+            raise ValueError("evaluation submission contains an unexpected Job ID")
+        if submission.job_id is None:
+            return None
+        try:
+            job = self.jobs.get(submission.job_id)
+        except FileNotFoundError:
+            # A crash can leave a durable submission awaiting its first enqueue.
+            return None
+        if (
+            job.job_id != submission.job_id
+            or job.experiment != submission.experiment
+            or job.resolved_plan_path != submission.resolved_plan.path
+            or job.resolved_plan_digest != submission.resolved_plan.digest
+        ):
+            raise ValueError("evaluation submission resolved to an unexpected Job")
+        return job
+
+    def _resolve_draft_preview(
+        self, draft_id: str
+    ) -> tuple[EvaluationPreview, ResolvedRunPlanV2, SystemProfile]:
+        if self.products is None:
+            raise ValueError("product layer is disabled")
+        draft = self.products.get_draft(draft_id)
+        if (
+            not draft.dataset_release_id
+            or not draft.system_id
+            or not draft.profile_id
+            or not draft.profile_version
+        ):
+            raise ValueError(
+                "Benchmark Release, System, and profile version are required "
+                "before creating an evaluation"
+            )
+        if self.formal_datasets is None:
+            raise ValueError(
+                "formal Dataset Releases are unavailable in this Platform mode"
+            )
+        self.require_active_release(draft.dataset_release_id)
+        benchmark = self.formal_datasets.resolve_native_benchmark(
+            draft.dataset_release_id,
+            case_ids=None if draft.case_ids is None else tuple(draft.case_ids),
+            seed=draft.seed,
+        )
+        connection = self.products.get_connection(draft.connection_id or draft.system_id)
+        if not connection.readiness_is_current:
+            raise ValueError(
+                "selected System must pass a current Worker, generation-model, "
+                "and embedding-model connection test before evaluation"
+            )
+        profile = self.products.profiles.get(draft.profile_id, draft.profile_version)
+        if draft.runtime_model_selection is not None:
+            self._require_current_models(draft.runtime_model_selection)
+        system_identity = self.system_resolver.plan_identity(
+            connection.key,
+            expected_adapter_id=profile.adapter_id,
+            provider=connection.execution_provider,
+            runtime_model_selection=draft.runtime_model_selection,
+        )
+        experiment = canonical_experiment(
+            draft,
+            connection,
+            profile,
+            case_ids=list(benchmark.case_ids),
+            system_config_digest=system_identity.system_config_digest,
+        )
+        plan = self._resolve_plan(experiment, benchmark, system_identity, profile)
+        preview = EvaluationPreview.for_draft(
+            draft,
+            connection,
+            experiment,
+            plan,
+            remote_confirmation_required=self._remote_confirmation_required(
+                experiment, connection, profile
+            ),
+        )
+        return preview, plan, profile
+
+    def _require_current_models(self, frozen: RuntimeModelSelection) -> None:
+        if self.llm is None:
+            raise ValueError("runtime LLM configuration is unavailable")
+        current = self.llm.runtime_model_selection(
+            generation_provider_id=frozen.generation.provider_id,
+            generation_model=frozen.generation.model,
+            embedding_provider_id=frozen.embedding.provider_id,
+            embedding_model=frozen.embedding.model,
+            require_checked_catalogue=True,
+        )
+        if current != frozen:
+            raise ValueError(
+                "selected generation/embedding provider route changed after the "
+                "draft was saved; create or resave a draft from the current catalogue"
+            )
+
+    def _remote_confirmation_required(
+        self, experiment: ExperimentSpec, connection: SystemConnection, profile: SystemProfile
+    ) -> bool:
+        if connection.service_url:
+            return not is_loopback_ollama(connection.service_url)
+        selection = experiment.runtime_model_selection
+        if selection is None:
+            # Classify the host route before the optional Docker bridge translation.
+            endpoint, _ = runtime_endpoint(connection.logical_endpoint_ref, "local")
+            return endpoint is not None and not is_loopback_ollama(endpoint)
+        assert self.llm is not None
+        providers = {provider.provider_id: provider for provider in self.llm.current().providers}
+        roles = [selection.generation]
+        if profile.retrieval_supported:
+            roles.append(selection.embedding)
+        return any(
+            role.provider_kind != "ollama"
+            or not is_loopback_ollama(providers[role.provider_id].endpoint)
+            for role in roles
+        )
+
+    def submit_evaluation(
+        self, draft_id: str, *, preview_digest: str, queue: bool, confirm_remote: bool
+    ) -> tuple[EvaluationSubmission, JobRecord | None, bool]:
+        """Bind admission to the preview of this exact draft and execution plan."""
         self.home_access.standalone()
         if self.products is None:
             raise ValueError("product layer is disabled")
-        with self.configuration_mutation_lock, self.products.submission_transaction():
-            experiment = submission.experiment
-            plan = self.resolve_new_public_experiment(experiment)
+        target_verified = False
+        while True:
+            with self.configuration_mutation_lock:
+                submission = self.products.find_submission(draft_id)
+                if submission is not None:
+                    submission.require_retry(preview_digest, queue=queue)
+                    job = self._submitted_job(submission)
+                    if job is not None or not submission.queue_requested:
+                        return submission, job, True
+                preview, plan, profile = self._resolve_draft_preview(draft_id)
+                preview.require_confirmation(
+                    preview_digest, queue=queue, confirm_remote=confirm_remote
+                )
+                probe = (
+                    None if target_verified else self._query_target_probe(preview.experiment, profile)
+                )
+                if probe is None:
+                    return self._materialize_submission(
+                        draft_id, preview, plan, queue, submission
+                    )
+            # Probe once outside the write reservation. Only a fresh validation
+            # of the very same digest may then publish a Job.
+            probe()
+            target_verified = True
+
+    def _materialize_submission(
+        self,
+        draft_id: str,
+        preview: EvaluationPreview,
+        plan: ResolvedRunPlanV2,
+        queue: bool,
+        submission: EvaluationSubmission | None,
+    ) -> tuple[EvaluationSubmission, JobRecord | None, bool]:
+        assert self.products is not None
+        reference = self.resolved_run_plans.create(plan)
+        self.experiments.create(preview.experiment)
+        if submission is None:
+            submission = EvaluationSubmission(
+                **preview.model_dump(),
+                submission_id=draft_id,
+                draft_id=draft_id,
+                resolved_plan=reference,
+                queue_requested=queue,
+                job_id=self.jobs.idempotent_job_id(draft_id) if queue else None,
+            )
             self.products.create_submission(submission)
-            reference = self.resolved_run_plans.create(plan)
-            self.experiments.create(experiment)
-            if not submission.queue_requested:
-                return None
-            return self._enqueue(experiment, reference, submission.submission_id)
+        elif submission.resolved_plan != reference or submission.experiment != preview.experiment:
+            raise ValueError("incomplete submission no longer matches its frozen inputs")
+        if not submission.queue_requested:
+            return submission, None, False
+        job = self._enqueue(submission.experiment, reference, submission.submission_id)
+        self.supervisor.notify()
+        return submission, job, False
 
     def _enqueue(
         self,

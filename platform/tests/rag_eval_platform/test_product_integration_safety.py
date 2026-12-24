@@ -222,7 +222,7 @@ def test_runtime_model_choices_are_server_resolved_and_frozen_without_endpoints(
         f"/api/v1/product/evaluation-drafts/{created.json()['draft_id']}/preview"
     )
     assert preview.status_code == 200, preview.text
-    model = preview.json()["adapter_config"]["model"]
+    model = preview.json()["experiment"]["adapter_config"]["model"]
     assert model["llm_binding"] == "ollama"
     assert model["llm_model"] == "qwen3:4b-instruct"
     assert model["embedding_model"] == "bge-m3:latest"
