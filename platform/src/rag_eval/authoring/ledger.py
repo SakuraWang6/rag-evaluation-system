@@ -406,7 +406,7 @@ class AuthoringLedger:
                 reason="initialize Authoring Ledger for private DOCX dataset",
             )
             self._append(dataset_path, value)
-            self._event("dataset_initialized", "dataset", dataset.authoring_dataset_id, actor, value.reason)
+            self._event(dataset.authoring_dataset_id, "dataset_initialized", "dataset", dataset.authoring_dataset_id, actor, value.reason)
         documents = self.document_history(dataset.authoring_dataset_id)
         current = documents[-1] if documents else None
         if current and current.source_digest == dataset.source.sha256 and current.canonical_contract_digest == dataset.canonical_contract_digest:
@@ -427,7 +427,7 @@ class AuthoringLedger:
             reason="record analyzed document revision and canonical contract digest",
         )
         self._append(self._document_path(dataset.authoring_dataset_id, revision), value)
-        self._event("document_revision_created", "document", dataset.authoring_dataset_id, actor, value.reason, value.document_revision_id)
+        self._event(dataset.authoring_dataset_id, "document_revision_created", "document", dataset.authoring_dataset_id, actor, value.reason, value.document_revision_id)
 
     def create_case(
         self,
@@ -451,7 +451,7 @@ class AuthoringLedger:
             reason=reason,
         )
         self._append(self._case_path(dataset.authoring_dataset_id, draft.case_id, 1), result)
-        self._event("case_created", TargetKind.CASE, draft.case_id, actor, reason, result.case_revision_id)
+        self._event(dataset.authoring_dataset_id, "case_created", TargetKind.CASE, draft.case_id, actor, reason, result.case_revision_id)
         return result
 
     def revise_case(
@@ -502,7 +502,7 @@ class AuthoringLedger:
             reason=reason,
         )
         self._append(self._gold_path(dataset.authoring_dataset_id, gold_id, 1), result)
-        self._event("gold_created", TargetKind.GOLD, gold_id, actor, reason, result.gold_revision_id)
+        self._event(dataset.authoring_dataset_id, "gold_created", TargetKind.GOLD, gold_id, actor, reason, result.gold_revision_id)
         return result
 
     def revise_gold(
@@ -571,7 +571,7 @@ class AuthoringLedger:
             created_at=self._clock(),
         )
         self._append(self._root(dataset_id) / "reviews" / f"{result.review_id}.json", result)
-        self._event("review_recorded", target_kind, self._entity_id(target), reviewer, decision.value, reviewed_revision_id)
+        self._event(dataset_id, "review_recorded", target_kind, self._entity_id(target), reviewer, decision.value, reviewed_revision_id)
         return result
 
     def mark_reviewed(
@@ -627,7 +627,7 @@ class AuthoringLedger:
             result: CaseRevision | GoldRevision = self._append_case_revision(dataset, target, draft=target.draft, actor=target.actor, reason=reason, lifecycle=LifecycleState.APPROVED)
         else:
             result = self._append_gold_revision(dataset, target, payload=target.payload, actor=target.actor, reason=reason, lifecycle=LifecycleState.APPROVED)
-        self._event("approved", target_kind, self._entity_id(target), approver, reason, result.case_revision_id if isinstance(result, CaseRevision) else result.gold_revision_id)
+        self._event(dataset.authoring_dataset_id, "approved", target_kind, self._entity_id(target), approver, reason, result.case_revision_id if isinstance(result, CaseRevision) else result.gold_revision_id)
         return result
 
     def reject(
@@ -682,7 +682,7 @@ class AuthoringLedger:
             created_at=self._clock(),
         )
         self._append(self._root(dataset.authoring_dataset_id) / "adjudications" / f"{result.adjudication_id}.json", result)
-        self._event("adjudicated", target_kind, self._entity_id(target), adjudicator, comments, revision_id)
+        self._event(dataset.authoring_dataset_id, "adjudicated", target_kind, self._entity_id(target), adjudicator, comments, revision_id)
         return result
 
     def approve_adjudication(
@@ -732,7 +732,7 @@ class AuthoringLedger:
             created_at=self._clock(),
         )
         self._append(self._root(dataset.authoring_dataset_id) / "invalidations" / f"{invalidation.invalidation_id}.json", invalidation)
-        self._event("invalidated", target_kind, self._entity_id(target), actor, reason, resulting_id)
+        self._event(dataset.authoring_dataset_id, "invalidated", target_kind, self._entity_id(target), actor, reason, resulting_id)
         return result
 
     def supersede_gold(
@@ -761,7 +761,7 @@ class AuthoringLedger:
             created_at=self._clock(),
         )
         self._append(self._root(dataset.authoring_dataset_id) / "supersessions" / f"{record.supersession_id}.json", record)
-        self._event("superseded", TargetKind.GOLD, gold_id, actor, reason, successor.gold_revision_id)
+        self._event(dataset.authoring_dataset_id, "superseded", TargetKind.GOLD, gold_id, actor, reason, successor.gold_revision_id)
         return successor
 
     def freeze_release(
@@ -808,9 +808,9 @@ class AuthoringLedger:
             frozen_cases.append(frozen_case)
             frozen_gold.append(frozen_gold_item)
             if frozen_case is not case:
-                self._event("frozen", TargetKind.CASE, case_id, actor, reason, frozen_case_id)
+                self._event(dataset.authoring_dataset_id, "frozen", TargetKind.CASE, case_id, actor, reason, frozen_case_id)
             if frozen_gold_item is not gold:
-                self._event("frozen", TargetKind.GOLD, gold.gold_id, actor, reason, frozen_gold_item.gold_revision_id)
+                self._event(dataset.authoring_dataset_id, "frozen", TargetKind.GOLD, gold.gold_id, actor, reason, frozen_gold_item.gold_revision_id)
         result = AuthoringRelease(
             ledger_release_id=f"ledger-{safe_id(release_id)}",
             dataset_id=dataset.authoring_dataset_id,
@@ -821,7 +821,7 @@ class AuthoringLedger:
             created_at=self._clock(),
         )
         self._append(path, result)
-        self._event("release_frozen", "release", result.ledger_release_id, actor, reason)
+        self._event(dataset.authoring_dataset_id, "release_frozen", "release", result.ledger_release_id, actor, reason)
         return result
 
     def case_history(self, dataset_id: str, case_id: str) -> list[CaseRevision]:
@@ -1088,7 +1088,7 @@ class AuthoringLedger:
             reason=reason,
         )
         self._append(self._case_path(dataset.authoring_dataset_id, current.case_id, revision), result)
-        self._event("case_revision_created", TargetKind.CASE, current.case_id, actor, reason, result.case_revision_id)
+        self._event(dataset.authoring_dataset_id, "case_revision_created", TargetKind.CASE, current.case_id, actor, reason, result.case_revision_id)
         return result
 
     def _append_gold_revision(self, dataset: AuthoringDataset, current: GoldRevision, *, payload: GoldPayload, actor: str, reason: str, lifecycle: LifecycleState, case_revision: CaseRevision | None = None) -> GoldRevision:
@@ -1109,7 +1109,7 @@ class AuthoringLedger:
             reason=reason,
         )
         self._append(self._gold_path(dataset.authoring_dataset_id, current.gold_id, revision), result)
-        self._event("gold_revision_created", TargetKind.GOLD, current.gold_id, actor, reason, result.gold_revision_id)
+        self._event(dataset.authoring_dataset_id, "gold_revision_created", TargetKind.GOLD, current.gold_id, actor, reason, result.gold_revision_id)
         return result
 
     def _revision_by_id(self, dataset_id: str, target_kind: TargetKind, revision_id: str) -> CaseRevision | GoldRevision:
@@ -1126,7 +1126,6 @@ class AuthoringLedger:
         return value.case_id if isinstance(value, CaseRevision) else value.gold_id
 
     def _root(self, dataset_id: str) -> Path:
-        self._active_dataset_id = dataset_id
         root = self.store.workspace(dataset_id) / "ledger"
         for name in ("documents", "cases", "gold", "reviews", "adjudications", "approvals", "invalidations", "supersessions", "releases", "events"):
             (root / name).mkdir(parents=True, exist_ok=True)
@@ -1150,7 +1149,16 @@ class AuthoringLedger:
             raise LedgerError(f"immutable ledger path already exists: {path.name}")
         atomic_write_json(path, value.model_dump(mode="json"))
 
-    def _event(self, event_type: str, target_kind: TargetKind | Literal["dataset", "document", "release"], entity_id: str, actor: str, reason: str, revision_id: str | None = None) -> LedgerEvent:
+    def _event(
+        self,
+        dataset_id: str,
+        event_type: str,
+        target_kind: TargetKind | Literal["dataset", "document", "release"],
+        entity_id: str,
+        actor: str,
+        reason: str,
+        revision_id: str | None = None,
+    ) -> LedgerEvent:
         value = LedgerEvent(
             event_id=f"event-{self._new_id()}",
             event_type=event_type,
@@ -1161,10 +1169,5 @@ class AuthoringLedger:
             reason=reason,
             created_at=self._clock(),
         )
-        self._append(self._root_from_entity(entity_id) / "events" / f"{value.event_id}.json", value)
+        self._append(self._root(dataset_id) / "events" / f"{value.event_id}.json", value)
         return value
-
-    def _root_from_entity(self, entity_id: str) -> Path:
-        if not hasattr(self, "_active_dataset_id"):
-            raise LedgerError("ledger event lacks an active dataset context")
-        return self._root(getattr(self, "_active_dataset_id"))

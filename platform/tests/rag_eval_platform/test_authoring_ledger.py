@@ -1,12 +1,11 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
-
 from rag_eval.authoring.ledger import (
-    ActorRole,
     AuthoringOrigin,
     CaseDraft,
     EvidenceDependency,
@@ -23,8 +22,14 @@ from rag_eval.authoring.ledger import (
     TargetKind,
     TrustLevel,
 )
-from rag_eval.authoring.models import AnswerEvidenceCandidate, CandidateEvidence, CandidateState, DiscoveryMethod
+from rag_eval.authoring.models import (
+    AnswerEvidenceCandidate,
+    CandidateEvidence,
+    CandidateState,
+    DiscoveryMethod,
+)
 from rag_eval.authoring.service import AuthoringService
+
 from tests.rag_eval_platform.test_authoring import mini_docx, verified_quality_decision
 
 
@@ -392,3 +397,26 @@ def test_docx_authoring_freezes_the_native_benchmark_ledger(tmp_path: Path) -> N
             / "reference-datasets"
         ).glob("*.json")
     )
+
+
+def test_ledger_read_in_another_workspace_cannot_redirect_audit_events(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, source, ledger = _dataset(tmp_path)
+    other = service.analyze(
+        service.upload_docx(filename="other.docx", payload=mini_docx()).authoring_dataset_id
+    )
+    replace = os.replace
+
+    def interleaved_read(src, dest):
+        replace(src, dest)
+        if dest.parent.name == "case-a":
+            ledger.list_events(other.authoring_dataset_id)
+
+    monkeypatch.setattr(os, "replace", interleaved_read)
+    revision = ledger.create_case(
+        source, draft=_draft(source, "case-a"), actor="author", reason="new question"
+    )
+    assert [event.entity_id for event in ledger.list_events(source.authoring_dataset_id)
+            if event.revision_id == revision.case_revision_id] == ["case-a"]
+    assert not any(event.entity_id == "case-a" for event in ledger.list_events(other.authoring_dataset_id))
