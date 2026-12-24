@@ -61,6 +61,8 @@ export RAG_EVAL_ADAPTER_MANIFEST_DIR="$PWD/platform/examples/adapters"
 4. **在目标仓库改进。** 将改动提交为 B，在另一个环境安装 B。为 B 保存独立的 `connection_id` 并测试连接，保留 A 的绑定。保持平台、适配器、基准和无关参数一致，再创建新评测。
 5. **按题复测。** 复用原题集、种子、重复次数和模型配置。检查运行时身份与指标可用性，比较同题得失。用独立的保留文档验证收益，避免把针对已知题库的调优当成普遍改善。
 
+**复核时分开判断正确性和支持度。** 例如回答为 `42 ms`，但本次生成所用的上下文没有记录。人工仍可对照标准答案复核数值。只有完整记录了非空上下文，且每一项正文可读，才能判断这次回答是否有依据。参见[工作台与复核接口](platform/docs/QUICK_START.md#回答复核)和[报告分母](docs/design/02-evaluation.md#回答支持度的裁决依据)。
+
 LightRAG 与 RAG-Anything 适配器会在安装包提供 Git 提交元数据时记录完整提交号。普通发行包可能只有版本号，已有服务的远端版本和索引也可能无法核实。请保留部署记录、镜像摘要或安装清单。平台不会扫描目标仓库的分支、工作树或未提交修改。详见[版本复测指南](platform/docs/QUICK_START.md#按提交复测)。
 
 ## 架构与边界
@@ -133,7 +135,7 @@ flowchart TD
 - [合成校准](docs/research/HOLDOUT.md#合成校准与功效限制)在两个零均值、每域 8 文档且存在罕见大幅下降的模拟领域中复现了旧方法的误判。400 批里有 73 批被判为两域都改善。新方法在这 400 批中没有误判，代价是小样本下检出改善更难。
 - [早期回顾性实验](adapters/lightrag/docs/historical-experiments.md)在一份已知文档的 42 道可回答题上观察到 +7.14 个百分点。经过事后 Gold 清理，四项比较经 Holm 校正后的 p 值均为 1。
 - [原生验收](docs/ROADMAP.md#2026-12-24-开发验收记录)使用 LightRAG `27c656d4`、合成文档和模拟上游，核对索引共享、两种向量维度和调用账本。当前锁定镜像只覆盖 `naive` 模式。[本机 BGE-M3 验收](control-plane/README.md#本机-bge-m3-集成验收)另行记录。
-- [#16 后端实测](benchmarks/README.md)在 Apple M4、10 vCPU、11.73 GiB 的 Linux 容器环境运行，每次模拟调用增加 150 ms。4 任务共 20 题次，3 轮冷缓存批次耗时中位数从串行 17.893 秒降到并发 6.038 秒（2.963 倍）。[独立复跑](benchmarks/reproduction.json)提速 2.916 倍。两轮共 6 次中断恢复均无已完成题次重放，每次另有两次建库嵌入。用 `python3 benchmarks/report.py` 复算[原始测量汇总](benchmarks/measurements.json)，用 `python3 benchmarks/run.py` 独立重跑。结果仅适用于本机模拟负载。
+- [#16 后端实测](benchmarks/README.md)在 Apple M4、10 vCPU、11.73 GiB 的 Linux 容器环境运行，每次模拟调用增加 150 ms。4 任务共 20 题次，3 轮冷缓存批次耗时中位数从串行 19.639 秒降到并发 8.493 秒（2.312 倍）。[独立复跑](benchmarks/reproduction.json)提速 2.915 倍。两轮共 6 次中断恢复均无已完成题次重放，每次另有两次建库嵌入。用 `python3 benchmarks/report.py` 复算[原始测量汇总](benchmarks/measurements.json)，用 `python3 benchmarks/run.py` 独立重跑。结果仅适用于本机模拟负载。
 
 ## 代码导航
 
