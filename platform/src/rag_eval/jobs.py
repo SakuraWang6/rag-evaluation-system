@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import subprocess
-import threading
 import uuid
+from collections.abc import Iterator
+from concurrent.futures import CancelledError
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
@@ -13,7 +15,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from rag_eval.contracts.run import ExperimentSpec
 from rag_eval.runs.plans import ResolvedRunPlanReferenceV2
-from rag_eval.storage.atomic import atomic_write_json
+from rag_eval.runs.records import RunRecordStateV2, RunRecordStoreV2, RunRecordV2
+from rag_eval.storage.atomic import atomic_write_json, exclusive_writer
 from rag_eval.storage.ids import safe_id
 from rag_eval.worker.process import terminate_process_group
 
@@ -51,6 +54,14 @@ class JobRecord(BaseModel):
     execution_provider: str = Field(min_length=1)
     error: str | None = None
 
+    def matches_run(self, record: RunRecordV2) -> bool:
+        return (
+            self.run_id == record.run_id
+            and self.experiment.experiment_id == record.experiment_id
+            and self.resolved_plan_path == record.resolved_plan_path
+            and self.resolved_plan_digest == record.resolved_plan_digest
+        )
+
 
 _TRANSITIONS: dict[JobStatus, set[JobStatus]] = {
     JobStatus.QUEUED: {JobStatus.RUNNING, JobStatus.CANCELLED},
@@ -62,6 +73,7 @@ _TRANSITIONS: dict[JobStatus, set[JobStatus]] = {
     },
     JobStatus.CANCELLING: {
         JobStatus.CANCELLED,
+        JobStatus.COMPLETED,
         JobStatus.FAILED,
         JobStatus.INTERRUPTED,
     },
@@ -73,10 +85,11 @@ _TRANSITIONS: dict[JobStatus, set[JobStatus]] = {
 
 
 class JobStore:
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, run_records: RunRecordStoreV2 | None = None) -> None:
         self.root = root
+        self.run_records = run_records
         self.root.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.RLock()
+        self._writer = root / ".jobs.lock"
 
     @staticmethod
     def idempotent_job_id(idempotency_key: str) -> str:
@@ -106,7 +119,7 @@ class JobStore:
             updated_at=now,
             execution_provider=execution_provider,
         )
-        with self._lock:
+        with exclusive_writer(self._writer):
             self._write(record)
         return record
 
@@ -126,7 +139,7 @@ class JobStore:
         original Job, including its terminal result.
         """
 
-        with self._lock:
+        with exclusive_writer(self._writer):
             durable_job_id = (
                 self.idempotent_job_id(idempotency_key)
                 if idempotency_key is not None
@@ -195,7 +208,7 @@ class JobStore:
         worker_pid: int | None = None,
         error: str | None = None,
     ) -> JobRecord:
-        with self._lock:
+        with exclusive_writer(self._writer):
             current = self.get(job_id)
             if status not in _TRANSITIONS[current.status]:
                 raise ValueError(f"invalid job transition: {current.status} -> {status}")
@@ -213,8 +226,8 @@ class JobStore:
             self._write(updated)
             return updated
 
-    def update_worker(self, job_id: str, *, run_id: str, worker_pid: int) -> JobRecord:
-        with self._lock:
+    def update_worker(self, job_id: str, *, run_id: str, worker_pid: int | None) -> JobRecord:
+        with exclusive_writer(self._writer):
             current = self.get(job_id)
             if current.status not in {JobStatus.RUNNING, JobStatus.CANCELLING}:
                 raise ValueError("worker metadata can be attached only to an active job")
@@ -229,21 +242,77 @@ class JobStore:
             return updated
 
     def claim_next(self) -> JobRecord | None:
-        with self._lock:
+        with exclusive_writer(self._writer):
             queued = [job for job in self.list() if job.status == JobStatus.QUEUED]
             if not queued:
                 return None
             selected = min(queued, key=lambda job: (job.created_at, job.job_id))
             return self.transition(selected.job_id, JobStatus.RUNNING)
 
+    @contextmanager
+    def publication(self, job_id: str) -> Iterator[None]:
+        """Serialize the last cancellation check and rename, excluding staging."""
+        with exclusive_writer(self._writer):
+            job = self.get(job_id)
+            if job.status == JobStatus.CANCELLING:
+                raise CancelledError
+            if job.status != JobStatus.RUNNING:
+                raise ValueError("only a running Job may publish an Artifact")
+            yield
+
     def request_cancel(self, job_id: str) -> JobRecord:
-        with self._lock:
+        with exclusive_writer(self._writer):
             job = self.get(job_id)
             if job.status == JobStatus.QUEUED:
                 return self.transition(job_id, JobStatus.CANCELLED)
             if job.status == JobStatus.RUNNING:
+                resolved = self._resolve_run(job)
+                if resolved is not None:
+                    return resolved
                 return self.transition(job_id, JobStatus.CANCELLING)
             return job
+
+    def _resolve_run(self, job: JobRecord) -> JobRecord | None:
+        if not job.run_id or self.run_records is None:
+            return None
+        try:
+            if not job.matches_run(self.run_records.get(job.run_id)):
+                raise ValueError("published Run does not belong to this Job")
+            record = self.run_records.reconcile_publication(job.run_id)
+        except (ValueError, OSError) as exc:
+            return self.transition(job.job_id, JobStatus.FAILED, error=str(exc))
+        if record.state == RunRecordStateV2.COMPLETED:
+            return self.transition(job.job_id, JobStatus.COMPLETED)
+        if record.state == RunRecordStateV2.FAILED:
+            return self.transition(job.job_id, JobStatus.FAILED, error=record.execution_error)
+        if job.status == JobStatus.CANCELLING:
+            if record.state != RunRecordStateV2.CANCELLED:
+                self.run_records.mark_cancelled(job.run_id)
+            return self.transition(job.job_id, JobStatus.CANCELLED)
+        return None
+
+    def complete(self, job_id: str, run_id: str) -> JobRecord:
+        with exclusive_writer(self._writer):
+            job = self.get(job_id)
+            if job.status == JobStatus.COMPLETED and job.run_id == run_id:
+                return job
+            return self.transition(job_id, JobStatus.COMPLETED, run_id=run_id)
+
+    def resolve_error(self, job_id: str, error: str) -> JobRecord:
+        """An exception can be a lost acknowledgement of a durable completion."""
+        with exclusive_writer(self._writer):
+            job = self.get(job_id)
+            if job.status in TERMINAL_JOB_STATUSES:
+                return job
+            return self._finish_stopped(job, JobStatus.FAILED, error)
+
+    def _finish_stopped(self, job: JobRecord, fallback: JobStatus, error: str) -> JobRecord:
+        resolved = self._resolve_run(job)
+        if resolved is not None:
+            return resolved
+        if job.status == JobStatus.CANCELLING:
+            return self.transition(job.job_id, JobStatus.CANCELLED)
+        return self.transition(job.job_id, fallback, error=error)
 
     def recover(self) -> list[JobRecord]:
         recovered: list[JobRecord] = []
@@ -252,13 +321,17 @@ class JobStore:
                 continue
             if job.worker_pid is not None:
                 terminate_verified_worker(job.worker_pid, job.run_id)
-            recovered.append(
-                self.transition(
-                    job.job_id,
-                    JobStatus.INTERRUPTED,
-                    error="supervisor restarted while job was active",
+            with exclusive_writer(self._writer):
+                current = self.get(job.job_id)
+                if current.status in TERMINAL_JOB_STATUSES:
+                    continue
+                recovered.append(
+                    self._finish_stopped(
+                        current,
+                        JobStatus.INTERRUPTED,
+                        "supervisor restarted while job was active",
+                    )
                 )
-            )
         return recovered
 
     def _write(self, record: JobRecord) -> None:

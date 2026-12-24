@@ -7,6 +7,7 @@ import json
 import shutil
 import tempfile
 from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -118,6 +119,7 @@ class ArtifactWriter:
         ingestion_receipts: tuple[IngestionReceiptV2, ...] | None = None,
         adapter_field_digests: dict[str, str] | None = None,
         before_commit: Callable[[ArtifactV2Reader], None] | None = None,
+        commit_guard: AbstractContextManager[None] | None = None,
     ) -> RunArtifactManifestV2:
         if not cases:
             raise ValueError("Artifact 2.0 requires at least one case execution")
@@ -154,7 +156,8 @@ class ArtifactWriter:
                 )
             if before_commit is not None:
                 before_commit(ArtifactV2Reader(staging))
-            staging.replace(self.destination)
+            with commit_guard if commit_guard is not None else nullcontext():
+                staging.replace(self.destination)
             return manifest
         finally:
             if staging.exists():

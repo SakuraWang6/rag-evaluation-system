@@ -50,7 +50,9 @@ class JobSupervisor:
                 raise RuntimeError("supervisor is already running")
             self._stop.clear()
             self._wake.clear()
-            self.jobs.recover()
+            for recovered in self.jobs.recover():
+                if recovered.status == JobStatus.COMPLETED and recovered.run_id:
+                    self._notify_completed(recovered.run_id)
             thread = threading.Thread(
                 target=self._loop, name="rag-eval-supervisor", daemon=True
             )
@@ -115,7 +117,7 @@ class JobSupervisor:
             def cancelled() -> bool:
                 return self.jobs.get(job.job_id).status == JobStatus.CANCELLING
 
-            def worker_started(run_id: str, pid: int) -> None:
+            def worker_started(run_id: str, pid: int | None) -> None:
                 self.jobs.update_worker(job.job_id, run_id=run_id, worker_pid=pid)
 
             executor = RunExecutor(
@@ -129,17 +131,14 @@ class JobSupervisor:
                 resolved.command,
                 cancelled=cancelled,
                 worker_started=worker_started,
+                commit_guard=self.jobs.publication(job.job_id),
                 resolved_plan=plan,
                 resolved_plan_reference=ResolvedRunPlanReferenceV2(
                     path=job.resolved_plan_path,
                     digest=job.resolved_plan_digest,
                 ),
             )
-            current = self.jobs.get(job.job_id)
-            if (
-                record.state == RunRecordStateV2.CANCELLED
-                or current.status == JobStatus.CANCELLING
-            ):
+            if record.state == RunRecordStateV2.CANCELLED:
                 self.jobs.transition(
                     job.job_id, JobStatus.CANCELLED, run_id=record.run_id
                 )
@@ -148,31 +147,24 @@ class JobSupervisor:
                     raise ValueError(
                         "executor returned without a completed RunRecordV2"
                     )
-                self.jobs.transition(
-                    job.job_id, JobStatus.COMPLETED, run_id=record.run_id
-                )
-                if self.on_run_completed is not None:
-                    # Semantic review is scheduled only after the immutable
-                    # Run and its job are complete. The callback must return
-                    # quickly (it owns any background model work), so a slow
-                    # local LLM cannot block the single-writer supervisor.
-                    try:
-                        self.on_run_completed(record.run_id)
-                    except Exception:  # pragma: no cover - defensive callback boundary
-                        logger.exception(
-                            "could not schedule post-run review for %s",
-                            record.run_id,
-                        )
+                self.jobs.complete(job.job_id, record.run_id)
+                self._notify_completed(record.run_id)
         except Exception as exc:
-            current = self.jobs.get(job.job_id)
-            target = (
-                JobStatus.CANCELLED
-                if current.status == JobStatus.CANCELLING
-                else JobStatus.FAILED
-            )
-            self.jobs.transition(job.job_id, target, error=str(exc) or type(exc).__name__)
-            logger.exception("RAG evaluation job %s failed", job.job_id)
+            resolved = self.jobs.resolve_error(job.job_id, str(exc) or type(exc).__name__)
+            if resolved.status == JobStatus.COMPLETED and resolved.run_id:
+                self._notify_completed(resolved.run_id)
+            elif resolved.status == JobStatus.FAILED:
+                logger.exception("RAG evaluation job %s failed", job.job_id)
         return True
+
+    def _notify_completed(self, run_id: str) -> None:
+        """Review scheduling follows the durable Job and never retries execution."""
+        if self.on_run_completed is None:
+            return
+        try:
+            self.on_run_completed(run_id)
+        except Exception:
+            logger.exception("could not schedule post-run review for %s", run_id)
 
     def _loop(self) -> None:
         while not self._stop.is_set():

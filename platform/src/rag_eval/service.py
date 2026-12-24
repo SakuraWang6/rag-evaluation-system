@@ -107,7 +107,6 @@ class PlatformService:
             if self.product_enabled
             else None
         )
-        self.jobs = JobStore(paths.jobs)
         # Admission and editable runtime configuration share this lock.  It
         # closes the race where a save observes no active Job while a queue
         # operation is simultaneously freezing the prior System/LLM route.
@@ -118,6 +117,7 @@ class PlatformService:
             paths.runs,
             self.resolved_run_plans,
         )
+        self.jobs = JobStore(paths.jobs, self.run_records)
         self.systems = SystemRegistry(paths.systems)
         self.llm = LLMConfigurationService(paths.llm_configuration) if self.product_enabled else None
         self.semantic_reviewer = (

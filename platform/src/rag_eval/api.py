@@ -1939,7 +1939,7 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.post("/api/v1/jobs/{job_id}/cancel")
-    async def cancel_job(job_id: str) -> dict[str, Any]:
+    def cancel_job(job_id: str) -> dict[str, Any]:
         try:
             record = service.jobs.request_cancel(job_id)
         except (OSError, ValueError) as exc:

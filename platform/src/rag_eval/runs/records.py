@@ -306,12 +306,32 @@ class RunRecordStoreV2:
             self._write(updated)
             return updated
 
+    def has_publication(self, run_id: str) -> bool:
+        return (self._run_directory(run_id) / ARTIFACT_V2_DIRECTORY).exists()
+
+    def reconcile_publication(self, run_id: str) -> RunRecordV2:
+        """Verify a recovered commit, including an already-persisted receipt."""
+        with self._lock:
+            record = self.get(run_id)
+            if (
+                record.state != RunRecordStateV2.COMPLETED
+                and not self.has_publication(run_id)
+            ):
+                return record
+            try:
+                return self.mark_completed(run_id)
+            except ValueError as exc:
+                if record.state == RunRecordStateV2.RUNNING:
+                    return self.mark_failed(run_id, error=str(exc))
+                raise
+
     def mark_completed(self, run_id: str) -> RunRecordV2:
         """Verify the published Artifact before exposing a completed Run."""
 
         with self._lock:
             current = self.get(run_id)
-            self._require_state(current, RunRecordStateV2.RUNNING)
+            if current.state != RunRecordStateV2.COMPLETED:
+                self._require_state(current, RunRecordStateV2.RUNNING)
             reader = ArtifactV2Reader(self._run_directory(run_id) / ARTIFACT_V2_DIRECTORY)
             verification = reader.verify()
             if not verification.valid:
@@ -340,6 +360,13 @@ class RunRecordStoreV2:
                 raise ValueError("RUNNING Run is missing its start timestamp")
             if manifest.started_at != current.started_at:
                 raise ValueError("Artifact 2.0 start time differs from RunRecordV2")
+            if current.state == RunRecordStateV2.COMPLETED:
+                if (
+                    current.artifact_digest != manifest.artifact_digest
+                    or current.completed_at != manifest.completed_at
+                ):
+                    raise ValueError("Artifact 2.0 differs from the completed Run")
+                return current
             updated = current.model_copy(
                 update={
                     "state": RunRecordStateV2.COMPLETED,

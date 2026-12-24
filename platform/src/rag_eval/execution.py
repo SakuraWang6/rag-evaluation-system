@@ -6,6 +6,8 @@ import hashlib
 import shutil
 import uuid
 from collections.abc import Callable, Mapping
+from concurrent.futures import CancelledError
+from contextlib import AbstractContextManager
 from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
@@ -97,7 +99,8 @@ class RunExecutor:
         *,
         run_id: str | None = None,
         cancelled: Callable[[], bool] | None = None,
-        worker_started: Callable[[str, int], None] | None = None,
+        worker_started: Callable[[str, int | None], None] | None = None,
+        commit_guard: AbstractContextManager[None] | None = None,
         resolved_plan: ResolvedRunPlanV2 | None = None,
         resolved_plan_reference: ResolvedRunPlanReferenceV2 | None = None,
         index_registration: IndexRegistration | None = None,
@@ -209,7 +212,7 @@ class RunExecutor:
                 watcher: Thread | None = None
                 try:
                     client = handle.client
-                    if worker_started and handle.worker_pid is not None:
+                    if worker_started is not None:
                         worker_started(run_id, handle.worker_pid)
                     watcher = Thread(
                         target=watch_cancellation,
@@ -396,6 +399,7 @@ class RunExecutor:
                 ingestion_receipts=tuple(ingestion_receipts),
                 adapter_field_digests=adapter_field_digests(resolved_adapter_config, effective),
                 before_commit=managed.authorize_commit if managed else None,
+                commit_guard=commit_guard,
             )
             # The store verifies the atomically published Artifact and its
             # immutable plan binding before exposing COMPLETED.
@@ -405,9 +409,14 @@ class RunExecutor:
                 # Lost authority or a lost callback must not irreversibly
                 # terminate a recoverable managed Run.
                 raise
+            if self.run_records.has_publication(run_id):
+                # A filesystem acknowledgement can fail after the rename.
+                return self.run_records.mark_completed(run_id)
             try:
                 if cancelled():
-                    self.run_records.mark_cancelled(run_id)
+                    record = self.run_records.mark_cancelled(run_id)
+                    if isinstance(exc, CancelledError):
+                        return record
                 else:
                     self.run_records.mark_failed(
                         run_id,
