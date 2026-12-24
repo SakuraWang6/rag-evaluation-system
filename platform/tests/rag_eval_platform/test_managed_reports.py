@@ -817,6 +817,7 @@ def _observed_decision(
     status="completed",
     completeness=ObservationCompleteness.COMPLETE,
     review=None,
+    execution="verified",
 ):
     def ledger(run, case, rep, *, human=None, **_):
         return SimpleNamespace(
@@ -837,7 +838,7 @@ def _observed_decision(
     dispatch = SimpleNamespace(authorization=DIGEST, expected={})
     trace = SimpleNamespace(
         answer=SimpleNamespace(
-            observation_status=ObservationStatus.OBSERVED, completeness=completeness
+            observation_status=ObservationStatus.OBSERVED, completeness=completeness, content="25%"
         ),
         final_context=SimpleNamespace(observation_status=ObservationStatus.OBSERVED),
     )
@@ -850,13 +851,53 @@ def _observed_decision(
         answer_judgment=SimpleNamespace(value=row.verdict),
         evidence_judgment=EvaluationEngine._evidence_judgment(evaluation),
         gold_answer=SimpleNamespace(kind="abstain" if review else "text"),
-        adapter_result=SimpleNamespace(trace=trace),
+        adapter_result=SimpleNamespace(
+            trace=trace, adapter_id="lightrag",
+            telemetry={"query_execution": execution} if execution else {},
+        ),
     )
     with monkeypatch.context() as artifacts:
         artifacts.setattr(reports, "artifact_digest", lambda _: DIGEST)
         artifacts.setattr(reports, "_observed_view", lambda *_: {})
         artifacts.setattr(reports.attribution, "observe", lambda *_: None)
         return _decision(service, pin, case, dispatch, None)
+
+
+@pytest.mark.parametrize("execution", ["verified", "conflict", "unverified", None])
+def test_native_controls_gate_pairing_independently_of_evidence_observation(
+    freeze_pair, monkeypatch, execution
+):
+    batch, rows = _paired_study("AB")
+    row = rows[5]
+    rows[5] = _observed_decision(
+        monkeypatch, batch.runs[1], row, None, execution=execution
+    )
+    result = freeze_pair(batch, rows)
+    first, second = result["domains"]
+    rule = first["inference"]
+    assert first["planned"] == 40
+    assert first["arms"][1]["evidence_observation_rate"] == 39 / 40
+    if execution == "verified":
+        assert not rows[5].failed and rows[5].verdict == "correct"
+        assert rows[5].evidence_result == "unlocalized"
+        assert first["paired"] == 40 and not first["missing"]
+        assert result["comparison_eligible"]
+        assert result["classification"] == "CONFIRMATORY"
+        assert rule["status"] == "ESTIMATED"
+    else:
+        code = f"QUERY_EXECUTION_{(execution or 'unverified').upper()}"
+        assert rows[5].failed and rows[5].verdict == "unavailable"
+        assert rows[5].evidence_result == "execution_failed"
+        assert first["paired"] == 39 and first["missing"] == 1
+        assert first["delta"] is None
+        assert not result["comparison_eligible"]
+        assert result["classification"] == "EXPLORATORY"
+        assert rule["status"] == second["inference"]["status"] == "DESCRIPTIVE"
+        assert code in rule["reasons"] and code not in second["inference"]["reasons"]
+        controls = dict.fromkeys((pin.member_id for pin in batch.runs), True)
+        assert _classification(
+            None, batch, rows, result["domains"], controls=controls
+        ) == "EXPLORATORY"
 
 
 @pytest.mark.parametrize(

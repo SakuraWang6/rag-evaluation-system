@@ -64,6 +64,15 @@ class _EmptyIndexClient(_NativeClient):
         )
 
 
+def _query_spec():
+    return _strict_spec().model_copy(
+        update={
+            "controlled_factors": ["query.retrieval_candidate_k"],
+            "treatment_factors": ["query.final_context_k"],
+        }
+    )
+
+
 def _completed_pair(service, benchmark, spec):
     service.systems.register(
         SystemRegistration(
@@ -77,7 +86,8 @@ def _completed_pair(service, benchmark, spec):
         _EmptyIndexClient(benchmark.canonical_snapshot)
     )
     command = service.system_resolver.resolve("fake-rag").command
-    for name in spec.experiment_ids:
+    for i, name in enumerate(spec.experiment_ids):
+        context_k = 3 + i if "query.final_context_k" in spec.treatment_factors else 3
         experiment = ExperimentSpec(
             experiment_id=name,
             dataset_release_id=benchmark.release_id,
@@ -91,7 +101,7 @@ def _completed_pair(service, benchmark, spec):
             query_config={
                 "generate_answer": True,
                 "retrieval_candidate_k": 5,
-                "final_context_k": 3,
+                "final_context_k": context_k,
                 "max_context_tokens": 2048,
                 "generation_options": {},
             },
@@ -125,7 +135,7 @@ def test_late_family_review_changes_strict_eligibility_but_preserves_runs(
     benchmark = service.formal_datasets.resolve_native_benchmark(
         dev.members[0].release_id
     )
-    spec = _strict_spec()
+    spec = _query_spec()
     ids = spec.experiment_ids
     _completed_pair(service, benchmark, spec)
     original = [service.run_history.artifact_reader(key).manifest() for key in ids]

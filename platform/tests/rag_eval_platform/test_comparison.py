@@ -218,11 +218,12 @@ def _strict_summary(run: ArtifactComparisonRunV2) -> dict[str, Any]:
     )
     return {
         **_summary(run),
+        "query_execution_issues": [],
         "ingestion_receipts": [receipt.model_dump(mode="json")],
     }
 
 
-def test_strict_artifact_v2_comparison_accepts_frozen_experiments_and_plans(
+def test_strict_replicates_are_comparable_without_a_winner(
     tmp_path: Path,
 ) -> None:
     runs = _runs(tmp_path)
@@ -234,7 +235,47 @@ def test_strict_artifact_v2_comparison_accepts_frozen_experiments_and_plans(
     )
 
     assert decision.compatible is True
-    assert decision.may_declare_winner is True
+    assert not decision.may_declare_winner
+    assert all(
+        item.comparable and not item.winner_eligible
+        for item in decision.metric_decisions
+    )
+
+
+@pytest.mark.parametrize(
+    ("versions", "eligible"),
+    [
+        (["1.0", "2.0"], True),
+        (["1.0", "1.0"], False),
+        (["1.0", "unknown"], False),
+        (["1.0", None], False),
+    ],
+)
+def test_system_digest_contrast_requires_observed_versions(
+    tmp_path, versions, eligible
+):
+    spec = _strict_spec().model_copy(
+        update={"treatment_factors": ["system.system_config_digest"]}
+    )
+    runs = _runs(tmp_path, spec)
+    candidate = runs[1]
+    system = candidate.plan.system.model_copy(
+        update={"system_config_digest": digest_json("other executable")}
+    )
+    runs[1] = _run(
+        candidate.plan.model_copy(update={"system": system}),
+        candidate.run_id,
+        candidate.record.experiment_id,
+        spec,
+    )
+    summaries = {run.run_id: _strict_summary(run) for run in runs}
+    for run, version in zip(runs, versions, strict=True):
+        if version:
+            summaries[run.run_id]["system_versions"] = [version]
+    result = validate_artifact_comparison_v2(
+        runs, ComparisonTier.STRICT_CONTROLLED, summaries=summaries, spec=spec
+    )
+    assert result.compatible == result.may_declare_winner == eligible, result.reasons
 
 
 def _policy_pair(

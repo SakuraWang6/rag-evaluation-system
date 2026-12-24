@@ -7,7 +7,11 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from rag_eval.adapters.treatments import applied_value, distinct_values
+from rag_eval.adapters.treatments import (
+    applied_value,
+    distinct_values,
+    is_pinned_version,
+)
 from rag_eval.artifact_contract import artifact_digest
 from rag_eval.contracts.native import IngestionReceiptV2
 from rag_eval.contracts.research import ComparisonSpec
@@ -19,6 +23,7 @@ from rag_eval.runs.records import RunRecordStateV2, RunRecordV2
 if TYPE_CHECKING:
     from rag_eval.service import PlatformService
 
+_VERSION_FACTOR = "system.system_config_digest"
 _CONTEXT_FIELDS = frozenset({"context_policy", "protected_text_tokens"})
 _TOKEN_FIELDS = frozenset(
     {
@@ -319,20 +324,51 @@ def _check_adapter_evidence(
     )
     if "adapter" in spec.treatment_factors or "configuration_digest" in treatments:
         reasons.append("a policy comparison must declare individual adapter fields")
+    versions = [summaries.get(run.run_id, {}).get("system_versions") for run in runs]
+    if _VERSION_FACTOR not in spec.treatment_factors and any(
+        value != versions[0] for value in versions[1:]
+    ):
+        reasons.append("undeclared treatment/config drift: measured system version")
     for factor in spec.treatment_factors:
-        if factor == "query":
-            reasons.append("a policy comparison must declare individual query fields")
+        if factor == "adapter" or factor.startswith("adapter."):
+            continue
+        values = [lookup_factor(config, factor) for config in plan_configs]
+        if any(value is _MISSING or value is None for value in values):
+            reasons.append(f"missing frozen treatment: {factor}")
         elif factor.startswith("query."):
-            values = [lookup_factor(config, factor) for config in plan_configs]
-            if any(v is _MISSING for v in values) or not _applied_contrast(
-                runs, factor, values, reasons
-            ):
+            if not _applied_contrast(runs, factor, values, reasons):
                 reasons.append(f"no verified contrast for {factor}")
-    if not context_comparison and not treatments:
-        return
+        elif factor == _VERSION_FACTOR:
+            # A different launch configuration alone cannot show which
+            # system version actually ran. Check both sources of evidence.
+            measured = [
+                items[0]
+                if isinstance(items, list)
+                and len(items) == 1
+                and is_pinned_version(items[0])
+                else None
+                for items in versions
+            ]
+            if not distinct_values(values) or not distinct_values(measured):
+                reasons.append(f"no verified version contrast for {factor}")
+        else:
+            reasons.append(f"unsupported strict treatment: {factor}")
+    # Measured controls matter even when the only declared change is in a
+    # query or system field. A request digest alone conceals effective drift.
     required = treatments | {"context_policy"} if context_comparison else treatments
     for run, config in zip(runs, plan_configs, strict=True):
+        summary = summaries.get(run.run_id, {})
+        issues = summary.get("query_execution_issues")
+        if issues or (run.plan.system.adapter_id == "lightrag" and issues != []):
+            reason = (
+                "conflict"
+                if isinstance(issues, list) and "conflict" in issues
+                else "unverified"
+            )
+            reasons.append(f"{run.run_id}: query execution {reason}")
         dependencies = set(required)
+        if run.experiment and "context_policy" in run.experiment.adapter_config:
+            dependencies.add("context_policy")
         if run.plan.system.adapter_id in {"lightrag", "hybrid-rag"} and treatments & {
             "rerank_model",
             "rerank_binding",
@@ -344,14 +380,14 @@ def _check_adapter_evidence(
             ):
                 dependencies.add("rerank_binding")
         config["adapter"] = _policy_fields(
-            run, summaries.get(run.run_id, {}), frozenset(dependencies), reasons
+            run, summary, frozenset(dependencies), reasons
         )
     unchanged = [
         key
         for key in sorted(treatments)
         if not _policy_changed(runs, plan_configs, key, reasons)
     ]
-    if len(unchanged) == len(treatments):
+    if treatments and len(unchanged) == len(treatments):
         reasons.append("no verified change in the declared adapter policy")
     reasons.extend(f"no verified contrast for adapter.{key}" for key in unchanged)
 
@@ -417,7 +453,7 @@ def _policy_fields(
             digest_json(requested[key]) if key in requested else None,
             valid.get(key),
         )
-        for key in names | requested.keys()
+        for key in sorted(names | requested.keys())
     }
 
 
@@ -631,6 +667,7 @@ def _metric_decisions(
     }
     known_digests = set(planned.values())
     required_coverage = spec.minimum_metric_coverage if spec else 1.0
+    declared_treatment = bool(spec and spec.treatment_factors)
     decisions: list[MetricComparisonDecision] = []
     for metric_id in sorted(metric_ids):
         strict_primary = (
@@ -698,7 +735,9 @@ def _metric_decisions(
                 comparable=comparable,
                 reasons=tuple(dict.fromkeys(reasons)),
                 coverage_by_run=coverage,
-                winner_eligible=comparable and strict_primary,
+                # Identical replications can be compared descriptively. A
+                # winner additionally requires an observed intervention.
+                winner_eligible=comparable and strict_primary and declared_treatment,
             )
         )
     return tuple(decisions)

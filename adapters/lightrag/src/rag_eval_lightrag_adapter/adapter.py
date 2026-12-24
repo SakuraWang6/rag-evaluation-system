@@ -22,6 +22,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from rag_eval.adapters.installed import installed_identity, installed_version
 from rag_eval.adapters.native_observation import unavailable_native_result
+from rag_eval.adapters.query_controls import QueryExecution
 from rag_eval.contracts.native import (
     IngestionReceiptV2,
     NativeHealthReportV2,
@@ -342,6 +343,57 @@ def target_capabilities(
                 f"{config.context_policy}: {key} must include {value}"
             )
     return capabilities
+
+
+def _check_query_execution(
+    trace: dict[str, Any],
+    request: NativeQueryV2,
+    *,
+    config: LightRAGAdapterConfig,
+    policy: dict[str, Any],
+) -> tuple[QueryExecution, str | None]:
+    """Check native query identity even if no retrieval stages can be mapped."""
+    if trace.get("answer_cache_hit", False) is not False:
+        return QueryExecution.CONFLICT, "managed LightRAG returned a cached answer"
+    if "user_query" in trace and trace["user_query"] != request.question.strip():
+        return (
+            QueryExecution.CONFLICT,
+            "LightRAG trace differs from the submitted question",
+        )
+    expected = {
+        "query_mode": config.query_mode,
+        "max_total_tokens": request.max_context_tokens,
+        "protected_text_tokens": config.protected_text_tokens,
+        **policy,
+    }
+    if config.uses_kg:
+        expected["schema_version"] = KG_TRACE_VERSION
+    optional = {
+        "retrieval_candidate_k": request.retrieval_candidate_k,
+        "chunk_top_k": request.final_context_k,
+        "enable_rerank": config.enable_rerank,
+    }
+    for key, value in (expected | optional).items():
+        if key in trace and (
+            type(trace[key]) is not type(value) or trace[key] != value
+        ):
+            return (
+                QueryExecution.CONFLICT,
+                f"LightRAG trace differs from request for {key}",
+            )
+    missing = {
+        key for key, value in expected.items() if value is not None and key not in trace
+    }
+    if missing:
+        # A naive target without these fields can still provide its observed
+        # stages, but that does not verify its treatment for a strict claim.
+        reason = (
+            f"LightRAG trace lacks required field {min(missing)}"
+            if config.uses_kg and trace
+            else None
+        )
+        return QueryExecution.UNVERIFIED, reason
+    return QueryExecution.VERIFIED, None
 
 
 class LightRAGAdapter:
@@ -1007,6 +1059,19 @@ class LightRAGAdapter:
                 else None
             ),
         }
+        execution, conflict = _check_query_execution(
+            trace, request, config=config, policy=policy
+        )
+        telemetry["query_execution"] = execution.value
+        if conflict:
+            return unavailable_native_result(
+                prepared=prepared_system,
+                query=request,
+                status=ObservationStatus.CORRUPTED,
+                reason=conflict,
+                answer=answer,
+                telemetry=telemetry,
+            )
         snapshot = self._native_observation_snapshot
         if snapshot is None:
             return unavailable_native_result(
@@ -1018,33 +1083,8 @@ class LightRAGAdapter:
                 telemetry=telemetry,
             )
         try:
-            if trace.get("answer_cache_hit"):
-                raise ValueError("managed LightRAG returned a cached answer")
-            if (
-                "user_query" in trace
-                and trace["user_query"] != request.question.strip()
-            ):
-                raise ValueError("LightRAG trace differs from the submitted question")
             if trace.get("status", "observed") != "observed":
                 stages = None
-            if trace:
-                expected = {
-                    "query_mode": config.query_mode,
-                    "max_total_tokens": max_tokens,
-                    "protected_text_tokens": config.protected_text_tokens,
-                    **policy,
-                }
-                if config.uses_kg:
-                    expected["schema_version"] = KG_TRACE_VERSION
-                for key, value in expected.items():
-                    # Legacy naive targets omitted these fields. An explicit
-                    # assertion must always agree with the one submitted query.
-                    if not config.uses_kg and key not in trace:
-                        continue
-                    if trace.get(key) != value:
-                        raise ValueError(
-                            f"LightRAG trace differs from request for {key}"
-                        )
             if stages is not None and not isinstance(stages, dict):
                 raise TypeError("LightRAG retrieval stages are malformed")
             # KG modes merge extra graph candidates with vector hits. The

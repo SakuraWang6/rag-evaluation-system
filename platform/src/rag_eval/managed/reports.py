@@ -17,6 +17,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from rag_eval.adapters.query_controls import execution_issue
 from rag_eval.artifact_contract import artifact_digest, canonical_artifact_bytes
 from rag_eval.contracts.benchmark import BenchmarkAnswerKindV2
 from rag_eval.contracts.observation import ObservationCompleteness, ObservationStatus
@@ -178,6 +179,9 @@ class _DecisionFields(_Model):
 
 
 class Decision(_DecisionFields):
+    execution_issue: Literal["conflict", "unverified"] | None = Field(
+        default=None, exclude_if=lambda issue: issue is None
+    )
     evidence_result: Literal[
         "complete", "partial", "missing", "execution_failed", "no_trace", "unlocalized"
     ]
@@ -370,8 +374,11 @@ def _decision(
     support_review = support.latest_human or support.latest
     decision = correctness.latest_human or correctness.latest
     verdict = case.answer_judgment.value or case.answer_judgment.status.value
+    # A review can assess the answer, never attest to which intervention ran.
+    issue = execution_issue(case.adapter_result)
     if (
-        case.status != "completed"
+        issue is not None
+        or case.status != "completed"
         or not case.adapter_result
         or case.adapter_result.trace.answer.observation_status
         != ObservationStatus.OBSERVED
@@ -391,14 +398,15 @@ def _decision(
         view_digest=digest_json(_observed_view(run, case, verdict)),
         authorization_digest=dispatch.authorization,
         observations=attribution.observe(case, receipt),
-        failed=case.status != "completed",
+        execution_issue=issue.value if issue else None,
+        failed=case.status != "completed" or issue is not None,
         synthetic=research.get("synthetic") is True
         or any(
             route.startswith("mock/") for route in research.get("required_models", [])
         ),
         worker_identity_digest=research.get("worker_identity_digest"),
         answerable=case.gold_answer.kind != BenchmarkAnswerKindV2.ABSTAIN,
-        evidence_result=_evidence_result(case),
+        evidence_result="execution_failed" if issue else _evidence_result(case),
         verdict=verdict,
         correctness_revision=decision.revision if decision else 0,
         support_revision=support_review.revision if support_review else 0,
@@ -489,6 +497,7 @@ def _classification(
         batch.classification != "CONFIRMATORY"
         or batch.analysis.get("primary_metric") != "answer_pass_rate"
         or not domains
+        or any(row.execution_issue for row in decisions)
         or {row.run_id for row in decisions} != {pin.run_id for pin in batch.runs}
     ):
         return "EXPLORATORY"
@@ -589,6 +598,8 @@ def _results(batch: FreezeRequest, decisions, controls):
                     shared=protocol.share_index,
                     controlled=controls[member],
                 )
+                if left.execution_issue or right.execution_issue:
+                    diagnosis["status"] = "UNVERIFIED_CONTROL"
                 alignments.append(diagnosis)
                 for row in (left, right):
                     diagnostics[row.run_id, row.case_id, row.repetition] = diagnosis
@@ -664,6 +675,7 @@ def _freeze_projection(service, batch, decisions, *, checks: BatchChecks | None 
         raise ValueError("synthetic execution cannot produce a public holdout report")
     first, second = batch.protocol.pair
     pins = {(run.member_id, run.arm_code): run.run_id for run in batch.runs}
+    issues: dict[str, set[str]] = defaultdict(set)
     controls = {
         run.member_id: strict_pair(
             service,
@@ -671,10 +683,18 @@ def _freeze_projection(service, batch, decisions, *, checks: BatchChecks | None 
             pins[run.member_id, second],
             analysis=batch.analysis,
             checks=checks,
+            issues=issues[run.domain],
         )
         for run in batch.runs
         if run.arm_code == first
     }
+    by_run = {pin.run_id: pin for pin in batch.runs}
+    for row in decisions:
+        if row.execution_issue:
+            pin = by_run[row.run_id]
+            issues[pin.domain].add(f"QUERY_EXECUTION_{row.execution_issue.upper()}")
+            if pin.arm_code in (first, second):
+                controls[pin.member_id] = False
     domains, diagnostics = _results(batch, decisions, controls)
     classification = _classification(
         service, batch, decisions, domains, controls=controls, checks=checks
@@ -689,6 +709,8 @@ def _freeze_projection(service, batch, decisions, *, checks: BatchChecks | None 
     assessment = infer(
         domains, plan, classification=classification, data_kind=plan.data_kind
     )
+    for domain in domains:
+        domain["inference"]["reasons"].extend(sorted(issues[domain["domain"]]))
     projection = {
         "domains": domains,
         "inference": assessment,

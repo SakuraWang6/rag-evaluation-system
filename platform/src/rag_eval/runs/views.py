@@ -9,6 +9,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from rag_eval.adapters.query_controls import execution_issue
 from rag_eval.evaluation.unified.models import MetricDescriptor
 from rag_eval.runs.artifacts import ArtifactV2Reader, ArtifactV2Verification
 from rag_eval.runs.models import (
@@ -342,15 +343,29 @@ class ArtifactPresentationReader:
                 "metrics": {},
             }
         manifest = overview.manifest
+        # The score itself remains descriptive. Only evidence persisted with
+        # each answer can attest to the requested native query after restart.
+        issues = {
+            issue.value
+            for case in ArtifactV2Reader(self.artifact_root).cases()
+            if (issue := execution_issue(case.adapter_result))
+        }
         return {
             "artifact_contract_version": "2.0",
             "availability": overview.availability.value,
             "ingestion_receipts": (
-                [receipt.model_dump(mode="json") for receipt in manifest.ingestion_receipts]
+                [
+                    receipt.model_dump(mode="json")
+                    for receipt in manifest.ingestion_receipts
+                ]
                 if manifest.ingestion_receipts is not None
                 else None
             ),
             "adapter_field_digests": manifest.adapter_field_digests,
+            "query_execution_issues": sorted(issues),
+            "system_versions": sorted(
+                {p.system_version for p in manifest.runtime_profiles}
+            ),
             "metrics": {
                 metric.metric_id: {
                     "status": metric.status.value,

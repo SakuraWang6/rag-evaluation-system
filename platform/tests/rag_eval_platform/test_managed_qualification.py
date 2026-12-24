@@ -559,6 +559,8 @@ def _history(tmp_path, monkeypatch, arms):
             "artifact_contract_version": "2.0",
             "availability": "available",
             "adapter_field_digests": fields,
+            "query_execution_issues": [],
+            "system_versions": [worker.system_version],
             "ingestion_receipts": [r.model_dump(mode="json") for r in receipts],
         }
     history = SimpleNamespace(
@@ -588,6 +590,21 @@ def test_strict_pair_uses_measured_comparison_and_checked_analysis(
     assert not qualification.strict_pair(service, A, B, analysis=ANALYSIS)
     del fields["undeclared"]
     fields["context_policy"] = manifests[A].adapter_field_digests["context_policy"]
+    assert not qualification.strict_pair(service, A, B, analysis=ANALYSIS)
+
+
+@pytest.mark.parametrize("issues", [None, ["conflict"], ["unverified"]])
+def test_managed_strict_pair_requires_each_query_check_after_restart(
+    tmp_path, monkeypatch, make_arm, issues
+):
+    service, _ = _history(
+        tmp_path, monkeypatch, {A: make_arm("A"), B: make_arm("B")}
+    )
+    summary = service.run_history.artifact_comparison_summary(B)
+    if issues is None:
+        del summary["query_execution_issues"]
+    else:
+        summary["query_execution_issues"] = issues
     assert not qualification.strict_pair(service, A, B, analysis=ANALYSIS)
 
 

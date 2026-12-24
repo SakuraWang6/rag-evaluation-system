@@ -459,7 +459,14 @@ async def test_direct_service_requires_its_own_policy_support_and_rejects_snapsh
             "protected_text_tokens",
         )
     ]
-    + [("mix", "schema_version")],
+    + [
+        ("mix", "schema_version"),
+        ("mix", "user_query"),
+        ("mix", "answer_cache_hit"),
+        ("mix", "retrieval_candidate_k"),
+        ("mix", "chunk_top_k"),
+        ("mix", "enable_rerank"),
+    ],
 )
 @pytest.mark.asyncio
 async def test_target_trace_drift_does_not_produce_evidence_or_a_second_query(
@@ -471,12 +478,34 @@ async def test_target_trace_drift_does_not_produce_evidence_or_a_second_query(
         _config(tmp_path / "work", {"query_mode": mode}),
     )
     response = _response(adapter)
-    response["evaluation_trace"][key] = "different"
+    response["evaluation_trace"][key] = (
+        True if key == "answer_cache_hit" else "different"
+    )
     adapter._post_json.return_value = response
     result = await adapter.query(prepared, REQUEST)
     adapter._post_json.assert_awaited_once()
     assert result.trace.final_context.observation_status == ObservationStatus.CORRUPTED
     assert result.trace.answer.content == "25%"
+    assert result.telemetry["query_execution"] == "conflict"
+
+
+@pytest.mark.asyncio
+async def test_absent_policy_proof_is_not_ordinary_retrieval_loss(tmp_path, target):
+    adapter = target()
+    prepared = await adapter.prepare(
+        _document(tmp_path / "source"),
+        _config(
+            tmp_path / "work",
+            {"query_mode": "mix", "context_policy": "protected_text_kg"},
+        ),
+    )
+    response = _response(adapter)
+    del response["evaluation_trace"]["context_policy"]
+    adapter._post_json.return_value = response
+    result = await adapter.query(prepared, REQUEST)
+    assert result.trace.final_context.observation_status == ObservationStatus.CORRUPTED
+    assert result.trace.answer.content == "25%"
+    assert result.telemetry["query_execution"] == "unverified"
 
 
 @pytest.mark.parametrize(
@@ -498,6 +527,7 @@ async def test_missing_stage_is_unobserved_and_keeps_catalog(tmp_path, target, s
         system_id="lightrag",
         case_id=REQUEST.case_id,
     )
+    assert result.telemetry["query_execution"] == "verified"
     assert (
         getattr(result.trace, stage).observation_status == ObservationStatus.UNOBSERVED
     )

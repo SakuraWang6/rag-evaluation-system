@@ -8,9 +8,12 @@ from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from rag_eval.adapters.generation import GenerationOptions
 from rag_eval.adapters.target import check_lightrag_target
+from rag_eval.adapters.treatments import is_pinned_version as _versioned
 from rag_eval.contracts.run import ExperimentSpec
 from rag_eval.contracts.wire import WorkerIdentityV2
+from rag_eval.execution import adapter_field_digests
 from rag_eval.managed.inference import plan_for
 from rag_eval.managed.model_routes import validate_dimension
 from rag_eval.managed.protocols import (
@@ -164,15 +167,16 @@ class WorkerPin(BaseModel):
     ) -> None:
         runtime = prepared.runtime_profile
         observation = prepared.observation_profile
-        expected = measured_fields(experiment)
         if (
             runtime.system_id != self.worker.system_id
             or runtime.system_version != self.worker.system_version
             or observation.adapter_id != self.worker.adapter_id
             or observation.adapter_version != self.worker.adapter_version
-            or any(effective.get(k) != v for k, v in expected.items())
         ):
             raise ValueError("prepared worker differs from the frozen study")
+        verify_measured_fields(
+            experiment, adapter_field_digests(experiment.adapter_config, effective)
+        )
         if self.worker.adapter_id != "lightrag":
             self.check_reference_receipt(prepared.ingestion_receipt)
 
@@ -189,11 +193,37 @@ def measured_fields(experiment: ExperimentSpec) -> dict[str, object]:
         "model_transport": "gateway",
         "managed_models_digest": digest_json(managed_models(experiment)),
     }
-    if experiment.adapter_id != "lightrag":
-        return {**transport, "model": native_bindings(experiment)}
     config = experiment.adapter_config
+    controls = {
+        "query_mode": config["query_mode"],
+        "cache_policy": {"answer": False, "query": False, "llm": False},
+    }
+    if experiment.adapter_id != "lightrag":
+        # prepare() reports the normalized options before per-query overrides.
+        # A version comparison may change the build, never these controls.
+        generation = GenerationOptions.model_validate(config.get("generation", {}))
+        if experiment.adapter_id == "hybrid-rag":
+            controls.update(
+                enable_rerank=False,
+                rerank_binding=config.get("rerank_binding", "lexical_overlap"),
+            )
+            spec = experiment.comparison_spec
+            for key in ("chunk_size", "chunk_overlap", "rrf_k"):
+                if key in config:
+                    controls[key] = config[key]
+                elif spec and spec.treatment_factors == [VERSION_TREATMENT]:
+                    raise ControlMismatch(key)
+        return {
+            **transport,
+            **controls,
+            "model": native_bindings(experiment),
+            "generation": generation.for_query(experiment.adapter_id, {}).model_dump(
+                mode="json", exclude_none=True
+            ),
+        }
     return {
         **transport,
+        **controls,
         "runtime": native_bindings(experiment),
         "ingestion_policy": {
             "parser": "native",
@@ -201,29 +231,33 @@ def measured_fields(experiment: ExperimentSpec) -> dict[str, object]:
             "kg_extraction": True,
             "kg_extraction_model": models["llm"],
         },
-        "query_mode": config["query_mode"],
         "context_policy": config["context_policy"],
         "target_source_digest": config["expected_target_source_digest"],
     }
 
 
-def _versioned(version: str | None) -> bool:
-    return bool(
-        version
-        and not any(char.isspace() for char in version)
-        and version.casefold()
-        not in {
-            "unversioned",
-            "unknown",
-            "latest",
-            "main",
-            "head",
-            "dev",
-            "none",
-            "n/a",
-            "master",
-        }
-    )
+class ControlMismatch(ValueError):
+    """Expose only a platform-owned control name, never the observed value."""
+
+    def __init__(self, field: str):
+        self.code = f"CONTROL_MISMATCH_{field.upper()}"
+        super().__init__(f"prepared worker differs from the frozen study: {field}")
+
+
+def verify_measured_fields(
+    experiment: ExperimentSpec, observed: dict[str, str]
+) -> None:
+    """Apply the same typed digest checks before querying and after restart."""
+    fields = measured_fields(experiment)
+    expected = adapter_field_digests(experiment.adapter_config, fields)
+    for key in fields:
+        if observed.get(key) != expected[key]:
+            raise ControlMismatch(key)
+    # No third model route is registered for the Hybrid version protocol.
+    if experiment.adapter_id == "hybrid-rag" and observed.get(
+        "rerank_model"
+    ) != expected.get("rerank_model"):
+        raise ControlMismatch("rerank_model")
 
 
 def _models(experiment: ExperimentSpec) -> tuple[str, ...]:

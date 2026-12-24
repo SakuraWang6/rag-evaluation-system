@@ -3,16 +3,18 @@
 import shutil
 
 import pytest
+
 from rag_eval.comparison import compare_persisted_runs_v2
 from rag_eval.contracts.run import ComparisonTier
 from rag_eval.datasets.curation import _publish_development, curation_store
 from rag_eval.managed.admission import resolve
 from rag_eval.service import PlatformService
 from rag_eval.storage.layout import PlatformPaths
-
 from tests.rag_eval_platform import test_managed_planning
-from tests.rag_eval_platform.test_comparison import _strict_spec
-from tests.rag_eval_platform.test_comparison_eligibility import _completed_pair
+from tests.rag_eval_platform.test_comparison_eligibility import (
+    _completed_pair,
+    _query_spec,
+)
 from tests.rag_eval_platform.test_family_conflicts import _decision, _review, _source
 from tests.rag_eval_platform.test_managed_planning import SECRET, config, plans
 from tests.rag_eval_platform.test_suite_history import _admissions, _bridge, _open
@@ -276,7 +278,7 @@ def test_partial_restore_blocks_new_strict_conclusions_but_keeps_history(
     _publish_development(dev, store.formal, service.formal_datasets)
     release = dev.members[0].release_id
     benchmark = service.formal_datasets.resolve_native_benchmark(release)
-    spec = _strict_spec()
+    spec = _query_spec()
     ids = spec.experiment_ids
     _completed_pair(service, benchmark, spec)
     original = [service.run_history.artifact_reader(key).manifest() for key in ids]

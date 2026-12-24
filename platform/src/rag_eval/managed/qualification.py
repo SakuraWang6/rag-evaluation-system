@@ -7,10 +7,9 @@ from typing import TYPE_CHECKING
 
 from rag_eval.comparison import ArtifactComparisonRunV2, validate_artifact_comparison_v2
 from rag_eval.contracts.run import ComparisonTier
-from rag_eval.execution import adapter_field_digests
 from rag_eval.managed.admission import Dispatch, resolve
 from rag_eval.managed.protocols import protocol_for
-from rag_eval.managed.research import measured_fields
+from rag_eval.managed.research import ControlMismatch, verify_measured_fields
 
 if TYPE_CHECKING:
     from rag_eval.managed.admission import Admission, BatchChecks
@@ -52,10 +51,6 @@ def _verified_arm(
 
     # The history reader verifies the artifact against its completed record and plan.
     manifest = history.artifact_reader(run_id).manifest()
-    fields = measured_fields(experiment)
-    expected = adapter_field_digests(
-        {k: v for k, v in experiment.adapter_config.items() if k in fields}, fields
-    )
     if (
         not manifest.runtime_profiles
         or not manifest.observation_profiles
@@ -72,9 +67,9 @@ def _verified_arm(
             or p.adapter_version != pin.worker.adapter_version
             for p in manifest.observation_profiles
         )
-        or not expected.items() <= manifest.adapter_field_digests.items()
     ):
         raise ValueError("missing or conflicting measured worker identity")
+    verify_measured_fields(experiment, manifest.adapter_field_digests)
 
     if adapter_id == "lightrag":
         group = admission.registration(dispatch, run_id)
@@ -98,6 +93,7 @@ def strict_pair(
     *,
     analysis: dict,
     checks: BatchChecks | None = None,
+    issues: set[str] | None = None,
 ) -> bool:
     """Validate A then B. Scoring, adjudication and metering are separate gates."""
     try:
@@ -134,6 +130,10 @@ def strict_pair(
             },
             spec=spec,
         ).compatible
+    except ControlMismatch as exc:
+        if issues is not None:
+            issues.add(exc.code)
+        return False
     except (ValueError, OSError, KeyError, RuntimeError):
         return False
 

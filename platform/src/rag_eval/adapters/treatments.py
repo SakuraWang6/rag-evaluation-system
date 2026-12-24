@@ -19,6 +19,27 @@ _RAG_ANYTHING_LIMITS = {
 }
 
 
+def is_pinned_version(version: object) -> bool:
+    """Reject moving labels and unavailable version placeholders."""
+    return bool(
+        isinstance(version, str)
+        and version
+        and not any(char.isspace() for char in version)
+        and version.casefold()
+        not in {
+            "unversioned",
+            "unknown",
+            "latest",
+            "main",
+            "head",
+            "dev",
+            "none",
+            "n/a",
+            "master",
+        }
+    )
+
+
 def distinct_values(values: list[Any]) -> bool:
     """Check for a value change in JSON, independent of numeric spelling."""
     # Convert tuples to wire arrays and reject NaN and infinities. Python
