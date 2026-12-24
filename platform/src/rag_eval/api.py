@@ -697,7 +697,8 @@ def create_app(
                         detail="uploaded DOCX exceeds the 128 MiB limit",
                     )
                 payload.extend(chunk)
-            dataset = authoring.upload_docx(
+            dataset = await run_in_threadpool(
+                authoring.upload_docx,
                 filename=filename,
                 payload=bytes(payload),
             )
@@ -814,7 +815,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/v1/authoring/datasets/{authoring_dataset_id}/canonical")
-    async def get_authoring_canonical_view(authoring_dataset_id: str) -> dict[str, Any]:
+    def get_authoring_canonical_view(authoring_dataset_id: str) -> dict[str, Any]:
         authoring = require_authoring()
         try:
             view = authoring.canonical_view(authoring_dataset_id)
@@ -842,7 +843,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/v1/authoring/datasets/{authoring_dataset_id}/source")
-    async def download_authoring_source(authoring_dataset_id: str) -> FileResponse:
+    def download_authoring_source(authoring_dataset_id: str) -> FileResponse:
         authoring = require_authoring()
         try:
             dataset = authoring.get(authoring_dataset_id)
@@ -932,7 +933,7 @@ def create_app(
     @app.get(
         "/api/v1/authoring/datasets/{authoring_dataset_id}/targets/successor-pilot-selection"
     )
-    async def select_authoring_successor_pilot_targets(
+    def select_authoring_successor_pilot_targets(
         authoring_dataset_id: str,
     ) -> dict[str, object]:
         authoring = require_authoring()
@@ -947,7 +948,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/v1/authoring/datasets/{authoring_dataset_id}/targets/{target_id}/preview")
-    async def get_authoring_target_preview(authoring_dataset_id: str, target_id: str) -> dict[str, Any]:
+    def get_authoring_target_preview(authoring_dataset_id: str, target_id: str) -> dict[str, Any]:
         """Read-only source projection used by the authoring review screen."""
 
         authoring = require_authoring()
@@ -999,7 +1000,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/v1/authoring/datasets/{authoring_dataset_id}/discovery-jobs", status_code=202)
-    async def create_authoring_discovery_job(
+    def create_authoring_discovery_job(
         authoring_dataset_id: str,
         request: AuthoringDiscoveryRequest,
         background_tasks: BackgroundTasks,
@@ -1032,7 +1033,7 @@ def create_app(
     @app.post(
         "/api/v1/authoring/datasets/{authoring_dataset_id}/discovery-jobs/{job_id}/cancel"
     )
-    async def cancel_authoring_discovery_job(
+    def cancel_authoring_discovery_job(
         authoring_dataset_id: str, job_id: str
     ) -> dict[str, Any]:
         authoring = require_authoring()
@@ -1054,7 +1055,7 @@ def create_app(
         "/api/v1/authoring/datasets/{authoring_dataset_id}/discovery-jobs/{job_id}/retry",
         status_code=202,
     )
-    async def retry_authoring_discovery_job(
+    def retry_authoring_discovery_job(
         authoring_dataset_id: str,
         job_id: str,
         background_tasks: BackgroundTasks,
@@ -1084,7 +1085,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/v1/authoring/datasets/{authoring_dataset_id}/targets", status_code=201)
-    async def create_authoring_target(
+    def create_authoring_target(
         authoring_dataset_id: str, request: AuthoringTargetRequest
     ) -> dict[str, Any]:
         authoring = require_authoring()
@@ -1111,7 +1112,7 @@ def create_app(
     @app.post(
         "/api/v1/authoring/datasets/{authoring_dataset_id}/targets/{target_id}/admission-reviews"
     )
-    async def review_authoring_target_admission(
+    def review_authoring_target_admission(
         authoring_dataset_id: str,
         target_id: str,
         request: AuthoringTargetAdmissionReviewRequest,
@@ -1136,7 +1137,7 @@ def create_app(
     @app.post(
         "/api/v1/authoring/datasets/{authoring_dataset_id}/targets/admission-reviews/batch"
     )
-    async def batch_admit_authoring_targets(
+    def batch_admit_authoring_targets(
         authoring_dataset_id: str,
         request: AuthoringTargetBatchAdmissionRequest,
     ) -> dict[str, Any]:
@@ -1162,7 +1163,7 @@ def create_app(
         "/api/v1/authoring/datasets/{authoring_dataset_id}/targets/{target_id}/revisions",
         status_code=201,
     )
-    async def create_authoring_target_revision(
+    def create_authoring_target_revision(
         authoring_dataset_id: str,
         target_id: str,
         request: AuthoringTargetRevisionRequest,
@@ -1189,7 +1190,7 @@ def create_app(
     @app.post(
         "/api/v1/authoring/datasets/{authoring_dataset_id}/targets/reassess"
     )
-    async def reassess_legacy_authoring_targets(
+    def reassess_legacy_authoring_targets(
         authoring_dataset_id: str,
     ) -> dict[str, Any]:
         """Atomically migrate and structurally reassess legacy target metadata."""
@@ -1230,7 +1231,7 @@ def create_app(
     @app.get(
         "/api/v1/authoring/datasets/{authoring_dataset_id}/candidates/{candidate_id}/quality-assessments"
     )
-    async def list_authoring_candidate_quality_assessments(
+    def list_authoring_candidate_quality_assessments(
         authoring_dataset_id: str, candidate_id: str
     ) -> list[dict[str, Any]]:
         authoring = require_authoring()
@@ -1298,7 +1299,7 @@ def create_app(
         "/api/v1/authoring/datasets/{authoring_dataset_id}/quality-jobs",
         status_code=202,
     )
-    async def create_authoring_quality_job(
+    def create_authoring_quality_job(
         authoring_dataset_id: str,
         request: AuthoringQualityJobRequest,
         background_tasks: BackgroundTasks,
@@ -1330,7 +1331,7 @@ def create_app(
     @app.post(
         "/api/v1/authoring/datasets/{authoring_dataset_id}/quality-jobs/{job_id}/cancel"
     )
-    async def cancel_authoring_quality_job(
+    def cancel_authoring_quality_job(
         authoring_dataset_id: str, job_id: str
     ) -> dict[str, Any]:
         authoring = require_authoring()
@@ -1347,7 +1348,7 @@ def create_app(
         "/api/v1/authoring/datasets/{authoring_dataset_id}/quality-jobs/{job_id}/retry",
         status_code=202,
     )
-    async def retry_authoring_quality_job(
+    def retry_authoring_quality_job(
         authoring_dataset_id: str,
         job_id: str,
         request: AuthoringQualityJobRetryRequest,
@@ -1376,7 +1377,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/v1/authoring/datasets/{authoring_dataset_id}/representability-profiles")
-    async def list_authoring_representability_profiles(authoring_dataset_id: str) -> list[dict[str, Any]]:
+    def list_authoring_representability_profiles(authoring_dataset_id: str) -> list[dict[str, Any]]:
         authoring = require_authoring()
         try:
             dataset = authoring.get(authoring_dataset_id)
@@ -1390,7 +1391,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/v1/authoring/datasets/{authoring_dataset_id}/representability-profiles", status_code=201)
-    async def register_authoring_representability_profile(
+    def register_authoring_representability_profile(
         authoring_dataset_id: str,
         request: AuthoringRepresentabilityProfileRequest,
     ) -> dict[str, Any]:
@@ -1412,7 +1413,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/v1/authoring/datasets/{authoring_dataset_id}/candidates", status_code=201)
-    async def create_authoring_question(authoring_dataset_id: str, request: AuthoringQuestionRequest) -> dict[str, Any]:
+    def create_authoring_question(authoring_dataset_id: str, request: AuthoringQuestionRequest) -> dict[str, Any]:
         authoring = require_authoring()
         try:
             candidate = authoring.workflow.create_question(
@@ -1481,7 +1482,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/v1/authoring/datasets/{authoring_dataset_id}/generation-jobs", status_code=202)
-    async def create_authoring_generation_job(
+    def create_authoring_generation_job(
         authoring_dataset_id: str,
         request: AuthoringBatchGenerationRequest,
         background_tasks: BackgroundTasks,
@@ -1513,7 +1514,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/v1/authoring/datasets/{authoring_dataset_id}/generation-jobs/{job_id}/cancel")
-    async def cancel_authoring_generation_job(
+    def cancel_authoring_generation_job(
         authoring_dataset_id: str, job_id: str
     ) -> dict[str, Any]:
         authoring = require_authoring()
@@ -1528,7 +1529,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/v1/authoring/datasets/{authoring_dataset_id}/generation-jobs/{job_id}/retry", status_code=202)
-    async def retry_authoring_generation_job(
+    def retry_authoring_generation_job(
         authoring_dataset_id: str,
         job_id: str,
         request: AuthoringGenerationRetryRequest,
@@ -1557,7 +1558,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/v1/authoring/datasets/{authoring_dataset_id}/candidates/{candidate_id}")
-    async def get_authoring_candidate(authoring_dataset_id: str, candidate_id: str) -> dict[str, Any]:
+    def get_authoring_candidate(authoring_dataset_id: str, candidate_id: str) -> dict[str, Any]:
         authoring = require_authoring()
         try:
             return authoring.workflow.get_candidate(authoring.get(authoring_dataset_id), candidate_id).model_dump(mode="json")
@@ -1567,7 +1568,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/v1/authoring/datasets/{authoring_dataset_id}/candidates/{candidate_id}/resolve")
-    async def resolve_authoring_answer_evidence(authoring_dataset_id: str, candidate_id: str, request: AuthoringResolutionRequest) -> dict[str, Any]:
+    def resolve_authoring_answer_evidence(authoring_dataset_id: str, candidate_id: str, request: AuthoringResolutionRequest) -> dict[str, Any]:
         authoring = require_authoring()
         try:
             candidate = authoring.workflow.resolve_answer_evidence(
@@ -1606,7 +1607,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/v1/authoring/datasets/{authoring_dataset_id}/candidates/{candidate_id}/review")
-    async def review_authoring_candidate(authoring_dataset_id: str, candidate_id: str, request: AuthoringReviewRequest) -> dict[str, Any]:
+    def review_authoring_candidate(authoring_dataset_id: str, candidate_id: str, request: AuthoringReviewRequest) -> dict[str, Any]:
         authoring = require_authoring()
         try:
             candidate = authoring.workflow.review(
@@ -1629,7 +1630,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/v1/authoring/datasets/{authoring_dataset_id}/reviews")
-    async def list_authoring_reviews(authoring_dataset_id: str) -> list[dict[str, Any]]:
+    def list_authoring_reviews(authoring_dataset_id: str) -> list[dict[str, Any]]:
         authoring = require_authoring()
         try:
             return [item.model_dump(mode="json") for item in authoring.workflow.list_reviews(authoring.get(authoring_dataset_id))]
@@ -1637,7 +1638,7 @@ def create_app(
             raise HTTPException(status_code=404, detail="authoring dataset not found") from exc
 
     @app.get("/api/v1/authoring/datasets/{authoring_dataset_id}/approved")
-    async def list_authoring_approved(authoring_dataset_id: str) -> list[dict[str, Any]]:
+    def list_authoring_approved(authoring_dataset_id: str) -> list[dict[str, Any]]:
         authoring = require_authoring()
         try:
             return [item.model_dump(mode="json") for item in authoring.workflow.list_approved(authoring.get(authoring_dataset_id))]
@@ -1816,7 +1817,7 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"formal Dataset Release not found: {release_id}") from exc
 
     @app.delete("/api/v1/product/formal-datasets/{release_id}")
-    async def remove_formal_dataset_from_catalog(release_id: str) -> dict[str, Any]:
+    def remove_formal_dataset_from_catalog(release_id: str) -> dict[str, Any]:
         """Remove one frozen version from the current product dataset list.
 
         Immutable release artifacts remain addressable by existing Native v2
@@ -1851,7 +1852,7 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"formal Dataset Release not found: {release_id}") from exc
 
     @app.get("/api/v1/product/formal-datasets/{release_id}/source")
-    async def download_formal_source(release_id: str) -> FileResponse:
+    def download_formal_source(release_id: str) -> FileResponse:
         """Download the immutable source snapshot pinned by a formal release."""
 
         if service.formal_datasets is None:
