@@ -16,7 +16,13 @@ from typing import TYPE_CHECKING, Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from rag_eval.contracts.canonical import canonical_json
-from rag_eval.datasets.contact_links import contact_groups, independent_sources
+from rag_eval.datasets.contact_links import (
+    contact_boundaries,
+    independent_bodies,
+    independent_sources,
+    quoted_originals,
+    separate_observations,
+)
 from rag_eval.datasets.families import AliasEdge, FamilyEvidence, family_components
 from rag_eval.datasets.public_import import (
     PublicImportResult,
@@ -41,11 +47,20 @@ CREATE TABLE family_reviews(
 CREATE TABLE observed_links(
     grouping_digest TEXT PRIMARY KEY, import_digest TEXT NOT NULL
 );
+CREATE TABLE quoted_contacts(
+    grouping_digest TEXT PRIMARY KEY, import_digest TEXT NOT NULL,
+    original_digest TEXT NOT NULL REFERENCES family_evidence
+);
 """
 
 
 def install_review_guards(db: sqlite3.Connection) -> None:
-    for table in ("family_conflicts", "family_reviews", "observed_links"):
+    for table in (
+        "family_conflicts",
+        "family_reviews",
+        "observed_links",
+        "quoted_contacts",
+    ):
         for action in ("UPDATE", "DELETE"):
             db.execute(f"""
                 CREATE TRIGGER {table}_no_{action} BEFORE {action} ON {table}
@@ -199,6 +214,20 @@ def observed_links(
     load: Callable[[str], PublicImportResult],
     incidents: list[FamilyConflict],
 ) -> tuple[FamilyEvidence, ...]:
+    # A report can follow an ordinary observation of the same bytes.
+    # Keep both records auditable. Only the independent original may join
+    # families once the full witness has been identified as a quotation.
+    rows = db.execute("""
+        SELECT c.grouping_digest,c.import_digest,e.payload
+        FROM quoted_contacts c JOIN family_evidence e
+        ON e.grouping_digest=c.original_digest
+    """).fetchall()
+    quotes = {key: pin for key, pin, _ in rows}
+    bodies = {key: FamilyEvidence.model_validate_json(raw) for key, _, raw in rows}
+    separated = {
+        item: bodies[item.grouping_digest]
+        for item in _load_links(formal, quotes, load=load)
+    }
     observations = _load_links(
         formal, dict(db.execute("SELECT * FROM observed_links")), load=load
     )
@@ -206,17 +235,23 @@ def observed_links(
         key: (item.finding.witnesses[key], aliases)
         for item in incidents
         for key, aliases in item.finding.retained_aliases.items()
+        if key not in quotes
     }
     if not projections:
-        return observations
+        return separate_observations(observations, separated)
     references = {key: pin for key, (pin, _) in projections.items()}
     branches = []
+    detached = detached_aliases(incidents)
     for item in _load_links(formal, references, load=load):
         _, aliases = projections[item.grouping_digest]
         if not aliases or not set(aliases).issubset(item.aliases or ()):
             raise ValueError("family branch absent from pinned import")
-        branches.append(item.model_copy(update={"aliases": aliases}))
-    return (*observations, *branches)
+        # Evaluate each edge under its *original* witness digest. Rewriting
+        # the aliases first would give a dismissed edge a new identity.
+        active = tuple(a for a in aliases if (item.grouping_digest, a) not in detached)
+        if active:
+            branches.append(item.model_copy(update={"aliases": active}))
+    return separate_observations((*observations, *branches), separated)
 
 
 def _remember(db: sqlite3.Connection, finding: _Conflict) -> None:
@@ -305,6 +340,8 @@ class LinkInspection:
     contacts: frozenset[FamilyEvidence]
     rejection: str | None
     detached: frozenset[AliasEdge]
+    quotes: dict[FamilyEvidence, tuple[str, FamilyEvidence]]
+    retained: tuple[FamilyEvidence, ...]
 
 
 def detached_aliases(incidents: list[FamilyConflict]) -> frozenset[AliasEdge]:
@@ -326,6 +363,7 @@ def _report_contact(
     incidents: list[FamilyConflict],
     detached: frozenset[AliasEdge],
     contested: set[FamilyEvidence],
+    quotes: dict[FamilyEvidence, FamilyEvidence] | None = None,
 ) -> bool:
     """Only explicit contact reports can open development incidents."""
     sealed = {
@@ -352,26 +390,35 @@ def _report_contact(
         and not entry.finding.witnesses.keys().isdisjoint(supplied)
         for entry in incidents
     )
-    for cluster in family_components((*historical, *current), detached=detached):
-        witnesses = current.keys() & set(cluster)
-        if not witnesses or not any(prior.get(e) in sealed for e in cluster):
-            continue
-        for contact in contact_groups(
-            cluster, witnesses, prior, sealed, detached, contested
+    for contact in contact_boundaries(
+        set(current), prior, historical, sealed, detached, contested, quotes or {}
+    ):
+        disputed = True
+        finding = _Conflict(
+            kind="development_contact",
+            families=(contact.family,),
+            alias_edges=contact.edges,
+            isolated=contact.isolated,
+            witnesses={e.grouping_digest: current[e] for e in contact.sources},
+        )
+        # A second pass may have cut some of this very report's
+        # disputed edges. A narrower explanation of the same exposure
+        # does not create another obligation. Never suppress a new pin,
+        # a newly discovered path or a report after dismissal.
+        if any(
+            entry.status != "false_link"
+            and entry.finding.kind == finding.kind
+            and entry.finding.families == finding.families
+            and entry.finding.witnesses == finding.witnesses
+            and set(finding.alias_edges) <= set(entry.finding.alias_edges)
+            for entry in incidents
         ):
-            disputed = True
-            finding = _Conflict(
-                kind="development_contact",
-                families=(contact.family,),
-                alias_edges=contact.edges,
-                isolated=contact.isolated,
-                witnesses={e.grouping_digest: current[e] for e in contact.sources},
+            continue
+        while finding.digest in dismissed:
+            finding = finding.model_copy(
+                update={"previous_dismissal": dismissed[finding.digest]}
             )
-            while finding.digest in dismissed:
-                finding = finding.model_copy(
-                    update={"previous_dismissal": dismissed[finding.digest]}
-                )
-            _remember(db, finding)
+        _remember(db, finding)
     return disputed
 
 
@@ -442,6 +489,26 @@ def inspect_links(
             current.setdefault(evidence, result.digest)
     historical = set(prior).union(retained)
     reported = current.copy() if report_contact else {}
+    originals = {}
+    bodies = {}
+    if report_contact:
+        # Another observed revision of the reporting source is not an
+        # independent basis for treating it as a registered original.
+        subjects = {e.primary for e in reported}
+        background = set(prior).union(e for e in retained if e.primary not in subjects)
+        originals = quoted_originals(set(reported), prior, background, detached)
+        bodies = independent_bodies(originals, background, detached)
+        if bodies:
+            retained = separate_observations(retained, bodies)
+            historical = set(prior).union(retained)
+        # Re-evaluate actual contact after a decision, without presenting
+        # our own isolated witness as a new bridge on a retry.
+        known = {
+            key for (key,) in db.execute("SELECT grouping_digest FROM quoted_contacts")
+        }
+        for item in reported:
+            if item.grouping_digest in known:
+                del current[item]
 
     # A corrected source can be submitted. The exact witness dismissed by a
     # custodian cannot be reintroduced under another suite or import name.
@@ -518,11 +585,17 @@ def inspect_links(
     # A provenance conflict invalidates an import as a source of new aliases.
     # Independent reports of actual contact still survive below.
     suspect_imports = {current[e] for e in mislabeled}
-    safe = {e for e in incoming - unsafe if current[e] not in suspect_imports}
+    safe = {
+        e
+        for e in incoming - unsafe - originals.keys()
+        if current[e] not in suspect_imports
+    }
     links = {e.grouping_digest: current[e] for e in safe}
     if disputes:
         candidates = {
-            e for e in unsafe if e.aliases and current[e] not in suspect_imports
+            e
+            for e in unsafe - originals.keys()
+            if e.aliases and current[e] not in suspect_imports
         }
         branches = independent_sources(
             candidates, prior, historical, safe, detached, registered_only=True
@@ -547,9 +620,14 @@ def inspect_links(
         db.executemany(
             "INSERT OR IGNORE INTO observed_links VALUES(?,?)", links.items()
         )
-    contested = unsafe | disputed_witnesses | (reported.keys() - current.keys())
+    contested = (
+        unsafe
+        | disputed_witnesses
+        | (reported.keys() - current.keys())
+        | originals.keys()
+    )
     sealed_contact = report_contact and _report_contact(
-        db, reported, prior, historical, incidents, detached, contested
+        db, reported, prior, historical, incidents, detached, contested, originals
     )
     rejection = None
     if repeated:
@@ -559,13 +637,23 @@ def inspect_links(
     elif sealed_contact:
         rejection = "sealed family development contact reported; review required"
     if not report_contact:
-        return LinkInspection(frozenset(), rejection, detached)
-    accepted = current.keys() - contested
-    if disputed := contested - mislabeled:
+        return LinkInspection(frozenset(), rejection, detached, {}, retained)
+    accepted = current.keys() - contested - originals.keys()
+    disputed = (contested - mislabeled - originals.keys()) | set(bodies.values())
+    quotes = {}
+    if disputed:
         detached = detached_aliases(conflicts(db))
-        accepted.update(
-            independent_sources(
-                disputed, prior, historical, accepted, detached
-            ).values()
-        )
-    return LinkInspection(frozenset(accepted), rejection, detached)
+        sources = independent_sources(disputed, prior, historical, accepted, detached)
+        accepted.update(sources.values())
+        quotes = {
+            item: (reported[item], sources[source])
+            for item, source in bodies.items()
+            if source in sources
+        }
+    return LinkInspection(
+        frozenset(accepted),
+        rejection,
+        detached,
+        quotes,
+        retained,
+    )

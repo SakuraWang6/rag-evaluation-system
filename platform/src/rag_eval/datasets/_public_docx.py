@@ -9,7 +9,6 @@ import zipfile
 from collections.abc import Iterable
 from dataclasses import dataclass
 from decimal import Decimal
-from itertools import zip_longest
 from typing import Any
 
 from lxml import etree
@@ -143,8 +142,13 @@ class DocxProjection:
 
     @property
     def content(self) -> str:
+        # Family evidence consists of prose and table rows. Keep headings in
+        # the DOCX and crosswalk, but an empty section after a quotation is
+        # removed must not change the fingerprint of the remaining prose.
         return "\n".join(
-            origin.text for (_, row, _), origin in self.origins.items() if not row
+            origin.text
+            for (_, row, _), origin in self.origins.items()
+            if not row and "section_name" not in origin.path.split("/")
         )
 
     def package(self) -> bytes:
@@ -215,15 +219,11 @@ def _surviving_text(record: dict[str, Any], dataset: str) -> Iterable[Any]:
         yield record.get("abstract")
         sections = record.get("full_text")
         if isinstance(sections, dict):
-            for name, texts in zip_longest(
-                _items(sections.get("section_name")), _items(sections.get("paragraphs"))
-            ):
-                yield name
+            for texts in _items(sections.get("paragraphs")):
                 yield from _items(texts)
         else:
             for section in _items(sections):
                 if isinstance(section, dict):
-                    yield section.get("section_name")
                     yield from _items(section.get("paragraphs"))
         return
 

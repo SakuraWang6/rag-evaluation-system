@@ -154,6 +154,11 @@ class FamilyEvidence(BaseModel):
                 if (digest, alias) not in detached:
                     yield digest, alias
 
+    def excerpts(self) -> Iterable[str]:
+        for paragraph in self.paragraphs:
+            if not paragraph.startswith("| ") and len(paragraph.split()) >= 10:
+                yield paragraph
+
     def fingerprints(self, detached: frozenset[AliasEdge]) -> Iterable[str]:
         yield from self.identifiers
         if detached:
@@ -164,10 +169,9 @@ class FamilyEvidence(BaseModel):
             yield "title:" + self.title
         if self.paragraphs:
             yield "content:" + _hash(" ".join(self.paragraphs))
-        for paragraph in self.paragraphs:
-            # Preserve long shared excerpts even if most surrounding text differs.
-            if not paragraph.startswith("| ") and len(paragraph.split()) >= 10:
-                yield "excerpt:" + _hash(paragraph)
+        # Preserve long shared excerpts even if most surrounding text differs.
+        for paragraph in self.excerpts():
+            yield "excerpt:" + _hash(paragraph)
 
 
 @dataclass(frozen=True)

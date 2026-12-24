@@ -160,7 +160,7 @@ class BenchmarkSuiteManifest(_Model):
         return _digest(self.payload())
 
 
-_REGISTRY_VERSION = 4
+_REGISTRY_VERSION = 5
 _SCHEMA = (
     """
 CREATE TABLE holdout_pools(
@@ -573,8 +573,17 @@ class BenchmarkSuiteStore:
             )
             # Exposure is an independent fact even if a sibling is rejected.
             _bind_contacts(
-                db, inspection.contacts, prior, retained, inspection.detached
+                db,
+                inspection.contacts,
+                prior,
+                inspection.retained,
+                inspection.detached,
             )
+            for item, (pin, original) in inspection.quotes.items():
+                db.execute(
+                    "INSERT OR IGNORE INTO quoted_contacts VALUES(?,?,?)",
+                    (item.grouping_digest, pin, original.grouping_digest),
+                )
             if inspection.rejection:
                 raise ValueError(inspection.rejection)
             unresolved = {

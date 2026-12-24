@@ -6,7 +6,6 @@ from contextlib import closing
 
 import pytest
 from fastapi.testclient import TestClient
-
 from rag_eval.api import create_app
 from rag_eval.cli import main
 from rag_eval.contracts.canonical import canonical_json
@@ -16,6 +15,7 @@ from rag_eval.datasets.public_import import import_public_dataset
 from rag_eval.datasets.suites import BenchmarkSuiteStore, _digest
 from rag_eval.service import PlatformService
 from rag_eval.storage.layout import PlatformPaths
+
 from tests.rag_eval_platform.test_managed_execution import SECRET, _headers
 from tests.rag_eval_platform.test_public_import import _metadata
 from tests.rag_eval_platform.test_suites import _import, _paper, _request, _table
@@ -242,6 +242,7 @@ _REGISTRY_TABLES = (
     "family_conflicts",
     "family_reviews",
     "observed_links",
+    "quoted_contacts",
 )
 
 
@@ -252,6 +253,7 @@ _REGISTRY_TABLES = (
         "PRAGMA user_version=1",
         "PRAGMA user_version=2",
         "PRAGMA user_version=3",
+        "PRAGMA user_version=4",
         "DROP TABLE registry_checkpoint",
         "PRAGMA user_version=99",
         *(f"DROP TABLE {table}" for table in _REGISTRY_TABLES),
@@ -262,7 +264,7 @@ def test_incompatible_registry_is_neither_opened_nor_modified(tmp_path, corrupti
     one = _import(store, _paper("one", "Tides."))
     store.freeze(_request(one, "first"))
     with closing(sqlite3.connect(store.path)) as db, db:
-        assert db.execute("PRAGMA user_version").fetchone() == (4,)
+        assert db.execute("PRAGMA user_version").fetchone() == (5,)
         assert not db.execute(
             "SELECT 1 FROM sqlite_master WHERE name='suite_links'"
         ).fetchone()

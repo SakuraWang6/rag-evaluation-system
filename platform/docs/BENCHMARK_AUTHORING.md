@@ -451,6 +451,18 @@ one continues to follow its original family and pool. The registry checks
 that branch against its pinned import on subsequent use. See the
 [cross-family cases](../tests/rag_eval_platform/test_exposure_paths.py).
 
+A shared passage may be a quotation. The complete source remains pinned
+for review. The registry records the independent identity of the document
+that quoted it, including uncontested identifiers, title, prose and aliases.
+For example, a paper quoting a financial report can still be recognized
+after its appendix is removed. Section headings remain in the DOCX and
+source map. They do not affect the remaining prose fingerprint. Revisions
+previously observed with that same quote cannot silently reattach it.
+Review a possible match with the remaining body separately. Clearing a
+mistaken attribution can restore the cited family's eligibility while the
+reported source remains restricted to development. See the
+[contact and retry cases](../tests/rag_eval_platform/test_contact_identity.py).
+
 Explicit reports cover independent sources even alongside damaged or
 disputed records. Reporting the same pending contact again is idempotent.
 A fresh report of the same underlying contact after dismissal opens a
@@ -524,7 +536,8 @@ retains its existing pool.
 
 ### Restore a custody home
 
-SQLite schema version 4 pairs the registry with
+SQLite schema version 5 binds each reported quotation to its import and
+independent source evidence. It pairs the registry with
 `product/curation-checkpoint.sqlite3`. The checkpoint stores a random
 generation value only. Both databases advance together in one SQLite
 transaction. Use the default rollback journal and keep both on the same
