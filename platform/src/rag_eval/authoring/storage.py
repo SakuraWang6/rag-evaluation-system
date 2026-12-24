@@ -6,9 +6,12 @@ import hashlib
 import io
 import json
 import shutil
+import sqlite3
 import threading
 import uuid
 import zipfile
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, TypeVar
@@ -19,7 +22,6 @@ from rag_eval.authoring.canonical import CANONICALIZER_VERSION
 from rag_eval.authoring.models import AuthoringDataset, AuthoringState, SourceManifest
 from rag_eval.storage.atomic import atomic_write_bytes, atomic_write_json
 from rag_eval.storage.ids import safe_id
-
 
 ModelT = TypeVar("ModelT", bound=BaseModel)
 
@@ -129,6 +131,20 @@ class AuthoringWorkspaceStore:
         # lock lives on the shared store so AuthoringService, Workflow, and the
         # publication route all coordinate on the same boundary.
         self.mutation_lock = threading.RLock()
+
+    @contextmanager
+    def mutation(self, dataset_id: str) -> Iterator[None]:
+        """Serialize short read-modify-write operations across service instances.
+
+        The reservation outlives a workspace rename or deletion, and the OS
+        releases it on process exit. Files still need their own atomic writes.
+        """
+        locks = self.root / ".locks"
+        locks.mkdir(exist_ok=True)
+        path = locks / f"{safe_id(dataset_id)}.sqlite"
+        with closing(sqlite3.connect(path, timeout=30)) as lock, lock:
+            lock.execute("BEGIN IMMEDIATE")
+            yield
 
     def workspace(self, authoring_dataset_id: str) -> Path:
         identifier = safe_id(authoring_dataset_id)

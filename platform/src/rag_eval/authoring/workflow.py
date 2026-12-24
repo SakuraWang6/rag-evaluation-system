@@ -9,40 +9,60 @@ import re
 import unicodedata
 import uuid
 from collections import Counter, defaultdict
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Lock, RLock
-from typing import Any, Callable, Iterable
+from typing import Any
 
+from rag_eval.authoring.disclosure import disclosed_answers
+from rag_eval.authoring.ledger import (
+    ActorRole,
+    AuthoringLedger,
+    CaseRevision,
+    GoldAnswer,
+    GoldRevision,
+    LifecycleState,
+    ReviewDecision,
+    TargetKind,
+)
 from rag_eval.authoring.models import (
     AnswerEvidenceCandidate,
     ApprovedCase,
     AuthoringDataset,
     AuthoringDiscoveryJob,
+    AuthoringGenerationJob,
+    AuthoringQualityAssessmentJob,
     AuthoringState,
     BenchmarkTargetCandidate,
     CandidateEvidence,
     CandidateState,
-    DiscoveryMethod,
     DiscoveryJobPhase,
     DiscoveryJobStatus,
+    DiscoveryMethod,
     EvidenceRepresentabilityProfile,
     EvidenceRepresentabilityStatus,
-    AuthoringGenerationJob,
-    AuthoringQualityAssessmentJob,
+    GateStatus,
     GenerationJobItem,
     GenerationJobItemState,
     GenerationJobStatus,
-    GateStatus,
-    QualityGateResult,
     QualityAssessmentJobItem,
+    QualityGateResult,
     QuestionCandidate,
     ReviewRecord,
     RuntimeEvidenceCoverage,
 )
+from rag_eval.authoring.providers import (
+    ConfiguredRemoteProvider,
+    LocalOllamaProvider,
+    ProposalProviderError,
+    provider_metadata,
+)
 from rag_eval.authoring.quality import (
     AUTHORING_QUALITY_POLICY_VERSION,
+    REQUIRED_QUALITY_DIMENSIONS,
     AdmissionState,
     AlternativeEvidenceCandidate,
     AlternativeEvidenceScreening,
@@ -55,31 +75,13 @@ from rag_eval.authoring.quality import (
     QualityDimension,
     QualityFinding,
     QualityInputBinding,
-    REQUIRED_QUALITY_DIMENSIONS,
     SuccessorPilotSelection,
     TargetAdmissionAssessment,
     canonical_digest,
 )
-from rag_eval.authoring.disclosure import disclosed_answers
-from rag_eval.authoring.ledger import (
-    ActorRole,
-    AuthoringLedger,
-    CaseRevision,
-    GoldAnswer,
-    GoldRevision,
-    LifecycleState,
-    ReviewDecision,
-    TargetKind,
-)
-from rag_eval.authoring.providers import (
-    ConfiguredRemoteProvider,
-    LocalOllamaProvider,
-    ProposalProviderError,
-    provider_metadata,
-)
 from rag_eval.authoring.storage import AuthoringWorkspaceStore
-from rag_eval.storage.atomic import atomic_write_json
 from rag_eval.llm import LLMConfigurationService, LLMStage
+from rag_eval.storage.atomic import atomic_write_json
 
 
 class AuthoringWorkflowError(ValueError):
@@ -425,9 +427,7 @@ class AuthoringWorkflow:
                 sorted(rule_unique.values(), key=lambda item: item.target_id),
                 records,
             )
-            self._save_target_snapshot(
-                dataset, self._merge_discovered_targets(dataset, rule_targets)
-            )
+            self._commit_targets(dataset, rule_targets)
             model_source_records = min(
                 28, sum(record.get("status") == "supported" for record in records)
             )
@@ -490,7 +490,6 @@ class AuthoringWorkflow:
             for target in sorted(unique.values(), key=lambda item: item.target_id)
         ]
         normalized = self._assess_target_snapshot(dataset, normalized, records)
-        normalized = self._merge_discovered_targets(dataset, normalized)
         if on_progress is not None:
             on_progress(
                 DiscoveryJobPhase.SAVING_RESULTS,
@@ -501,8 +500,28 @@ class AuthoringWorkflow:
                     "target_count": len(normalized),
                 },
             )
-        self._save_target_snapshot(dataset, normalized)
-        return normalized
+        return self._commit_targets(dataset, normalized)
+
+    @contextmanager
+    def _editing(self, dataset: AuthoringDataset) -> Iterator[AuthoringDataset]:
+        """Recheck the current document inside its writer reservation."""
+        with self.store.mutation(dataset.authoring_dataset_id):
+            current = self.store.get(dataset.authoring_dataset_id)
+            self._require_editable(current)
+            self._require_analyzed(current)
+            if (current.source.sha256, current.canonical_digest) != (
+                dataset.source.sha256, dataset.canonical_digest
+            ):
+                raise CandidateConflictError("the analyzed source has changed")
+            yield current
+
+    def _commit_targets(
+        self, dataset: AuthoringDataset, incoming: list[BenchmarkTargetCandidate]
+    ) -> list[BenchmarkTargetCandidate]:
+        with self._editing(dataset) as current:
+            merged = self._merge_discovered_targets(current, incoming)
+            self._save_target_snapshot(current, merged)
+            return merged
 
     def _merge_discovered_targets(
         self,
@@ -511,29 +530,24 @@ class AuthoringWorkflow:
     ) -> list[BenchmarkTargetCandidate]:
         """Preserve proposal provenance and append-only assessments across discovery runs."""
 
-        existing = {item.target_id: item for item in self.list_targets(dataset)}
-        merged = dict(existing)
+        current = self.list_targets(dataset)
+        merged = {item.target_id: item for item in current}
+        if len(merged) != len(current):
+            raise CandidateConflictError("the target snapshot contains duplicate IDs")
         for target in discovered:
-            previous = existing.get(target.target_id)
-            if (
-                previous is not None
-                and previous.target_revision_digest == target.target_revision_digest
-            ):
-                target = target.model_copy(
-                    update={
-                        "flags": sorted(set(previous.flags + target.flags)),
-                        "admission_assessments": previous.admission_assessments
-                        or target.admission_assessments,
-                        "revision_family_id": previous.revision_family_id,
-                        "revision_number": previous.revision_number,
-                        "parent_target_id": previous.parent_target_id,
-                        "superseded_by_target_id": previous.superseded_by_target_id,
-                        "revision_reason": previous.revision_reason,
-                        "revision_author": previous.revision_author,
-                        "revised_at": previous.revised_at,
-                    }
-                )
-            merged[target.target_id] = target
+            previous = merged.get(target.target_id)
+            if previous is None:
+                merged[target.target_id] = target
+                continue
+            if previous.target_revision_digest != target.target_revision_digest:
+                raise CandidateConflictError(f"target revision conflict for {target.target_id}")
+            merged[target.target_id] = previous.model_copy(
+                update={
+                    "flags": sorted(set(previous.flags + target.flags)),
+                    "admission_assessments": previous.admission_assessments
+                    or target.admission_assessments,
+                }
+            )
         return [merged[key] for key in sorted(merged)]
 
     def _save_target_snapshot(
@@ -641,7 +655,10 @@ class AuthoringWorkflow:
             for item in assessed
         ]
         if migrated_count or reassessed_count:
-            self._save_target_snapshot(dataset, validated)
+            with self._editing(dataset) as current:
+                if self.list_targets(current) != original:
+                    raise CandidateConflictError("target snapshot changed during reassessment")
+                self._save_target_snapshot(current, validated)
         counts = Counter(item.admission_state.value for item in validated)
         return validated, {
             "target_count": len(validated),
@@ -802,19 +819,8 @@ class AuthoringWorkflow:
             context_ids=context,
         )
         target = self._assess_target_snapshot(dataset, [target], list(records.values()))[0]
-        targets = {item.target_id: item for item in self.list_targets(dataset)}
-        targets[target.target_id] = target
-        ordered = [targets[key] for key in sorted(targets)]
-        atomic_write_json(
-            self.store.target_path(dataset.authoring_dataset_id),
-            {
-                "source_sha256": dataset.source.sha256,
-                "canonical_digest": dataset.canonical_digest,
-                "targets": [item.model_dump(mode="json") for item in ordered],
-            },
-        )
-        self._advance_state(dataset, AuthoringState.TARGETS_READY)
-        return target
+        snapshot = self._commit_targets(dataset, [target])
+        return next(item for item in snapshot if item.target_id == target.target_id)
 
     def create_question(
         self,
@@ -4364,9 +4370,9 @@ class AuthoringWorkflow:
     ) -> BenchmarkTargetCandidate:
         """Append an independent human decision for one pending target revision."""
 
-        with self._candidate_mutation_lock:
+        with self._editing(dataset) as current:
             return self._review_target_admission_locked(
-                dataset,
+                current,
                 target_id=target_id,
                 decision=decision,
                 reviewer=reviewer,
@@ -4384,8 +4390,6 @@ class AuthoringWorkflow:
     ) -> BenchmarkTargetCandidate:
         """Commit one target decision against the latest snapshot atomically."""
 
-        dataset = self.store.get(dataset.authoring_dataset_id)
-        self._require_editable(dataset)
         if decision not in {AssessmentResult.PASS, AssessmentResult.FAIL}:
             raise AuthoringWorkflowError("human target decision must be PASS or FAIL")
         if not reviewer.strip() or not reason.strip():
@@ -4424,9 +4428,7 @@ class AuthoringWorkflow:
         preflighted before the authoritative snapshot is replaced.
         """
 
-        with self._candidate_mutation_lock:
-            dataset = self.store.get(dataset.authoring_dataset_id)
-            self._require_editable(dataset)
+        with self._editing(dataset) as dataset:
             normalized = [value.strip() for value in target_ids if value.strip()]
             if not normalized:
                 raise AuthoringWorkflowError("at least one target is required")
@@ -4477,9 +4479,7 @@ class AuthoringWorkflow:
     ) -> tuple[BenchmarkTargetCandidate, BenchmarkTargetCandidate]:
         """Create a pending successor without rewriting terminal audit history."""
 
-        with self._candidate_mutation_lock:
-            dataset = self.store.get(dataset.authoring_dataset_id)
-            self._require_editable(dataset)
+        with self._editing(dataset) as dataset:
             if not reviewer.strip() or not reason.strip():
                 raise AuthoringWorkflowError("revision reviewer and reason are required")
             targets = {item.target_id: item for item in self.list_targets(dataset)}

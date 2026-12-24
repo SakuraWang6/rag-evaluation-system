@@ -992,6 +992,8 @@ def create_app(
             return [_authoring_target_api_view(item) for item in targets]
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail="authoring dataset not found") from exc
+        except CandidateConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except (ValueError, AuthoringWorkflowError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1119,6 +1121,8 @@ def create_app(
             return _authoring_target_api_view(target)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail="authoring dataset not found") from exc
+        except CandidateConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except (ValueError, AuthoringWorkflowError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1219,6 +1223,8 @@ def create_app(
             }
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail="authoring dataset not found") from exc
+        except CandidateConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except (ValueError, AuthoringWorkflowError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
