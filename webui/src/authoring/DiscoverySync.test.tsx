@@ -83,6 +83,101 @@ async function replaceDocument() {
   expect(mount.textContent).toContain('returns.docx')
 }
 
+async function reopenWithCache(respond: typeof fetch) {
+  vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+    const path = new URL(String(input)).pathname
+    if (path.endsWith('/targets')) return Response.json([target])
+    if (path.endsWith('/candidates') || path.endsWith('-jobs')) return Response.json([])
+    throw new Error('Unexpected request ' + path)
+  })
+  await openDataset({ ...workspace, state: 'targets_ready' })
+  await reopen(respond)
+}
+
+async function reopen(respond: typeof fetch) {
+  const close = mount.querySelector<HTMLButtonElement>('button[aria-label="关闭"]')
+  if (!close) throw new Error('Missing close button')
+  await act(async () => close.click())
+  vi.stubGlobal('fetch', respond)
+  await click('继续编辑')
+}
+
+it('keeps new discovery targets when reopening a cached workspace returns an older target list', async () => {
+  let finish!: (response: Response) => void
+  const delayed = new Promise<Response>(resolve => { finish = resolve })
+  let submitted = false
+  await reopenWithCache(async (input, init) => {
+    const path = new URL(String(input)).pathname
+    if (path.endsWith('/discovery-jobs')) {
+      if (init?.method === 'POST') {
+        submitted = true
+        return Response.json(active)
+      }
+      return Response.json(submitted ? [{ ...complete, target_count: 2 }] : [])
+    }
+    if (path.endsWith('/targets')) return submitted ? Response.json([target, { ...target, target_id: 'shipping-address' }]) : delayed
+    if (path.endsWith('/candidates')) return Response.json([candidate])
+    if (path.endsWith('-jobs')) return Response.json([])
+    throw new Error('Unexpected request ' + path)
+  })
+  const targets = () => mount.querySelector('.source-discovery-controls')?.textContent
+  expect(targets()).toContain('共保存 1 个题目目标')
+  await click('规则发现 / 重新发现')
+  expect(targets()).toContain('共保存 2 个题目目标')
+  await act(async () => finish(Response.json([target])))
+  expect(targets()).toContain('共保存 2 个题目目标')
+  expect(mount.textContent).toContain('运行 LLM 审核建议')
+  await reopen(async () => Response.json({ detail: 'Offline' }, { status: 503 }))
+  expect(targets()).toContain('共保存 2 个题目目标')
+})
+
+it('keeps generated candidates when a cached workspace’s earlier candidate list arrives last', async () => {
+  let finish!: (response: Response) => void
+  const delayed = new Promise<Response>(resolve => { finish = resolve })
+  let submitted = false
+  const job = { authoring_dataset_id: 'orders', job_id: 'generate', requested_at: date, items: [] }
+  await reopenWithCache(async (input, init) => {
+    const path = new URL(String(input)).pathname
+    if (path.endsWith('/generation-jobs')) {
+      if (init?.method === 'POST') {
+        submitted = true
+        return Response.json({ ...job, state: 'queued' })
+      }
+      return Response.json(submitted ? [{ ...job, state: 'completed' }] : [])
+    }
+    if (path.endsWith('/targets')) return Response.json([target, { ...target, target_id: 'shipping-address' }])
+    if (path.endsWith('/candidates')) return submitted ? Response.json([candidate]) : delayed
+    if (path.endsWith('-jobs')) return Response.json([])
+    throw new Error('Unexpected request ' + path)
+  })
+  await click('生成 1 条题目与答案')
+  await act(async () => vi.advanceTimersByTimeAsync(850))
+  expect(mount.textContent).toContain('运行 LLM 审核建议')
+  await act(async () => finish(Response.json([])))
+  expect(mount.textContent).toContain('运行 LLM 审核建议')
+  expect(mount.textContent).toContain('共保存 2 个题目目标')
+  await reopen(async () => Response.json({ detail: 'Offline' }, { status: 503 }))
+  expect(mount.textContent).toContain('运行 LLM 审核建议')
+})
+
+it('discards both cached workspace lists after switching documents during the initial read', async () => {
+  let finish!: (response: Response) => void
+  const delayed = new Promise<Response>(resolve => { finish = resolve })
+  await reopenWithCache(async (input, init) => {
+    const path = new URL(String(input)).pathname
+    if (path.endsWith('/authoring/datasets') && init?.method === 'POST') return Response.json(replacement)
+    if (path.endsWith('/targets')) return delayed
+    if (path.endsWith('/candidates')) return Response.json([candidate])
+    if (path.endsWith('-jobs')) return Response.json([])
+    throw new Error('Unexpected request ' + path)
+  })
+  await replaceDocument()
+  await act(async () => finish(Response.json([target])))
+  expect(mount.textContent).toContain('解析文档')
+  expect(mount.querySelector('.target-admission-panel')).toBeNull()
+  expect(mount.textContent).not.toContain('运行 LLM 审核建议')
+})
+
 it('keeps polling a new discovery after a slow initial analysis list arrives', async () => {
   let finish!: (response: Response) => void
   const initialAnalysis = new Promise<Response>(resolve => { finish = resolve })

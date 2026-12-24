@@ -823,10 +823,12 @@ function DocumentAuthoring({ onRegistered, onChanged, onDirtyChange, onJobActive
     if (!initialDataset || initialDataset.authoring_dataset_id !== dataset?.authoring_dataset_id) return
     const datasetId = initialDataset.authoring_dataset_id
     const cached = authoringWorkspaceSnapshots.get(datasetId)
+    const initialTargets = cached?.targets ?? []
+    const initialCandidates = cached?.candidates ?? []
     setDataset(initialDataset)
     setReleaseName(defaultAuthoringReleaseName(initialDataset.source.original_filename))
-    setTargets(cached?.targets ?? [])
-    setCandidates(cached?.candidates ?? [])
+    setTargets(initialTargets)
+    setCandidates(initialCandidates)
     setGenerationJob(null)
     setAnalysisJob(null)
     setDiscoveryJob(null)
@@ -879,11 +881,14 @@ function DocumentAuthoring({ onRegistered, onChanged, onDirtyChange, onJobActive
     void core.then(coreResults => {
       if (cancelled) return
       const [targetResult, candidateResult] = coreResults
-      const nextTargets = targetResult.status === 'fulfilled' ? targetResult.value : cached?.targets ?? []
-      const nextCandidates = candidateResult.status === 'fulfilled' ? candidateResult.value : cached?.candidates ?? []
-      authoringWorkspaceSnapshots.set(datasetId, { targets: nextTargets, candidates: nextCandidates })
-      setTargets(nextTargets)
-      setCandidates(nextCandidates)
+      // A cached workspace is interactive during this read. A newer job or
+      // edit can replace either list without invalidating the other one.
+      if (targetResult.status === 'fulfilled') {
+        setTargets(current => current === initialTargets ? targetResult.value : current)
+      }
+      if (candidateResult.status === 'fulfilled') {
+        setCandidates(current => current === initialCandidates ? candidateResult.value : current)
+      }
       setWorkspaceLoading(false)
 
       for (const result of coreResults) if (result.status === 'rejected') reportFailure(result.reason)
