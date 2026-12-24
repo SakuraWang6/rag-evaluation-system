@@ -3648,7 +3648,7 @@ class AuthoringWorkflow:
             case = self.ledger.propose_case(
                 dataset,
                 case_id=case_id,
-                actor=actor,
+                actor=case.actor,
                 reason="propose source-grounded Case after answer/evidence gates",
             )
         gold_id = self.ledger.gold_id_for_case(case_id)
@@ -3669,7 +3669,7 @@ class AuthoringWorkflow:
                 dataset,
                 gold_id=gold_id,
                 payload=payload,
-                actor=actor,
+                actor=history[-1].actor,
                 reason="create a new Gold revision from answer/evidence resolution",
                 case_revision=case,
             )
@@ -3687,7 +3687,7 @@ class AuthoringWorkflow:
             self.ledger.propose_gold(
                 dataset,
                 gold_id=gold.gold_id,
-                actor=actor,
+                actor=gold.actor,
                 reason="propose Gold after answer/evidence gates",
             )
 
@@ -3848,56 +3848,125 @@ class AuthoringWorkflow:
         except ValueError as exc:
             raise AuthoringWorkflowError(f"formal ledger rejection failed: {exc}") from exc
 
-    def _formal_edit(self, dataset: AuthoringDataset, previous: QuestionCandidate, updated: QuestionCandidate, *, reviewer: str, note: str) -> None:
+    def _record_requested_changes(
+        self,
+        dataset: AuthoringDataset,
+        revision: CaseRevision | GoldRevision,
+        reviewer: str,
+        note: str,
+    ) -> None:
+        # An author may continue editing. The revision and edit history record
+        # that action, but it cannot count as an independent review.
+        if reviewer == revision.actor:
+            return
+        is_case = isinstance(revision, CaseRevision)
+        self.ledger.record_review(
+            dataset.authoring_dataset_id,
+            target_kind=TargetKind.CASE if is_case else TargetKind.GOLD,
+            reviewed_revision_id=revision.case_revision_id
+            if is_case
+            else revision.gold_revision_id,
+            reviewer=reviewer,
+            decision=ReviewDecision.REQUEST_CHANGES,
+            comments=note,
+        )
+
+    def _formal_edit(
+        self,
+        dataset: AuthoringDataset,
+        previous: QuestionCandidate,
+        updated: QuestionCandidate,
+        *,
+        reviewer: str,
+        note: str,
+    ) -> None:
         self._ensure_ledger_candidate(dataset, previous)
         case_id = self.ledger.case_id_for_candidate(previous.candidate_id)
         case = self.ledger.current_case(dataset.authoring_dataset_id, case_id)
         try:
             if case.lifecycle == LifecycleState.DRAFT:
-                case = self.ledger.propose_case(dataset, case_id=case_id, actor=case.actor, reason="submit Case for requested-change review")
-            self.ledger.record_review(
-                dataset.authoring_dataset_id,
-                target_kind=TargetKind.CASE,
-                reviewed_revision_id=case.case_revision_id,
-                reviewer=reviewer,
-                decision=ReviewDecision.REQUEST_CHANGES,
-                comments=note,
+                case = self.ledger.propose_case(
+                    dataset,
+                    case_id=case_id,
+                    actor=case.actor,
+                    reason="submit Case for requested-change review",
+                )
+            self._record_requested_changes(dataset, case, reviewer, note)
+            draft = self.ledger.case_draft_from_candidate(
+                dataset, updated, case_id=case_id, origin=case.draft.origin
             )
-            draft = self.ledger.case_draft_from_candidate(dataset, updated, case_id=case_id, origin=case.draft.origin)
-            new_case = self.ledger.revise_case(dataset, case_id=case_id, draft=draft, actor=self.ledger.actor_from_candidate(updated), reason="apply reviewer-requested Case changes")
+            new_case = self.ledger.revise_case(
+                dataset,
+                case_id=case_id,
+                draft=draft,
+                actor=reviewer if draft != case.draft else case.actor,
+                reason="apply reviewer-requested Case changes",
+            )
             gold_id = self.ledger.gold_id_for_case(case_id)
             if updated.answer_evidence is not None:
-                gold_history = self.ledger.gold_history(dataset.authoring_dataset_id, gold_id)
+                payload = self.ledger.gold_payload_from_candidate(
+                    updated.answer_evidence
+                )
+                gold_history = self.ledger.gold_history(
+                    dataset.authoring_dataset_id, gold_id
+                )
                 if gold_history:
                     gold = gold_history[-1]
                     if gold.lifecycle == LifecycleState.DRAFT:
-                        gold = self.ledger.propose_gold(dataset, gold_id=gold_id, actor=gold.actor, reason="submit Gold for requested-change review")
-                    self.ledger.record_review(
-                        dataset.authoring_dataset_id,
-                        target_kind=TargetKind.GOLD,
-                        reviewed_revision_id=gold.gold_revision_id,
-                        reviewer=reviewer,
-                        decision=ReviewDecision.REQUEST_CHANGES,
-                        comments=note,
-                    )
+                        gold = self.ledger.propose_gold(
+                            dataset,
+                            gold_id=gold_id,
+                            actor=gold.actor,
+                            reason="submit Gold for requested-change review",
+                        )
+                    self._record_requested_changes(dataset, gold, reviewer, note)
                     gold = self.ledger.revise_gold(
                         dataset,
                         gold_id=gold_id,
-                        payload=self.ledger.gold_payload_from_candidate(updated.answer_evidence),
-                        actor=self.ledger.actor_from_candidate(updated),
+                        payload=payload,
+                        actor=reviewer if payload != gold.payload else gold.actor,
                         reason="apply reviewer-requested Gold changes",
                         case_revision=new_case,
                     )
                 else:
-                    origin_candidate = updated.model_copy(update={"generation_method": updated.answer_evidence.resolution_method, "provider_metadata": updated.answer_evidence.provider_metadata})
-                    origin = self.ledger.origin_from_candidate(origin_candidate).model_copy(
-                        update={"source_document_ids": (dataset.document_id,) if dataset.document_id else ()}
+                    origin_candidate = updated.model_copy(
+                        update={
+                            "generation_method": updated.answer_evidence.resolution_method,
+                            "provider_metadata": updated.answer_evidence.provider_metadata,
+                        }
                     )
-                    gold = self.ledger.create_gold(dataset, gold_id=gold_id, case_revision=new_case, payload=self.ledger.gold_payload_from_candidate(updated.answer_evidence), origin=origin, actor=self.ledger.actor_from_candidate(updated), reason="create Gold revision after Case edit")
+                    origin = self.ledger.origin_from_candidate(
+                        origin_candidate
+                    ).model_copy(
+                        update={
+                            "source_document_ids": (dataset.document_id,)
+                            if dataset.document_id
+                            else ()
+                        }
+                    )
+                    gold = self.ledger.create_gold(
+                        dataset,
+                        gold_id=gold_id,
+                        case_revision=new_case,
+                        payload=payload,
+                        origin=origin,
+                        actor=reviewer,
+                        reason="create Gold revision after Case edit",
+                    )
                 if updated.state == CandidateState.REVIEW_REQUIRED:
-                    self.ledger.propose_case(dataset, case_id=case_id, actor=self.ledger.actor_from_candidate(updated), reason="re-propose edited Case")
+                    self.ledger.propose_case(
+                        dataset,
+                        case_id=case_id,
+                        actor=new_case.actor,
+                        reason="re-propose edited Case",
+                    )
                     if gold.lifecycle == LifecycleState.DRAFT:
-                        self.ledger.propose_gold(dataset, gold_id=gold_id, actor=self.ledger.actor_from_candidate(updated), reason="re-propose edited Gold")
+                        self.ledger.propose_gold(
+                            dataset,
+                            gold_id=gold_id,
+                            actor=gold.actor,
+                            reason="re-propose edited Gold",
+                        )
         except ValueError as exc:
             raise AuthoringWorkflowError(f"formal ledger edit failed: {exc}") from exc
 

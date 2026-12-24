@@ -1208,3 +1208,185 @@ def test_quality_input_digest_changes_for_every_bound_component(
     original = QualityInputBinding.build(**base)
     changed = QualityInputBinding.build(**{**base, change: value})
     assert changed.input_digest != original.input_digest
+
+
+def test_current_editor_requires_a_different_reviewer_to_approve(
+    tmp_path: Path,
+) -> None:
+    authoring, dataset, _, candidate = _resolved_candidate(tmp_path)
+    workflow = authoring.workflow
+    edited = workflow.review(
+        dataset,
+        candidate_id=candidate.candidate_id,
+        decision="edit",
+        expected_candidate_version=candidate.version,
+        reviewer="editor",
+        edited_question="表格中的延迟数值为多少？",
+    )
+    decision = verified_quality_decision(authoring, dataset, candidate.candidate_id)
+
+    def approve(reviewer: str):
+        return workflow.review(
+            dataset,
+            candidate_id=edited.candidate_id,
+            expected_candidate_version=edited.version,
+            reviewer=reviewer,
+            decision="accept",
+            quality_decision=decision,
+        )
+
+    with pytest.raises(AuthoringWorkflowError, match="author cannot approve"):
+        approve(" editor ")
+    assert workflow.list_approved(dataset) == []
+    approved = approve("peer")
+    assert approved.version == edited.version
+    assert workflow.list_approved(dataset)[0].approved_by == "peer"
+    ledger = workflow.ledger
+    history = ledger.case_history(
+        dataset.authoring_dataset_id, ledger.case_id_for_candidate(edited.candidate_id)
+    )
+    assert history[-1].actor == "editor"
+    assert history[-1].draft.origin == history[0].draft.origin
+
+
+def test_question_and_gold_keep_their_own_editors_across_independent_revisions(
+    tmp_path: Path,
+) -> None:
+    authoring, dataset, _, candidate = _resolved_candidate(tmp_path)
+    workflow = authoring.workflow
+    identifier = candidate.candidate_id
+    workflow.review(
+        dataset,
+        candidate_id=identifier,
+        decision="edit",
+        reviewer="writer",
+        edited_question="表格中报告的延迟指标是多少？",
+    )
+    changed = candidate.answer_evidence.model_copy(
+        update={"accepted_values": ["42 milliseconds"]}
+    )
+    updated = workflow.review(
+        dataset,
+        candidate_id=identifier,
+        decision="edit",
+        reviewer="annotator",
+        edited_resolution=changed,
+    )
+    decision = verified_quality_decision(authoring, dataset, identifier)
+    for editor in ("writer", "annotator"):
+        with pytest.raises(AuthoringWorkflowError, match="author cannot approve"):
+            workflow.review(
+                dataset,
+                candidate_id=identifier,
+                decision="accept",
+                reviewer=editor,
+                expected_candidate_version=updated.version,
+                quality_decision=decision,
+            )
+    accepted = workflow.review(
+        dataset,
+        candidate_id=identifier,
+        decision="accept",
+        reviewer="peer",
+        expected_candidate_version=updated.version,
+        quality_decision=decision,
+    )
+    assert accepted.answer_evidence == changed
+    ledger = workflow.ledger
+    case_id = ledger.case_id_for_candidate(identifier)
+    assert ledger.current_case(dataset.authoring_dataset_id, case_id).actor == "writer"
+    assert (
+        ledger.current_gold(
+            dataset.authoring_dataset_id, ledger.gold_id_for_case(case_id)
+        ).actor
+        == "annotator"
+    )
+
+
+def test_continuing_ones_own_edit_is_a_revision_and_never_an_independent_review(
+    tmp_path: Path,
+) -> None:
+    authoring, dataset, _, candidate = _resolved_candidate(tmp_path)
+    workflow = authoring.workflow
+    identifier = candidate.candidate_id
+    for qualifier in ("文档里", "表格里"):
+        candidate = workflow.review(
+            dataset,
+            candidate_id=identifier,
+            decision="edit",
+            reviewer="editor",
+            edited_question=f"{qualifier}的延迟数值是多少？",
+            edited_resolution=candidate.answer_evidence.model_copy(
+                update={"accepted_values": [f"{qualifier}的 42 毫秒"]}
+            ),
+        )
+    assert len(workflow.list_reviews(dataset)) == 2
+    assert candidate.answer_evidence is not None
+    with pytest.raises(AuthoringWorkflowError, match="author cannot approve"):
+        workflow.review(
+            dataset,
+            candidate_id=identifier,
+            decision="accept",
+            reviewer="editor",
+            quality_decision=verified_quality_decision(authoring, dataset, identifier),
+        )
+    assert not workflow.list_approved(dataset)
+
+
+def test_resolving_an_edited_draft_keeps_its_editor_on_the_proposed_case(
+    tmp_path: Path,
+) -> None:
+    authoring, dataset, target, seed = _resolved_candidate(tmp_path)
+    workflow = authoring.workflow
+    draft = workflow.create_question(
+        dataset, target_id=target.target_id, question="需要补充核对的草稿"
+    )
+    workflow.review(
+        dataset,
+        candidate_id=draft.candidate_id,
+        decision="edit",
+        reviewer="editor",
+        edited_question="表中指标延迟以毫秒计的值是多少？",
+    )
+    workflow.resolve_answer_evidence(
+        dataset, candidate_id=draft.candidate_id, resolution=seed.answer_evidence
+    )
+    with pytest.raises(AuthoringWorkflowError, match="author cannot approve"):
+        workflow.review(
+            dataset,
+            candidate_id=draft.candidate_id,
+            decision="accept",
+            reviewer="editor",
+            quality_decision=verified_quality_decision(
+                authoring, dataset, draft.candidate_id
+            ),
+        )
+
+
+def test_resubmitting_the_same_answer_cannot_erase_the_gold_editor(
+    tmp_path: Path,
+) -> None:
+    authoring, dataset, _, candidate = _resolved_candidate(tmp_path)
+    workflow = authoring.workflow
+    identifier = candidate.candidate_id
+    resolution = candidate.answer_evidence.model_copy(
+        update={"accepted_values": ["42 milliseconds"]}
+    )
+    workflow.review(
+        dataset,
+        candidate_id=identifier,
+        decision="edit",
+        reviewer="editor",
+        edited_resolution=resolution,
+    )
+    workflow.resolve_answer_evidence(
+        dataset, candidate_id=identifier, resolution=resolution
+    )
+    with pytest.raises(AuthoringWorkflowError, match="author cannot approve"):
+        workflow.review(
+            dataset,
+            candidate_id=identifier,
+            decision="accept",
+            reviewer="editor",
+            quality_decision=verified_quality_decision(authoring, dataset, identifier),
+        )
