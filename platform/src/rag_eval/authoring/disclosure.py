@@ -8,9 +8,10 @@ from collections.abc import Iterable
 
 _CUE = re.compile(
     r"(?:\b(?:hint|answer|solution)(?:\s+is)?|提示(?:金额|数值)?|答案|正确选项|结果)"
-    r"\s*(?:为|是)?\s*[:=]?\s*['\"“‘(]*\s*$"
+    r"""\s*(?:为|是|如下)?\s*[:=]?[\s'"“‘(\[【「『_*`]*$"""
 )
-_END_OF_HINT = re.compile(r"""\s*(?:$|[。.!?,;、'"”’)\]])""")
+_END_OF_HINT = re.compile(r"""[\s'"”’)\]】」』_*`]*(?:$|[。.!?,;、])""")
+_LIST_BULLET = re.compile(r"(?<=\n)[ \t]*[-*+•][ \t]+")
 
 
 def _normalized(value: str) -> str:
@@ -56,7 +57,9 @@ def disclosed_answers(
     if not canonical:
         return []
     values = (canonical,) if isinstance(canonical, str) else canonical
-    normalized = _normalized(question)
+    # A line-initial Markdown bullet followed by whitespace is distinct from
+    # a minus in the same clause or a sign attached directly to the digits.
+    normalized = _LIST_BULLET.sub("", _normalized(question))
     matches = []
     for original in dict.fromkeys((*values, *accepted_values)):
         value = _normalized(original)

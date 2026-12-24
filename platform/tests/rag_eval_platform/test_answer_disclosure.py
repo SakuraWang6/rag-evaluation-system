@@ -60,14 +60,23 @@ def _blocked(authoring, dataset, candidate, formal, leaked):
 
 
 @pytest.mark.parametrize(
-    "hint", [ALIAS, "０.０１７  BiLLiON   USD", "17 million USD", f"参考2020，{ALIAS}"]
+    "hint",
+    [
+        ALIAS,
+        "０.０１７  BiLLiON   USD",
+        "17 million USD",
+        f"参考2020，{ALIAS}",
+        f"\n- {ALIAS}",
+        f"如下：\n    - {ALIAS}",
+    ],
 )
 @pytest.mark.parametrize("editing", [False, True])
 def test_leakage_gates_follow_the_key_and_aliases_on_each_revision(
     tmp_path, hint, editing
 ):
     canonical = "17 million USD"
-    question = f"请写出营收的具体金额。提示：{hint}。"
+    cue = "提示" if hint.startswith("如下") else "提示："
+    question = f"请写出营收的具体金额。{cue}{hint}。"
     authoring, dataset, candidate = _resolved_amount(
         tmp_path,
         [] if editing else [ALIAS],
@@ -109,11 +118,26 @@ def test_explicit_short_amount_or_complete_unit_is_still_a_leak(tmp_path, hint):
     _blocked(authoring, dataset, candidate, formal, "17")
 
 
-def test_text_alias_is_rechecked_on_edit(tmp_path):
+@pytest.mark.parametrize(
+    "hint,alias",
+    [
+        ("提示：forty-two milliseconds。", "forty-two milliseconds"),
+        ("正确答案：【42】。", "42"),
+        ("正确答案：[42]。", "42"),
+        ("提示：「42」。", "42"),
+        ("提示：『４２』。", "42"),
+        ("正确答案：（42）。", "42"),
+        ("提示：“42”。", "42"),
+        ("答案为 `42`。", "42"),
+        ("提示：**42**。", "42"),
+        ("提示如下：\n- 42。", "42"),
+        ("Answer: __42__.", "42"),
+    ],
+)
+def test_text_alias_is_rechecked_on_edit(tmp_path, hint, alias):
     authoring, dataset, _, candidate, formal, _ = _workflow(
-        tmp_path, question="请填写延迟。提示：forty-two milliseconds。"
+        tmp_path, question=f"请填写延迟。{hint}"
     )
-    alias = "forty-two milliseconds"
     edited = authoring.workflow.review(
         authoring.get(dataset.authoring_dataset_id),
         candidate_id=candidate.candidate_id,
@@ -141,6 +165,11 @@ def test_text_alias_is_rechecked_on_edit(tmp_path):
         "营收是多少？提示：17 million EUR。",
         "营收是多少？提示：17 billion USD。",
         "营收是多少？提示：17%。",
+        "营收是多少？提示：- 0.017 billion USD。",
+        "营收是多少？提示如下：\n-0.017 billion USD。",
+        "营收是多少？提示：『17』日的报告。",
+        "营收是多少？提示：[17] million EUR。",
+        "营收是多少？提示：**17**%。",
     ],
 )
 def test_unit_date_and_digit_fragments_are_not_complete_amounts(tmp_path, question):
