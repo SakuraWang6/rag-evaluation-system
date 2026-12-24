@@ -8,13 +8,13 @@ from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from rag_eval.adapters.evidence import LightRAGGeneration, adapter_field_digests
 from rag_eval.adapters.generation import GenerationOptions
 from rag_eval.adapters.query_controls import lightrag_graph_limits
 from rag_eval.adapters.target import check_lightrag_target
 from rag_eval.adapters.treatments import is_pinned_version as _versioned
 from rag_eval.contracts.run import ExperimentSpec
 from rag_eval.contracts.wire import WorkerIdentityV2
-from rag_eval.execution import adapter_field_digests
 from rag_eval.managed.inference import plan_for
 from rag_eval.managed.model_routes import validate_dimension
 from rag_eval.managed.protocols import (
@@ -25,6 +25,7 @@ from rag_eval.managed.protocols import (
 from rag_eval.runs.plans import ResolvedRunPlanV2, digest_json
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
     from pathlib import Path
 
     from rag_eval.contracts.native import IngestionReceiptV2, PreparedSystemV2
@@ -175,11 +176,25 @@ class WorkerPin(BaseModel):
             or observation.adapter_version != self.worker.adapter_version
         ):
             raise ValueError("prepared worker differs from the frozen study")
+        receipt = getattr(prepared, "ingestion_receipt", None)
         verify_measured_fields(
-            experiment, adapter_field_digests(experiment.adapter_config, effective)
+            experiment,
+            adapter_field_digests(experiment.adapter_config, effective),
+            receipts=(receipt,) if receipt is not None else (),
         )
         if self.worker.adapter_id != "lightrag":
             self.check_reference_receipt(prepared.ingestion_receipt)
+
+
+def _frozen_generation(experiment: ExperimentSpec) -> LightRAGGeneration:
+    try:
+        return LightRAGGeneration.frozen(
+            experiment.adapter_config.get("generation"),
+            experiment.query_config.get("generation_options", {}),
+            managed_seed=experiment.seed,
+        )
+    except ValueError:
+        raise ControlMismatch("generation") from None
 
 
 def measured_fields(experiment: ExperimentSpec) -> dict[str, object]:
@@ -233,6 +248,7 @@ def measured_fields(experiment: ExperimentSpec) -> dict[str, object]:
         **transport,
         **controls,
         **lightrag_graph_limits(config),
+        "generation": _frozen_generation(experiment).normalized(),
         "runtime": native_bindings(experiment),
         "ingestion_policy": {
             "parser": "native",
@@ -248,19 +264,39 @@ def measured_fields(experiment: ExperimentSpec) -> dict[str, object]:
 class ControlMismatch(ValueError):
     """Expose only a platform-owned control name, never the observed value."""
 
-    def __init__(self, field: str):
-        self.code = f"CONTROL_MISMATCH_{field.upper()}"
-        super().__init__(f"prepared worker differs from the frozen study: {field}")
+    def __init__(self, field: str, *, missing: bool = False):
+        kind = "MISSING" if missing else "MISMATCH"
+        self.code = f"CONTROL_{kind}_{field.upper()}"
+        reason = "lacks evidence" if missing else "differs from the frozen study"
+        super().__init__(f"prepared worker {reason}: {field}")
+
+
+def _require_generation(status: str) -> None:
+    if status != "verified":
+        raise ControlMismatch("generation", missing=status == "missing")
 
 
 def verify_measured_fields(
-    experiment: ExperimentSpec, observed: dict[str, str]
+    experiment: ExperimentSpec,
+    observed: dict[str, str],
+    *,
+    receipts: Iterable[IngestionReceiptV2] = (),
 ) -> None:
     """Apply the same typed digest checks before querying and after restart."""
     fields = measured_fields(experiment)
     expected = adapter_field_digests(experiment.adapter_config, fields)
     for key in fields:
-        if observed.get(key) != expected[key]:
+        if key == "generation" and experiment.adapter_id == "lightrag":
+            fixed = _frozen_generation(experiment)
+            _require_generation(
+                fixed.evidence(experiment.adapter_config[key], observed.get(key))
+            )
+            # Every reported build or mount observation must independently
+            # match the plan. It cannot replace a missing prepare receipt.
+            for receipt in receipts:
+                if key in receipt.details:
+                    _require_generation(fixed.observation(receipt.details[key]))
+        elif observed.get(key) != expected[key]:
             raise ControlMismatch(key)
     # No third model route is registered for the Hybrid version protocol.
     if experiment.adapter_id == "hybrid-rag" and observed.get(
@@ -339,8 +375,13 @@ def _eligible(experiment: ExperimentSpec, plan: ResolvedRunPlanV2) -> bool:
                 and system.installation_controls_digest is not None
             )
         return True
+    try:
+        _frozen_generation(experiment)
+    except ControlMismatch:
+        return False
     return (
-        spec.tier == "strict_controlled"
+        experiment.seed == plan.seed
+        and spec.tier == "strict_controlled"
         and spec.model_lock_digest == experiment.model_lock_digest
         and spec.primary_metrics == ["answer_pass_rate"]
         and spec.treatment_factors == ["adapter.context_policy"]

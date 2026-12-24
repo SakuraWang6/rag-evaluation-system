@@ -42,12 +42,15 @@ def _formal(batch: Batch, deployment: Deployment, ordinal: int) -> dict:
         "latency_protocol_digest": artifact_digest(latency),
     }
     control = "adapter" if protocol.treatment == VERSION_TREATMENT else "system"
+    controls = ["query", control, "seed", "repetitions"]
+    if protocol.treatment == "adapter.context_policy":
+        controls.append("adapter.generation")
     spec = ComparisonSpec(
         comparison_id=batch.experiment_id(ordinal, "pair"),
         tier="strict_controlled",
         experiment_ids=[batch.experiment_id(ordinal, role) for role in protocol.pair],
         primary_metrics=["answer_pass_rate"],
-        controlled_factors=["query", control, "seed", "repetitions"],
+        controlled_factors=controls,
         treatment_factors=[protocol.treatment],
         model_lock_digest=artifact_digest(ModelLock(models=deployment.models)),
         **locks,

@@ -7,6 +7,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from rag_eval.adapters.evidence import LightRAGGeneration, adapter_field_digests
 from rag_eval.adapters.treatments import (
     BUILTIN_CONTROLS,
     applied_value,
@@ -17,7 +18,6 @@ from rag_eval.artifact_contract import artifact_digest
 from rag_eval.contracts.native import IngestionReceiptV2
 from rag_eval.contracts.research import ComparisonSpec
 from rag_eval.contracts.run import ComparisonTier, ExperimentSpec
-from rag_eval.execution import adapter_field_digests
 from rag_eval.runs.plans import ResolvedRunPlanV2, digest_json
 from rag_eval.runs.records import RunRecordStateV2, RunRecordV2
 
@@ -383,6 +383,8 @@ def _check_adapter_evidence(
                 run.plan.system.adapter_id, set()
             )
             dependencies.update(key for key in direct if requested.get(key) is not None)
+            if run.plan.system.adapter_id == "lightrag" and "generation" in requested:
+                dependencies.add("generation")
         if run.plan.system.adapter_id in {"lightrag", "hybrid-rag"} and treatments & {
             "rerank_model",
             "rerank_binding",
@@ -453,14 +455,34 @@ def _policy_fields(
             continue
         field = {key: value}
         observed = valid.get(key)
-        if not observed or observed == adapter_field_digests(field, {})[key]:
+        if key == "generation" and run.plan.system.adapter_id == "lightrag":
+            try:
+                fixed = LightRAGGeneration.frozen(
+                    value, run.plan.query_config.generation_options
+                )
+            except ValueError:
+                errors.append(f"{run.run_id}: missing or invalid frozen adapter.{key}")
+                valid.pop(key, None)
+                continue
+            status = fixed.evidence(value, observed)
+            if status == "verified":
+                # Normalize only after verifying this arm's original receipt.
+                canonical = {key: fixed.normalized()}
+                requested = {**requested, **canonical}
+                valid[key] = adapter_field_digests(canonical, canonical)[key]
+                continue
+            missing = status == "missing"
+        elif observed == adapter_field_digests(field, field)[key]:
+            continue
+        else:
+            missing = not observed or observed == adapter_field_digests(field, {})[key]
+        if missing:
             errors.append(f"{run.run_id}: missing effective adapter.{key} evidence")
-            valid.pop(key, None)
-        elif observed != adapter_field_digests(field, field)[key]:
+        else:
             errors.append(
                 f"{run.run_id}: effective adapter.{key} differs from preregistration"
             )
-            valid.pop(key, None)
+        valid.pop(key, None)
 
     return {
         key: (
@@ -566,6 +588,23 @@ def _index_equivalence_errors(
             # A mount retains the original build pin but reports this arm's own
             # settings. Compare any overlapping observations even on later rounds.
             keys = details.keys() & (_RECEIPT_FIELDS | declared)
+            if run.plan.system.adapter_id == "lightrag" and "generation" in details:
+                # A separate mount receipt, when present, must attest to the same
+                # settings as the prepared Worker. Both are checked against the plan.
+                keys.discard("generation")
+                try:
+                    fixed = LightRAGGeneration.model_validate(
+                        requested.get("generation")
+                    )
+                    status = fixed.observation(details["generation"])
+                except ValueError:
+                    status = "conflict"
+                if status != "verified":
+                    problem = "lacks" if status == "missing" else "conflicts with"
+                    errors.append(
+                        f"{run.run_id}: receipt {problem} effective "
+                        f"adapter.generation evidence for round {number}"
+                    )
             expected = adapter_field_digests(
                 {key: requested[key] for key in keys & requested.keys()},
                 {key: details[key] for key in keys},

@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 import httpx
 
 from rag_eval import __version__
+from rag_eval.adapters.evidence import adapter_field_digests
 from rag_eval.artifact_contract import artifact_digest as contract_digest
 from rag_eval.contracts.benchmark import (
     BenchmarkCaseV2,
@@ -512,21 +513,6 @@ def stable_effective_config(config: dict[str, object]) -> dict[str, object]:
         for role, item in artifacts.items()
     }
     return {**config, "model_artifacts": stable}
-
-
-def adapter_field_digests(
-    requested: dict[str, object], effective: dict[str, object]
-) -> dict[str, str]:
-    """Compare requested and measured fields without persisting raw parameters."""
-
-    return {
-        key: digest_json({
-            label: config[key]
-            for label, config in (("requested", requested), ("effective", effective))
-            if key in config
-        })
-        for key in sorted(set(requested) | set(effective))
-    }
 
 
 def validate_prepared_v2(

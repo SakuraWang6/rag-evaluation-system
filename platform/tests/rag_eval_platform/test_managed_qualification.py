@@ -121,6 +121,7 @@ def make_arm(tmp_path):
                 "comparison_spec_digest": artifact_digest(spec),
                 "adapter_config": {
                     "query_mode": "mix",
+                    "generation": {"seed": base.seed, "temperature": 0.0},
                     "embedding_dimension": 1536,
                     "context_policy": "native" if code == "A" else "protected_text_kg",
                     "expected_target_source_digest": DIGEST,
@@ -199,12 +200,12 @@ def make_arm(tmp_path):
     return build
 
 
-def _dispatch(arm):
+def _dispatch(arm, *, analysis=ANALYSIS, role=None):
     snapshot = None
     if arm.experiment.adapter_id == "lightrag":
         snapshot = {
             "group_id": "member",
-            "experiment_ids": ["A", "B"],
+            "experiment_ids": arm.experiment.comparison_spec.experiment_ids,
             "source_job_id": A,
         }
     return Dispatch(
@@ -221,9 +222,9 @@ def _dispatch(arm):
             "formal_latency": True,
             "warmup_queries": 1,
             "index_snapshot": snapshot,
-            "analysis": ANALYSIS,
-            "model_profile": ANALYSIS["protocol"]["roles"][
-                arm.experiment.experiment_id
+            "analysis": analysis,
+            "model_profile": analysis["protocol"]["roles"][
+                role or arm.experiment.experiment_id
             ]["metering"],
             "allowed_models": arm.metadata()["research"]["required_models"],
         },
@@ -475,7 +476,7 @@ def test_native_launch_uses_only_operator_pins_and_command_bindings(
         _managed_command(command, replace(arm, research=Research()))
 
 
-def _receipt(arm, dispatch, run_id, source):
+def _receipt(arm, dispatch, run_id, source, **observations):
     doc = arm.plan.original_document
     build = {
         "registration_digest": arm.registration(dispatch, run_id).digest,
@@ -503,7 +504,7 @@ def _receipt(arm, dispatch, run_id, source):
         source_sha256=doc.source_sha256,
         index_fingerprint="graph",
         index_artifact_digest=DIGEST,
-        details=build,
+        details={**build, **observations},
         ingested_documents=0 if source else 1,
     )
 

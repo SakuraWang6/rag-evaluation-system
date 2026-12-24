@@ -51,6 +51,8 @@ def _verified_arm(
 
     # The history reader verifies the artifact against its completed record and plan.
     manifest = history.artifact_reader(run_id).manifest()
+    if adapter_id == "lightrag" and not manifest.adapter_field_digests:
+        raise ControlMismatch("generation", missing=True)
     if (
         not manifest.runtime_profiles
         or not manifest.observation_profiles
@@ -69,7 +71,9 @@ def _verified_arm(
         )
     ):
         raise ValueError("missing or conflicting measured worker identity")
-    verify_measured_fields(experiment, manifest.adapter_field_digests)
+    verify_measured_fields(
+        experiment, manifest.adapter_field_digests, receipts=manifest.ingestion_receipts
+    )
 
     if adapter_id == "lightrag":
         group = admission.registration(dispatch, run_id)
