@@ -29,6 +29,7 @@ from rag_eval.authoring.canonical import DocxCanonicalizer
 from rag_eval.canonical.conformance import CanonicalConformanceSuite
 from rag_eval.contracts.canonical import CanonicalObject, canonical_json
 from rag_eval.datasets._derivation import DimensionConflict
+from rag_eval.datasets._public_batch import staged_import
 from rag_eval.datasets._public_docx import (
     DocxProjection,
     ImportIssue,
@@ -417,16 +418,6 @@ def _convert(
     )
 
 
-def _pin(path: Path, data: bytes) -> None:
-    if path.exists():
-        if path.read_bytes() != data:
-            raise ValueError(
-                "immutable public import file differs from its pinned bytes"
-            )
-    else:
-        atomic_write_bytes(path, data)
-
-
 def _excluded_sources(
     records: dict[str, dict[str, Any]],
     dataset: str,
@@ -490,12 +481,25 @@ def import_public_dataset(
     *,
     source: bytes,
     metadata: PublicSourceMetadata,
+    review_digest: str | None = None,
 ) -> PublicImportResult:
-    """Publish only admitted cases. Even a wholly excluded input leaves a ledger."""
+    """Publish a complete reviewed batch. Even an excluded batch keeps its ledger."""
     metadata = PublicSourceMetadata.model_validate(metadata.model_dump())
+    with staged_import(service) as staged:
+        result = _prepare_import(staged, source, metadata)
+        if review_digest is not None and result.digest != review_digest:
+            raise ValueError(
+                "review digest mismatch, review this source projection again"
+            )
+    return result
+
+
+def _prepare_import(
+    service: FormalDatasetReleaseService, source: bytes, metadata: PublicSourceMetadata
+) -> PublicImportResult:
     records = _records(source, metadata)
     root = service.releases.root / "public-imports"
-    _pin(root / "sources" / f"{metadata.source_sha256}.json", source)
+    atomic_write_bytes(root / "sources" / f"{metadata.source_sha256}.json", source)
     batch = _question_batch(records, metadata.dataset)
     documents = []
     exclusions = list(batch.exclusions)
@@ -541,7 +545,7 @@ def import_public_dataset(
     )
     digest = _digest(result.model_dump(mode="json", exclude={"digest"}))
     result = result.model_copy(update={"digest": digest})
-    _pin(root / f"{digest}.json", result.model_dump_json().encode())
+    atomic_write_bytes(root / f"{digest}.json", result.model_dump_json().encode())
     return result
 
 

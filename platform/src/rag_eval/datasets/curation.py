@@ -10,6 +10,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from rag_eval.authoring.storage import AuthoringWorkspaceStore
+from rag_eval.datasets._public_batch import publication_lock
 from rag_eval.datasets.family_reviews import FamilyReview
 from rag_eval.datasets.formal import FormalDatasetReleaseService
 from rag_eval.datasets.public_import import PublicSourceMetadata, import_public_dataset
@@ -46,35 +47,36 @@ def _publish_development(
 ) -> None:
     if suite.split != "dev" or suite.pool_key is not None:
         raise ValueError("only development suites can be published locally")
-    target = development.releases
-    for member in suite.members:
-        release = curator.releases.get(member.release_id)
-        if release.release_digest != member.release_digest:
-            raise ValueError("development Release digest mismatch")
-        benchmark = curator.resolve_native_benchmark(member.release_id)
-        payload = curator._load_pinned_payload_snapshot(release)
-        target.reports.put(
-            curator.releases.reports.get(release.validation_report_digest)
-        )
-        target.put_source_snapshot(release, benchmark.original_docx_path)
-        target.put_canonical_snapshot(release, benchmark.canonical_snapshot)
-        target.put_payload_snapshots(
-            release,
-            **{
-                **payload,
-                "cases": tuple(payload["cases"].values()),
-                "gold": tuple(payload["gold"].values()),
-            },
-        )
-        # Workspaces are per document. Never copy the full raw source, the
-        # split-wide import ledger or any of its other family members.
-        destination = development.authoring_store.workspace(release.dataset_id)
-        if not destination.exists():
-            with TemporaryDirectory(dir=destination.parent) as temp:
-                workspace = curator.authoring_store.workspace(release.dataset_id)
-                shutil.copytree(workspace, Path(temp) / "dev").rename(destination)
-        target.put(release)
-        development.resolve_native_benchmark(member.release_id)
+    with publication_lock(development):
+        target = development.releases
+        for member in suite.members:
+            release = curator.releases.get(member.release_id)
+            if release.release_digest != member.release_digest:
+                raise ValueError("development Release digest mismatch")
+            benchmark = curator.resolve_native_benchmark(member.release_id)
+            payload = curator._load_pinned_payload_snapshot(release)
+            target.reports.put(
+                curator.releases.reports.get(release.validation_report_digest)
+            )
+            target.put_source_snapshot(release, benchmark.original_docx_path)
+            target.put_canonical_snapshot(release, benchmark.canonical_snapshot)
+            target.put_payload_snapshots(
+                release,
+                **{
+                    **payload,
+                    "cases": tuple(payload["cases"].values()),
+                    "gold": tuple(payload["gold"].values()),
+                },
+            )
+            # Workspaces are per document. Never copy the full raw source, the
+            # split-wide import ledger or any of its other family members.
+            destination = development.authoring_store.workspace(release.dataset_id)
+            if not destination.exists():
+                with TemporaryDirectory(dir=destination.parent) as temp:
+                    workspace = curator.authoring_store.workspace(release.dataset_id)
+                    shutil.copytree(workspace, Path(temp) / "dev").rename(destination)
+            target.put(release)
+            development.resolve_native_benchmark(member.release_id)
 
 
 def _summary(suite: BenchmarkSuiteManifest) -> dict:
@@ -191,9 +193,9 @@ def run_dataset_command(service: PlatformService, args: argparse.Namespace) -> o
         return _preview(source, metadata, args.review_output)
     store = curation_store(service)
     curator = store.formal
-    result = import_public_dataset(curator, source=source, metadata=metadata)
-    if args.review_digest is not None and result.digest != args.review_digest:
-        raise ValueError("review digest mismatch, review this source projection again")
+    result = import_public_dataset(
+        curator, source=source, metadata=metadata, review_digest=args.review_digest
+    )
     if not result.documents and not args.record_development_contact:
         store.observe_rejected(result)
         raise ValueError(

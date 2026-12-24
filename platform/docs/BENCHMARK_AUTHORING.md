@@ -423,6 +423,17 @@ aliases can connect later revisions even if an unrelated record caused the
 batch to fail. Evidence alone never records a development contact or grants
 access to a suite.
 
+The importer freezes each document in a private staging area. It checks
+the supplied review digest against the completed batch there. A failed
+validation or a digest mismatch leaves the public catalog and the private
+Release store unchanged. Concurrent imports serialize the final comparison
+and installation. The raw source, snapshots and workspaces precede the
+import ledger, which precedes each catalog entry. An installation error reverses
+only the current writer's additions. Correct the input and preview it again
+before retrying. A removed version cannot be restored by reimporting it.
+The [batch tests](../tests/rag_eval_platform/test_public_batch.py) exercise
+both validation failures and a failed second catalog write.
+
 The importer validates all question containers before the first Release.
 A malformed list, misaligned columns or invalid Unicode rejects the entire
 batch. The ledger counts questions only in readable containers and records
