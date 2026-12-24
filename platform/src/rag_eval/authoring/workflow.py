@@ -9,7 +9,7 @@ import re
 import unicodedata
 import uuid
 from collections import Counter, defaultdict
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Lock, RLock
@@ -64,6 +64,9 @@ from rag_eval.authoring.disclosure import disclosed_answers
 from rag_eval.authoring.ledger import (
     ActorRole,
     AuthoringLedger,
+    CaseRevision,
+    GoldAnswer,
+    GoldRevision,
     LifecycleState,
     ReviewDecision,
     TargetKind,
@@ -98,6 +101,23 @@ def _json_digest(value: object) -> str:
 
 def _stable_id(prefix: str, payload: object) -> str:
     return f"{prefix}-{_json_digest(payload)[:20]}"
+
+
+def _alternative_id(
+    candidate: QuestionCandidate, binding: QualityInputBinding, object_id: str
+) -> str:
+    # Approval appends lifecycle revisions, so pin the reviewed content here.
+    return _stable_id(
+        "alternative",
+        {
+            "candidate_id": candidate.candidate_id,
+            "candidate_version": candidate.version,
+            "canonical_object_id": object_id,
+            "question": binding.question_revision_digest,
+            "answer": binding.answer_revision_digest,
+            "semantics": binding.gold_semantics_digest,
+        },
+    )
 
 
 def _json_lines(items: Iterable[dict[str, Any]]) -> str:
@@ -281,6 +301,17 @@ def _eligible_rule_body_block(record: dict[str, Any]) -> bool:
         return False
     text = str(record.get("canonical_value") or "").strip()
     return bool(text) and not _TOC_ENTRY_PATTERN.fullmatch(text)
+
+
+@dataclass(frozen=True)
+class _QualityInput:
+    """One pair of ledger revisions for a single assessment."""
+
+    case: CaseRevision
+    gold: GoldRevision
+    capability: str
+    binding: QualityInputBinding
+    failed_gates: frozenset[str]
 
 
 class AuthoringWorkflow:
@@ -1263,15 +1294,19 @@ class AuthoringWorkflow:
 
         try:
             candidate = self.get_candidate(dataset, assessment.candidate_id)
-            current = self._quality_input_binding(dataset, candidate)
+            current = self._quality_input(
+                dataset, candidate, human_review=assessment.audit_method == AuditMethod.HUMAN_VERIFIED
+            )
         except (FileNotFoundError, AuthoringWorkflowError):
             return True
         return (
             candidate.version != assessment.candidate_version
-            or current != assessment.binding
-            or (
-                assessment.assessment_result != AssessmentResult.FAIL
-                and bool(self._failed_gate_ids(candidate))
+            or current.binding != assessment.binding
+            or (assessment.assessment_result != AssessmentResult.FAIL and bool(current.failed_gates))
+            or any(
+                item.alternative_id
+                != _alternative_id(candidate, current.binding, item.canonical_object_id)
+                for item in assessment.alternative_candidates
             )
         )
 
@@ -1289,25 +1324,39 @@ class AuthoringWorkflow:
         self.store.save_model(path, assessment)
         return assessment
 
-    def _quality_input_binding(
-        self, dataset: AuthoringDataset, candidate: QuestionCandidate
-    ) -> QualityInputBinding:
+    def _quality_input(
+        self, dataset: AuthoringDataset, candidate: QuestionCandidate, *, human_review: bool = False
+    ) -> _QualityInput:
         self._validate_candidate_source(dataset, candidate)
-        target = self._target(dataset, candidate.target_id)
-        if target.target_revision_digest is None:
-            raise AuthoringWorkflowError("legacy target has no quality-bound revision")
         case_id = self.ledger.case_id_for_candidate(candidate.candidate_id)
         case = self.ledger.current_case(dataset.authoring_dataset_id, case_id)
         gold = self.ledger.current_gold_for_case(dataset.authoring_dataset_id, case_id)
-        # Never bind a candidate's gate result to an independently edited key.
-        if (
-            candidate.answer_evidence is None
-            or case.draft.question != candidate.question
-            or gold.payload.answer != self.ledger.gold_answer_from_candidate(candidate.answer_evidence)
-        ):
-            raise CandidateConflictError(
-                "candidate question or answer differs from the current Case or Gold; edit and review again"
-            )
+        # An independent revision can be confirmed only by a human after
+        # approval. Its immutable proposal is then just the origin of the Case.
+        formal = human_review and candidate.state == CandidateState.APPROVED
+        if formal:
+            if (
+                case.lifecycle not in {LifecycleState.APPROVED, LifecycleState.FROZEN}
+                or gold.lifecycle != LifecycleState.APPROVED
+                or gold.case_revision_id != case.case_revision_id
+            ):
+                raise CandidateConflictError("current Case or Gold is not an approved pair")
+            target = self._require_generation_eligible_target(dataset, case.draft.target_id)
+        else:
+            if (
+                candidate.answer_evidence is None
+                or case.draft.question != candidate.question
+                or case.draft.target_id != candidate.target_id
+                or case.draft.language != candidate.language
+                or case.draft.source_object_ids != tuple(candidate.source_object_ids)
+                or gold.payload != self.ledger.gold_payload_from_candidate(candidate.answer_evidence)
+            ):
+                raise CandidateConflictError(
+                    "candidate differs from the current Case or Gold. Edit and review again"
+                )
+            target = self._target(dataset, candidate.target_id)
+        if target.target_revision_digest is None:
+            raise AuthoringWorkflowError("legacy target has no quality-bound revision")
         question = {
             "question": case.draft.question,
             "language": case.draft.language,
@@ -1318,7 +1367,7 @@ class AuthoringWorkflow:
         answer = gold.payload.answer.model_dump(mode="json")
         semantics = gold.payload.model_dump(mode="json")
         semantics.pop("answer", None)
-        return QualityInputBinding.build(
+        binding = QualityInputBinding.build(
             case_revision_id=case.case_revision_id,
             gold_revision_id=gold.gold_revision_id,
             question=question,
@@ -1327,6 +1376,15 @@ class AuthoringWorkflow:
             target_revision_digest=target.target_revision_digest,
             canonical_document_digest=(
                 dataset.canonical_contract_digest or self._canonical_digest(dataset)
+            ),
+        )
+        return _QualityInput(
+            case=case,
+            gold=gold,
+            capability=target.capability,
+            binding=binding,
+            failed_gates=self._failed_gate_ids(
+                case.draft.question, gold.payload.answer, () if formal else candidate.gates
             ),
         )
 
@@ -1409,8 +1467,13 @@ class AuthoringWorkflow:
         """
 
         candidate = self.get_candidate(dataset, candidate_id)
-        case_id = self.ledger.case_id_for_candidate(candidate.candidate_id)
-        gold = self.ledger.current_gold_for_case(dataset.authoring_dataset_id, case_id)
+        current = self._quality_input(dataset, candidate, human_review=True)
+        return self._alternative_evidence(dataset, candidate, current)
+
+    def _alternative_evidence(
+        self, dataset: AuthoringDataset, candidate: QuestionCandidate, current: _QualityInput
+    ) -> tuple[AlternativeEvidenceCandidate, ...]:
+        gold = current.gold
         answer = gold.payload.answer
         if answer.kind == "abstain" or answer.canonical in (None, "", ()):
             return ()
@@ -1426,7 +1489,7 @@ class AuthoringWorkflow:
             *(_semantic_terms(str(item)) for item in answers)
         )
         semantic_query = " ".join(
-            [candidate.question, *(str(item) for item in answers)]
+            [current.case.draft.question, *(str(item) for item in answers)]
         )
         answer_tokens = set().union(*(_tokens(str(item)) for item in answers))
         registered = {
@@ -1628,15 +1691,7 @@ class AuthoringWorkflow:
                 continue
             alternatives.append(
                 AlternativeEvidenceCandidate(
-                    alternative_id=_stable_id(
-                        "alternative",
-                        {
-                            "candidate_id": candidate.candidate_id,
-                            "candidate_version": candidate.version,
-                            "canonical_object_id": object_id,
-                            "answer": sorted(normalized_answers),
-                        },
-                    ),
+                    alternative_id=_alternative_id(candidate, current.binding, object_id),
                     canonical_object_id=object_id,
                     discovery_methods=tuple(sorted(methods)),
                     score=score,
@@ -1657,11 +1712,9 @@ class AuthoringWorkflow:
         candidate = self.get_candidate(dataset, candidate_id)
         if candidate.answer_evidence is None:
             raise AuthoringWorkflowError("candidate has no answer/evidence resolution")
-        binding = self._quality_input_binding(dataset, candidate)
-        alternatives = self.discover_alternative_evidence(
-            dataset, candidate_id=candidate_id
-        )
-        failed_gates = self._failed_gate_ids(candidate)
+        current = self._quality_input(dataset, candidate)
+        alternatives = self._alternative_evidence(dataset, candidate, current)
+        failed_gates = current.failed_gates
         duplicate_result, duplicate_reason = self._deterministic_duplicate_status(
             dataset, candidate
         )
@@ -1747,8 +1800,8 @@ class AuthoringWorkflow:
             assessment_id=f"quality-assessment-{uuid.uuid4().hex}",
             candidate_id=candidate.candidate_id,
             candidate_version=candidate.version,
-            question_type=self._target(dataset, candidate.target_id).capability,
-            binding=binding,
+            question_type=current.capability,
+            binding=current.binding,
             assessment_result=assessment_result,
             overall_reason="deterministic structure is necessary but semantic admission remains human-owned",
             confidence=self._quality_confidence(findings_tuple),
@@ -1807,24 +1860,24 @@ class AuthoringWorkflow:
         if not reviewer.strip():
             raise AuthoringWorkflowError("quality reviewer is required")
         candidate = self.get_candidate(dataset, candidate_id)
-        alternatives = self.discover_alternative_evidence(
-            dataset, candidate_id=candidate_id
-        )
+        current = self._quality_input(dataset, candidate, human_review=True)
+        if reviewer.strip() in {current.case.actor, current.gold.actor}:
+            raise AuthoringWorkflowError("author cannot approve their own Case or Gold")
+        alternatives = self._alternative_evidence(dataset, candidate, current)
         known = {item.alternative_id for item in alternatives}
         reviewed = {item.alternative_id for item in decision.alternative_reviews}
         if known != reviewed:
             raise AuthoringWorkflowError(
                 "human quality decision must review the exact current alternative evidence set"
             )
-        binding = self._quality_input_binding(dataset, candidate)
         result = self._quality_result(decision.findings)
         assessment = CandidateQualityAssessment(
             quality_schema_version="1.1",
             assessment_id=f"quality-assessment-{uuid.uuid4().hex}",
             candidate_id=candidate.candidate_id,
             candidate_version=candidate.version,
-            question_type=self._target(dataset, candidate.target_id).capability,
-            binding=binding,
+            question_type=current.capability,
+            binding=current.binding,
             assessment_result=result,
             overall_reason=decision.overall_reason,
             confidence=self._quality_confidence(decision.findings),
@@ -1841,9 +1894,9 @@ class AuthoringWorkflow:
             audit_method=AuditMethod.HUMAN_VERIFIED,
             assessor_identity=reviewer.strip(),
         )
-        if assessment.human_release_eligible and (failed := self._failed_gate_ids(candidate)):
+        if assessment.human_release_eligible and current.failed_gates:
             raise AuthoringWorkflowError(
-                f"failed quality gates: {', '.join(sorted(failed))}. "
+                f"failed quality gates: {', '.join(sorted(current.failed_gates))}. "
                 "Edit the candidate and submit for review again"
             )
         return self._save_quality_assessment(dataset, assessment)
@@ -1863,14 +1916,11 @@ class AuthoringWorkflow:
         candidate = self.get_candidate(dataset, candidate_id)
         if candidate.answer_evidence is None:
             raise AuthoringWorkflowError("candidate has no answer/evidence resolution")
-        if self._failed_gate_ids(candidate):
+        current = self._quality_input(dataset, candidate)
+        if current.failed_gates:
             raise AuthoringWorkflowError("structurally blocked candidates are not sent to semantic review")
-        binding = self._quality_input_binding(dataset, candidate)
-        alternatives = self.discover_alternative_evidence(
-            dataset, candidate_id=candidate_id
-        )
-        case_id = self.ledger.case_id_for_candidate(candidate.candidate_id)
-        gold = self.ledger.current_gold_for_case(dataset.authoring_dataset_id, case_id)
+        alternatives = self._alternative_evidence(dataset, candidate, current)
+        gold = current.gold
         proposed_gold_ids = {
             item.canonical_object_id for item in gold.payload.evidence
         }
@@ -1880,7 +1930,7 @@ class AuthoringWorkflow:
         }
         source_ids = sorted(
             {
-                *candidate.source_object_ids,
+                *current.case.draft.source_object_ids,
                 *proposed_gold_ids,
                 *(item.canonical_object_id for item in alternatives),
             }
@@ -1903,14 +1953,16 @@ class AuthoringWorkflow:
                 peer.candidate_id == candidate.candidate_id
                 or peer.state in {CandidateState.REJECTED, CandidateState.BLOCKED}
                 or peer.answer_evidence is None
-                or self._failed_gate_ids(peer)
             ):
                 continue
             peer_case_id = self.ledger.case_id_for_candidate(peer.candidate_id)
             peer_gold = self.ledger.current_gold_for_case(
                 dataset.authoring_dataset_id, peer_case_id
             )
-            if peer_gold.payload.answer != self.ledger.gold_answer_from_candidate(peer.answer_evidence):
+            if (
+                peer_gold.payload.answer != self.ledger.gold_answer_from_candidate(peer.answer_evidence)
+                or self._failed_gate_ids(peer.question, peer_gold.payload.answer, peer.gates)
+            ):
                 continue
             duplicate_candidates.append(
                 {
@@ -1977,12 +2029,10 @@ class AuthoringWorkflow:
                 {
                     "current_candidate": {
                         "candidate_id": candidate.candidate_id,
-                        "question": candidate.question,
+                        "question": current.case.draft.question,
                         "answer_evidence": gold.payload.model_dump(mode="json"),
                         "canonical_sources": source,
-                        "target_capability": self._target(
-                            dataset, candidate.target_id
-                        ).capability,
+                        "target_capability": current.capability,
                     },
                     "duplicate_candidates": duplicate_candidates,
                     "alternative_candidates": [
@@ -2070,8 +2120,8 @@ class AuthoringWorkflow:
             assessment_id=f"quality-assessment-{uuid.uuid4().hex}",
             candidate_id=candidate.candidate_id,
             candidate_version=candidate.version,
-            question_type=self._target(dataset, candidate.target_id).capability,
-            binding=binding,
+            question_type=current.capability,
+            binding=current.binding,
             assessment_result=self._quality_result(findings),
             overall_reason=str(value.get("overall_reason") or "").strip()
             or "LLM-assisted semantic assessment requires human verification",
@@ -4647,21 +4697,20 @@ class AuthoringWorkflow:
             },
         )
 
-    def _failed_gate_ids(self, candidate: QuestionCandidate) -> set[str]:
+    def _failed_gate_ids(
+        self, question: str, answer: GoldAnswer, gates: Iterable[QualityGateResult]
+    ) -> frozenset[str]:
         # Existing failures require an edit. Recheck disclosure against today's
         # rules without rerunning peer-dependent gates on a historical proposal.
-        failed = {gate.gate_id for gate in candidate.gates if gate.status == GateStatus.FAIL}
-        leakage = self._answer_leakage_gate(candidate)
+        failed = {gate.gate_id for gate in gates if gate.status == GateStatus.FAIL}
+        leakage = self._answer_leakage_gate(question, answer)
         if leakage.status == GateStatus.FAIL:
             failed.add(leakage.gate_id)
-        return failed
+        return frozenset(failed)
 
-    def _answer_leakage_gate(self, candidate: QuestionCandidate) -> QualityGateResult:
-        answer = candidate.answer_evidence
-        if answer is None:
-            raise AuthoringWorkflowError("candidate has no answer/evidence resolution")
+    def _answer_leakage_gate(self, question: str, answer: GoldAnswer) -> QualityGateResult:
         leaked_answers = disclosed_answers(
-            candidate.question, answer.canonical_answer, answer.accepted_values, answer.unit
+            question, answer.canonical, answer.accepted_values, answer.unit
         )
         return self._gate(
             "answer_leakage",
@@ -4683,7 +4732,7 @@ class AuthoringWorkflow:
         cue_values = [filename, Path(filename).stem, candidate.candidate_id.casefold(), dataset.document_id or ""] + candidate.source_object_ids
         leakage = [item for item in cue_values if item and _normalize(item) in question_norm]
         gates.append(self._gate("title_file_object_id_leakage", GateStatus.FAIL if leakage else GateStatus.PASS, "question exposes title/file/object identity" if leakage else "question contains no file or object-ID cue", {"matches": leakage}))
-        gates.append(self._answer_leakage_gate(candidate))
+        gates.append(self._answer_leakage_gate(candidate.question, self.ledger.gold_answer_from_candidate(answer)))
         all_questions = [
             item
             for item in self.list_candidates(dataset)

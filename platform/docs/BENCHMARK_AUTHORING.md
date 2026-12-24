@@ -42,8 +42,15 @@ If the current rule finds a disclosed answer, the earlier passing assessment
 is stale. Edit the question or the registered answer set and submit the
 revised candidate for a fresh review. The platform retains the previous
 assessment for audit. It blocks semantic review and human approval while
-the leak persists. If the current Case or Gold differs from the proposal,
-reconcile that difference before review.
+the leak persists. A pending proposal must agree with the current Case
+and Gold before the platform can assess or approve it.
+
+After approval, a formal revision requires its own human assessment. Review
+the actual revised question, answer, aliases and evidence together. The
+revised Gold must be approved and refer to the exact current approved or
+frozen Case revision. The original proposal stays immutable. Its earlier
+assessment cannot authorize a changed payload. A leaked alias still blocks
+publication. Earlier frozen Releases remain independently verifiable.
 
 For each case record:
 
