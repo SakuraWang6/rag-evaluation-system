@@ -531,7 +531,11 @@ def _heading_units(path: str, declaration: Declaration) -> _Units:
     return override
 
 
-def _observations(witnesses: dict[str, NumericWitness]) -> Iterator[_Observation]:
+def _observations(
+    witnesses: dict[str, NumericWitness],
+    *,
+    heading_units: Callable[[str, Declaration], _Units] = _heading_units,
+) -> Iterator[_Observation]:
     """Bind units to the matching number, even in a multi-amount paragraph."""
     labels: dict[tuple[str, Declaration], _Units] = {}
     for path, witness in witnesses.items():
@@ -541,7 +545,7 @@ def _observations(witnesses: dict[str, NumericWitness]) -> Iterator[_Observation
             continue
         for key in witness.declarations.items():
             if key not in labels:
-                labels[key] = _heading_units(*key)
+                labels[key] = heading_units(*key)
         headings = tuple(labels[key] for key in witness.declarations.items())
         single_cell = path.startswith("/table/table/") and len(matches) == 1
         for match in matches:
@@ -600,18 +604,53 @@ _STRUCTURAL_COUNT = re.compile(
     r"(?:appear|show|shown|listed|represented|covered|include|included)\b",
     re.IGNORECASE,
 )
-# Quantity headings can name the counted objects after the scale. Allow
-# standalone multipliers only in a unit slot, preserving bare numbers and
-# labels like "Class B".
+# Count scales need only establish a conflict, not a convertible amount.
+# A title can name the objects after the scale, so inspect the selected
+# clause before the stricter monetary-title filtering. Require a unit slot
+# for short forms and numbers to preserve labels like "Class B" and "Top 100".
+_COUNT_MAGNITUDE = rf"(?:{_SCALE}|\b(?:tens|hundreds?|mm|mil)\b|百(?!分))"
+_COUNT_FACTOR = r"(?:10(?:\^[1-9]\d*|[¹²³⁴⁵⁶⁷⁸⁹]+)|10{0,2}(?:[,.\s]000)+|10+)"
+_COUNT_UNIT = re.compile(
+    rf"{_COUNT_MAGNITUDE}|[kmb]|{_COUNT_FACTOR}(?:['’]?s)?", re.IGNORECASE
+)
+# A bare factor must fill a unit slot. "(100 or more employees)" states
+# a membership threshold; "× 100" and "(100s)" both specify a scale.
+_COUNT_FACTOR_SLOT = rf"{_COUNT_FACTOR}(?:['’]?s\b|(?=\s*(?:[)）\]]|$)))"
+_COUNT_MULTIPLIER = (
+    r"(?:[×÷]\s*|\bx\s*|\b(?:times|(?:multiplied|scaled)\s+by)\s+)"
+    r"(?:a\s+factor\s+of\s+)?"
+    rf"(?:{_COUNT_FACTOR}|[1-9]\d+|[2-9]|(?:one\s+)?{_COUNT_MAGNITUDE})"
+)
+_COUNT_DECLARATION = (
+    r"\b(?:in|(?:expressed|shown|reported|stated|given|presented|measured)\s+as|"
+    r"(?:units|multiples)\s+of|figures\s+are|represents?|nearest)\s+"
+)
 _COUNT_HEADING = re.compile(
-    rf"^{_SCALE}\s+of\b|(?:\bin\s+|[(（\[:,]\s*|\s+[-–—]\s+)"
-    rf"(?:{_SCALE}|[kmb]\b|{_FACTOR.pattern})",
+    rf"^(?:{_COUNT_MAGNITUDE}|{_COUNT_FACTOR}['’]?s)(?:\s+of\b|\s*$)|"
+    rf"{_COUNT_MULTIPLIER}|(?:{_COUNT_DECLARATION}|[(（\[:,：]\s*|\s+[-–—/]\s+)"
+    rf"(?:(?:(?:one|{_COUNT_FACTOR})\s+)?{_COUNT_MAGNITUDE}|[kmb]\b|{_COUNT_FACTOR_SLOT})",
     re.IGNORECASE,
+)
+_COUNT_VALUE = re.compile(
+    rf"\d\s*(?:hundreds?|mm|mil)\b|{_COUNT_MULTIPLIER}", re.IGNORECASE
 )
 _COUNT_SCALE = re.compile(
-    rf"(?:\b(?:how many|number of)\s+(?:[a-z-]+\s+){{0,5}}|\bin\s+|[(（]\s*){_SCALE}",
+    rf"(?:\b(?:how many|number of)\s+(?:[a-z-]+\s+){{0,5}}|"
+    rf"{_COUNT_DECLARATION}|[(（]\s*){_COUNT_MAGNITUDE}",
     re.IGNORECASE,
 )
+
+
+def _count_heading_units(path: str, label: Declaration) -> _Units:
+    # A recognized cardinality exception is meaningful even when the amount
+    # parser has no matching scale (e.g. "hundreds"). Respect axis selection.
+    if label.override and _COUNT_UNIT.fullmatch(label.override):
+        label = Declaration(label.selected)
+    if path.endswith("/unit") and not _COUNT_UNIT.fullmatch(label.selected.strip()):
+        # A descriptive unit such as "Class B customers" needs the same
+        # denomination context as prose. Keep the real path for diagnostics.
+        return replace(_heading_units("", label), path=path)
+    return _heading_units(path, label)
 
 
 def verify_count(
@@ -629,7 +668,7 @@ def verify_count(
         and _STRUCTURAL_COUNT.match(question, request.end())
     ):
         return
-    observations = list(_observations(witnesses))
+    observations = list(_observations(witnesses, heading_units=_count_heading_units))
     _check_exceptions(observations)
     scaled = {
         path
@@ -640,8 +679,13 @@ def verify_count(
         for path in (observed.path, label.path)
     }
     for cell, witness in witnesses.items():
+        if _COUNT_VALUE.search(witness.text):
+            scaled.add(cell)
         for path, label in witness.declarations.items():
-            if _COUNT_HEADING.search(label.selected):
+            if _COUNT_HEADING.search(label.selected) or (
+                (path.endswith("/unit") or label.scope == "override")
+                and _COUNT_UNIT.fullmatch(label.selected.strip())
+            ):
                 scaled.update((path, cell))
     if scale not in ("", "ones") or _COUNT_SCALE.search(question):
         raise DimensionConflict("invalid_count_scale", scaled or witnesses)

@@ -1,9 +1,9 @@
 """Source units stay attached to individual operands and cardinalities (#20, #54)."""
 
 import pytest
+
 from rag_eval.service import PlatformService
 from rag_eval.storage.layout import PlatformPaths
-
 from tests.rag_eval_platform.test_answer_scope import _artifact
 from tests.rag_eval_platform.test_financial_projection import _report
 from tests.rag_eval_platform.test_financial_semantics import _years
@@ -131,15 +131,28 @@ def _customers(question="How many customers were there?"):
     [
         ("1/0", "Customer count (millions)"),
         ("1/0", "Customer count (1,000)"),
+        ("1/0", "Customer count (in hundreds)"),
+        ("1/0", "Customer count × 100"),
+        ("1/0", "Customers in 10,000s"),
+        ("0/1", "Customers in 100,000s"),
+        ("0/1", "FY2024, hundreds of customers"),
+        ("0/0", "Counts (100s)"),
         ("0/1", "in M"),
         ("0/1", "FY2024 (thousands)"),
         ("0/0", "Counts (millions)"),
         ("1/1", "2 million"),
+        ("1/1", "2 hundred"),
+        ("1/1", "2 × 100"),
+        ("1/1", "2 MM"),
         ("unit", "millions"),
+        ("unit", "Customer count (in hundreds)"),
+        ("unit", "100"),
+        ("unit", "M"),
         ("scale", "1,000"),
         ("scale", "hundreds"),
         ("title", "Customer counts (in millions)"),
         ("0/0", "Units except customer count in millions"),
+        ("0/0", "Units except customer count in hundreds"),
     ],
 )
 @pytest.mark.parametrize("whole_table", [True, False])
@@ -253,6 +266,8 @@ def test_a_count_explicitly_exempt_from_scaling_still_uses_objects(catalog):
     [
         "How many customers (millions) were there?",
         "How many thousand active customers were there?",
+        "How many hundreds of customers were there?",
+        "What is the customer count expressed as hundreds?",
     ],
 )
 def test_scaled_question_is_ambiguous_even_without_a_table_label(catalog, question):
@@ -294,6 +309,23 @@ def test_a_scaled_subject_is_not_a_count_of_rows(catalog, row, question):
         "Customers - millions",
         "Total number of subscribers in millions of customers",
         "(in millions of customers)",
+        "All customer counts in this table are expressed as millions",
+        "Customer count — expressed as millions of people",
+        "Customer counts: figures represent millions of subscribers",
+        "Customer count × 1,000,000",
+        "Customer count × 1000000",
+        "Customer count, multiplied by one million",
+        "Number of customers (hundreds of thousands)",
+        "Rounded to nearest million customers",
+        "Customers in tens of thousands",
+        "Clients (× 10⁶)",
+        "Customer count (× 2,000)",
+        "Customer count × 1.000.000",
+        "Number of customers (100 thousands)",
+        "Counts in units of one million",
+        "Customers (in MM)",
+        "Number of customers (in mil.)",
+        "10,000s of customers",
     ],
 )
 def test_scale_in_title_can_be_followed_by_the_counted_subject(catalog, title):
@@ -303,3 +335,45 @@ def test_scale_in_title_can_be_followed_by_the_counted_subject(catalog, title):
     assert not cases
     assert loss.reason == "dimension_conflict_count_scale"
     assert set(loss.evidence_paths) == {"/table/title", "/table/table/1/1"}
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Fortune 100 customers by segment",
+        "Class B customers",
+        "Million Dollar Club",
+        "Customer count × 1",
+        "Customers (100 or more employees)",
+        "Millions except customer count in ones",
+    ],
+)
+def test_count_labels_cannot_borrow_an_unselected_multiplier(catalog, title):
+    report = _customers()
+    report["table"]["title"] = title
+    grid = report["table"]["table"]
+    grid[0].append("FY2023 (hundreds)")
+    grid[1].append("2")
+    grid.append(["Other counts × 1,000,000", "2", "2"])
+    cases, losses = _read(catalog, report)
+    assert not losses
+    _judge(cases["years"], "2 customers", "correct")
+    _judge(cases["years"], "2,000,000", "incorrect")
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [
+        "Class B customers",
+        "Customers in Class K",
+        "Top 1000",
+        "Ones except expenses in hundreds",
+    ],
+)
+def test_count_unit_metadata_can_name_a_class_or_an_exempt_metric(catalog, unit):
+    report = _customers()
+    report["table"]["unit"] = unit
+    report["table"]["table"].append(["Expenses", "100"])
+    cases, losses = _read(catalog, report)
+    assert not losses
+    _judge(cases["years"], "2 customers", "correct")
