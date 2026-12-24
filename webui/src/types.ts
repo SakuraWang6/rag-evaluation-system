@@ -58,34 +58,38 @@ export interface SemanticReviewBatchStatus {
   completed_at: string | null
 }
 
-export interface CaseReviewOverlay {
-  schema_version: 'case-review-overlay/1'
-  run_id: string
-  case_id: string
-  repetition: number
-  artifact_case_digest: string
-  answer_correctness: {
-    rule_judgment: ArtifactJudgmentV2
-    review: CaseReview
-    batch_status: SemanticReviewBatchStatus
-  }
-  answer_support: {
-    review: AnswerSupportReview
-    batch_status: SemanticReviewBatchStatus
-  }
-}
-
-export interface RunReviewSummaryCase {
-  case_id: string
-  repetition: number
-  artifact_case_digest: string
+interface ReviewOutcome {
+  reviewable: boolean
   effective_verdict: string
   effective_source: 'human' | 'llm' | 'rule' | 'none'
   review_revision: number | null
 }
 
+export interface CaseReviewOverlay {
+  schema_version: 'case-review-overlay/2'
+  run_id: string
+  case_id: string
+  repetition: number
+  artifact_case_digest: string
+  answer_correctness: ReviewOutcome & {
+    rule_judgment: ArtifactJudgmentV2
+    review: CaseReview
+    batch_status: SemanticReviewBatchStatus
+  }
+  answer_support: ReviewOutcome & {
+    review: AnswerSupportReview
+    batch_status: SemanticReviewBatchStatus
+  }
+}
+
+export interface RunReviewSummaryCase extends ReviewOutcome {
+  case_id: string
+  repetition: number
+  artifact_case_digest: string
+}
+
 export interface RunReviewSummary {
-  schema_version: 'run-review-summary/1'
+  schema_version: 'run-review-summary/2'
   run_id: string
   raw_artifact_metrics_immutable: true
   correctness: {
@@ -402,6 +406,7 @@ export interface ContentObservationV2 {
 
 export interface RunArtifactCaseV2 {
   schema_version: '2.0'
+  case_digest: string
   case_id: string
   repetition: number
   seed: number

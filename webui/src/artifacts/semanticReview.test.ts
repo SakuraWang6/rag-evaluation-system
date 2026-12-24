@@ -1,9 +1,31 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { api } from '../api'
+import type { CaseReviewOverlay } from '../types'
+import { reviewForCase } from './presentation'
 
 afterEach(() => vi.unstubAllGlobals())
 
 describe('semantic case reviews', () => {
+  it('retains the history of an unavailable answer without enabling edits', () => {
+    const identity = { case_id: 'case-1', repetition: 1, case_digest: 'before' }
+    const overlay = {
+      schema_version: 'case-review-overlay/2', run_id: 'run-1', case_id: 'case-1',
+      repetition: 1, artifact_case_digest: 'before',
+      answer_correctness: {
+        reviewable: false, effective_verdict: 'unavailable', effective_source: 'rule',
+        review_revision: null, review: { history: [{ verdict: 'correct' }] },
+      },
+    } as CaseReviewOverlay
+    const result = reviewForCase('run-1', identity, overlay)
+    expect(result?.answer_correctness.reviewable).toBe(false)
+    expect(result?.answer_correctness.effective_verdict).toBe('unavailable')
+    expect(result?.answer_correctness.review.history).toHaveLength(1)
+    expect(reviewForCase('run-2', identity, overlay)).toBeNull()
+    expect(reviewForCase('run-1', { ...identity, repetition: 2 }, overlay)).toBeNull()
+    expect(reviewForCase('run-1', { ...identity, case_digest: 'after' }, overlay)).toBeNull()
+    expect(reviewForCase('run-1', { ...identity, case_id: 'case-2' }, overlay)).toBeNull()
+  })
+
   it('carries fresh remote consent for semantic case reviews and exposes cancellation', async () => {
     const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } }))
     vi.stubGlobal('fetch', fetchMock)

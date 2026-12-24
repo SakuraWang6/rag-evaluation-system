@@ -86,7 +86,7 @@ def test_review_overlay_returns_both_ledgers_and_batch_statuses(tmp_path: Path) 
 
     assert response.status_code == 200
     overlay = response.json()
-    assert overlay["schema_version"] == "case-review-overlay/1"
+    assert overlay["schema_version"] == "case-review-overlay/2"
     assert overlay["artifact_case_digest"] == case.case_digest
     assert overlay["answer_correctness"]["rule_judgment"] == (
         case.answer_judgment.model_dump(mode="json")

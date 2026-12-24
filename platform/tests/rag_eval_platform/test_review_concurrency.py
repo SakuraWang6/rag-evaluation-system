@@ -8,6 +8,7 @@ from threading import Event
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+
 from rag_eval import reviews
 from rag_eval.authoring.providers import LocalOllamaProvider
 from rag_eval.reviews import (
@@ -17,7 +18,6 @@ from rag_eval.reviews import (
     CaseReviewStore,
     CaseReviewVerdict,
 )
-
 from tests.rag_eval_platform import test_artifact_presentation_v2 as fx
 
 BASE = "/api/v1/runs/run-1"

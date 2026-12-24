@@ -18,7 +18,6 @@ from rag_eval.contracts.benchmark import (
 from rag_eval.contracts.native import NativeQueryV2, PreparedSystemV2
 from rag_eval.contracts.observation import (
     AdapterRunResultV2,
-    ObservationCompleteness,
     ObservationStatus,
     StageName,
 )
@@ -28,6 +27,7 @@ from rag_eval.evaluation.answers import (
     AnswerVerdict,
     score_answer,
 )
+from rag_eval.evaluation.unified.answer_observation import has_complete_answer
 from rag_eval.evaluation.unified.models import (
     FORMAL_CORE_METRIC_IDS,
     UNIFIED_SCORER_ID,
@@ -281,13 +281,10 @@ class EvaluationEngine:
         gold: BenchmarkAnswerV2, result: AdapterRunResultV2
     ) -> ArtifactAnswerJudgment:
         observation = result.trace.answer
-        if (
-            observation.observation_status != ObservationStatus.OBSERVED
-            or observation.completeness != ObservationCompleteness.COMPLETE
-        ):
+        if not has_complete_answer(observation):
             return ArtifactAnswerJudgment(
                 status=ArtifactAnswerStatus.UNAVAILABLE,
-                reason=observation.reason or "answer is not completely observed",
+                reason=observation.reason or "answer is empty or not completely observed",
             )
         answer = score_answer(observation.content, gold)
         scorer = {

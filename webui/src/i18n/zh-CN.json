@@ -1069,6 +1069,7 @@
   "artifact.review.supportPending": "尚未记录答案依据审核结论。",
   "artifact.review.correctnessTitle": "答案正确性裁决",
   "artifact.review.supportTitle": "答案依据 / 幻觉裁决",
+  "artifact.review.noAnswer": "该题次没有可复核的完整回答。已有裁决仅供查阅，不计入得分。",
   "artifact.review.overlayLoaded": "规则、LLM 与人工结论分开展示",
   "artifact.review.overlayLoading": "正在读取审核台账…",
   "artifact.review.batchProgress": "批次：{{state}} · 已处理 {{processed}}/{{count}} · {{errors}} 个错误",

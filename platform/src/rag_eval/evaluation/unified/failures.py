@@ -3,12 +3,9 @@
 from __future__ import annotations
 
 from rag_eval.contracts.benchmark import BenchmarkAnswerV2, BenchmarkGoldV2
-from rag_eval.contracts.observation import (
-    ObservationCompleteness,
-    ObservationStatus,
-    UnifiedTrace,
-)
+from rag_eval.contracts.observation import UnifiedTrace
 from rag_eval.evaluation.answers import AnswerVerdict, score_answer
+from rag_eval.evaluation.unified.answer_observation import has_complete_answer
 from rag_eval.evaluation.unified.models import (
     EvaluationMetricStatus,
     EvaluationProfile,
@@ -84,11 +81,8 @@ def failure_attribution(
         )
     if gold_answer is None:
         return None
-    if (
-        trace.answer.observation_status != ObservationStatus.OBSERVED
-        or trace.answer.completeness != ObservationCompleteness.COMPLETE
-    ):
-        return _unobservable("answer is not completely observed", proofs)
+    if not has_complete_answer(trace.answer):
+        return _unobservable("answer is empty or not completely observed", proofs)
     answer = score_answer(trace.answer.content, gold_answer)
     if answer.verdict == AnswerVerdict.FAIL:
         return ProofGatedFailure(

@@ -250,6 +250,10 @@ def test_release_to_initial_artifact_judgment(cases, key, reply, verdict):
     saved = _artifact(case, reply)
     assert saved.gold_answer == gold
     judgment = saved.answer_judgment
+    if not reply.strip():
+        assert judgment.status == "unavailable" and judgment.value is None
+        assert judgment.scorer_digest is None and "empty" in judgment.reason
+        return
     assert judgment.scorer_version == answers.ANSWER_SCORER_VERSION
     assert judgment.scorer_digest == answers.ANSWER_SCORER_DIGEST
     assert judgment.reason == result.reason

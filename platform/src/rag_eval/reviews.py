@@ -16,13 +16,14 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from math import isfinite
 from pathlib import Path
-from typing import TYPE_CHECKING, Generic, TypeVar
+from typing import TYPE_CHECKING, Generic, TypedDict, TypeVar
 
 from filelock import FileLock, Timeout
 from pydantic import BaseModel, ConfigDict, Field
 
 from rag_eval.contracts.benchmark import BenchmarkAnswerKindV2
 from rag_eval.contracts.observation import ObservationStatus
+from rag_eval.evaluation.unified.answer_observation import has_complete_answer
 from rag_eval.runs.models import ArtifactAnswerStatus, RunArtifactCaseV2
 from rag_eval.storage.atomic import atomic_write_json
 from rag_eval.storage.ids import safe_id
@@ -353,6 +354,51 @@ class AnswerSupportReviewStore(_ReviewStore[AnswerSupportReviewRecord, AnswerSup
     human_label = "support adjudication"
 
 
+def can_review_answer(case: RunArtifactCaseV2) -> bool:
+    """Reviews judge an actual answer. They cannot repair a failed request."""
+    return (
+        case.status == "completed"
+        and case.answer_judgment.status != ArtifactAnswerStatus.UNAVAILABLE
+        and case.adapter_result is not None
+        and has_complete_answer(case.adapter_result.trace.answer)
+    )
+
+
+class _Outcome(TypedDict):
+    reviewable: bool
+    effective_verdict: str
+    effective_source: str
+    review_revision: int | None
+
+
+def _outcome(
+    case: RunArtifactCaseV2,
+    record: CaseReviewRecord | AnswerSupportReviewRecord,
+) -> _Outcome:
+    reviewable = can_review_answer(case)
+    decision = (record.latest_human or record.latest) if reviewable else None
+    if decision:
+        return _Outcome(
+            reviewable=True,
+            effective_verdict=decision.verdict.value,
+            effective_source=decision.source.value,
+            review_revision=decision.revision,
+        )
+    correctness = isinstance(record, CaseReviewRecord)
+    verdict = "not_reviewed"
+    if correctness:
+        verdict = (
+            case.answer_judgment.value or case.answer_judgment.status.value
+            if reviewable else "unavailable"
+        )
+    return _Outcome(
+        reviewable=reviewable,
+        effective_verdict=verdict,
+        effective_source="rule" if correctness else "none",
+        review_revision=None,
+    )
+
+
 def case_review_overlay_api_view(
     *,
     run_id: str,
@@ -381,17 +427,19 @@ def case_review_overlay_api_view(
         artifact_case_digest=case.case_digest,
     )
     return {
-        "schema_version": "case-review-overlay/1",
+        "schema_version": "case-review-overlay/2",
         "run_id": run_id,
         "case_id": case.case_id,
         "repetition": case.repetition,
         "artifact_case_digest": case.case_digest,
         "answer_correctness": {
+            **_outcome(case, correctness_review),
             "rule_judgment": case.answer_judgment.model_dump(mode="json"),
             "review": correctness_review.api_view(),
             "batch_status": case_reviews.review_run_status(run_id).api_view(),
         },
         "answer_support": {
+            **_outcome(case, support_review),
             "review": support_review.api_view(),
             "batch_status": answer_support_reviews.review_run_status(run_id).api_view(),
         },
@@ -435,83 +483,26 @@ def run_review_summary_api_view(
             case.repetition,
             artifact_case_digest=case.case_digest,
         )
-        human_correctness = correctness.latest_human
-        llm_correctness = next(
-            (
-                decision
-                for decision in reversed(correctness.decisions)
-                if decision.source == CaseReviewSource.LLM
-            ),
-            None,
-        )
-        selected_correctness = human_correctness or llm_correctness
-        if selected_correctness is not None:
-            correctness_verdict = selected_correctness.verdict.value
-            correctness_source = selected_correctness.source.value
-            correctness_revision: int | None = selected_correctness.revision
-        else:
-            correctness_verdict = (
-                case.answer_judgment.value
-                if case.answer_judgment.status == ArtifactAnswerStatus.OBSERVED
-                else case.answer_judgment.status.value
-            )
-            correctness_source = "rule"
-            correctness_revision = None
-        correctness_counts[correctness_verdict] = (
-            correctness_counts.get(correctness_verdict, 0) + 1
-        )
-        correctness_cases.append(
-            {
-                "case_id": case.case_id,
-                "repetition": case.repetition,
-                "artifact_case_digest": case.case_digest,
-                "effective_verdict": correctness_verdict,
-                "effective_source": correctness_source,
-                "review_revision": correctness_revision,
-                "rule_judgment": case.answer_judgment.model_dump(mode="json"),
-            }
-        )
-
         support = answer_support_reviews.get(
-            run_id,
-            case.case_id,
-            case.repetition,
-            artifact_case_digest=case.case_digest,
+            run_id, case.case_id, case.repetition, artifact_case_digest=case.case_digest
         )
-        human_support = support.latest_human
-        llm_support = next(
-            (
-                decision
-                for decision in reversed(support.decisions)
-                if decision.source == CaseReviewSource.LLM
-            ),
-            None,
-        )
-        selected_support = human_support or llm_support
-        support_verdict = (
-            selected_support.verdict.value
-            if selected_support is not None
-            else "not_reviewed"
-        )
-        support_source = (
-            selected_support.source.value if selected_support is not None else "none"
-        )
-        support_counts[support_verdict] = support_counts.get(support_verdict, 0) + 1
-        support_cases.append(
-            {
-                "case_id": case.case_id,
-                "repetition": case.repetition,
-                "artifact_case_digest": case.case_digest,
-                "effective_verdict": support_verdict,
-                "effective_source": support_source,
-                "review_revision": (
-                    selected_support.revision if selected_support is not None else None
-                ),
-            }
-        )
+        identity = {
+            "case_id": case.case_id,
+            "repetition": case.repetition,
+            "artifact_case_digest": case.case_digest,
+        }
+        answer = _outcome(case, correctness)
+        grounding = _outcome(case, support)
+        correctness_counts[answer["effective_verdict"]] += 1
+        support_counts[grounding["effective_verdict"]] += 1
+        correctness_cases.append({
+            **identity, **answer,
+            "rule_judgment": case.answer_judgment.model_dump(mode="json"),
+        })
+        support_cases.append({**identity, **grounding})
 
     return {
-        "schema_version": "run-review-summary/1",
+        "schema_version": "run-review-summary/2",
         "run_id": run_id,
         "raw_artifact_metrics_immutable": True,
         "correctness": {
@@ -597,7 +588,7 @@ class SemanticAnswerReviewer:
     def eligible(self, run_id: str, case: RunArtifactCaseV2) -> bool:
         """Return whether one Case still needs a first semantic proposal."""
 
-        if case.status != "completed":
+        if not can_review_answer(case):
             return False
         if case.gold_answer.kind not in {
             BenchmarkAnswerKindV2.TEXT,
@@ -624,8 +615,8 @@ class SemanticAnswerReviewer:
         *,
         remote_consent: bool = False,
     ) -> CaseReviewRecord:
-        if case.status != "completed":
-            raise SemanticReviewError("only completed Cases with a Gold answer can be semantically reviewed")
+        if not can_review_answer(case):
+            raise SemanticReviewError("semantic review requires a complete, observed answer")
         if case.gold_answer.kind not in {
             BenchmarkAnswerKindV2.TEXT,
             BenchmarkAnswerKindV2.FORMULA,
@@ -800,19 +791,14 @@ class SemanticAnswerSupportReviewer:
 
     @staticmethod
     def _requires_review(case: RunArtifactCaseV2) -> bool:
-        if case.adapter_result is None:
-            return False
-        trace = case.adapter_result.trace
         return (
-            trace.answer.observation_status == ObservationStatus.OBSERVED
-            and trace.final_context.observation_status
-            == ObservationStatus.OBSERVED
+            can_review_answer(case)
+            and case.adapter_result is not None
+            and case.adapter_result.trace.final_context.observation_status == ObservationStatus.OBSERVED
         )
 
     def eligible(self, run_id: str, case: RunArtifactCaseV2) -> bool:
-        if case.status != "completed" or case.adapter_result is None:
-            return False
-        if not (case.adapter_result.trace.answer.content or "").strip() or not self._requires_review(case):
+        if not self._requires_review(case):
             return False
         record = self.store.get(
             run_id,
@@ -832,12 +818,8 @@ class SemanticAnswerSupportReviewer:
         *,
         remote_consent: bool = False,
     ) -> AnswerSupportReviewRecord:
-        if case.status != "completed" or case.adapter_result is None:
-            raise SemanticReviewError("only completed Cases with a generated answer can be support-reviewed")
-        if not (case.adapter_result.trace.answer.content or "").strip():
-            raise SemanticReviewError("an empty answer has no affirmative claim to support-review")
-        if not self._requires_review(case):
-            raise SemanticReviewError("the deterministic support rule already produced a final verdict")
+        if case.adapter_result is None or not self._requires_review(case):
+            raise SemanticReviewError("support review requires a complete answer and observed context")
         existing = self.store.get(
             run_id,
             case.case_id,

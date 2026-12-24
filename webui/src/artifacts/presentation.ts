@@ -1,9 +1,24 @@
 import type {
   AggregateMetricV2,
+  CaseReviewOverlay,
+  RunArtifactCaseV2,
   MetricDescriptorBindingV2,
   MetricDescriptorV2,
   StageObservationV2,
 } from '../types'
+
+// A slow request from a previous selection cannot authorize an edit here.
+export function reviewForCase(
+  runId: string | undefined,
+  current: Pick<RunArtifactCaseV2, 'case_id' | 'repetition' | 'case_digest'>,
+  overlay: CaseReviewOverlay | null,
+) {
+  if (!runId || overlay?.schema_version !== 'case-review-overlay/2' ||
+      overlay.run_id !== runId || overlay.case_id !== current.case_id ||
+      overlay.repetition !== current.repetition ||
+      overlay.artifact_case_digest !== current.case_digest) return null
+  return overlay
+}
 
 export interface ResolvedMetricDescriptor {
   descriptor: MetricDescriptorV2 | null

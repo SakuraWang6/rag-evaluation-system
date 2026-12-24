@@ -1069,6 +1069,7 @@
   "artifact.review.supportPending": "No answer-support decision has been recorded yet.",
   "artifact.review.correctnessTitle": "Answer correctness adjudication",
   "artifact.review.supportTitle": "Answer support / hallucination adjudication",
+  "artifact.review.noAnswer": "This case has no complete answer to review. Earlier decisions remain in the history and do not affect the score.",
   "artifact.review.overlayLoaded": "Rule, LLM, and human decisions are shown separately",
   "artifact.review.overlayLoading": "Loading the review ledger…",
   "artifact.review.batchProgress": "Batch: {{state}} · {{processed}}/{{count}} processed · {{errors}} errors",

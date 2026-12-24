@@ -92,6 +92,7 @@ from rag_eval.reviews import (
     CaseReviewSource,
     ReviewConflict,
     SemanticReviewError,
+    can_review_answer,
     case_review_overlay_api_view,
     run_review_summary_api_view,
 )
@@ -2151,6 +2152,10 @@ def create_app(
                     run_id, case_id, repetition=repetition
                 )
             )
+            if not can_review_answer(artifact_case):
+                raise HTTPException(
+                    status_code=422, detail="review requires a complete, observed answer"
+                )
             record = await run_in_threadpool(
                 lambda: service.case_reviews.append(
                     run_id=run_id,
@@ -2221,6 +2226,10 @@ def create_app(
                     run_id, case_id, repetition=repetition
                 )
             )
+            if not can_review_answer(artifact_case):
+                raise HTTPException(
+                    status_code=422, detail="review requires a complete, observed answer"
+                )
             record = await run_in_threadpool(
                 lambda: service.answer_support_reviews.append(
                     run_id=run_id,

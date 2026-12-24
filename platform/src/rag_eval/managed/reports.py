@@ -20,7 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from rag_eval.adapters.query_controls import execution_issue
 from rag_eval.artifact_contract import artifact_digest, canonical_artifact_bytes
 from rag_eval.contracts.benchmark import BenchmarkAnswerKindV2
-from rag_eval.contracts.observation import ObservationCompleteness, ObservationStatus
+from rag_eval.contracts.observation import ObservationStatus
 from rag_eval.managed import attribution
 from rag_eval.managed.admission import BatchChecks, Dispatch
 from rag_eval.managed.inference import infer, plan_for
@@ -32,6 +32,7 @@ from rag_eval.managed.protocols import (
 )
 from rag_eval.managed.qualification import strict_pair, strict_reference
 from rag_eval.managed.receipts import publication
+from rag_eval.reviews import can_review_answer
 from rag_eval.runs.models import RunArtifactCaseV2
 from rag_eval.runs.plans import PrimaryScope, digest_json
 from rag_eval.runs.records import RunRecordStateV2
@@ -356,39 +357,25 @@ def _decision(
     def ledger(store):
         if store is None:
             raise ValueError("missing review service")
-        record = store.get(
+        return store.get(
             run_id, case.case_id, case.repetition, artifact_case_digest=case.case_digest
         )
-        if (record.run_id, record.case_id, record.repetition) != (
-            run_id,
-            case.case_id,
-            case.repetition,
-        ) or any(
-            item.revision != index for index, item in enumerate(record.decisions, 1)
-        ):
-            raise ValueError("invalid review history")
-        return record
 
     correctness = ledger(service.case_reviews)
     support = ledger(service.answer_support_reviews)
-    support_review = support.latest_human or support.latest
-    decision = correctness.latest_human or correctness.latest
-    verdict = case.answer_judgment.value or case.answer_judgment.status.value
-    # A review can assess the answer, never attest to which intervention ran.
+    # A review can assess an observed answer. The execution attestation
+    # separately determines whether that answer belongs to this treatment.
     issue = execution_issue(case.adapter_result)
-    if (
-        issue is not None
-        or case.status != "completed"
-        or not case.adapter_result
-        or case.adapter_result.trace.answer.observation_status
-        != ObservationStatus.OBSERVED
-        or case.adapter_result.trace.answer.completeness
-        != ObservationCompleteness.COMPLETE
-        or verdict == "unavailable"
-    ):
-        verdict = "unavailable"
-    elif decision:
-        verdict = decision.verdict.value
+    decision = support_review = None
+    verdict = "unavailable"
+    if issue is None and can_review_answer(case):
+        decision = correctness.latest_human or correctness.latest
+        support_review = support.latest_human or support.latest
+        verdict = (
+            decision.verdict.value
+            if decision
+            else case.answer_judgment.value or case.answer_judgment.status.value
+        )
     research = dispatch.expected.get("research") or {}
     return Decision(
         run_id=run_id,

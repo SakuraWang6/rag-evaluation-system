@@ -848,7 +848,9 @@ def _observed_decision(
         repetition=row.repetition,
         case_digest=DIGEST,
         status=status,
-        answer_judgment=SimpleNamespace(value=row.verdict),
+        answer_judgment=SimpleNamespace(value=row.verdict, status=(
+            "observed" if row.verdict in {"correct", "incorrect"} else row.verdict
+        )),
         evidence_judgment=EvaluationEngine._evidence_judgment(evaluation),
         gold_answer=SimpleNamespace(kind="abstain" if review else "text"),
         adapter_result=SimpleNamespace(
