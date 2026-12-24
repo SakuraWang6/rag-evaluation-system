@@ -45,34 +45,55 @@
 | #35、#42 | 授权前只统计含可答题的主指标家族。报告区分拒答、不适用、缺失和未观测，另列可观测题次中的完整、部分、全缺证据 | [托管报告](../platform/tests/rag_eval_platform/test_managed_reports.py) |
 | #39、#41 | 发起人能区分审批决定和任务状态。审批通过后须显式启动。大批量准入、报告冻结和交付按授权分步复验 | [审批状态](../control-plane/src/test/java/io/rageval/controlplane/OwnerApprovalTest.java) · [容量边界](research/HOLDOUT.md#规模核验的边界) |
 
+## 2026-12-24 第四轮复审
+
+本轮从 `f3b4606` 回看 7 个重开问题和 9 个新问题。规划、修复、测试和独立复核分别进行。复验从原始反例出发，增加并发提交、重启回读、不同裁决顺序和正常对照。历史材料仍可核查，新的严格结论必须满足当前协议。
+
+| 问题 | 复验结果 | 复验入口 |
+| --- | --- | --- |
+| #18 | 补报已封存家族的接触会阻断复验、新旧计划和严格比较。误关联逐条裁决，保留独立来源、有效别名及原池。恢复时交叉核对登记库、校验记录和已有发布。整套一致回滚仍需独立审计 | [接触与计划](../platform/tests/rag_eval_platform/test_family_isolation.py) · [交叉别名](../platform/tests/rag_eval_platform/test_exposure_paths.py) · [恢复](../platform/tests/rag_eval_platform/test_registry_restore.py) |
+| #19、#20、#34、#46 | 导入、手工发布和判分核对指标全称、计数对象、币种和量级。经营费用与非经营费用分开，人民币不退化为无单位文本，等价金额别名不扩大数值容差 | [财报发布](../platform/tests/rag_eval_platform/test_financial_release_claims.py) · [数值判断](../platform/tests/rag_eval_platform/test_numeric_judgments.py) |
+| #40、#45、#49 | 按提问对象判断拒答，核对引文之后是否有更正或相反主张。来源行本身不能答题。向量点积与叉积分别判定 | [答案与引文](../platform/tests/rag_eval_platform/test_answer_claims.py) · [判分说明](design/02-evaluation.md) |
+| #38 | 对照预登记与每道题的实测请求，逐项验证 Hybrid 的固定配置。处理因素缺失、恒定或未生效均不能判胜。策略冲突保留原回答，报告区分无效配对与仅缺检索观测 | [执行证据](../platform/tests/rag_eval_platform/test_strict_execution.py) · [托管资格](../platform/tests/rag_eval_platform/test_managed_qualification.py) |
+| #47、#48 | 同题并发写入获得独立修订号。人工裁决优先，迟到的冲突模型写入返回 409。执行失败、截断和无可见回答的题次不能靠复核改成成功，历史原件不变 | [并发写入](../platform/tests/rag_eval_platform/test_review_concurrency.py) · [复核资格](../platform/tests/rag_eval_platform/test_review_eligibility.py) |
+| #41、#52 | 预览、进度和启动都检查已冻结方案。披露读取失败时先隐藏内容，短暂故障后自动重查权限。相同摘要下的不同授权分别处理 | [启动冲突](../control-plane/src/test/java/io/rageval/controlplane/ProgressStreamTest.java) · [披露恢复](../webui/src/managed/access.test.ts) |
+| #50、#51 | 10 个同键审批请求等待核验时，三次进度请求均返回 200。取消 3,600 个排队作业的研究级聚合从 7,201 次降到 2 次，三次取消耗时中位数从 23,939 毫秒降到 244 毫秒 | [测量环境、原始读数与复跑方法](research/CONTROL_PLANE.md) |
+| #53 | 每域 6,000 篇、每篇一题、两组对照和 100,000 次重采样同时达到边界。冻结后逐域读回配对，验证摘要、重新授权、凭证重放与撤销。超限输入在计算前拒绝 | [容量边界](research/HOLDOUT.md#规模核验的边界) · [报告传输](../control-plane/src/test/java/io/rageval/controlplane/jobs/ReportTransportTest.java) |
+
 ## 2026-12-24 开发验收记录
 
 以下结果来自本地开发验收。公开开发数据只进行转换和复验。执行、故障注入与披露测试使用合成材料。各行有交叉覆盖，不能相加作为独立用例总数。
 
 | 复验范围 | 本次结果 | 复现入口 |
 | --- | --- | --- |
-| 数据、判分与计划 | Python 3.11.15 平台 1,568 项通过，38 份 Schema 一致。启用 `typed-answer` 1.7、`public-docx-projection/4` 和 `benchmark-suite/2`。已冻结的实验和判分保留原记录 | [判分规则](../platform/docs/BENCHMARK_AUTHORING.md#reserve-families-before-development) · [单机升级](../platform/docs/QUICK_START.md#数据目录与升级) · [基线配置](../ci/known-baseline.yaml) |
-| 适配器及网关 | 5 组适配器测试共 227 项通过。原生 LightRAG、Hybrid 和 Closed-Book 经 Java 网关对账。本轮使用模拟上游。`beea0c8` 中另有本机 BGE-M3 1024 维嵌入验收 | [网关与原生 Worker](../control-plane/README.md#本地验证) · [嵌入验收](../control-plane/README.md#本机-bge-m3-集成验收) |
-| 调度、审批和披露 | Java 21 启用最大报告场景后共 342 项通过，含原生集成、恢复、SSE、ST-024、大批量披露和账本核对。合成研究有 30 个运行、300 个题次。可选 MCP 桥接另有 10 项通过 | [从空目录准入](../control-plane/README.md#从空目录准入) · [只读诊断](../diagnosis/README.md#本地验收) |
-| 报告与 WebUI | Node 24.12.0 和 24.22.1 各通过 274 项测试与两种构建。浏览器用合成响应核对审批决定、受限快照、双语大报告分页、完整 ID 检索与窄屏布局 | [WebUI](../webui/README.md) · [分域推断与归因](research/HOLDOUT.md#报告怎样产生) |
-| 演示与性能 | 干净副本中 10 题完成、2 份原件核验通过、22 次模拟调用。Redis 停止时就绪检查失败，重启重放未重复调用。两个独立压测项目的冷缓存并发提速分别为 3.032 倍和 2.849 倍，6 次中断均无已完成题次重放 | [Compose 验收](../demo/README.md#本地验收) · [耗时与故障恢复](../benchmarks/README.md#复现) |
+| 数据、判分与计划 | Python 3.11.15 平台 2,212 项通过，38 份 Schema 一致。启用 `typed-answer` 1.8、`formal-dataset-validator/2.1`、`public-docx-projection/5` 和 `benchmark-suite/2`。已冻结的实验和判分保留原记录 | [判分规则](../platform/docs/BENCHMARK_AUTHORING.md#reserve-families-before-development) · [单机升级](../platform/docs/QUICK_START.md#数据目录与升级) · [基线配置](../ci/known-baseline.yaml) |
+| 适配器及网关 | 5 组适配器测试共 248 项通过。原生 LightRAG、Hybrid 和 Closed-Book 经 Java 网关对账。本轮使用模拟上游。`beea0c8` 中另有本机 BGE-M3 1024 维嵌入验收 | [网关与原生 Worker](../control-plane/README.md#本地验证) · [嵌入验收](../control-plane/README.md#本机-bge-m3-集成验收) |
+| 调度、审批和披露 | Java 21 启用最大报告场景后共 401 项通过，含原生集成、恢复、SSE、ST-024、大批量披露和账本核对。合成研究有 30 个运行、300 个题次。可选 MCP 桥接另有 10 项通过 | [从空目录准入](../control-plane/README.md#从空目录准入) · [只读诊断](../diagnosis/README.md#本地验收) |
+| 报告与 WebUI | Node 24.12.0 和 24.22.1 各通过 313 项测试与两种构建。浏览器用合成响应核对双语启动冲突、手动启动期限、390 像素窄屏、同摘要下两份授权及 403 后再遇 503 的恢复路径，未接入真实登录或身份代理 | [WebUI](../webui/README.md) · [分域推断与归因](research/HOLDOUT.md#报告怎样产生) |
+| 演示与性能 | 干净副本中 10 题完成、2 份原件核验通过、22 次模拟调用。Redis 停止时就绪检查失败，重启重放未重复调用。两个独立压测项目的冷缓存并发提速分别为 2.963 倍和 2.916 倍，6 次中断均无已完成题次重放 | [Compose 验收](../demo/README.md#本地验收) · [耗时与故障恢复](../benchmarks/README.md#复现) |
 
-**原生验收范围**　LightRAG 的包版本同为 1.5.7，能力取决于源码。此次使用本机目标 `27c656d4` 的 169 个 Python 文件，按[适配器方法](../adapters/lightrag/README.md#本地开发与同索引对照)核对源码摘要 `sha256:bb267436f9343fb6733dca4f0dff4516111874c2ef6cecda697dbf15ba4ad00e`。在 1,024 和 1,536 维模拟嵌入下分别验证同一套件。A/B/C 与 A/B/C/D 分别转发 38 次和 40 次。1,024 维验收分别记录 44 行和 46 行账本，1,536 维两次验收中，A/B/C 分别记录 44 行和 42 行，A/B/C/D 分别记录 42 行和 44 行。多出的行记录的是本地并发限制，按相同调用标识核对，未额外转发。账本行数会随调度变化。现有[镜像锁](../ci/worker-runtime-lock.yaml)的 `6eff0064` 只覆盖 `naive` 模式，不能用于原生 Mix 研究。
+**原生验收范围**　LightRAG 的包版本同为 1.5.7，能力取决于源码。此次使用本机目标 `27c656d4` 的 169 个 Python 文件，按[适配器方法](../adapters/lightrag/README.md#本地开发与同索引对照)核对源码摘要 `sha256:bb267436f9343fb6733dca4f0dff4516111874c2ef6cecda697dbf15ba4ad00e`。在 1,024 和 1,536 维模拟嵌入下分别验证同一套件。A/B/C 与 A/B/C/D 分别转发 38 次和 40 次。1,024 维两次验收中，A/B/C 均记录 42 行账本，A/B/C/D 分别记录 46 行和 44 行。1,536 维两次验收中，A/B/C 分别记录 44 行和 42 行，A/B/C/D 均记录 46 行。多出的行记录的是本地并发限制，按相同调用标识核对，未额外转发。账本行数会随调度变化。现有[镜像锁](../ci/worker-runtime-lock.yaml)的 `6eff0064` 只覆盖 `naive` 模式，不能用于原生 Mix 研究。
 
 另在隔离的原生 Worker 环境运行[单机开发对照](../adapters/lightrag/tests/managed_development.py)，7 项通过。12 份计划全部绑定 `lightrag@1.1.0`，覆盖 `naive`、四种图谱模式、1,120 token 的 Mix 预算和首题完成后中断恢复。60 个完成题次各有一次原生查询，推理端点为随机回环端口上的模拟服务。
 
-独立副本使用 Python 3.12.12 重跑平台与适配器，1,795 项全部通过。15 组参数共 6,000 批[统计校准](research/inference-calibration.json)逐字节复现。CI 工具和文档检查 33 项通过。用 uv 0.9.18 独立构建了平台和四个适配器的源码包与 wheel。分别在空环境中核验依赖、命令行、资源及各 Worker 的工厂加载和包隔离。再将本轮 wheel 装入锁定的基础镜像，LightRAG 1.5.7 和 RAG-Anything 1.3.1 均通过[容器生命周期检查](../ci/run_worker_smoke.py)。Ruff 相对仓库基线没有新增问题。托管版主包 454.41 kB，单机版主包 620.84 kB，构建时提示超过 500 kB，Python 测试仍有 Starlette 引用旧版 AnyIO 别名的弃用警告。
+Python 3.12.12 合跑平台与适配器，2,460 项全部通过。15 组参数共 6,000 批[统计校准](research/inference-calibration.json)逐字节复现。CI 工具和发布示例 32 项通过，演示和压测另有 5 项、6 项离线检查通过。用 uv 0.9.18 独立构建了平台和四个适配器的源码包与 wheel。分别在空环境中核验依赖、命令行、资源及各 Worker 的工厂加载和包隔离。Ruff 相对仓库基线没有新增问题。托管版主包 458.04 kB，单机版主包 622.78 kB，构建时提示超过 500 kB，Python 测试仍有 Starlette 引用旧版 AnyIO 别名的弃用警告。
+
+[候选镜像](../ci/workers/Dockerfile.candidate)在离线替换项目 wheel 后，按两个安装包的声明重新解析依赖。首次检查发现 LightRAG 基础镜像缺少当时新增的 `filelock`，常规启动没有导入该模块。复核账本改用标准库 SQLite 逐条协调写入。写入进程在原子替换前或替换后退出，新进程都按已落盘的修订号接续。两个锁定的 ARM 镜像重新验证了模块导入和依赖解析，LightRAG 1.5.7 和 RAG-Anything 1.3.1 均通过[无模型生命周期检查](../ci/run_worker_smoke.py)。
+
+另对整个环境运行 `pip check`。LightRAG 通过。RAG-Anything 的锁定镜像和候选镜像均报告 `nvidia-cusparselt-cu13 0.8.1` 不支持当前 Linux ARM 平台。已核对 CPU 张量运算，未验证 GPU 或真实模型推理。
 
 在仓库根目录按[控制面](../control-plane/README.md#本地验证)准备全套开发依赖后，可按下列顺序复验。Java 集成命令额外需要独立 LightRAG Worker、分词器缓存和[诊断测试环境](../diagnosis/README.md#本地验收)。常规演示无需这些可选依赖。
 
 ```bash
 .venv/bin/python -m pytest -q platform/tests adapters
+(cd diagnosis && .venv/bin/python -m unittest -v test_bridge)
 python3 -m unittest discover -s demo
 python3 -m unittest discover -s benchmarks
+uv run --no-project --python 3.11.15 --with pytest==9.1.1 --with pyyaml==6.0.3 pytest -q ci/tests
 bash ci/package_smoke.sh
 (cd webui && npm ci && npm test && npm run build && npm run build:managed)
 python3 demo/acceptance.py
-./mvnw -f control-plane/pom.xml clean test -Drageval.it.diagnosis=true -Drageval.it.embedding1024=true -Drageval.it.maxReport=true -Dtest='*Test,NativeLightRagGatewayIT,StudyCapacityIT,StudyMeteringCapacityIT'
+./mvnw -f control-plane/pom.xml clean test -Drageval.it.diagnosis=true -Drageval.it.embedding1024=true -Drageval.it.maxReport=true -Dtest='*Test,NativeLightRagGatewayIT,StudyCapacityIT,StudyMeteringCapacityIT,StudyCancellationIT'
 ./mvnw -f control-plane/pom.xml test -Dtest=NativeLightRagGatewayIT
 .venv/bin/python platform/scripts/calibrate_inference.py --check docs/research/inference-calibration.json
 ```

@@ -133,7 +133,7 @@ flowchart TD
 - [合成校准](docs/research/HOLDOUT.md#合成校准与功效限制)在两个零均值、每域 8 文档且存在罕见大幅下降的模拟领域中复现了旧方法的误判。400 批里有 73 批被判为两域都改善。新方法在这 400 批中没有误判，代价是小样本下检出改善更难。
 - [早期回顾性实验](adapters/lightrag/docs/historical-experiments.md)在一份已知文档的 42 道可回答题上观察到 +7.14 个百分点。经过事后 Gold 清理，四项比较经 Holm 校正后的 p 值均为 1。
 - [原生验收](docs/ROADMAP.md#2026-12-24-开发验收记录)使用 LightRAG `27c656d4`、合成文档和模拟上游，核对索引共享、两种向量维度和调用账本。当前锁定镜像只覆盖 `naive` 模式。[本机 BGE-M3 验收](control-plane/README.md#本机-bge-m3-集成验收)另行记录。
-- [#16 后端实测](benchmarks/README.md)在 Apple M4、10 vCPU、11.73 GiB 的 Linux 容器环境运行，每次模拟调用增加 150 ms。4 任务共 20 题次，3 轮冷缓存批次耗时中位数从串行 17.796 秒降到并发 5.870 秒（3.032 倍）。[独立复跑](benchmarks/reproduction.json)提速 2.849 倍。两轮共 6 次中断恢复均无已完成题次重放，每次另有两次建库嵌入。用 `python3 benchmarks/report.py` 复算[原始测量汇总](benchmarks/measurements.json)，用 `python3 benchmarks/run.py` 独立重跑。结果仅适用于本机模拟负载。
+- [#16 后端实测](benchmarks/README.md)在 Apple M4、10 vCPU、11.73 GiB 的 Linux 容器环境运行，每次模拟调用增加 150 ms。4 任务共 20 题次，3 轮冷缓存批次耗时中位数从串行 17.893 秒降到并发 6.038 秒（2.963 倍）。[独立复跑](benchmarks/reproduction.json)提速 2.916 倍。两轮共 6 次中断恢复均无已完成题次重放，每次另有两次建库嵌入。用 `python3 benchmarks/report.py` 复算[原始测量汇总](benchmarks/measurements.json)，用 `python3 benchmarks/run.py` 独立重跑。结果仅适用于本机模拟负载。
 
 ## 代码导航
 
