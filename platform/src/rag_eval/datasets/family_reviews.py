@@ -321,6 +321,39 @@ def _report_contact(
     return disputed
 
 
+def _contact_sources(
+    results: tuple[PublicImportResult, ...],
+    disputed: set[str],
+    prior: dict[FamilyEvidence, str],
+    historical: set[FamilyEvidence],
+    accepted: set[FamilyEvidence],
+) -> set[FamilyEvidence]:
+    """Retain the reported source even if its proposed aliases are dismissed."""
+    originals = set()
+    for result in results:
+        for doc in (*result.documents, *result.excluded_sources):
+            evidence = FamilyEvidence.from_document(
+                result.metadata, doc, observation_only=True
+            )
+            if evidence.grouping_digest in disputed:
+                originals.add(
+                    FamilyEvidence.from_document(
+                        result.metadata,
+                        doc.model_copy(update={"aliases": ()}),
+                        observation_only=True,
+                    )
+                )
+    # A source can still connect registered families through its content
+    # alone. Those links remain under review and must not merge the families.
+    for cluster in family_components(historical | accepted | originals):
+        if (
+            len({prior[e] for e in cluster if e in prior}) <= 1
+            and len({(e.dataset, e.synthetic) for e in cluster}) == 1
+        ):
+            accepted.update(originals.intersection(cluster))
+    return accepted
+
+
 def inspect_links(
     db: sqlite3.Connection,
     formal: FormalDatasetReleaseService,
@@ -451,9 +484,13 @@ def inspect_links(
         rejection = "ambiguous overlap between registered families; review required"
     elif sealed_contact:
         rejection = "sealed family development contact reported; review required"
-    contacts_to_bind = frozenset(
-        item
-        for item in current.keys() - unsafe - quarantined.keys()
-        if report_contact and current[item] not in mislabeled
-    )
-    return LinkInspection(contacts_to_bind, rejection)
+    if not report_contact:
+        return LinkInspection(frozenset(), rejection)
+    contested = unsafe | (current.keys() & quarantined.keys())
+    accepted = {e for e in current.keys() - contested if current[e] not in mislabeled}
+    disputed = repeated | {
+        e.grouping_digest for e in contested if current[e] not in mislabeled
+    }
+    if disputed:
+        accepted = _contact_sources(results, disputed, prior, historical, accepted)
+    return LinkInspection(frozenset(accepted), rejection)

@@ -248,6 +248,56 @@ def test_rejected_reports_still_record_independent_development_exposure(
     assert dev.split == "dev"
 
 
+@pytest.mark.parametrize("contact_status", ["pending", "confirmed", "false_link"])
+@pytest.mark.parametrize("timing", ["initial", "pending", "dismissed"])
+def test_reported_bridge_keeps_its_own_exposure_without_its_aliases(
+    tmp_path, contact_status, timing
+):
+    store = _initial_splits(tmp_path)
+    original = _paper("three", "Ferns.")
+    bridge = _import(store, dict(original, family_aliases=["one", "two"]))
+    if timing != "initial":
+        with pytest.raises(ValueError):
+            store.observe_rejected(bridge)
+    if timing == "dismissed":
+        (incident,) = store.family_conflicts()
+        store.review_conflict(_decision(incident["conflict_digest"]))
+    with pytest.raises(ValueError):
+        store.record_development_contact(bridge)
+    for item in store.family_conflicts():
+        key = item["conflict_digest"]
+        if item["kind"] == "family_link" and timing != "dismissed":
+            store.review_conflict(_decision(key))
+        if item["kind"] == "development_contact" and contact_status != "pending":
+            store.review_conflict(_decision(key, contact_status))
+    reopened = _open(tmp_path)
+    clean = _import(reopened, original)
+    assert clean.documents[0].source_digest == bridge.documents[0].source_digest
+    reopened.verify("one", 1)
+    if contact_status == "false_link":
+        reopened.verify("two", 1)
+    else:
+        with pytest.raises(ValueError, match=contact_status):
+            reopened.verify("two", 1)
+    for doc in (clean, _import(reopened, _paper("renamed", "Ferns."))):
+        with pytest.raises(ValueError, match="development contact"):
+            reopened.freeze(_request(doc, "leak"))
+    (dev,) = reopened.freeze(_request(clean, "three", split="dev"))
+    assert dev.members[0].family_key != reopened.verify("one", 1).members[0].family_key
+
+
+def test_unreported_bridge_does_not_automatically_imply_exposure(tmp_path):
+    store = _initial_splits(tmp_path)
+    original = _paper("three", "Ferns.")
+    bridge = _import(store, dict(original, family_aliases=["one", "two"]))
+    with pytest.raises(ValueError):
+        store.observe_rejected(bridge)
+    (incident,) = store.family_conflicts()
+    store.review_conflict(_decision(incident["conflict_digest"]))
+    (sealed,) = store.freeze(_request(_import(store, original), "three"))
+    assert sealed.split == "sealed_test"
+
+
 def test_reporting_a_new_exposure_after_a_dismissal_requires_a_new_decision(tmp_path):
     store = _initial_splits(tmp_path)
     report = _import(store, _paper("two", "Dunes."))
