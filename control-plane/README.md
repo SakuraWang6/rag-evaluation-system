@@ -306,6 +306,10 @@ managed_eval create-suite-plans papers-internal-holdout 1 --digest "$digest" \
 - [#35](https://github.com/SakuraWang6/rag-evaluation-system/issues/35) 的 `PUBLIC_HOLDOUT` 必须由受控来源证明材料真实，且使用真实 Worker、经核验的模型和两个独立来源。`qasper`、`papers`、`science` 归属 QASPER，`tatqa`、`finance` 归属 TAT-QA。未知或来源不符的领域返回 `409 UNVERIFIED_DOMAIN`，同一来源拆成两个领域返回 `409 DEPENDENT_DOMAINS`。修改标签无法升级合成材料。
 - 同域多个套件按独立原文档家族合计。重复家族或额度池禁止入选。每份成员计划用 `primary_scope` 固定可答题数和逐题适用性摘要。各臂的题目、适用性和重复次数须完全一致。预览只展示总家族数 `family_count`、至少含一道可答题的家族数 `primary_family_count` 和仅拒答家族数 `refusal_only_family_count`。预览、登记和批准前按域核对主指标适用家族数，低于门槛返回 `409 INSUFFICIENT_DOCUMENTS_<大写领域名>`，不占用额度。达到门槛仍须在报告中复核实际完整配对数。
 
+#### 审批重试与整批取消
+
+等待远端审批材料核验时释放数据库连接，提交时重新核对登记与授权。整批取消锁定作业后批量写入事件，保留每个作业的审计和已占用额度。[合成验收与复跑步骤](../docs/research/CONTROL_PLANE.md) 列出同键重试期间的进度读取、四档取消耗时、聚合查询次数和混合状态验证范围。
+
 #### 报告容量与复核
 
 单批最多 16 个领域、12,000 篇文档、4 个实验组，所有组和重复合计最多 120,000 个执行题次。实验及题目标识限定 1 至 128 位 ASCII 字母、数字、下划线或连字符。规范化的登记 JSON 最多 128 MiB。预览、登记、授权与启动前核对同一矩阵。超限返回 `422 REPORT_CAPACITY_EXCEEDED`，标识不合格返回 `422 INVALID_REPORT_IDENTIFIER`。按真实完整矩阵另定预登记规模，避免事后截断分母。
