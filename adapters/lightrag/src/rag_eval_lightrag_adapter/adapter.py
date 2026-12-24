@@ -31,7 +31,11 @@ from rag_eval.contracts.native import (
     PreparedSystemV2,
     ResolvedAdapterConfigV2,
 )
-from rag_eval.contracts.observation import AdapterRunResultV2, ObservationStatus
+from rag_eval.contracts.observation import (
+    AdapterRunResultV2,
+    ContentObservation,
+    ObservationStatus,
+)
 from rag_eval.contracts.wire import WorkerIdentityV2
 from rag_eval.managed.gateway import managed_call
 from rag_eval.managed.model_routes import EmbeddingDimension
@@ -1020,9 +1024,16 @@ class LightRAGAdapter:
         else:
             response = await self._post_json(endpoint, payload)
         elapsed = monotonic() - started
+        text = response.get("response") if request.generate_answer else None
+        answer = (
+            ContentObservation.generated(
+                text, truncated=response.get("response_truncated", False)
+            )
+            if isinstance(text, str)
+            else None
+        )
         if config.connection_mode == "direct_service":
-            answer = response.get("response") if request.generate_answer else None
-            if request.generate_answer and not isinstance(answer, str):
+            if request.generate_answer and answer is None:
                 return unavailable_native_result(
                     prepared=prepared_system,
                     query=request,
@@ -1054,11 +1065,7 @@ class LightRAGAdapter:
                 query=request,
                 status=ObservationStatus.CORRUPTED,
                 reason="LightRAG did not return the requested evaluation trace",
-                answer=(
-                    response.get("response")
-                    if isinstance(response.get("response"), str)
-                    else None
-                ),
+                answer=answer,
                 telemetry={
                     "latency": {"native_query_latency": elapsed},
                     "native_query_executions": 1,
@@ -1066,8 +1073,7 @@ class LightRAGAdapter:
             )
         trace = trace or {}
         stages = trace.get("retrieval_stages")
-        answer = response.get("response") if request.generate_answer else None
-        if request.generate_answer and not isinstance(answer, str):
+        if request.generate_answer and answer is None:
             return unavailable_native_result(
                 prepared=prepared_system,
                 query=request,
@@ -1096,7 +1102,7 @@ class LightRAGAdapter:
             ),
         }
         execution, conflict = _check_query_execution(
-            trace, request, config=config, policy=policy, answer=answer
+            trace, request, config=config, policy=policy, answer=text
         )
         telemetry["query_execution"] = execution.value
         if conflict:

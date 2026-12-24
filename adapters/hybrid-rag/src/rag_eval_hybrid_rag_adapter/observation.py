@@ -54,16 +54,6 @@ def capabilities() -> AdapterCapabilitiesV2:
     )
 
 
-def _content(value: str | None) -> ContentObservation:
-    if value is not None:
-        return ContentObservation.observed(value)
-    return ContentObservation(
-        observation_status=ObservationStatus.UNOBSERVED,
-        completeness=ObservationCompleteness.UNKNOWN,
-        reason="generation_disabled",
-    )
-
-
 def build_trace(
     prepared: PreparedSystemV2,
     request: NativeQueryV2,
@@ -73,7 +63,7 @@ def build_trace(
     ranked: Sequence[Hit],
     context: Sequence[Hit],
     prompt: str | None,
-    answer: str | None,
+    answer: ContentObservation | None,
 ) -> UnifiedTrace:
     edge_ids: dict[str, list[str]] = defaultdict(list)
     for edge in corpus.edges:
@@ -98,6 +88,11 @@ def build_trace(
             ),
         )
 
+    disabled = ContentObservation(
+        observation_status=ObservationStatus.UNOBSERVED,
+        completeness=ObservationCompleteness.UNKNOWN,
+        reason="generation_disabled",
+    )
     return UnifiedTrace.build(
         case_id=request.case_id,
         source_identity=prepared.source_identity,
@@ -114,7 +109,7 @@ def build_trace(
         final_context=stage(StageName.CONTEXT, context, request.final_context_k),
         # Neither reranking nor budgeted whole-chunk selection derives content.
         transformations=(),
-        prompt_trace=_content(prompt),
-        answer=_content(answer),
+        prompt_trace=ContentObservation.observed(prompt) if prompt is not None else disabled,
+        answer=answer if answer is not None else disabled,
         validation_receipts=(),
     )

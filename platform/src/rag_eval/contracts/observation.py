@@ -906,6 +906,33 @@ class ContentObservation(ObservationModel):
             content_sha256=_content_digest(content),
         )
 
+    @classmethod
+    def generated(
+        cls, content: str, *, truncated: object, stop_reason: str | None = None
+    ) -> ContentObservation:
+        if not isinstance(truncated, bool) or stop_reason not in (None, "stop", "length"):
+            return cls(
+                observation_status=ObservationStatus.OBSERVED,
+                completeness=ObservationCompleteness.UNKNOWN,
+                content=content,
+                content_sha256=_content_digest(content),
+                reason="generation stop metadata is unrecognized",
+            )
+        if truncated and stop_reason is None:
+            stop_reason = "length"
+        return cls(
+            observation_status=ObservationStatus.OBSERVED,
+            completeness=(
+                ObservationCompleteness.TRUNCATED
+                if truncated
+                else ObservationCompleteness.COMPLETE
+            ),
+            content=content,
+            content_sha256=_content_digest(content),
+            reason="generated answer was truncated" if truncated else None,
+            diagnostics={"stop_reason": stop_reason} if stop_reason else {},
+        )
+
 
 class StageItemReference(ObservationModel):
     stage: StageName

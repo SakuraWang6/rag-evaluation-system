@@ -12,6 +12,7 @@ from rag_eval.contracts.native import (
 )
 from rag_eval.contracts.observation import (
     AdapterRunResultV2,
+    ContentObservation,
     ObservationCompleteness,
     ObservationStatus,
     ReverseMappingStatus,
@@ -681,7 +682,7 @@ def test_run_result_v2_observes_same_native_stage_items_without_second_execution
         case_id="case-1",
         retrieval_stages=stages,
         final_prompt="prompt",
-        answer="answer",
+        answer=ContentObservation.observed("answer"),
         candidate_cutoff=20,
         ranked_cutoff=20,
         context_cutoff=5,
@@ -727,7 +728,7 @@ def test_run_result_v2_observes_same_native_stage_items_without_second_execution
         case_id="case-structured",
         retrieval_stages=stages,
         final_prompt="prompt",
-        answer="answer",
+        answer=ContentObservation.observed("answer"),
         candidate_cutoff=20,
         ranked_cutoff=20,
         context_cutoff=5,

@@ -17,6 +17,7 @@ from rag_eval.contracts.native import (
 )
 from rag_eval.contracts.observation import (
     AdapterCapabilitiesV2,
+    ContentObservation,
     ObservationProfileIdentity,
     ObservationStatus,
     RuntimeProfileIdentity,
@@ -196,7 +197,7 @@ class _NativeClient:
             query=query,
             status=ObservationStatus.UNOBSERVED,
             reason="phase4 fixture does not expose retrieval",
-            answer="No verified evidence was observed.",
+            answer=ContentObservation.observed("No verified evidence was observed."),
             telemetry={"native_query_executions": 1},
         )
 

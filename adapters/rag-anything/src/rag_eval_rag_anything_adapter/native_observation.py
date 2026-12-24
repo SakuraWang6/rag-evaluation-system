@@ -104,6 +104,17 @@ class RuntimeQueryCapture:
     candidate_cutoff: int | None
     query_parameters: Mapping[str, Any]
 
+    @property
+    def answer_observation(self) -> ContentObservation | None:
+        if not isinstance(self.answer, str):
+            return None
+        response = (self.query_result or {}).get("llm_response")
+        if not isinstance(response, Mapping) or response.get("content") != self.answer:
+            return ContentObservation.observed(self.answer)
+        return ContentObservation.generated(
+            self.answer, truncated=response.get("truncated", False)
+        )
+
     @classmethod
     def observed(
         cls,
@@ -132,6 +143,7 @@ class RuntimeQueryCapture:
         reason: str,
         status: ObservationStatus = ObservationStatus.UNOBSERVED,
         query_parameters: Mapping[str, Any] | None = None,
+        query_result: Mapping[str, Any] | None = None,
     ) -> RuntimeQueryCapture:
         if status == ObservationStatus.OBSERVED:
             raise ValueError("an unavailable runtime capture cannot be observed")
@@ -140,7 +152,7 @@ class RuntimeQueryCapture:
             observation_status=status,
             reason=reason,
             candidate_items=(),
-            query_result=None,
+            query_result=query_result,
             candidate_cutoff=None,
             query_parameters=dict(query_parameters or {}),
         )
@@ -1005,8 +1017,9 @@ def build_native_run_result_v2(
         snapshot=snapshot,
         capture=capture,
     )
-    if generate_answer and isinstance(capture.answer, str):
-        answer = ContentObservation.observed(capture.answer)
+    observed = capture.answer_observation
+    if generate_answer and observed is not None:
+        answer = observed
     elif generate_answer:
         answer = ContentObservation(
             observation_status=ObservationStatus.FAILED,

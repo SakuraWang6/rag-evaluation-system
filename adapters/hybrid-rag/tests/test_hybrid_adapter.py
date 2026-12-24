@@ -160,11 +160,11 @@ async def test_budget_and_generation_use_only_request_values(staged_docx) -> Non
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("binding", ["openai", "ollama"])
 async def test_observes_one_real_query_pipeline(
-    staged_docx, monkeypatch, binding
+    staged_docx, monkeypatch, generation_stop, check_generation_stop
 ) -> None:
     """Exercise the entire HTTP stack with out-of-order batched responses."""
+    binding, reason = generation_stop
     doc, root = staged_docx
     requests: list[httpx.Request] = []
 
@@ -194,13 +194,13 @@ async def test_observes_one_real_query_pipeline(
         if binding == "openai":
             assert body["max_tokens"] == 27 and body["temperature"] == 0.3
             return httpx.Response(
-                200, json={"choices": [{"message": {"content": "99"}}]}
+                200, json={"choices": [{"message": {"content": "99"}, "finish_reason": reason}]}
             )
         assert (
             body["options"]["num_predict"] == 27
             and body["options"]["temperature"] == 0.3
         )
-        return httpx.Response(200, json={"response": "99"})
+        return httpx.Response(200, json={"response": "99", "done_reason": reason})
 
     monkeypatch.setattr(
         httpx,
@@ -270,6 +270,7 @@ async def test_observes_one_real_query_pipeline(
         == "Answer briefly.\n\nContext:\nReport\n\nQuestion: Revenue Asia"
     )
     assert trace.answer.content == "99"
+    check_generation_stop(trace.answer)
     for serialized in (prepared.model_dump_json(), result.model_dump_json()):
         assert "-secret" not in serialized and ".invalid" not in serialized
     assert all(query.case_id not in str(body) for body in bodies)

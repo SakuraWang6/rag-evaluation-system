@@ -153,21 +153,22 @@ async def test_closed_book_observation_tck(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("binding", ["openai", "ollama"])
 async def test_model_receives_only_instructions_and_question(
     tmp_path: Path,
     document: OriginalDocumentV2,
     monkeypatch: pytest.MonkeyPatch,
-    binding: str,
+    generation_stop,
+    check_generation_stop,
 ) -> None:
+    binding, reason = generation_stop
     requests: list[httpx.Request] = []
 
     def capture(request: httpx.Request) -> httpx.Response:
         requests.append(request)
         reply = (
-            {"choices": [{"message": {"content": "42"}}]}
+            {"choices": [{"message": {"content": "42"}, "finish_reason": reason}]}
             if binding == "openai"
-            else {"response": "42"}
+            else {"response": "42", "done_reason": reason}
         )
         return httpx.Response(200, json=reply)
 
@@ -192,6 +193,7 @@ async def test_model_receives_only_instructions_and_question(
     prompt = f"Use digits only.\n\nQuestion: {query.question}"
     assert result.trace.prompt_trace.content == prompt
     assert result.trace.answer.content == "42"
+    check_generation_stop(result.trace.answer)
     assert "sensitive-key" not in prepared.model_dump_json() + result.model_dump_json()
     assert b"SECRET" not in request.content
     if binding == "openai":

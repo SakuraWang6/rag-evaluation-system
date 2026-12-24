@@ -13,6 +13,7 @@ from rag_eval_hybrid_rag_adapter import retrieval
 from rag_eval.adapters.generation import BASELINE_INSTRUCTIONS
 from rag_eval.comparison import compare_persisted_runs_v2
 from rag_eval.contracts.native import IngestionReceiptV2, PreparedSystemV2
+from rag_eval.contracts.observation import ContentObservation
 from rag_eval.contracts.run import ComparisonTier
 from rag_eval.contracts.wire import WorkerHealthV2
 from rag_eval.datasets.curation import _publish_development, curation_store
@@ -210,7 +211,9 @@ class _HybridClient:
             AsyncMock(side_effect=lambda _, texts: [[1.0] * 1536 for _ in texts]),
         )
         patch.setattr(
-            hybrid, "generate_answer", AsyncMock(return_value="fixture answer")
+            hybrid,
+            "generate_answer",
+            AsyncMock(return_value=ContentObservation.observed("fixture answer")),
         )
         self.adapter = hybrid.HybridRAGAdapter()
 

@@ -23,7 +23,7 @@ def unavailable_native_result(
     query: NativeQueryV2,
     status: ObservationStatus,
     reason: str,
-    answer: str | None,
+    answer: ContentObservation | None,
     rendered_prompt: str | None = None,
     telemetry: dict[str, Any] | None = None,
 ) -> AdapterRunResultV2:
@@ -70,8 +70,8 @@ def unavailable_native_result(
                 else "answer capability is unsupported"
             ),
         )
-    elif isinstance(answer, str) and capabilities.answer:
-        answer_observation = ContentObservation.observed(answer)
+    elif answer is not None and capabilities.answer:
+        answer_observation = answer
     elif capabilities.answer:
         answer_observation = ContentObservation(
             observation_status=ObservationStatus.FAILED,

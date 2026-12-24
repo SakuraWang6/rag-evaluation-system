@@ -16,6 +16,39 @@ from rag_eval.runs import (
 
 
 @pytest.fixture(
+    params=(
+        ("openai", "stop"),
+        ("ollama", "stop"),
+        ("openai", "length"),
+        ("ollama", "length"),
+        ("openai", "untrusted-secret"),
+    ),
+    ids=("openai", "ollama", "openai-length", "ollama-length", "unknown-stop"),
+)
+def generation_stop(request):
+    return request.param
+
+
+@pytest.fixture
+def check_generation_stop(generation_stop):
+    _, reason = generation_stop
+
+    def check(answer):
+        if reason == "untrusted-secret":
+            assert answer.completeness == ObservationCompleteness.UNKNOWN
+            assert reason not in answer.model_dump_json()
+        else:
+            assert answer.completeness == (
+                ObservationCompleteness.TRUNCATED
+                if reason == "length"
+                else ObservationCompleteness.COMPLETE
+            )
+            assert answer.diagnostics["stop_reason"] == reason
+
+    return check
+
+
+@pytest.fixture(
     params=((1, 1), (3, 3), (5, 5), (3, 0), (3, 1)),
     ids=("top1", "top3", "top5", "empty", "exhausted"),
 )

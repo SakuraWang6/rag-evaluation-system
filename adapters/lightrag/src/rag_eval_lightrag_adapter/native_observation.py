@@ -1347,7 +1347,7 @@ def build_native_run_result_v2(
     case_id: str,
     retrieval_stages: Mapping[str, Any],
     final_prompt: Any,
-    answer: Any,
+    answer: ContentObservation | None,
     candidate_cutoff: int | None,
     ranked_cutoff: int | None,
     context_cutoff: int,
@@ -1421,8 +1421,8 @@ def build_native_run_result_v2(
             reason="lightrag_trace_has_no_rendered_prompt",
         )
     )
-    if generate_answer and isinstance(answer, str):
-        answer_observation = ContentObservation.observed(answer)
+    if generate_answer and answer is not None:
+        answer_observation = answer
     elif generate_answer:
         answer_observation = ContentObservation(
             observation_status=ObservationStatus.FAILED,

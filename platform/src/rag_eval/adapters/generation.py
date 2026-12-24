@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
+from rag_eval.contracts.observation import ContentObservation
 from rag_eval.managed.gateway import managed_call
 from rag_eval.managed.model_routes import dispatch
 
@@ -123,10 +124,10 @@ async def generate_answer(
     options: GenerationOptions,
     *,
     offline_answer: str,
-) -> str:
+) -> ContentObservation:
     binding, name = model.query_target
     if binding == "deterministic":
-        return offline_answer
+        return ContentObservation.observed(offline_answer)
     host = os.getenv("QUERY_LLM_BINDING_HOST") or os.getenv("LLM_BINDING_HOST")
     key = os.getenv("QUERY_LLM_BINDING_API_KEY") or os.getenv("LLM_BINDING_API_KEY")
     params = options.model_dump(exclude={"user_prompt"}, exclude_none=True)
@@ -139,6 +140,7 @@ async def generate_answer(
             key,
         )
         answer = data.get("response")
+        stop_reason = data.get("done_reason")
     else:
         data = await post_model(
             host or "",
@@ -151,9 +153,13 @@ async def generate_answer(
             key,
         )
         try:
-            answer = data["choices"][0]["message"]["content"]
+            choice = data["choices"][0]
+            answer = choice["message"]["content"]
+            stop_reason = choice.get("finish_reason")
         except (IndexError, KeyError, TypeError):
             raise ValueError("invalid chat completion response") from None
     if not isinstance(answer, str) or not answer.strip():
         raise ValueError("generator did not return a non-empty answer")
-    return answer
+    return ContentObservation.generated(
+        answer, truncated=stop_reason == "length", stop_reason=stop_reason
+    )

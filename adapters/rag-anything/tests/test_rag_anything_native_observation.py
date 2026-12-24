@@ -181,6 +181,18 @@ def _write_native_inputs(
     return context, document, capture
 
 
+def _snapshot(context, document, ingestion):
+    return build_native_observation_snapshot(
+        document=document,
+        source_dir=Path(context.source_dir),
+        capture=ingestion,
+        runtime_config={"query_mode": "naive", "parser": "mineru"},
+        system_version="1.3.1",
+        core_version="1.4.16",
+        adapter_version="0.1.0",
+    )
+
+
 async def _prepare_direct(
     adapter: RAGAnythingAdapter,
     context: ResolvedAdapterConfigV2,
@@ -218,8 +230,9 @@ class ObservedRuntime:
     system_version = "1.3.1"
     core_version = "1.4.16"
 
-    def __init__(self, ingestion: RuntimeIngestionCapture) -> None:
+    def __init__(self, ingestion: RuntimeIngestionCapture, *, truncated: bool = False) -> None:
         self.ingestion = ingestion
+        self.truncated = truncated
         self.model_digests = {"llm": "sha256:model"}
         self.prompt_digests = {"raganything_prompt_sources": "sha256:prompt"}
         self.query_calls = 0
@@ -263,6 +276,7 @@ class ObservedRuntime:
                 "metadata": {"query_mode": "naive"},
                 "llm_response": {
                     "content": "42 ms",
+                    "truncated": self.truncated,
                     "is_streaming": False,
                     "response_iterator": None,
                 },
@@ -282,8 +296,7 @@ class ObservedRuntime:
         return None
 
 
-@pytest.mark.asyncio
-async def test_native_query_hook_captures_one_execution_without_changing_answer() -> None:
+async def _capture_one_native_query(*, rerank=False, truncated=False):
     class VectorStore:
         def __init__(self) -> None:
             self.calls = 0
@@ -316,6 +329,7 @@ async def test_native_query_hook_captures_one_execution_without_changing_answer(
                 "metadata": {"query_mode": param.mode},
                 "llm_response": {
                     "content": "native answer",
+                    "truncated": truncated,
                     "is_streaming": False,
                     "response_iterator": None,
                 },
@@ -332,7 +346,7 @@ async def test_native_query_hook_captures_one_execution_without_changing_answer(
         async def aquery(self, question, mode="mix", **kwargs):
             param = SimpleNamespace(
                 mode=mode,
-                enable_rerank=False,
+                enable_rerank=rerank,
                 chunk_top_k=kwargs["chunk_top_k"],
             )
             return await self.lightrag.aquery(question, param)
@@ -355,12 +369,33 @@ async def test_native_query_hook_captures_one_execution_without_changing_answer(
         options={"chunk_top_k": 5, "vlm_enhanced": False},
     )
 
+    assert rag.lightrag.calls == 1
+    assert rag.lightrag.chunks_vdb.calls == 1
+    return capture
+
+
+@pytest.mark.asyncio
+async def test_native_query_hook_captures_one_execution_without_changing_answer() -> None:
+    capture = await _capture_one_native_query()
     assert capture.answer == "native answer"
     assert capture.observation_status == ObservationStatus.OBSERVED
     assert [item["id"] for item in capture.candidate_items] == ["chunk-1"]
     assert capture.query_result["llm_response"]["content"] == capture.answer
-    assert rag.lightrag.calls == 1
-    assert rag.lightrag.chunks_vdb.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_unobservable_reranking_retains_same_execution_truncation(tmp_path) -> None:
+    capture = await _capture_one_native_query(rerank=True, truncated=True)
+    result = build_native_run_result_v2(
+        snapshot=_snapshot(*_write_native_inputs(tmp_path)),
+        case_id="case-1",
+        capture=capture,
+        generate_answer=True,
+        adapter_version="0.1.0",
+    )
+    assert result.trace.ranked_retrieval.observation_status == ObservationStatus.UNOBSERVED
+    assert result.trace.answer.content == "native answer"
+    assert result.trace.answer.completeness == ObservationCompleteness.TRUNCATED
 
 
 @pytest.mark.asyncio
@@ -440,8 +475,10 @@ async def _observe_paragraphs(
     context: ResolvedAdapterConfigV2,
     document: OriginalDocumentV2,
     ingestion: RuntimeIngestionCapture,
+    *,
+    truncated: bool = False,
 ) -> AdapterRunResultV2:
-    runtime = ObservedRuntime(ingestion)
+    runtime = ObservedRuntime(ingestion, truncated=truncated)
 
     async def create(*_args, **_kwargs):
         return runtime
@@ -469,6 +506,24 @@ async def _observe_paragraphs(
     assert observed.trace.final_context.observation_status == ObservationStatus.OBSERVED
     assert runtime.query_calls == 1
     return observed
+
+
+@pytest.mark.asyncio
+async def test_native_llm_response_preserves_truncation_and_retrieval(
+    monkeypatch, tmp_path, evaluate_native_result
+):
+    context, document, ingestion = _write_native_inputs(tmp_path)
+    result = await _observe_paragraphs(
+        monkeypatch, context, document, ingestion, truncated=True
+    )
+    case = evaluate_native_result(
+        result, _paragraph_gold(document), adapter_id="rag-anything", depth=5
+    )
+    assert result.trace.answer.content == "42 ms"
+    assert result.trace.answer.completeness == ObservationCompleteness.TRUNCATED
+    assert result.trace.answer.diagnostics["stop_reason"] == "length"
+    assert case.answer_judgment.status == "unavailable"
+    assert case.evaluation.metric("ranked_complete_evidence_recall@5").value == 1
 
 
 @pytest.mark.asyncio
@@ -582,15 +637,7 @@ def _retrieval_result(tmp_path, fragments, *, depth, returned):
         }
         for index, text in enumerate(fragments)
     }
-    snapshot = build_native_observation_snapshot(
-        document=document,
-        source_dir=Path(context.source_dir),
-        capture=replace(ingestion, chunks=chunks),
-        runtime_config={"query_mode": "naive", "parser": "mineru"},
-        system_version="1.3.1",
-        core_version="1.4.16",
-        adapter_version="0.1.0",
-    )
+    snapshot = _snapshot(context, document, replace(ingestion, chunks=chunks))
     rows = [(key, item["content"]) for key, item in chunks.items()][:returned]
     capture = RuntimeQueryCapture.observed(
         answer="42 ms",
@@ -893,16 +940,7 @@ async def test_native_wire_v2_answer_only_fallback_remains_typed_and_usable(
 def test_corrupted_context_cannot_receive_verified_stage_lineage(
     tmp_path: Path,
 ) -> None:
-    context, document, ingestion = _write_native_inputs(tmp_path)
-    snapshot = build_native_observation_snapshot(
-        document=document,
-        source_dir=Path(context.source_dir),
-        capture=ingestion,
-        runtime_config={"query_mode": "naive", "parser": "mineru"},
-        system_version="1.3.1",
-        core_version="1.4.16",
-        adapter_version="0.1.0",
-    )
+    snapshot = _snapshot(*_write_native_inputs(tmp_path))
     capture = RuntimeQueryCapture.observed(
         answer="42 ms",
         candidate_items=[

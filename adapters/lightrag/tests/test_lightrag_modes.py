@@ -39,6 +39,12 @@ from rag_eval.evaluation.unified import (
     evaluate_unified_trace,
 )
 from rag_eval.evaluation.unified.proofs import stage_proof
+from rag_eval.review_policy import can_review_answer, support_unavailable_reason
+from rag_eval.reviews import (
+    AnswerSupportReviewStore,
+    CaseReviewStore,
+    run_review_summary_api_view,
+)
 from rag_eval.runs.plans import digest_json
 from rag_eval_lightrag_adapter.adapter import (
     LightRAGAdapter,
@@ -732,6 +738,93 @@ async def test_unknown_graph_or_source_coverage_never_scores_as_a_miss(
         assert observed.completeness == ObservationCompleteness.PARTIAL
         assert observed.diagnostics["unobserved_kg_source_ranks"] == [2]
         assert observed.diagnostics["kg_context"] == kg
+
+
+@pytest.mark.parametrize("truncated", (False, True))
+@pytest.mark.asyncio
+async def test_native_truncation_reaches_grading_and_both_review_axes(
+    tmp_path, target, truncated, evaluate_native_result
+):
+    adapter = target()
+    document = _document(tmp_path / "source")
+    prepared = await adapter.prepare(
+        document, _config(tmp_path / "work", {"query_mode": "naive"})
+    )
+    adapter._post_json.return_value = {
+        **_response(adapter), "response_truncated": truncated
+    }
+    result = await adapter.query(prepared, REQUEST)
+    adapter._post_json.assert_awaited_once()
+    case = evaluate_native_result(result, _gold(document), adapter_id="lightrag", depth=20)
+    summary = run_review_summary_api_view(
+        run_id="native-trace",
+        cases=[case],
+        case_reviews=CaseReviewStore(tmp_path / "correctness"),
+        answer_support_reviews=AnswerSupportReviewStore(tmp_path / "support"),
+    )
+    assert result.trace.answer.content == "25%"
+    assert case.evaluation.metric("ranked_complete_evidence_recall@5").value == 1
+    assert summary["correctness"]["cases"][0]["reviewable"] == (not truncated)
+    assert summary["answer_support"]["cases"][0]["reviewable"] == (not truncated)
+    if truncated:
+        assert result.trace.answer.completeness == ObservationCompleteness.TRUNCATED
+        assert result.trace.answer.reason
+        assert result.trace.answer.diagnostics["stop_reason"] == "length"
+        assert case.answer_judgment.status == "unavailable"
+        assert case.answer_judgment.value is None
+        assert case.evaluation.failure.kind == FailureKind.UNOBSERVABLE
+        assert summary["correctness"]["counts"]["unavailable"] == 1
+    else:
+        assert result.trace.answer.completeness == ObservationCompleteness.COMPLETE
+        assert case.answer_judgment.value == "correct"
+        assert case.evaluation.failure is None
+        assert summary["correctness"]["counts"]["correct"] == 1
+
+
+@pytest.mark.parametrize("mode", ("direct", "malformed-trace", "missing-stages"))
+@pytest.mark.parametrize("truncated", (False, True))
+@pytest.mark.asyncio
+async def test_answer_only_paths_preserve_stop_metadata_and_never_invent_support(
+    tmp_path, target, evaluate_native_result, mode, truncated
+):
+    adapter = target()
+    document = _document(tmp_path / "source")
+    options = {"query_mode": "naive"}
+    if mode == "direct":
+        adapter._client = AsyncMock()
+        options.update(connection_mode="direct_service", service_url="https://example.invalid")
+    prepared = await adapter.prepare(document, _config(tmp_path / "work", options))
+    response = {"response": "25%", "response_truncated": truncated}
+    if mode == "malformed-trace":
+        response["evaluation_trace"] = "not a trace"
+    adapter._post_json.return_value = response
+    result = await adapter.query(prepared, REQUEST)
+    adapter._post_json.assert_awaited_once()
+    case = evaluate_native_result(result, _gold(document), adapter_id="lightrag", depth=20)
+    assert result.trace.answer.content == "25%"
+    assert case.answer_judgment.value == (None if truncated else "correct")
+    assert can_review_answer(case) == (not truncated)
+    assert support_unavailable_reason(case) == (
+        "answer_unavailable" if truncated else "context_unobserved"
+    )
+
+
+@pytest.mark.asyncio
+async def test_invalid_truncation_marker_cannot_certify_answer_completeness(
+    tmp_path, target, evaluate_native_result
+):
+    adapter = target()
+    document = _document(tmp_path / "source")
+    prepared = await adapter.prepare(
+        document, _config(tmp_path / "work", {"query_mode": "naive"})
+    )
+    adapter._post_json.return_value = {**_response(adapter), "response_truncated": "true"}
+    result = await adapter.query(prepared, REQUEST)
+    case = evaluate_native_result(result, _gold(document), adapter_id="lightrag", depth=20)
+    assert result.trace.answer.content == "25%"
+    assert result.trace.answer.completeness == ObservationCompleteness.UNKNOWN
+    assert not can_review_answer(case)
+    assert case.evaluation.metric("ranked_complete_evidence_recall@5").value == 1
 
 
 async def _retrieve_paragraph_prefix(tmp_path, target, *, depth, returned):

@@ -89,7 +89,7 @@ def _artifact(case, reply, *, completeness=None, status="completed"):
         ),
         status=ObservationStatus.UNOBSERVED,
         reason="fixture observes only answer generation",
-        answer=reply,
+        answer=ContentObservation.observed(reply) if reply is not None else None,
     )
     if completeness:
         observed = response.trace.answer.model_copy(

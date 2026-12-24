@@ -31,7 +31,11 @@ from rag_eval.contracts.native import (
     PreparedSystemV2,
     ResolvedAdapterConfigV2,
 )
-from rag_eval.contracts.observation import AdapterRunResultV2, ObservationStatus
+from rag_eval.contracts.observation import (
+    AdapterRunResultV2,
+    ContentObservation,
+    ObservationStatus,
+)
 from rag_eval.contracts.wire import WorkerIdentityV2
 from rag_eval.worker.app import WorkerDefinition
 
@@ -398,9 +402,13 @@ class OfficialRAGAnythingRuntime:
         finally:
             self._active_query_capture.reset(token)
 
+        # A verified answer can outlive a failed retrieval capture. Never
+        # associate stop metadata across multiple native query executions.
+        query_result = active.query_results[0] if len(active.query_results) == 1 else None
         if active.errors:
             return RuntimeQueryCapture.unavailable(
                 answer=answer,
+                query_result=query_result,
                 status=ObservationStatus.CORRUPTED,
                 reason=(
                     "native query observation capture failed: "
@@ -408,19 +416,20 @@ class OfficialRAGAnythingRuntime:
                 ),
                 query_parameters=declared,
             )
-        if len(active.query_results) != 1 or len(active.candidate_calls) != 1:
+        if query_result is None or len(active.candidate_calls) != 1:
             return RuntimeQueryCapture.unavailable(
                 answer=answer,
+                query_result=query_result,
                 status=ObservationStatus.CORRUPTED,
                 reason="native query did not expose exactly one query and candidate boundary",
                 query_parameters=declared,
             )
-        query_result = active.query_results[0]
         parameters = active.query_parameters[0] if active.query_parameters else {}
         observed_mode = parameters.get("mode")
         if observed_mode != "naive":
             return RuntimeQueryCapture.unavailable(
                 answer=answer,
+                query_result=query_result,
                 status=ObservationStatus.CORRUPTED,
                 reason="captured LightRAG query mode differs from the requested native mode",
                 query_parameters={**declared, **parameters},
@@ -428,6 +437,7 @@ class OfficialRAGAnythingRuntime:
         if parameters.get("enable_rerank") is not False:
             return RuntimeQueryCapture.unavailable(
                 answer=answer,
+                query_result=query_result,
                 reason="native rerank intermediate boundary is not observable",
                 query_parameters={**declared, **parameters},
             )
@@ -1043,7 +1053,7 @@ class RAGAnythingAdapter:
                 query=request,
                 status=self._native_observation_status,
                 reason=self._native_observation_reason,
-                answer=answer,
+                answer=ContentObservation.observed(answer) if isinstance(answer, str) else None,
                 telemetry=telemetry,
             )
         if capture is None:
@@ -1065,7 +1075,7 @@ class RAGAnythingAdapter:
                 query=request,
                 status=ObservationStatus.CORRUPTED,
                 reason=f"native Wire 2.0 trace failed validation: {exc}",
-                answer=answer,
+                answer=capture.answer_observation,
                 telemetry=telemetry,
             )
         return result.model_copy(update={"telemetry": telemetry})
