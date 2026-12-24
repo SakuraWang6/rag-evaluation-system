@@ -30,6 +30,14 @@ const active: AuthoringDiscoveryJob = {
 const complete: AuthoringDiscoveryJob = {
   ...active, state: 'completed', phase: 'completed', completed_at: date, rule_target_count: 1, target_count: 1,
 }
+const candidate = {
+  candidate_id: 'candidate-1', target_id: target.target_id, state: 'review_required', version: 1,
+  question: '订单编号是什么？', source_object_ids: ['p1'], language: 'zh-CN', generation_method: 'manual',
+  answer_evidence: { answer_kind: 'text', canonical_answer: '123', evidence: [{ source_object_id: 'p1' }] }, gates: [],
+}
+const replacement = {
+  ...workspace, authoring_dataset_id: 'returns', state: 'uploaded', source: { ...workspace.source, original_filename: 'returns.docx' },
+}
 
 let mount: HTMLDivElement
 let root: Root
@@ -58,10 +66,169 @@ async function renderDataset(dataset = workspace) {
 
 async function openDataset(dataset = workspace) {
   await renderDataset(dataset)
-  const resume = Array.from(mount.querySelectorAll('button')).find(item => item.textContent.trim() === '继续编辑')
-  if (!resume) throw new Error('Missing resume button')
-  await act(async () => resume.click())
+  await click('继续编辑')
 }
+
+async function click(label: string) {
+  const button = Array.from(mount.querySelectorAll('button')).find(item => item.textContent.trim() === label)
+  if (!button) throw new Error('Missing button ' + label)
+  await act(async () => button.click())
+}
+
+async function replaceDocument() {
+  const upload = mount.querySelector<HTMLInputElement>('input[type="file"]')
+  if (!upload) throw new Error('Missing replacement input')
+  Object.defineProperty(upload, 'files', { value: [new File(['docx'], 'returns.docx')] })
+  await act(async () => { upload.dispatchEvent(new Event('change', { bubbles: true })) })
+  expect(mount.textContent).toContain('returns.docx')
+}
+
+it('keeps polling a new discovery after a slow initial analysis list arrives', async () => {
+  let finish!: (response: Response) => void
+  const initialAnalysis = new Promise<Response>(resolve => { finish = resolve })
+  let submitted = false
+  let done = false
+  vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input)).pathname
+    if (path.endsWith('/analysis-jobs')) return initialAnalysis
+    if (path.endsWith('/discovery-jobs')) {
+      if (init?.method === 'POST') {
+        submitted = true
+        return Response.json({ ...active, state: 'queued', phase: 'queued' })
+      }
+      return Response.json(submitted ? [done ? complete : active] : [])
+    }
+    if (path.endsWith('/targets')) return Response.json(done ? [target] : [])
+    if (path.endsWith('-jobs') || path.endsWith('/candidates')) return Response.json([])
+    throw new Error('Unexpected request ' + path)
+  })
+  await openDataset()
+  await click('规则发现 / 重新发现')
+  expect(mount.textContent).toContain('后台处理中')
+  await act(async () => finish(Response.json([])))
+  done = true
+  await act(async () => vi.advanceTimersByTimeAsync(850))
+  expect(mount.textContent).toContain('共保存 1 个题目目标')
+  expect(mount.querySelector('.target-admission-panel')).not.toBeNull()
+})
+
+it('resumes an active discovery before an unrelated initialization request completes', async () => {
+  let finish!: (response: Response) => void
+  const analysisList = new Promise<Response>(resolve => { finish = resolve })
+  let done = false
+  vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+    const path = new URL(String(input)).pathname
+    if (path.endsWith('/analysis-jobs')) return analysisList
+    if (path.endsWith('/discovery-jobs')) return Response.json([done ? complete : active])
+    if (path.endsWith('/targets')) return Response.json(done ? [target] : [])
+    if (path.endsWith('-jobs') || path.endsWith('/candidates')) return Response.json([])
+    throw new Error('Unexpected request ' + path)
+  })
+  await openDataset()
+  expect(mount.textContent).toContain('后台处理中')
+  done = true
+  await act(async () => vi.advanceTimersByTimeAsync(850))
+  expect(mount.textContent).toContain('共保存 1 个题目目标')
+  await act(async () => finish(Response.json([])))
+  expect(mount.textContent).toContain('共保存 1 个题目目标')
+})
+
+it.each([
+  { description: 'an empty list', jobs: [] },
+  { description: 'only an earlier job', jobs: [{ ...complete, job_id: 'earlier', requested_at: '2026-11-30T23:58:00Z' }] },
+])('continues polling a submitted job when its first poll has $description', async ({ jobs }) => {
+  let done = false
+  vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input)).pathname
+    if (path.endsWith('/discovery-jobs')) {
+      if (init?.method === 'POST') return Response.json(active)
+      return Response.json(done ? [complete] : jobs)
+    }
+    if (path.endsWith('/targets')) return Response.json(done ? [target] : [])
+    if (path.endsWith('-jobs') || path.endsWith('/candidates')) return Response.json([])
+    throw new Error('Unexpected request ' + path)
+  })
+  await openDataset()
+  await click('规则发现 / 重新发现')
+  expect(mount.textContent).toContain('后台处理中')
+  done = true
+  await act(async () => vi.advanceTimersByTimeAsync(850))
+  expect(mount.querySelector('.target-admission-panel')).not.toBeNull()
+})
+
+it.each([
+  ['analysis', 'uploaded', '解析文档', '取消解析'],
+  ['generation', 'targets_ready', '生成 1 条题目与答案', '取消生成'],
+  ['quality', 'candidates_ready', '运行 LLM 审核建议', '取消 LLM 审核'],
+])('retains a newly submitted %s job when its own initial list arrives late', async (kind, state, start, cancel) => {
+  let finish!: (response: Response) => void
+  const initial = new Promise<Response>(resolve => { finish = resolve })
+  const job = {
+    job_id: 'new-job', authoring_dataset_id: 'orders', requested_at: date,
+    state: 'queued', phase: 'queued', cancel_requested: false, items: [],
+  }
+  vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input)).pathname
+    if (path.endsWith(`/${kind}-jobs`)) return init?.method === 'POST' ? Response.json(job) : initial
+    if (path.endsWith('/targets')) return Response.json(kind === 'analysis' ? [] : [target])
+    if (path.endsWith('/candidates')) return Response.json(kind === 'quality' ? [candidate] : [])
+    if (path.endsWith('-jobs')) return Response.json([])
+    throw new Error('Unexpected request ' + path)
+  })
+  await openDataset({ ...workspace, state })
+  await click(start)
+  expect(mount.textContent).toContain(cancel)
+  await act(async () => finish(Response.json([])))
+  expect(mount.textContent).toContain(cancel)
+})
+
+it('does not undo a generation retry when a poll from the cancelled attempt returns last', async () => {
+  const job = {
+    job_id: 'generation-1', authoring_dataset_id: 'orders', requested_at: date, state: 'running',
+    provider: 'ollama', cancel_requested: false, items: [{ target_id: target.target_id, state: 'running' }],
+  }
+  const cancelled = { ...job, state: 'cancelled', items: [{ target_id: target.target_id, state: 'cancelled' }] }
+  const retry = { ...job, state: 'queued', items: [{ target_id: target.target_id, state: 'pending' }] }
+  let finish!: (response: Response) => void
+  const previousPoll = new Promise<Response>(resolve => { finish = resolve })
+  let initial = true
+  vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+    const path = new URL(String(input)).pathname
+    if (path.endsWith('/generation-jobs')) return initial ? Response.json([job]) : previousPoll
+    if (path.endsWith('/generation-1/cancel')) return Response.json(cancelled)
+    if (path.endsWith('/generation-1/retry')) return Response.json(retry)
+    if (path.endsWith('/targets')) return Response.json([target])
+    if (path.endsWith('-jobs') || path.endsWith('/candidates')) return Response.json([])
+    throw new Error('Unexpected request ' + path)
+  })
+  await openDataset({ ...workspace, state: 'targets_ready' })
+  initial = false
+  await act(async () => vi.advanceTimersByTimeAsync(850))
+  await click('取消生成')
+  await click('重试失败项')
+  expect(mount.textContent).toContain('任务已排队，正在准备生成')
+  await act(async () => finish(Response.json([cancelled])))
+  expect(mount.textContent).toContain('任务已排队，正在准备生成')
+})
+
+it('keeps a cancellation acknowledged while a poll still reports the earlier running state', async () => {
+  let finish!: (response: Response) => void
+  const previousPoll = new Promise<Response>(resolve => { finish = resolve })
+  let reads = 0
+  vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+    const path = new URL(String(input)).pathname
+    if (path.endsWith('/discovery-jobs')) return ++reads === 1 ? Response.json([active]) : previousPoll
+    if (path.endsWith('/discover-orders/cancel')) return Response.json({ ...active, cancel_requested: true })
+    if (path.endsWith('-jobs') || path.endsWith('/targets') || path.endsWith('/candidates')) return Response.json([])
+    throw new Error('Unexpected request ' + path)
+  })
+  await openDataset()
+  await click('取消识别')
+  const cancel = () => Array.from(mount.querySelectorAll('button')).find(item => item.textContent.trim() === '取消识别')
+  expect(cancel()?.disabled).toBe(true)
+  await act(async () => finish(Response.json([active])))
+  expect(cancel()?.disabled).toBe(true)
+})
 
 async function delayDiscoveryResults(whileGenerating = false) {
   let finish!: (response: Response) => void
@@ -106,6 +273,49 @@ it('discards pending discovery data after switching to a different workspace', a
   expect(mount.querySelector('[role="dialog"] h2')?.textContent).toBe('returns.docx')
   expect(mount.querySelector('.target-admission-panel')).toBeNull()
   expect(mount.querySelector('.discovery-job-panel')).toBeNull()
+})
+
+it('never restores jobs from the replaced document into a newly uploaded workspace', async () => {
+  let finish!: (response: Response) => void
+  const previousJobs = new Promise<Response>(resolve => { finish = resolve })
+  vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input)).pathname
+    if (path.endsWith('/authoring/datasets') && init?.method === 'POST') return Response.json(replacement)
+    if (path.endsWith('/orders/discovery-jobs')) return previousJobs
+    if (path.endsWith('-jobs') || path.endsWith('/targets') || path.endsWith('/candidates')) return Response.json([])
+    throw new Error('Unexpected request ' + path)
+  })
+  await openDataset()
+  await replaceDocument()
+  await act(async () => finish(Response.json([complete])))
+  expect(mount.textContent).toContain('解析文档')
+  expect(mount.querySelector('.discovery-job-panel')).toBeNull()
+})
+
+it.each([false, true])('applies delayed generation results only to their workspace (replaced=%s)', async replaced => {
+  let finish!: (response: Response) => void
+  const delayed = new Promise<Response>(resolve => { finish = resolve })
+  let done = false
+  vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input)).pathname
+    if (path.endsWith('/authoring/datasets') && init?.method === 'POST') return Response.json(replacement)
+    if (path.endsWith('/generation-jobs')) return Response.json([{
+      authoring_dataset_id: 'orders', job_id: 'generate', requested_at: date, state: done ? 'completed' : 'running',
+      items: [{ target_id: target.target_id, state: done ? 'succeeded' : 'running', candidate_id: done ? candidate.candidate_id : null }],
+    }])
+    if (path.endsWith('/candidates')) return done ? delayed : Response.json([])
+    if (path.endsWith('/targets')) return Response.json([target])
+    if (path.endsWith('-jobs')) return Response.json([])
+    throw new Error('Unexpected request ' + path)
+  })
+  await openDataset({ ...workspace, state: 'targets_ready' })
+  done = true
+  await act(async () => vi.advanceTimersByTimeAsync(850))
+  expect(mount.textContent).toContain('所有题目和答案已生成')
+  if (replaced) await replaceDocument()
+  await act(async () => finish(Response.json([candidate])))
+  if (replaced) expect(mount.textContent).not.toContain('运行 LLM 审核建议')
+  else expect(mount.textContent).toContain('运行 LLM 审核建议')
 })
 
 it('recovers a temporary result failure without restarting discovery or leaving a stale error', async () => {

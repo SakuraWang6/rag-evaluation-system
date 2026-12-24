@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from 'react'
 import { api } from '../api'
 import type {
   AuthoringAnalysisJob,
@@ -52,6 +52,49 @@ export function authoringRecoveryKinds(state: string): AuthoringJobKind[] {
 
 export function visibleAuthoringJob<T extends AuthoringBackgroundJob>(jobs: T[]): T | null {
   return jobs.find(isAuthoringJobActive) ?? jobs[0] ?? null
+}
+
+interface WorkspacePoll<T extends AuthoringBackgroundJob> {
+  job: T | null
+  read: (datasetId: string) => Promise<T[]>
+  intervalMs: number
+  immediate?: boolean
+  onResult: (job: T) => void
+  onError: (message: string) => void
+}
+
+export function useWorkspaceJobPoll<T extends AuthoringBackgroundJob>({
+  job, read, intervalMs, immediate, onResult, onError,
+}: WorkspacePoll<T>) {
+  const current = useEffectEvent(() => job)
+  const apply = useEffectEvent(onResult)
+  const report = useEffectEvent(onError)
+  const datasetId = job?.authoring_dataset_id
+  const active = isAuthoringJobActive(job)
+  useEffect(() => {
+    if (!datasetId || !active) return
+    let cancelled = false
+    let inFlight = false
+    const poll = async () => {
+      if (inFlight) return
+      inFlight = true
+      // Cancellation and retry can both reuse an ID and even the same state.
+      const before = current()
+      try {
+        const jobs = await read(datasetId)
+        const next = jobs.find(item => item.job_id === before?.job_id)
+        if (next && !cancelled && current() === before) apply(next)
+      } catch (cause) {
+        if (!cancelled && current() === before) report(cause instanceof Error ? cause.message : String(cause))
+      } finally {
+        inFlight = false
+      }
+    }
+    if (immediate) void poll()
+    const timer = window.setInterval(() => { void poll() }, intervalMs)
+    return () => { cancelled = true; window.clearInterval(timer) }
+  }, [active, datasetId, job?.job_id, read, immediate, intervalMs])
+  return active
 }
 
 export interface AuthoringPollTarget {
@@ -150,7 +193,10 @@ export function useAuthoringBackground(enabled: boolean) {
     const next = snapshotWithLists(previous, lists)
     let settled = false
     for (const kind of ['analysis', 'discovery', 'generation', 'quality'] as const) {
-      if (lists[kind] && isAuthoringJobActive(previous[kind]) && !isAuthoringJobActive(next[kind])) settled = true
+      if (!lists[kind]) continue
+      // A foreground update supersedes an earlier catalog read for this kind.
+      inFlightJobs.current.delete(`${datasetId}:${kind}`)
+      if (isAuthoringJobActive(previous[kind]) && !isAuthoringJobActive(next[kind])) settled = true
     }
     if (settled) markForReconciliation(datasetId)
     if (snapshotsEqual(previous, next)) return
@@ -162,16 +208,15 @@ export function useAuthoringBackground(enabled: boolean) {
   const refreshKinds = useCallback(async (datasetId: string, kinds: AuthoringJobKind[]) => {
     await Promise.allSettled(kinds.map(async (kind) => {
       const key = `${datasetId}:${kind}`
-      let request = inFlightJobs.current.get(key)
-      if (!request) {
-        request = requestJobs(datasetId, kind)
-        inFlightJobs.current.set(key, request)
-        void request.finally(() => {
-          if (inFlightJobs.current.get(key) === request) inFlightJobs.current.delete(key)
-        }).catch(() => undefined)
+      const request = inFlightJobs.current.get(key) ?? requestJobs(datasetId, kind)
+      inFlightJobs.current.set(key, request)
+      try {
+        const jobs = await request
+        if (inFlightJobs.current.get(key) !== request) return
+        observeJobLists(datasetId, { [kind]: jobs } as AuthoringJobLists)
+      } finally {
+        if (inFlightJobs.current.get(key) === request) inFlightJobs.current.delete(key)
       }
-      const jobs = await request
-      observeJobLists(datasetId, { [kind]: jobs } as AuthoringJobLists)
     }))
   }, [observeJobLists])
 
@@ -220,6 +265,7 @@ export function useAuthoringBackground(enabled: boolean) {
       setDatasets([])
       setSnapshots({})
       snapshotsRef.current = {}
+      inFlightJobs.current.clear()
       reconcileIds.current.clear()
       setReconcilingDatasetIds([])
       scanned.current.clear()

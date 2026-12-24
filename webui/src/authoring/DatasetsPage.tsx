@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, type ChangeEvent } from 'react'
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, type ChangeEvent, type Dispatch, type SetStateAction } from 'react'
 import {
   Archive,
   BrainCircuit,
@@ -24,6 +24,8 @@ import { useCandidateReviews } from './useCandidateReviews'
 import {
   authoringJobProgressLabel,
   isAuthoringJobActive,
+  useWorkspaceJobPoll,
+  visibleAuthoringJob,
   type AuthoringBackgroundJob,
   type AuthoringJobKind,
   type AuthoringJobLists,
@@ -33,8 +35,6 @@ import {
   canSubmitAuthoringReview,
   defaultAuthoringReleaseName,
   generationJobProgress,
-  visibleDiscoveryJob,
-  visibleGenerationJob,
 } from './generation'
 import {
   authoringAdmissionReasonMessageKey,
@@ -213,8 +213,8 @@ export function ProductDatasetsPage({ formalDatasets, refresh, authoringDatasets
   }
   const workspaceHasActiveJob = async (workspace: AuthoringDataset) => {
     const id = workspace.authoring_dataset_id
-    const [analysis, discovery, generation, quality] = await Promise.all([api.authoringAnalysisJobs(id), api.authoringDiscoveryJobs(id), api.authoringGenerationJobs(id), api.authoringQualityJobs(id)])
-    return analysis.some((job) => ['queued', 'running'].includes(job.state)) || discovery.some((job) => ['queued', 'running'].includes(job.state)) || generation.some((job) => ['queued', 'running'].includes(job.state)) || quality.some((job) => ['queued', 'running'].includes(job.state))
+    const lists = await Promise.all([api.authoringAnalysisJobs(id), api.authoringDiscoveryJobs(id), api.authoringGenerationJobs(id), api.authoringQualityJobs(id)])
+    return lists.some(jobs => jobs.some(isAuthoringJobActive))
   }
   const archiveWorkspace = async (workspace: AuthoringDataset) => {
     setWorkspaceBusyId(workspace.authoring_dataset_id); setError('')
@@ -725,10 +725,25 @@ function DocumentAuthoring({ onRegistered, onChanged, onDirtyChange, onJobActive
   const generationPool = useMemo(() => automaticTargets.filter((target) => !generatedTargetIds.has(target.target_id) && (generationCapability === 'all' || targetCategory(target.capability) === generationCapability)), [automaticTargets, generatedTargetIds, generationCapability])
   const generationLimit = generationPool.length
   const requestedGenerationCount = generationLimit ? Math.min(Math.max(1, generationCount), generationLimit) : 0
-  const generationJobActive = Boolean(generationJob && ['queued', 'running'].includes(generationJob.state))
-  const analysisJobActive = Boolean(analysisJob && ['queued', 'running'].includes(analysisJob.state))
-  const discoveryJobActive = Boolean(discoveryJob && ['queued', 'running'].includes(discoveryJob.state))
-  const qualityJobActive = Boolean(qualityJob && ['queued', 'running'].includes(qualityJob.state))
+  const analysisJobActive = useWorkspaceJobPoll({
+    job: analysisJob, read: api.authoringAnalysisJobs, intervalMs: 1000, onError: setError,
+    onResult: next => {
+      setAnalysisJob(next)
+      if (next.state === 'completed') setMessage(t('product.authoring.analyzed'))
+    },
+  })
+  const discoveryJobActive = useWorkspaceJobPoll({
+    job: discoveryJob, read: api.authoringDiscoveryJobs, intervalMs: 850, immediate: true,
+    onResult: setDiscoveryJob, onError: setError,
+  })
+  const generationJobActive = useWorkspaceJobPoll({
+    job: generationJob, read: api.authoringGenerationJobs, intervalMs: 850,
+    onResult: setGenerationJob, onError: setError,
+  })
+  const qualityJobActive = useWorkspaceJobPoll({
+    job: qualityJob, read: api.authoringQualityJobs, intervalMs: 1000,
+    onResult: setQualityJob, onError: setError,
+  })
   const anyAuthoringJobActive = analysisJobActive || discoveryJobActive || generationJobActive || qualityJobActive
   useEffect(() => { onJobActiveChange?.(anyAuthoringJobActive) }, [anyAuthoringJobActive, onJobActiveChange])
   useEffect(() => {
@@ -804,14 +819,8 @@ function DocumentAuthoring({ onRegistered, onChanged, onDirtyChange, onJobActive
     setGenerationJob((current) => preferObserved(current, observedJobs.generation))
     setQualityJob((current) => preferObserved(current, observedJobs.quality))
   }, [observedJobs])
-  const refreshGenerationJobs = useCallback(async (datasetId: string) => {
-    const jobs = await api.authoringGenerationJobs(datasetId)
-    const next = visibleGenerationJob(jobs)
-    setGenerationJob(next)
-    return next
-  }, [])
   useEffect(() => {
-    if (!initialDataset) return
+    if (!initialDataset || initialDataset.authoring_dataset_id !== dataset?.authoring_dataset_id) return
     const datasetId = initialDataset.authoring_dataset_id
     const cached = authoringWorkspaceSnapshots.get(datasetId)
     setDataset(initialDataset)
@@ -846,17 +855,28 @@ function DocumentAuthoring({ onRegistered, onChanged, onDirtyChange, onJobActive
     setDocumentLoading(false)
     setDocumentError('')
     let cancelled = false
-    const jobRequests = Promise.allSettled([
-      api.authoringGenerationJobs(datasetId),
-      api.authoringDiscoveryJobs(datasetId),
-      api.authoringAnalysisJobs(datasetId),
-      api.authoringQualityJobs(datasetId),
+    const failures: string[] = []
+    const reportFailure = (cause: unknown) => {
+      if (cancelled) return
+      failures.push(cause instanceof Error ? cause.message : String(cause))
+      setError(failures.join(' · '))
+    }
+    const core = Promise.allSettled([
+      api.authoringTargets(datasetId),
+      api.authoringCandidates(datasetId),
     ])
-    void (async () => {
-      const coreResults = await Promise.allSettled([
-        api.authoringTargets(datasetId),
-        api.authoringCandidates(datasetId),
-      ])
+    // Restore each kind independently after its result lists are in place.
+    // A job submitted while loading takes precedence over this initial read.
+    const restore = <T extends AuthoringBackgroundJob>(request: Promise<T[]>, setJob: Dispatch<SetStateAction<T | null>>) => {
+      void Promise.all([core, request]).then(([, jobs]) => {
+        if (!cancelled) setJob(current => current ?? visibleAuthoringJob(jobs))
+      }).catch(reportFailure)
+    }
+    restore(api.authoringGenerationJobs(datasetId), setGenerationJob)
+    restore(api.authoringDiscoveryJobs(datasetId), setDiscoveryJob)
+    restore(api.authoringAnalysisJobs(datasetId), setAnalysisJob)
+    restore(api.authoringQualityJobs(datasetId), setQualityJob)
+    void core.then(coreResults => {
       if (cancelled) return
       const [targetResult, candidateResult] = coreResults
       const nextTargets = targetResult.status === 'fulfilled' ? targetResult.value : cached?.targets ?? []
@@ -866,29 +886,13 @@ function DocumentAuthoring({ onRegistered, onChanged, onDirtyChange, onJobActive
       setCandidates(nextCandidates)
       setWorkspaceLoading(false)
 
-      const failures = coreResults
-        .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
-        .map((result) => result.reason instanceof Error ? result.reason.message : String(result.reason))
-      if (failures.length) setError(failures.join(' · '))
-
-      const [generationResult, discoveryResult, analysisResult, qualityResult] = await jobRequests
-      if (cancelled) return
-      if (generationResult.status === 'fulfilled') setGenerationJob(visibleGenerationJob(generationResult.value))
-      if (discoveryResult.status === 'fulfilled') setDiscoveryJob(visibleDiscoveryJob(discoveryResult.value))
-      if (analysisResult.status === 'fulfilled') setAnalysisJob(analysisResult.value.find((job) => ['queued', 'running'].includes(job.state)) ?? analysisResult.value[0] ?? null)
-      if (qualityResult.status === 'fulfilled') setQualityJob(qualityResult.value.find((job) => ['queued', 'running'].includes(job.state)) ?? qualityResult.value[0] ?? null)
-      const jobFailures = [generationResult, discoveryResult, analysisResult, qualityResult]
-        .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
-        .map((result) => result.reason instanceof Error ? result.reason.message : String(result.reason))
-      if (jobFailures.length) setError([...failures, ...jobFailures].join(' · '))
-    })().catch((cause) => {
-      if (!cancelled) {
-        setWorkspaceLoading(false)
-        setError(cause instanceof Error ? cause.message : String(cause))
-      }
+      for (const result of coreResults) if (result.status === 'rejected') reportFailure(result.reason)
+    }).catch(cause => {
+      if (!cancelled) setWorkspaceLoading(false)
+      reportFailure(cause)
     })
     return () => { cancelled = true }
-  }, [initialDataset?.authoring_dataset_id])
+  }, [initialDataset?.authoring_dataset_id, dataset?.authoring_dataset_id])
   useEffect(() => {
     if (!dataset || workspaceLoading) return
     authoringWorkspaceSnapshots.set(dataset.authoring_dataset_id, { targets, candidates })
@@ -917,6 +921,23 @@ function DocumentAuthoring({ onRegistered, onChanged, onDirtyChange, onJobActive
     return () => window.clearTimeout(timer)
   }, [message])
   const refreshCandidates = async (datasetId: string) => setCandidates(await api.authoringCandidates(datasetId))
+  const previousGeneration = useRef<string | null>(null)
+  const applyGeneratedCandidates = useEffectEvent((rows: AuthoringCandidate[]) => {
+    setCandidates(rows)
+    return onChanged()
+  })
+  useEffect(() => {
+    const previous = previousGeneration.current
+    previousGeneration.current = generationJobActive ? generationJob?.job_id ?? null : null
+    if (!dataset || !generationJob || generationJobActive || previous !== generationJob.job_id) return
+    let cancelled = false
+    void api.authoringCandidates(dataset.authoring_dataset_id).then(rows => {
+      if (!cancelled) return applyGeneratedCandidates(rows)
+    }).catch(cause => {
+      if (!cancelled) setError(cause instanceof Error ? cause.message : String(cause))
+    })
+    return () => { cancelled = true }
+  }, [dataset?.authoring_dataset_id, generationJob?.job_id, generationJobActive])
   useEffect(() => {
     if (!analysisJobActive || !analysisJob?.started_at) { setAnalysisElapsedSeconds(0); return }
     const update = () => setAnalysisElapsedSeconds(Math.max(0, Math.floor((Date.now() - Date.parse(analysisJob.started_at!)) / 1000)))
@@ -924,30 +945,6 @@ function DocumentAuthoring({ onRegistered, onChanged, onDirtyChange, onJobActive
     const timer = window.setInterval(update, 1000)
     return () => window.clearInterval(timer)
   }, [analysisJob?.job_id, analysisJob?.started_at, analysisJobActive])
-  useEffect(() => {
-    if (!dataset || !analysisJobActive) return
-    let cancelled = false
-    let inFlight = false
-    const refresh = async () => {
-      if (inFlight) return
-      inFlight = true
-      try {
-        const jobs = await api.authoringAnalysisJobs(dataset.authoring_dataset_id)
-        const next = jobs.find((job) => ['queued', 'running'].includes(job.state)) ?? jobs[0] ?? null
-        if (cancelled) return
-        setAnalysisJob(next)
-        if (next?.state === 'completed') {
-          setMessage(t('product.authoring.analyzed'))
-        }
-      } catch (cause) {
-        if (!cancelled) setError(cause instanceof Error ? cause.message : String(cause))
-      } finally {
-        inFlight = false
-      }
-    }
-    const timer = window.setInterval(() => { void refresh() }, 1000)
-    return () => { cancelled = true; window.clearInterval(timer) }
-  }, [analysisJob?.job_id, analysisJob?.state, analysisJobActive, dataset?.authoring_dataset_id, onChanged, t])
   useEffect(() => {
     if (!dataset || analysisJob?.state !== 'completed' || !['uploaded', 'interrupted', 'failed'].includes(dataset.state)) return
     let cancelled = false
@@ -972,49 +969,6 @@ function DocumentAuthoring({ onRegistered, onChanged, onDirtyChange, onJobActive
     return () => { cancelled = true; window.clearTimeout(timer) }
   }, [analysisJob?.job_id, analysisJob?.state, dataset?.authoring_dataset_id, dataset?.state, onChanged, t])
   useEffect(() => {
-    if (!dataset || !generationJob || !['queued', 'running'].includes(generationJob.state)) return
-    let cancelled = false
-    let inFlight = false
-    const refresh = async () => {
-      if (inFlight) return
-      inFlight = true
-      try {
-        const next = await refreshGenerationJobs(dataset.authoring_dataset_id)
-        if (!next || !['queued', 'running'].includes(next.state)) {
-          await refreshCandidates(dataset.authoring_dataset_id)
-          await onChanged?.()
-        }
-      } catch (cause) {
-        if (!cancelled) setError(cause instanceof Error ? cause.message : String(cause))
-      } finally {
-        inFlight = false
-      }
-    }
-    const timer = window.setInterval(() => { void refresh() }, 850)
-    return () => { cancelled = true; window.clearInterval(timer) }
-  }, [dataset?.authoring_dataset_id, generationJob?.job_id, generationJob?.state, onChanged, refreshGenerationJobs])
-  useEffect(() => {
-    if (!dataset || !qualityJobActive) return
-    let cancelled = false
-    let inFlight = false
-    const refresh = async () => {
-      if (inFlight) return
-      inFlight = true
-      try {
-        const jobs = await api.authoringQualityJobs(dataset.authoring_dataset_id)
-        const next = jobs.find((job) => ['queued', 'running'].includes(job.state)) ?? jobs[0] ?? null
-        if (cancelled) return
-        setQualityJob(next)
-      } catch (cause) {
-        if (!cancelled) setError(cause instanceof Error ? cause.message : String(cause))
-      } finally {
-        inFlight = false
-      }
-    }
-    const timer = window.setInterval(() => { void refresh() }, 1000)
-    return () => { cancelled = true; window.clearInterval(timer) }
-  }, [dataset?.authoring_dataset_id, qualityJob?.job_id, qualityJob?.state, qualityJobActive])
-  useEffect(() => {
     if (!discoveryJobActive || !discoveryJob?.started_at) {
       setDiscoveryElapsedSeconds(0)
       return
@@ -1024,26 +978,6 @@ function DocumentAuthoring({ onRegistered, onChanged, onDirtyChange, onJobActive
     const timer = window.setInterval(update, 1000)
     return () => window.clearInterval(timer)
   }, [discoveryJob?.job_id, discoveryJob?.started_at, discoveryJobActive])
-  useEffect(() => {
-    if (!dataset || !discoveryJobActive) return
-    let cancelled = false
-    let inFlight = false
-    const refresh = async () => {
-      if (inFlight) return
-      inFlight = true
-      try {
-        const jobs = await api.authoringDiscoveryJobs(dataset.authoring_dataset_id)
-        if (!cancelled) setDiscoveryJob(visibleDiscoveryJob(jobs))
-      } catch (cause) {
-        if (!cancelled) setError(cause instanceof Error ? cause.message : String(cause))
-      } finally {
-        inFlight = false
-      }
-    }
-    void refresh()
-    const timer = window.setInterval(() => { void refresh() }, 850)
-    return () => { cancelled = true; window.clearInterval(timer) }
-  }, [dataset?.authoring_dataset_id, discoveryJob?.job_id, discoveryJobActive])
   // Rule targets can be used while the model is still working. Completion
   // supersedes that snapshot, but stopping the poll must not cancel the read.
   const [discoveryError, setDiscoveryError] = useState('')
@@ -1105,7 +1039,7 @@ function DocumentAuthoring({ onRegistered, onChanged, onDirtyChange, onJobActive
       try {
         job = await api.createAuthoringAnalysisJob(dataset.authoring_dataset_id)
       } catch (cause) {
-        const active = (await api.authoringAnalysisJobs(dataset.authoring_dataset_id)).find((item) => ['queued', 'running'].includes(item.state))
+        const active = (await api.authoringAnalysisJobs(dataset.authoring_dataset_id)).find(isAuthoringJobActive)
         if (!active) throw cause
         job = active
       }
@@ -1156,8 +1090,8 @@ function DocumentAuthoring({ onRegistered, onChanged, onDirtyChange, onJobActive
       try {
         job = await api.createAuthoringDiscoveryJob(dataset.authoring_dataset_id, effectiveProvider, authorization.remoteConsent)
       } catch (cause) {
-        const active = visibleDiscoveryJob(await api.authoringDiscoveryJobs(dataset.authoring_dataset_id))
-        if (!active || !['queued', 'running'].includes(active.state)) throw cause
+        const active = (await api.authoringDiscoveryJobs(dataset.authoring_dataset_id)).find(isAuthoringJobActive)
+        if (!active) throw cause
         job = active
       }
       setDiscoveryJob(job)

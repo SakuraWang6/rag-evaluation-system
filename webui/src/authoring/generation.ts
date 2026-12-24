@@ -1,4 +1,4 @@
-import type { AuthoringDataset, AuthoringDiscoveryJob, AuthoringGenerationJob } from '../types'
+import type { AuthoringDataset, AuthoringGenerationJob } from '../types'
 
 const terminalAuthoringStates = new Set(['registered', 'formal_released', 'archived', 'deleted'])
 
@@ -22,20 +22,6 @@ export function latestResumableAuthoringDataset(
   return datasets
     .filter((item) => !terminalAuthoringStates.has(item.state) && !(item.formal_release_ids?.length))
     .sort((left, right) => right.updated_at.localeCompare(left.updated_at))[0] ?? null
-}
-
-/** Prefer live work, otherwise retain the newest completed job's diagnostics. */
-export function visibleGenerationJob(
-  jobs: AuthoringGenerationJob[],
-): AuthoringGenerationJob | null {
-  return jobs.find((job) => job.state === 'queued' || job.state === 'running') ?? jobs[0] ?? null
-}
-
-/** Prefer live source discovery, otherwise retain the newest job diagnostic. */
-export function visibleDiscoveryJob(
-  jobs: AuthoringDiscoveryJob[],
-): AuthoringDiscoveryJob | null {
-  return jobs.find((job) => job.state === 'queued' || job.state === 'running') ?? jobs[0] ?? null
 }
 
 export function generationJobProgress(job: AuthoringGenerationJob | null): {

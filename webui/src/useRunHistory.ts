@@ -41,11 +41,13 @@ function mergeRuns(current: RunSnapshot[], incoming: RunSnapshot[]) {
 function useJobRuns(jobs: JobRecord[], runs: RunRecordViewV2[], loadRun: LoadRun) {
   const previous = useRef(new Map<string, string | null>())
   const pending = useRef(new Map<string, () => void>())
+  const terminalReads = useRef(new Set<string>())
   const [errors, setErrors] = useState(new Map<string, string>())
   useEffect(() => () => {
     for (const cancel of pending.current.values()) cancel()
     pending.current.clear()
     previous.current.clear()
+    terminalReads.current.clear()
   }, [])
   useEffect(() => {
     const active = new Map<string, string | null>()
@@ -55,9 +57,15 @@ function useJobRuns(jobs: JobRecord[], runs: RunRecordViewV2[], loadRun: LoadRun
       if (live) active.set(job.job_id, job.run_id)
       const id = job.run_id
       if (!id) continue
-      const assigned = live && !known.has(id) && previous.current.get(job.job_id) !== id
-      const finished = !live && previous.current.has(job.job_id) && !known.get(id)?.completed_at
+      const run = known.get(id)
+      const assigned = live && !run && previous.current.get(job.job_id) !== id
+      // The first history pages can straddle completion. Repair a stale row
+      // once, without fetching an unseen Run for every historical Job.
+      const finished = !live && !terminalReads.current.has(id) && (run
+        ? run.state === 'pending' || run.state === 'running'
+        : previous.current.has(job.job_id))
       if (!assigned && !finished) continue
+      if (finished) terminalReads.current.add(id)
       pending.current.get(id)?.()
       let timer: number
       let cancelled = false

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { canSubmitAuthoringReview, defaultAuthoringReleaseName, generationJobProgress, latestResumableAuthoringDataset, visibleDiscoveryJob, visibleGenerationJob } from './generation'
+import { visibleAuthoringJob } from './background'
+import { canSubmitAuthoringReview, defaultAuthoringReleaseName, generationJobProgress, latestResumableAuthoringDataset } from './generation'
 import type { AuthoringDataset, AuthoringDiscoveryJob, AuthoringGenerationJob } from '../types'
 
 const dataset = (id: string, state: string, updatedAt: string, releaseIds: string[] = []): AuthoringDataset => ({
@@ -71,11 +72,11 @@ describe('DOCX authoring recovery rules', () => {
 
   it('keeps a live job visible over an older completed job and counts all settled work', () => {
     const active = job('generation-live', 'running')
-    expect(visibleGenerationJob([job('generation-old', 'completed'), active])?.job_id).toBe('generation-live')
+    expect(visibleAuthoringJob([job('generation-old', 'completed'), active])?.job_id).toBe('generation-live')
     expect(generationJobProgress(active)).toEqual({ completed: 3, running: 0, succeeded: 1, failed: 1, total: 3 })
   })
 
   it('keeps the live target-discovery checkpoint visible after a reopen', () => {
-    expect(visibleDiscoveryJob([discoveryJob('discovery-old', 'completed'), discoveryJob('discovery-live', 'running')])?.job_id).toBe('discovery-live')
+    expect(visibleAuthoringJob([discoveryJob('discovery-old', 'completed'), discoveryJob('discovery-live', 'running')])?.job_id).toBe('discovery-live')
   })
 })

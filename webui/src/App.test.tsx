@@ -84,6 +84,38 @@ it('discovers active jobs beyond page one, polls without catalogs and reads only
   expect(requests).toEqual([])
 })
 
+it('reconciles a running result with its already terminal job without opening unseen history', async () => {
+  const completed = { ...active, status: 'completed', run_id: run.run_id }
+  const finished = { ...run, completed_at: '2026-12-01T10:05:00Z' }
+  const jobs = { items: [completed, { ...completed, job_id: 'old-job', run_id: 'old-run' }], next_cursor: null }
+  let finish!: (value: typeof jobs) => void
+  const pending = new Promise<typeof jobs>(resolve => { finish = resolve })
+  const requests = await renderApp({
+    '/runs': () => ({ items: [{ ...run, state: 'running' }], next_cursor: 'more' }),
+    '/jobs': () => pending,
+    '/runs/run-a': () => finished,
+  })
+  requests.length = 0
+  await act(async () => finish(jobs))
+  expect(mount.textContent).toContain('Artifact 2.0')
+  await click('对比')
+  await tick(6000)
+  expect(mount.textContent).toContain('Trial results')
+  expect(requests).toEqual(['/runs/run-a'])
+})
+
+it('avoids a read loop when a terminal job’s direct run read is still pending', async () => {
+  let reads = 0
+  const pending = { ...run, state: 'pending' }
+  const requests = await renderApp({
+    '/runs': () => ({ ...emptyPage, items: [pending] }),
+    '/jobs': () => ({ ...emptyPage, items: [{ ...active, status: 'completed', run_id: run.run_id }] }),
+    '/runs/run-a': () => ++reads === 1 ? pending : run,
+  })
+  await tick(6000)
+  expect(requests.filter(path => path === '/runs/run-a')).toHaveLength(1)
+})
+
 async function click(label: string) {
   const button = Array.from(mount.querySelectorAll('button')).find(item => item.textContent.trim() === label)
   if (!button) throw new Error('Missing button ' + label)
@@ -398,6 +430,50 @@ it('retains an unsaved system connection across a failed health check and pauses
   expect(location.hash).toBe('#/systems')
   await click('保存系统')
   expect(writes).toHaveLength(1)
+})
+
+it('keeps a new discovery in the background after an old recovery request returns on closing the editor', async () => {
+  vi.stubGlobal('confirm', () => true)
+  const workspace = {
+    authoring_dataset_id: 'source', state: 'analyzed', source: { original_filename: 'orders.docx' }, analysis: {},
+  }
+  const job = {
+    authoring_dataset_id: 'source', job_id: 'new-discovery', provider: 'rule', requested_at: '2026-12-01T10:00:00Z',
+    state: 'running', phase: 'building_rule_targets', target_count: 0, rule_target_count: 0, total_source_records: 1,
+  }
+  let finish!: (value: []) => void
+  const initialList = new Promise<[]>(resolve => { finish = resolve })
+  let stage = 'initial'
+  await renderApp({
+    ...product,
+    '/authoring/datasets': () => [workspace],
+    '/authoring/datasets/source': () => ({ ...workspace, state: 'targets_ready' }),
+    '/authoring/datasets/source/analysis-jobs': () => [],
+    '/authoring/datasets/source/discovery-jobs': init => {
+      if (init?.method === 'POST') {
+        stage = 'running'
+        return job
+      }
+      if (stage === 'initial') return initialList
+      if (stage === 'running') return [job]
+      return stage === 'done' ? [{ ...job, state: 'completed', phase: 'completed' }] : []
+    },
+    '/authoring/datasets/source/generation-jobs': () => [],
+    '/authoring/datasets/source/quality-jobs': () => [],
+    '/authoring/datasets/source/targets': () => [],
+    '/authoring/datasets/source/candidates': () => [],
+  }, '#/datasets')
+  stage = 'open'
+  await click('继续编辑')
+  await click('规则发现 / 重新发现')
+  expect(mount.textContent).toContain('1 个数据集后台任务')
+  await act(async () => mount.querySelector<HTMLButtonElement>('button[aria-label="关闭"]')?.click())
+  await act(async () => finish([]))
+  expect(mount.textContent).toContain('1 个数据集后台任务')
+  stage = 'done'
+  await tick()
+  expect(mount.textContent).toContain('已找到可出题内容')
+  expect(mount.textContent).not.toContain('数据集后台任务')
 })
 
 it('retains an initial product route while health is unknown, and leaves only on an authoritative disable', async () => {
