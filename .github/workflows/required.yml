@@ -37,6 +37,7 @@ jobs:
         with:
           version: ${{ env.UV_VERSION }}
           enable-cache: true
+          cache-suffix: ${{ github.job }}
       - name: Run exact Platform baseline
         run: >-
           uv run --project platform --extra test --frozen
@@ -68,6 +69,7 @@ jobs:
         with:
           version: ${{ env.UV_VERSION }}
           enable-cache: true
+          cache-suffix: ${{ github.job }}
       - name: Test executable CI policy tools
         run: >-
           uv run --no-project --python "${PYTHON_BASELINE}"
@@ -91,6 +93,7 @@ jobs:
         with:
           version: ${{ env.UV_VERSION }}
           enable-cache: true
+          cache-suffix: ${{ github.job }}
       - name: Validate exact all-green Adapter contract
         run: >-
           uv run --project adapters/lightrag --frozen
@@ -139,6 +142,7 @@ jobs:
         with:
           version: ${{ env.UV_VERSION }}
           enable-cache: true
+          cache-suffix: ${{ github.job }}
       - name: Reject new normalized diagnostics
         run: >-
           uv run --no-project --python "${PYTHON_BASELINE}"
@@ -162,6 +166,7 @@ jobs:
         with:
           version: ${{ env.UV_VERSION }}
           enable-cache: true
+          cache-suffix: ${{ github.job }}
       - name: Build and check isolated platform and Worker wheels
         run: bash ci/package_smoke.sh dist
       - name: Upload Python distributions
@@ -223,6 +228,7 @@ jobs:
           version: ${{ env.UV_VERSION }}
           python-version: ${{ env.PYTHON_BASELINE }}
           enable-cache: true
+          cache-suffix: ${{ github.job }}-${{ matrix.worker }}
       - name: Log in to GHCR
         uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
         with:
