@@ -648,38 +648,8 @@ def create_app(
         return service.authoring
 
     @app.get("/api/v1/authoring/datasets")
-    async def list_authoring_datasets() -> list[dict[str, Any]]:
-        authoring = require_authoring()
-        datasets = authoring.list()
-        # Compatibility migration for workspaces published before the direct
-        # formal-release flow closed their state.  The source workspace stays
-        # private provenance, never a draft the product UI should resume.
-        if service.formal_datasets is not None:
-            release_ids_by_dataset: dict[str, list[str]] = {}
-            for release in service.formal_datasets.releases.list(include_removed=True):
-                release_ids_by_dataset.setdefault(release.dataset_id, []).append(release.release_id)
-            normalized = []
-            for item in datasets:
-                release_ids = release_ids_by_dataset.get(item.authoring_dataset_id, [])
-                if release_ids and item.state is not AuthoringState.FORMAL_RELEASED:
-                    item = authoring.workflow.mark_formal_released(
-                        item, release_id=release_ids[-1]
-                    )
-                    # Retain all linked releases where a prior API user has
-                    # intentionally created immutable successors.
-                    if set(item.formal_release_ids) != set(release_ids):
-                        item = authoring.store.save(
-                            item.model_copy(
-                                update={
-                                    "formal_release_ids": list(
-                                        dict.fromkeys([*item.formal_release_ids, *release_ids])
-                                    )
-                                }
-                            )
-                        )
-                normalized.append(item)
-            datasets = normalized
-        return [item.model_dump(mode="json") for item in datasets]
+    def list_authoring_datasets() -> list[dict[str, Any]]:
+        return [item.model_dump(mode="json") for item in require_authoring().list()]
 
     @app.post("/api/v1/authoring/datasets", status_code=201)
     async def upload_authoring_docx(request: Request) -> dict[str, Any]:
@@ -893,7 +863,7 @@ def create_app(
             raise HTTPException(status_code=422, detail=f"DOCX native rendering failed: {exc}") from exc
 
     @app.delete("/api/v1/authoring/datasets/{authoring_dataset_id}", status_code=204)
-    async def delete_authoring_dataset(authoring_dataset_id: str) -> None:
+    def delete_authoring_dataset(authoring_dataset_id: str) -> None:
         """Permanently remove one archived local authoring workspace only."""
 
         authoring = require_authoring()
@@ -905,7 +875,7 @@ def create_app(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/api/v1/authoring/datasets/{authoring_dataset_id}/archive")
-    async def archive_authoring_dataset(authoring_dataset_id: str) -> dict[str, Any]:
+    def archive_authoring_dataset(authoring_dataset_id: str) -> dict[str, Any]:
         """Soft-archive an editable authoring workspace without losing history."""
 
         authoring = require_authoring()
@@ -1673,6 +1643,8 @@ def create_app(
             # enqueued between the check and FORMAL_RELEASED transition.
             with authoring.store.mutation_lock, authoring.store.mutation(authoring_dataset_id):
                 dataset = authoring.get(authoring_dataset_id)
+                if dataset.state in {AuthoringState.ARCHIVED, AuthoringState.DELETED}:
+                    raise HTTPException(status_code=409, detail="archived workspaces cannot be published")
                 active = authoring.active_background_jobs(authoring_dataset_id)
                 if active:
                     raise HTTPException(

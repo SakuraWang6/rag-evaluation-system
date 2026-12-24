@@ -12,6 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 from rag_eval.api import create_app
 from rag_eval.authoring.models import DiscoveryMethod
+from rag_eval.datasets.formal import FormalDatasetError
 from rag_eval.service import PlatformService
 from rag_eval.storage.layout import PlatformPaths
 
@@ -390,3 +391,39 @@ client.post(sys.argv[2], json=json.loads(sys.argv[3]))
     assert len(list(other.parent.glob("*.docx"))) == int(committed) + 1
     assert after.post(url, json=request).status_code == 201
     assert len(releases.list()) == 1
+
+
+@pytest.mark.parametrize("list_before_delete", [False, True])
+def test_published_archive_listing_and_deletion_leave_release_intact(
+    tmp_path: Path, list_before_delete: bool
+) -> None:
+    platform, client, dataset_id, target = _start(tmp_path)
+    _approve(platform, client, dataset_id, target)
+    url, request = _publication(dataset_id)
+    release_id = client.post(url, json=request).json()["release_id"]
+    root = f"/api/v1/authoring/datasets/{dataset_id}"
+    formal = platform.formal_datasets
+    release = formal.releases.get(release_id)
+    archive = client.post(f"{root}/archive")
+    assert archive.status_code == 200 and archive.json()["state"] == "archived"
+    workspace = platform.authoring.store.workspace(dataset_id)
+    before = {
+        path: path.read_bytes() for path in workspace.rglob("*") if path.is_file()
+    }
+    if list_before_delete:
+        for _ in range(2):
+            rows = client.get("/api/v1/authoring/datasets").json()
+            assert rows == [archive.json()]
+        assert before == {
+            path: path.read_bytes() for path in workspace.rglob("*") if path.is_file()
+        }
+    assert formal.rebuild(release_id).reproducible
+    assert client.post(url, json=request).status_code == 409
+    assert client.get(root).json() == archive.json()
+    assert client.delete(root).status_code == 204
+    assert not workspace.exists()
+    assert formal.releases.get(release_id) == release
+    assert len(formal.resolve_native_benchmark(release_id).cases) == 1
+    with pytest.raises(FormalDatasetError, match="rebuild.*authoring workspace"):
+        formal.rebuild(release_id)
+    assert not workspace.exists()

@@ -1520,14 +1520,25 @@ def test_authoring_api_publishes_and_removes_formal_catalog_version_without_eras
     # The internal workspace is retained for immutable provenance only.  It
     # must no longer be mistaken for a resumable product-flow draft.
     assert service.authoring.get(dataset_id).state == AuthoringState.FORMAL_RELEASED
-    # Existing local workspaces published before this transition are migrated
-    # when the product next lists authoring records.
+    # A list read never infers state from catalog entries. An explicit replay
+    # can link the verified release again without publishing another version.
     service.authoring.store.save(
         service.authoring.get(dataset_id).model_copy(
             update={"state": AuthoringState.APPROVED, "formal_release_ids": []}
         )
     )
     assert client.get("/api/v1/authoring/datasets").status_code == 200
+    assert service.authoring.get(dataset_id).state == AuthoringState.APPROVED
+    replay = client.post(
+        f"/api/v1/authoring/datasets/{dataset_id}/formal-releases",
+        json={
+            "display_name": "网络安全测评",
+            "release_version": "1.0.0",
+            "actor": "release-manager",
+        },
+    )
+    assert replay.status_code == 201
+    assert replay.json() == published.json()
     released_workspace = client.get(f"/api/v1/authoring/datasets/{dataset_id}")
     assert released_workspace.status_code == 200
     assert released_workspace.json()["state"] == AuthoringState.FORMAL_RELEASED

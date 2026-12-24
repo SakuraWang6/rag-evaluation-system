@@ -3020,6 +3020,14 @@ class FormalDatasetReleaseService:
 
     def rebuild(self, release_id: str) -> RebuildVerification:
         release = self.releases.get(release_id)
+        with self.authoring_store.mutation(release.dataset_id):
+            if not (self.authoring_store.workspace(release.dataset_id) / "authoring.json").is_file():
+                raise FormalDatasetError(
+                    "cannot rebuild without the retained authoring workspace and review ledger"
+                )
+            return self._rebuild_retained(release)
+
+    def _rebuild_retained(self, release: DatasetRelease) -> RebuildVerification:
         report = self.validate(
             release.dataset_id,
             case_revision_ids=tuple(item.case_revision_id for item in release.cases),

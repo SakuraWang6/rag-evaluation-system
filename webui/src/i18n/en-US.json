@@ -304,6 +304,7 @@
   "product.datasets.archivedCount": "{{count}} items",
   "product.datasets.delete": "Delete",
   "product.datasets.deleteConfirm": "Permanently delete {{name}}? This cannot be undone.",
+  "product.datasets.deletePublishedConfirm": "Permanently delete {{name}} and its review ledger? You will lose the ability to rebuild and verify the publication. Published releases and evaluation snapshots will remain available. This cannot be undone.",
   "product.datasets.deleted": "Dataset deleted.",
   "product.datasets.authoringUploaded": "Uploaded",
   "product.datasets.authoringAnalyzed": "Parsed",

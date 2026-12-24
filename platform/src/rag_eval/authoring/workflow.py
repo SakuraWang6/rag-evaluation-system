@@ -2664,27 +2664,6 @@ class AuthoringWorkflow:
     def list_approved(self, dataset: AuthoringDataset) -> list[ApprovedCase]:
         return self.ledger.list_members(dataset.authoring_dataset_id)
 
-    def mark_formal_released(
-        self, dataset: AuthoringDataset, *, release_id: str
-    ) -> AuthoringDataset:
-        """Close an authoring flow after its immutable formal release exists.
-
-        The private workspace is retained for the provenance chain, but it is
-        no longer a resumable product-flow draft.  Retrying an idempotent
-        publish request simply retains the already linked release ID.
-        """
-
-        current = self.store.get(dataset.authoring_dataset_id)
-        linked = list(dict.fromkeys([*current.formal_release_ids, release_id]))
-        return self.store.save(
-            current.model_copy(
-                update={
-                    "state": AuthoringState.FORMAL_RELEASED,
-                    "formal_release_ids": linked,
-                }
-            )
-        )
-
     def create_discovery_job(
         self,
         dataset: AuthoringDataset,

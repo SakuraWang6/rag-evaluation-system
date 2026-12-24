@@ -220,8 +220,20 @@ export function ProductDatasetsPage({ formalDatasets, refresh, authoringDatasets
   }
   const deleteWorkspace = async (workspace: AuthoringDataset) => {
     setWorkspaceBusyId(workspace.authoring_dataset_id); setError('')
-    try { if (await workspaceHasActiveJob(workspace)) { setError(t('product.datasets.activeJobMutationBlocked')); return }; if (!window.confirm(t('product.datasets.deleteConfirm', { name: workspace.source.original_filename }))) return; await api.deleteAuthoringDataset(workspace.authoring_dataset_id); authoringWorkspaceSnapshots.delete(workspace.authoring_dataset_id); setMessage(t('product.datasets.deleted')); await refreshAuthoring() }
-    catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
+    try {
+      if (await workspaceHasActiveJob(workspace)) {
+        setError(t('product.datasets.activeJobMutationBlocked'))
+        return
+      }
+      const prompt = workspace.formal_release_ids?.length
+        ? 'product.datasets.deletePublishedConfirm'
+        : 'product.datasets.deleteConfirm'
+      if (!window.confirm(t(prompt, { name: workspace.source.original_filename }))) return
+      await api.deleteAuthoringDataset(workspace.authoring_dataset_id)
+      authoringWorkspaceSnapshots.delete(workspace.authoring_dataset_id)
+      setMessage(t('product.datasets.deleted'))
+      await refreshAuthoring()
+    } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
     finally { setWorkspaceBusyId('') }
   }
   const deleteFormalRelease = async (release: FormalReleaseSummary) => {
@@ -445,7 +457,7 @@ export function ProductDatasetsPage({ formalDatasets, refresh, authoringDatasets
       <div className="dataset-row__identity"><span className="dataset-row__icon"><FileText size={16} /></span><div><b>{workspace.source.original_filename}</b><small>{authoringStateLabel(workspace.state)} · {parsing ? t('product.datasets.backgroundParsing') : t('product.authoring.recordCount', { count: workspace.analysis.record_count ?? 0 })}</small>{activities.map((activity) => <small className="dataset-row__activity" role="status" key={`${activity.kind}:${activity.job.job_id}`}><RefreshCw size={12} aria-hidden="true" />{activityLabel(activity)}</small>)}{reconciling && <small className="dataset-row__activity" role="status"><RefreshCw size={12} aria-hidden="true" />{t('product.datasets.backgroundSyncing')}</small>}{workspace.failure && <small className="dataset-row__failure">{workspace.failure}</small>}</div></div>
       <div className="dataset-row__actions">
         {resumableStates.has(workspace.state) && <Button variant="quiet" onClick={() => void openCreation(workspace)} disabled={workspaceBusyId === workspace.authoring_dataset_id}>{workspace.state === 'failed' || workspace.state === 'interrupted' ? t('product.datasets.retryWorkspace') : t('product.datasets.continueEditing')}</Button>}
-        {workspace.state !== 'archived' && resumableStates.has(workspace.state) && <Button variant="quiet" onClick={() => void archiveWorkspace(workspace)} disabled={workspaceBusyId === workspace.authoring_dataset_id || activities.length > 0 || reconciling}><Archive size={14} />{t('product.datasets.archive')}</Button>}
+        {(workspace.state === 'formal_released' || resumableStates.has(workspace.state)) && <Button variant="quiet" onClick={() => void archiveWorkspace(workspace)} disabled={workspaceBusyId === workspace.authoring_dataset_id || activities.length > 0 || reconciling}><Archive size={14} />{t('product.datasets.archive')}</Button>}
         {workspace.state === 'archived' && <Button variant="quiet" className="button--danger" onClick={() => void deleteWorkspace(workspace)} disabled={workspaceBusyId === workspace.authoring_dataset_id}><Trash2 size={14} />{t('product.datasets.delete')}</Button>}
       </div>
     </article>

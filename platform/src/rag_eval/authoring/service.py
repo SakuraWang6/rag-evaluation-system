@@ -549,8 +549,9 @@ class AuthoringService:
     def delete(self, authoring_dataset_id: str) -> None:
         """Delete only a workspace the user has explicitly archived first."""
 
-        self._require_no_active_background_jobs(authoring_dataset_id)
-        self.store.delete_archived(authoring_dataset_id)
+        with self.store.mutation(authoring_dataset_id):
+            self._require_no_active_background_jobs(authoring_dataset_id)
+            self.store.delete_archived(authoring_dataset_id)
         self._document_views = {
             key: view
             for key, view in self._document_views.items()
@@ -558,8 +559,9 @@ class AuthoringService:
         }
 
     def archive(self, authoring_dataset_id: str) -> AuthoringDataset:
-        self._require_no_active_background_jobs(authoring_dataset_id)
-        return self.store.archive(authoring_dataset_id)
+        with self.store.mutation(authoring_dataset_id):
+            self._require_no_active_background_jobs(authoring_dataset_id)
+            return self.store.archive(authoring_dataset_id)
 
     def active_background_jobs(self, authoring_dataset_id: str) -> list[str]:
         """Return durable authoring jobs that can still write this workspace."""

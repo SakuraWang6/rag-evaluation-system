@@ -304,6 +304,7 @@
   "product.datasets.archivedCount": "{{count}} 项",
   "product.datasets.delete": "删除",
   "product.datasets.deleteConfirm": "确定永久删除 {{name}}？此操作无法撤销。",
+  "product.datasets.deletePublishedConfirm": "确定永久删除 {{name}}？删除工作区和审核账本后，将无法重建并核验发布过程。已发布的正式版本及评测快照仍会保留。此操作无法撤销。",
   "product.datasets.deleted": "数据集已删除。",
   "product.datasets.authoringUploaded": "已上传",
   "product.datasets.authoringAnalyzed": "已解析",
