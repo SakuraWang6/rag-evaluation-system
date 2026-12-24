@@ -229,6 +229,8 @@ managed_eval create-suite-plans papers-internal-holdout 1 --digest "$digest" \
 
 首次托管启动会给专用目录写入持久标记。**不要把日常单机数据目录用作 `MANAGED_HOME`。** 普通服务、CLI、审核及导出路径拒绝挂载受控目录。托管重启与 `verify-run` 需原服务密钥。部署时仍须使用隔离账号、文件权限和独立 Worker 文件系统，限制出站访问。
 
+登记、审批和启动在数据库事务外等待远端复验。启动前先核验整批授权，入队时在写事务内重新核对登记摘要、取消状态和全部授权。同键重放同样受当前授权约束。已撤销或过期返回 HTTP 403 `GRANT_REVOKED`，有效授权下引擎不可用才返回 HTTP 503 `ENGINE_UNAVAILABLE`。撤权即时生效，后台分轮清理未结束作业并保留逐作业审计。见[连接池和批量清理实测](../docs/research/CONTROL_PLANE.md#慢复验时的登记和启动)。
+
 #### 审批前核对实际配置
 
 研究者预览和审批者登记详情都返回 `comparison.version=execution-comparison/1`。先核对预览或登记摘要，再按以下顺序审查。

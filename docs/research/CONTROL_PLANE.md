@@ -1,4 +1,4 @@
-# 慢审批与整批取消的合成验收
+# 登记、审批、启动与停止研究的合成验收
 
 10 个同键审批请求等待远端核验时，进度读取返回 HTTP 200。对 3,600 个排队作业整批取消时，研究级聚合从 7,201 次降到 2 次。这两项测量各有独立夹具，不能据此推断生产吞吐量或上游请求的停止时间。
 
@@ -32,11 +32,35 @@
 
 [StudyLifecycleTest](../../control-plane/src/test/java/io/rageval/controlplane/StudyLifecycleTest.java) 单独覆盖混合状态、已消耗额度、停止后复核、并发幂等和事件失败回滚。[ProgressStreamTest](../../control-plane/src/test/java/io/rageval/controlplane/ProgressStreamTest.java) 对照停止响应与 SSE 终态，终态游标重连返回 204。表内未测在途模型请求，也未覆盖 120,000 题次的整批取消。
 
+## 慢复验时的登记和启动
+
+2026-12-24 用同一组隔离夹具对照 `d664c50` 和[事务外复验](https://github.com/SakuraWang6/rag-evaluation-system/commit/1d491ea)。每个入口各发 10 个同主体、同正文、同键请求。第一个请求在模拟引擎处等待，其他请求跟进。在 500 毫秒内每 10 毫秒采样一次连接数，随后发进度请求。每个入口在等待前、中、后各读一次进度。
+
+| 入口 | 活跃连接峰值，池上限 10 | 等待期间进度 HTTP | 等待期间 GET 毫秒 | 三次进度读取的审计数 |
+| --- | ---: | ---: | ---: | ---: |
+| 登记 | 10 → 0 | 503 → 200 | 5,034 → 3 | 2 → 3 |
+| 审批对照 | 0 → 0 | 200 → 200 | 9 → 3 | 3 → 3 |
+| 启动 | 10 → 0 | 503 → 200 | 5,014 → 2 | 2 → 3 |
+
+登记只产生一条记录，启动只产生预定的三个作业。同键不同正文返回冲突。测试还覆盖引擎故障后重试、撤权、过期、复验期间取消，以及成功后授权失效的同键重放。已失效的授权在请求引擎前返回 403。另以两个域做并发对照，12 个不同键的启动同时等待期间撤销第二个授权，12 次都返回 403，作业数为零。
+
+## 撤权后的后台清理
+
+撤权立即禁止执行，后台按每轮最多 100 个作业清理租约。对同一研究的作业，[批量写入](https://github.com/SakuraWang6/rag-evaluation-system/commit/e9f5c38)保留逐作业审计与内部事件，每轮汇总一次。只有可见进度发生变化时才前移公开游标。下表从撤权提交后开始，在单研究、纯排队条件下连续调用清理入口，直到排队数为零。没有计入调度间隔。聚合次数来自专用 PostgreSQL 的 `pg_stat_statements`。
+
+| 排队作业 | 清理轮次 | 研究聚合次数，基线 → 修复后 | 本机连续清理毫秒，基线 → 修复后 |
+| ---: | ---: | ---: | ---: |
+| 72 | 1 | 144 → 1 | 134 → 19 |
+| 360 | 4 | 720 → 4 | 514 → 81 |
+| 1,440 | 15 | 2,880 → 15 | 3,698 → 355 |
+
+排队与持有租约的作业进入 `NEEDS_REVIEW`，原因为 `GRANT_REVOKED`，已完成作业保留。测试另覆盖六个并发清理事务、双研究、混合租约、未确认题次及事件序号。主动取消对照仍为每批两次聚合。以上时间均为合成场景单机观测，验收以结果和调用次数为准。
+
 ## 复跑
 
 从仓库根目录使用 Java 21、Docker 和项目的 Python 测试环境。计时只用于观察，自动验收检查状态、事件、审计、池占用与聚合次数。
 
 ```sh
 ./mvnw -f control-plane/pom.xml \
-  -Dtest=GrantServiceTest,StudyCancellationIT,StudyLifecycleTest,ProgressStreamTest test
+  -Dtest=GrantServiceTest,StudyCancellationIT,StudyLifecycleTest,ProgressStreamTest,ManagedPolicyTest test
 ```
