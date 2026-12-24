@@ -181,6 +181,49 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  control-plane:
+    name: control-plane / Java 21 and managed integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+          cache-dependency-path: control-plane/pom.xml
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: ${{ env.PYTHON_BASELINE }}
+      - name: Set up uv
+        uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+          cache-suffix: ${{ github.job }}
+      - name: Install the Python engine and self-contained Workers
+        run: >-
+          uv sync --locked --package rag-eval-platform --extra test
+          --package rag-eval-adapter-hybrid-rag --package rag-eval-adapter-closed-book
+          --python "${PYTHON_BASELINE}"
+      - name: Test Java and managed workflows with PostgreSQL and Redis
+        run: >-
+          ./mvnw --batch-mode --no-transfer-progress -f control-plane/pom.xml clean test
+          '-Dtest=*Test,StudyCancellationIT#concurrentSweepsKeepEachStudyCursorContiguous'
+          -DfailIfNoTests=true
+      - name: Compare the Java classpath with the shared Python protocol
+        run: cmp platform/src/rag_eval/managed/protocols.json control-plane/target/classes/protocols.json
+      - name: Verify and report executed test suites
+        if: always()
+        shell: bash
+        run: python ci/check_java_tests.py | tee -a "${GITHUB_STEP_SUMMARY}"
+
   webui:
     name: webui / test and build
     runs-on: ubuntu-latest
@@ -204,6 +247,8 @@ jobs:
         run: npm test
       - name: Build production bundle
         run: npm run build
+      - name: Build managed bundle
+        run: npm run build:managed
 
   worker-smoke:
     name: workers / ${{ matrix.worker }} lifecycle
@@ -281,6 +326,7 @@ jobs:
       - adapter-baseline
       - ruff-differential
       - package-build
+      - control-plane
       - webui
       - worker-smoke
     runs-on: ubuntu-latest
@@ -292,6 +338,7 @@ jobs:
           ADAPTER_RESULT: ${{ needs.adapter-baseline.result }}
           RUFF_RESULT: ${{ needs.ruff-differential.result }}
           PACKAGE_RESULT: ${{ needs.package-build.result }}
+          CONTROL_PLANE_RESULT: ${{ needs.control-plane.result }}
           WEBUI_RESULT: ${{ needs.webui.result }}
           WORKER_RESULT: ${{ needs.worker-smoke.result }}
         shell: bash
@@ -299,6 +346,7 @@ jobs:
           for result in \
             "${PLATFORM_RESULT}" "${CI_TOOLING_RESULT}" \
             "${ADAPTER_RESULT}" "${RUFF_RESULT}" \
-            "${PACKAGE_RESULT}" "${WEBUI_RESULT}" "${WORKER_RESULT}"; do
+            "${PACKAGE_RESULT}" "${CONTROL_PLANE_RESULT}" \
+            "${WEBUI_RESULT}" "${WORKER_RESULT}"; do
             test "${result}" = success
           done
