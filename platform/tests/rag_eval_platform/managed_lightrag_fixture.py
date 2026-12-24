@@ -78,8 +78,12 @@ def _variant(home: Path) -> Path:
     )
     source = copy / "retrieval.py"
     code = source.read_text()
-    assert "K1 = 1.2" in code
-    source.write_text(code.replace("K1 = 1.2", "K1 = 1.5"))
+    # Compare two implementations of the same token filter. BM25 weights,
+    # tokenization and ordered accumulation stay fixed in hybrid-version/1.
+    before = "sorted(set(terms(question)).intersection(self.idf))"
+    after = "sorted(t for t in set(terms(question)) if t in self.idf)"
+    assert code.count(before) == 1
+    source.write_text(code.replace(before, after))
     return root / "bin" / "python"
 
 

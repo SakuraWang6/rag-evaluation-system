@@ -215,8 +215,11 @@ def _response(adapter):
             "context_policy": config.context_policy,
             "protected_text_tokens": config.protected_text_tokens,
             "max_total_tokens": 4096,
-            "max_entity_tokens": 1200,
-            "max_relation_tokens": 1000,
+            "max_entity_tokens": config.max_entity_tokens or 6000,
+            "max_relation_tokens": config.max_relation_tokens or 8000,
+            "status": "observed",
+            "user_query": REQUEST.question,
+            "answer_cache_hit": False,
             "retrieval_stages": {
                 "raw_retrieval": [dict(item)],
                 "ranked_retrieval": [dict(item)],
@@ -231,7 +234,8 @@ def _response(adapter):
                 "dropped_relations": [],
             },
             "final_context": rendered,
-            "final_prompt": f"prompt with {rendered}\n{REQUEST.question}",
+            "system_prompt": f"prompt with {rendered}",
+            "final_prompt": f"prompt with {rendered}\n\n---User Query---\n\n{REQUEST.question}",
         },
     }
 
@@ -462,6 +466,10 @@ async def test_direct_service_requires_its_own_policy_support_and_rejects_snapsh
     + [
         ("mix", "schema_version"),
         ("mix", "user_query"),
+        ("mix", "system_prompt"),
+        ("mix", "final_prompt"),
+        ("mix", "max_entity_tokens"),
+        ("mix", "max_relation_tokens"),
         ("mix", "answer_cache_hit"),
         ("mix", "retrieval_candidate_k"),
         ("mix", "chunk_top_k"),
@@ -489,8 +497,23 @@ async def test_target_trace_drift_does_not_produce_evidence_or_a_second_query(
     assert result.telemetry["query_execution"] == "conflict"
 
 
+@pytest.mark.parametrize(
+    "field",
+    [
+        "context_policy",
+        "protected_text_tokens",
+        "user_query",
+        "answer_cache_hit",
+        "system_prompt",
+        "final_prompt",
+        "max_entity_tokens",
+        "max_relation_tokens",
+    ],
+)
 @pytest.mark.asyncio
-async def test_absent_policy_proof_is_not_ordinary_retrieval_loss(tmp_path, target):
+async def test_absent_policy_proof_is_not_ordinary_retrieval_loss(
+    tmp_path, target, field
+):
     adapter = target()
     prepared = await adapter.prepare(
         _document(tmp_path / "source"),
@@ -500,12 +523,48 @@ async def test_absent_policy_proof_is_not_ordinary_retrieval_loss(tmp_path, targ
         ),
     )
     response = _response(adapter)
-    del response["evaluation_trace"]["context_policy"]
+    del response["evaluation_trace"][field]
     adapter._post_json.return_value = response
     result = await adapter.query(prepared, REQUEST)
     assert result.trace.final_context.observation_status == ObservationStatus.CORRUPTED
     assert result.trace.answer.content == "25%"
     assert result.telemetry["query_execution"] == "unverified"
+
+
+@pytest.mark.parametrize("kind", ["empty", "no-keywords", "retrieval-only", "spurious"])
+@pytest.mark.asyncio
+async def test_prompt_and_cache_bypass_require_a_native_reason(tmp_path, target, kind):
+    adapter = target()
+    prepared = await adapter.prepare(
+        _document(tmp_path / "source"),
+        _config(tmp_path / "work", {"query_mode": "mix"}),
+    )
+    request = REQUEST.model_copy(update={"generate_answer": kind != "retrieval-only"})
+    response = _response(adapter)
+    trace = response["evaluation_trace"]
+    del trace["answer_cache_hit"]
+    trace.update(system_prompt=None, final_prompt=None)
+    if request.generate_answer:
+        if kind != "spurious":
+            response["response"] = (
+                "Sorry, I'm not able to provide an answer to that question.[no-context]"
+            )
+        if kind == "no-keywords":
+            trace.update(
+                status="unobserved", reason="No keywords available for retrieval"
+            )
+            del trace["retrieval_stages"], trace["final_context"], trace["kg_context"]
+        else:
+            trace.update(final_context="", kg_context={})
+            trace["retrieval_stages"] = dict.fromkeys(trace["retrieval_stages"], [])
+    adapter._post_json.return_value = response
+    result = await adapter.query(prepared, request)
+    adapter._post_json.assert_awaited_once()
+    payload = adapter._post_json.await_args.args[1]
+    for key, value in (("max_entity_tokens", 6000), ("max_relation_tokens", 8000)):
+        assert payload[key] == prepared.effective_config[key] == value
+    expected = "unverified" if kind == "spurious" else "verified"
+    assert result.telemetry["query_execution"] == expected
 
 
 @pytest.mark.parametrize(
@@ -621,7 +680,10 @@ async def test_unknown_graph_or_source_coverage_never_scores_as_a_miss(
     trace["final_context"] = "\n".join(
         row["content"] for row in kg["retained_entities"] + kg["retained_relations"]
     )
-    trace["final_prompt"] = trace["final_context"] + REQUEST.question
+    trace["system_prompt"] = "prompt with " + trace["final_context"]
+    trace["final_prompt"] = "\n\n".join(
+        [trace["system_prompt"], "---User Query---", REQUEST.question]
+    )
     if case == "forged":
         kg["retained_entities"][0]["content"] = "tampered"
     adapter._post_json.return_value = response

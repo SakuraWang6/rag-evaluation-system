@@ -22,7 +22,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from rag_eval.adapters.installed import installed_identity, installed_version
 from rag_eval.adapters.native_observation import unavailable_native_result
-from rag_eval.adapters.query_controls import QueryExecution
+from rag_eval.adapters.query_controls import QueryExecution, lightrag_graph_limits
 from rag_eval.contracts.native import (
     IngestionReceiptV2,
     NativeHealthReportV2,
@@ -270,7 +270,12 @@ def resolve_config(raw: dict[str, Any]) -> LightRAGAdapterConfig:
             "table_preceding_context": True,
             "entity_extraction_instruction_profile": "structured_fidelity",
         }
-    return LightRAGAdapterConfig.model_validate({**defaults, **raw})
+    config = LightRAGAdapterConfig.model_validate({**defaults, **raw})
+    if config.uses_kg and config.connection_mode == "managed_worker":
+        # Send the same resolved limits that are sealed in the receipt. Do
+        # not let an ambient target setting silently choose a graph budget.
+        return config.model_copy(update=lightrag_graph_limits(config.model_dump()))
+    return config
 
 
 def _direct_status(health: dict[str, Any]) -> str:
@@ -345,22 +350,38 @@ def target_capabilities(
     return capabilities
 
 
+def _empty_search(trace: dict[str, Any], answer: str | None) -> bool:
+    """Only native no-context responses bypass prompt assembly and caching."""
+    if answer not in {
+        "Sorry, I'm not able to provide an answer to that question.[no-context]",
+        "No relevant context found for the query.",
+    }:
+        return False
+    if trace.get("status") == "unobserved":
+        return trace.get("reason") == "No keywords available for retrieval"
+    stages = trace.get("retrieval_stages")
+    return (
+        trace.get("status") == "observed"
+        and trace.get("final_context") == ""
+        and isinstance(stages, dict)
+        and stages.get("final_context") == []
+    )
+
+
 def _check_query_execution(
     trace: dict[str, Any],
     request: NativeQueryV2,
     *,
     config: LightRAGAdapterConfig,
     policy: dict[str, Any],
+    answer: str | None,
 ) -> tuple[QueryExecution, str | None]:
     """Check native query identity even if no retrieval stages can be mapped."""
     if trace.get("answer_cache_hit", False) is not False:
         return QueryExecution.CONFLICT, "managed LightRAG returned a cached answer"
-    if "user_query" in trace and trace["user_query"] != request.question.strip():
-        return (
-            QueryExecution.CONFLICT,
-            "LightRAG trace differs from the submitted question",
-        )
+    question = request.question.strip()
     expected = {
+        "user_query": question,
         "query_mode": config.query_mode,
         "max_total_tokens": request.max_context_tokens,
         "protected_text_tokens": config.protected_text_tokens,
@@ -381,9 +402,12 @@ def _check_query_execution(
                 QueryExecution.CONFLICT,
                 f"LightRAG trace differs from request for {key}",
             )
-    missing = {
-        key for key, value in expected.items() if value is not None and key not in trace
-    }
+    missing = (expected.keys() | {"system_prompt", "final_prompt"}) - trace.keys()
+    if not config.uses_kg and trace.get("schema_version") != KG_TRACE_VERSION:
+        return QueryExecution.UNVERIFIED, None
+    bypass = not request.generate_answer or _empty_search(trace, answer)
+    if not bypass and "answer_cache_hit" not in trace:
+        missing.add("answer_cache_hit")
     if missing:
         # A naive target without these fields can still provide its observed
         # stages, but that does not verify its treatment for a strict claim.
@@ -393,6 +417,18 @@ def _check_query_execution(
             else None
         )
         return QueryExecution.UNVERIFIED, reason
+    system = trace["system_prompt"]
+    prompt = trace["final_prompt"]
+    if bypass:
+        if system is not None or prompt is not None or "answer_cache_hit" in trace:
+            return QueryExecution.CONFLICT, "unexpected LightRAG generation trace"
+    elif not isinstance(system, str) or not system.strip() or not prompt:
+        return QueryExecution.UNVERIFIED, "missing LightRAG generation prompt"
+    elif prompt != "\n\n".join((system, "---User Query---", question)):
+        return (
+            QueryExecution.CONFLICT,
+            "LightRAG prompt differs from the submitted query",
+        )
     return QueryExecution.VERIFIED, None
 
 
@@ -1060,7 +1096,7 @@ class LightRAGAdapter:
             ),
         }
         execution, conflict = _check_query_execution(
-            trace, request, config=config, policy=policy
+            trace, request, config=config, policy=policy, answer=answer
         )
         telemetry["query_execution"] = execution.value
         if conflict:

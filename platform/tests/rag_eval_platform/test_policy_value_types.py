@@ -84,6 +84,9 @@ def _compare(tmp_path, field, left, right, *, builtin=None, controls=None):
         pytest.param("enable_rerank", False, 0, id="false-zero"),
         pytest.param("enable_rerank", True, 1, id="true-one"),
         pytest.param("enable_rerank", 0, 1, id="integer-flags"),
+        pytest.param("display_name", "first", "second", id="display-metadata"),
+        pytest.param("nonexistent", "A", "B", id="echoed-unknown-field"),
+        pytest.param("generation", {"other": 1}, {"other": 2}, id="unknown-generation"),
     ],
 )
 def test_spelling_or_invalid_flags_cannot_establish_treatment(
@@ -111,6 +114,77 @@ def test_spelling_or_invalid_flags_cannot_establish_treatment(
 def test_observed_contrasts_remain_eligible(tmp_path, field, left, right):
     decision = _compare(tmp_path, field, left, right)
     assert decision.compatible and decision.may_declare_winner, decision.reasons
+
+
+@pytest.mark.parametrize(
+    ("field", "left", "right", "controls", "eligible"),
+    [
+        ("exact_id_types", ["fact"], ["FACT"], {}, False),
+        ("exact_id_types", ["FACT", "EQ"], ["eq", "FACT", "EQ"], {}, False),
+        ("exact_id_types", ["FACT"], ["EQ"], {}, True),
+        ("max_entity_tokens", 100, 200, {"query_mode": "naive"}, False),
+        ("max_entity_tokens", 100, 200, {"query_mode": "mix"}, True),
+        (
+            "profile",
+            "legacy",
+            "structured",
+            {
+                "ranking_strategy": "none",
+                "exact_id_types": [],
+                "table_preceding_context": False,
+                "entity_extraction_instruction_profile": "legacy",
+            },
+            False,
+        ),
+    ],
+    ids=["case", "order", "different-id", "naive-budget", "graph-budget", "profile"],
+)
+def test_lightrag_treatment_requires_a_changed_native_setting(
+    tmp_path, field, left, right, controls, eligible
+):
+    decision = _compare(
+        tmp_path, field, left, right, builtin="lightrag", controls=controls
+    )
+    assert decision.compatible == decision.may_declare_winner == eligible, (
+        decision.reasons
+    )
+
+
+@pytest.mark.parametrize(
+    ("binding", "gateway", "eligible"),
+    [("openai", False, False), ("ollama", False, True), ("openai", True, True)],
+)
+def test_lightrag_sampling_must_reach_the_query_model(
+    tmp_path, binding, gateway, eligible
+):
+    spec = _strict_spec().model_copy(
+        update={"treatment_factors": ["adapter.generation"]}
+    )
+    runs = _runs(tmp_path, spec)
+    summaries = {}
+    for i, run in enumerate(runs):
+        query = run.plan.query_config.model_copy(
+            update={"generate_answer": True, "generation_options": {}}
+        )
+        plan = run.plan.model_copy(
+            update={"query_config": query, "system": _builtin(run.plan, "lightrag")}
+        )
+        config = {
+            "model": {"llm_binding": "openai", "query_llm_binding": binding},
+            "generation": {"temperature": 0.8 * i, "seed": 17},
+        }
+        effective = {**config, "model_transport": "gateway"} if gateway else config
+        runs[i] = _run(plan, run.run_id, run.record.experiment_id, spec, adapter=config)
+        summaries[run.run_id] = {
+            **_strict_summary(runs[i]),
+            "adapter_field_digests": adapter_field_digests(config, effective),
+        }
+    decision = validate_artifact_comparison_v2(
+        runs, ComparisonTier.STRICT_CONTROLLED, summaries=summaries, spec=spec
+    )
+    assert decision.compatible == decision.may_declare_winner == eligible, (
+        decision.reasons
+    )
 
 
 def test_plan_rechecks_typed_query_options_after_rebinding_experiment_digest(tmp_path):
@@ -498,6 +572,7 @@ async def test_whole_query_cannot_replace_a_specific_treatment(
     ("defaults", "options", "eligible"),
     [
         pytest.param({}, {"user_prompt": None}, False, id="null-prompt"),
+        pytest.param({}, {"nonexistent": "value"}, False, id="unknown-option"),
         pytest.param({}, {"response_type": None}, False, id="null-response"),
         pytest.param({}, {"seed": None}, False, id="null-seed"),
         pytest.param({}, {"temperature": None}, False, id="null-temperature"),

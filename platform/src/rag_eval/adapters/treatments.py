@@ -19,6 +19,67 @@ _RAG_ANYTHING_LIMITS = {
 }
 
 
+# These built-in controls are copied verbatim to the Worker receipt. A
+# third-party adapter can instead declare its own controls in the spec.
+BUILTIN_CONTROLS = {
+    "lightrag": {
+        "enable_rerank",
+        "max_entity_tokens",
+        "max_relation_tokens",
+        "protected_text_tokens",
+        "ranking_strategy",
+        "exact_id_types",
+        "table_preceding_context",
+        "table_structured_envelope",
+        "table_view",
+        "table_row_view",
+        "entity_extraction_instruction_profile",
+    },
+    "hybrid-rag": {
+        "enable_rerank",
+        "chunk_size",
+        "chunk_overlap",
+        "rrf_k",
+        "rerank_binding",
+    },
+}
+
+# Reflecting an arbitrary input in effective_config does not establish that
+# it affects the query. New treatment families need an execution rule here.
+_COMMON_FIELDS = {"query_mode", "model", "generation"}
+_NATIVE_FIELDS = {
+    "lightrag": BUILTIN_CONTROLS["lightrag"]
+    | _QUERY_LIMITS
+    | {"context_policy", "chunking", "rerank_model"},
+    "hybrid-rag": BUILTIN_CONTROLS["hybrid-rag"] | {"rerank_model"},
+    "closed-book": set(),
+    "rag-anything": {
+        "parser",
+        "parse_method",
+        "chunking",
+        "top_k",
+        "chunk_top_k",
+        "max_context_tokens",
+        "enable_image_processing",
+        "enable_table_processing",
+        "enable_equation_processing",
+        "enable_vlm_query",
+    },
+}
+_COMMON_CONTROLS = _QUERY_LIMITS | {
+    "context_policy",
+    "protected_text_tokens",
+    "max_entity_tokens",
+    "max_relation_tokens",
+    "enable_rerank",
+    "temperature",
+    "sampling",
+    "chunk_size",
+    "chunk_overlap",
+    "rrf_k",
+}
+
+
 def is_pinned_version(version: object) -> bool:
     """Reject moving labels and unavailable version placeholders."""
     return bool(
@@ -95,7 +156,10 @@ def _generation_options(
             .model_dump(exclude_none=True)
         )
     if adapter not in {"lightrag", "rag-anything"}:
-        return {**defaults, **query.generation_options}
+        options = {**defaults, **query.generation_options}
+        if options.keys() - GenerationOptions.model_fields.keys() - {"response_type"}:
+            return None
+        return options
 
     # These Workers bind sampling during prepare. LightRAG also ignores a
     # null sampling override and sends only non-null prompt/format options.
@@ -106,6 +170,13 @@ def _generation_options(
         if option != fixed and not (adapter == "lightrag" and option is None):
             return None
     options = {**defaults, **overrides}
+    if adapter == "lightrag" and options.keys() - {
+        "user_prompt",
+        "response_type",
+        "temperature",
+        "seed",
+    }:
+        return None
     return {key: value for key, value in options.items() if value is not None}
 
 
@@ -129,6 +200,8 @@ def applied_value(
     factor: str,
     value: Any,
     varied: set[str],
+    *,
+    gateway: bool = False,
 ) -> Any:
     """Return the setting used by the query, or None for an inactive treatment."""
     scope, _, key = factor.partition(".")
@@ -141,9 +214,39 @@ def applied_value(
         options = _generation_options(adapter, config, query)
         return options.get(option) if options and option else options
 
+    if key not in _COMMON_FIELDS and key not in _NATIVE_FIELDS.get(
+        adapter, _COMMON_CONTROLS
+    ):
+        return None
+    if isinstance(value, str) and not value.strip():
+        return None
     limit = _RAG_ANYTHING_LIMITS.get(key, key) if adapter == "rag-anything" else key
     if limit in _QUERY_LIMITS and adapter in {"lightrag", "rag-anything", "hybrid-rag"}:
         return value if type(value) is int and value == getattr(query, limit) else None
+    if adapter == "lightrag":
+        if key == "exact_id_types":
+            if not isinstance(value, list) or not all(
+                isinstance(v, str) for v in value
+            ):
+                return None
+            return sorted({prefix.upper() for prefix in value})
+        if (
+            key
+            in {
+                "max_entity_tokens",
+                "max_relation_tokens",
+                "entity_extraction_instruction_profile",
+            }
+            and config.get("query_mode", "naive") == "naive"
+        ):
+            return None
+        if key == "generation" and varied & {"temperature", "seed"} and not gateway:
+            model = config.get("model", {})
+            if not isinstance(model, dict):
+                return None
+            binding = model.get("query_llm_binding") or model.get("llm_binding")
+            if str(binding).casefold() != "ollama":
+                return None
     if key == "model" and adapter in BASELINE_INSTRUCTIONS:
         return _active_models(adapter, config, query)
     if key in {"rerank_model", "rerank_binding"} and adapter in {

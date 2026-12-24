@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from rag_eval.adapters.generation import GenerationOptions
+from rag_eval.adapters.query_controls import lightrag_graph_limits
 from rag_eval.adapters.target import check_lightrag_target
 from rag_eval.adapters.treatments import is_pinned_version as _versioned
 from rag_eval.contracts.run import ExperimentSpec
@@ -208,6 +209,13 @@ def measured_fields(experiment: ExperimentSpec) -> dict[str, object]:
                 rerank_binding=config.get("rerank_binding", "lexical_overlap"),
             )
             spec = experiment.comparison_spec
+            if spec and spec.treatment_factors == [VERSION_TREATMENT]:
+                # The version protocol pins these implementation defaults
+                # independently of either build, including symmetric drift.
+                controls.update(
+                    bm25={"k1": 1.2, "b": 0.75},
+                    tokenizer="unicode-word-han-punctuation/1",
+                )
             for key in ("chunk_size", "chunk_overlap", "rrf_k"):
                 if key in config:
                     controls[key] = config[key]
@@ -224,6 +232,7 @@ def measured_fields(experiment: ExperimentSpec) -> dict[str, object]:
     return {
         **transport,
         **controls,
+        **lightrag_graph_limits(config),
         "runtime": native_bindings(experiment),
         "ingestion_policy": {
             "parser": "native",

@@ -67,6 +67,10 @@ uv pip install --python "$RAG_EVAL_LIGHTRAG_WORKER_PYTHON" \
 
 托管适配器从原生切片 ID、顺序、内容和来源构建观测记录，借助可核验的解析链路或结构对应关系映射至规范证据。一个切片可以覆盖多个对象，多个切片也可以合并覆盖段落、逻辑单元格或表格。图谱语句中的来源 ID 只说明抽取输入，不能证明原文证据已进入生成内容。适配器不读取标准答案。
 
+托管运行逐题记录 `telemetry.query_execution`。原生 1.2 轨迹须匹配题干、模式、上下文策略、总预算和原文预算（未限定时也要返回空值）。图谱模式还要核对实体和关系预算，省略时分别固定为 6,000 和 8,000。生成时核对 `final_prompt` 是否按顺序拼接系统提示、`---User Query---` 与本题，且 `answer_cache_hit` 为假。仅检索、空检索直接回退时不能带生成提示或缓存命中标志。
+
+`verified` 表示执行符合声明。`conflict` 和 `unverified` 分别表示执行冲突和缺少必要证明。后两类保留实际回答供诊断，但不能充当已验证的处理组。仅某个检索阶段缺测时，单独按该阶段的观测状态解释。
+
 ### Native Mix 与 Protected Text + KG
 
 两组都选择 `query_mode="mix"`，固定目标源码摘要、模型、提示、切分、检索深度、种子和总预算。A 设 `context_policy="native"`，B 设 `context_policy="protected_text_kg"`。两组可显式设置相同的 `max_entity_tokens` 和 `max_relation_tokens`。在 `adapter_config` 和实际 `query_config` 中核对 `max_context_tokens`。

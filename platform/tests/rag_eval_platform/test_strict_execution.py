@@ -8,6 +8,7 @@ from uuid import UUID
 
 import pytest
 from rag_eval_hybrid_rag_adapter import adapter as hybrid
+from rag_eval_hybrid_rag_adapter import retrieval
 
 from rag_eval.adapters.generation import BASELINE_INSTRUCTIONS
 from rag_eval.comparison import compare_persisted_runs_v2
@@ -66,15 +67,40 @@ def test_constant_or_missing_system_factor_cannot_win_after_restart(tmp_path, fa
 
 
 @pytest.mark.parametrize("drift", ["none", "candidate", "both", "missing"])
+@pytest.mark.parametrize(
+    ("field", "frozen", "changed", "explicit"),
+    [
+        ("context_policy", "native", "protected_text_kg", False),
+        ("query_mode", "mix", "naive", True),
+        ("max_entity_tokens", 1200, 2400, True),
+        ("enable_rerank", False, True, True),
+        ("chunk_size", 512, 1024, True),
+        ("rrf_k", 60, 5, True),
+        ("generation", {"seed": 17}, {"seed": 3}, True),
+        ("temperature", 0.0, 0.9, True),
+    ],
+    ids=[
+        "context",
+        "mode",
+        "budget",
+        "rerank",
+        "chunk",
+        "fusion",
+        "generation",
+        "sampling",
+    ],
+)
 def test_query_contrast_keeps_actual_adapter_controls_after_restart(
-    tmp_path, monkeypatch, drift
+    tmp_path, monkeypatch, drift, field, frozen, changed, explicit
 ):
     spec = _query_spec()
+    if explicit:
+        spec.controlled_factors.append(f"adapter.{field}")
     admit = PlatformService.admit_new_public_experiment
     prepare = _EmptyIndexClient.prepare
 
     def register(self, experiment):
-        experiment.adapter_config["context_policy"] = "native"
+        experiment.adapter_config[field] = frozen
         return admit(self, experiment)
 
     def observed(self, original, resolved, *, timeout):
@@ -83,9 +109,9 @@ def test_query_contrast_keeps_actual_adapter_controls_after_restart(
         if drift == "both" or (
             drift == "candidate" and resolved.run_id.startswith(spec.experiment_ids[1])
         ):
-            effective["context_policy"] = "protected_text_kg"
+            effective[field] = changed
         if drift == "missing":
-            del effective["context_policy"]
+            del effective[field]
         self.prepared = PreparedSystemV2.build(
             effective_config=effective,
             source_identity=base.source_identity,
@@ -95,9 +121,7 @@ def test_query_contrast_keeps_actual_adapter_controls_after_restart(
                 document_id=original.document_id,
                 source_sha256=original.source_sha256,
                 index_fingerprint=base.ingestion_receipt.index_fingerprint,
-                details={
-                    key: effective[key] for key in effective if key == "context_policy"
-                },
+                details={field: effective[field]} if field in effective else {},
             ),
         )
         return self.prepared
@@ -112,7 +136,7 @@ def test_query_contrast_keeps_actual_adapter_controls_after_restart(
         result.reasons
     )
     if drift != "none":
-        assert any("context_policy" in reason for reason in result.reasons)
+        assert any(field in reason for reason in result.reasons)
 
 
 @pytest.mark.parametrize("check", ["conflict", "unverified", "invalid"])
@@ -155,6 +179,15 @@ class _HybridClient:
         self.pin = arm.research.pin
         self.changes = changes
         self.config = changes
+        if "bm25" in changes:
+            # Both the live ranker and the prepared receipt use these values.
+            for module in (retrieval, hybrid):
+                patch.setattr(module, "K1", changes["bm25"]["k1"])
+                patch.setattr(module, "B", changes["bm25"]["b"])
+            self.config = {}
+        if "tokenizer" in changes:
+            patch.setattr(hybrid, "TOKENIZER", changes["tokenizer"])
+            self.config = {}
         if changes.keys() & {"enable_rerank", "rerank_model"}:
             # Current routes already reject a real reranker. Simulate a Worker
             # reporting a different setting without invoking any third model.
@@ -212,6 +245,11 @@ class _HybridClient:
                 "user_prompt": BASELINE_INSTRUCTIONS["hybrid-rag"],
             }
             self.pin.check_prepared(self.arm.experiment, prepared, effective)
+            for missing in ("bm25", "tokenizer"):
+                incomplete = dict(effective)
+                del incomplete[missing]
+                with pytest.raises(ValueError, match=missing):
+                    self.pin.check_prepared(self.arm.experiment, prepared, incomplete)
         return prepared
 
     def query(self, prepared, query):
@@ -262,6 +300,9 @@ def _version_arm(service, arm, analysis, run_id, client):
     ("changes", "both"),
     [
         ({}, False),
+        ({"bm25": {"k1": 1.5, "b": 0.75}}, False),
+        ({"bm25": {"k1": 1.2, "b": 0.5}}, True),
+        ({"tokenizer": "other/1"}, True),
         ({"chunk_size": 1024}, False),
         ({"rrf_k": 7}, True),
         ({"chunk_overlap": 16}, False),
@@ -270,6 +311,20 @@ def _version_arm(service, arm, analysis, run_id, client):
         ({"rerank_model": "unregistered"}, True),
         ({"rerank_binding": "jina"}, False),
         ({"generation": {"temperature": 0.9, "seed": 123}}, True),
+    ],
+    ids=[
+        "same-controls",
+        "bm25-candidate",
+        "bm25-both",
+        "tokenizer-both",
+        "chunk-size",
+        "rrf-both",
+        "chunk-overlap",
+        "rerank",
+        "rerank-type",
+        "rerank-model",
+        "rerank-binding",
+        "generation-both",
     ],
 )
 def test_only_version_can_change_across_managed_hybrid_builds(

@@ -2,9 +2,19 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from enum import StrEnum
+from typing import Any
 
 from rag_eval.contracts.observation import AdapterRunResultV2
+
+
+def lightrag_graph_limits(config: Mapping[str, Any]) -> dict[str, int]:
+    """Resolve the native 1.2 graph budgets before dispatch and attestation."""
+    return {
+        key: default if config.get(key) is None else config[key]
+        for key, default in (("max_entity_tokens", 6000), ("max_relation_tokens", 8000))
+    }
 
 
 class QueryExecution(StrEnum):

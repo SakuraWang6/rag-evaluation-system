@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from rag_eval.adapters.treatments import (
+    BUILTIN_CONTROLS,
     applied_value,
     distinct_values,
     is_pinned_version,
@@ -303,6 +304,11 @@ def _check_adapter_evidence(
         for factor in spec.treatment_factors
         if factor.startswith("adapter.")
     )
+    controls = frozenset(
+        factor.removeprefix("adapter.")
+        for factor in spec.controlled_factors
+        if factor.startswith("adapter.")
+    )
     context_comparison = bool(treatments & _CONTEXT_FIELDS) or any(
         len(
             {
@@ -319,7 +325,7 @@ def _check_adapter_evidence(
             runs,
             summaries,
             require_match=context_comparison,
-            treatments=treatments,
+            declared=treatments | controls,
         )
     )
     if "adapter" in spec.treatment_factors or "configuration_digest" in treatments:
@@ -355,7 +361,9 @@ def _check_adapter_evidence(
             reasons.append(f"unsupported strict treatment: {factor}")
     # Measured controls matter even when the only declared change is in a
     # query or system field. A request digest alone conceals effective drift.
-    required = treatments | {"context_policy"} if context_comparison else treatments
+    required = treatments | controls
+    if context_comparison:
+        required |= {"context_policy"}
     for run, config in zip(runs, plan_configs, strict=True):
         summary = summaries.get(run.run_id, {})
         issues = summary.get("query_execution_issues")
@@ -367,8 +375,14 @@ def _check_adapter_evidence(
             )
             reasons.append(f"{run.run_id}: query execution {reason}")
         dependencies = set(required)
-        if run.experiment and "context_policy" in run.experiment.adapter_config:
-            dependencies.add("context_policy")
+        if run.experiment:
+            # Reconcile direct policy fields even when a caller omitted the
+            # control from the spec. Equal drift in both arms can hide here.
+            requested = run.experiment.adapter_config
+            direct = {"context_policy", "query_mode"} | BUILTIN_CONTROLS.get(
+                run.plan.system.adapter_id, set()
+            )
+            dependencies.update(key for key in direct if requested.get(key) is not None)
         if run.plan.system.adapter_id in {"lightrag", "hybrid-rag"} and treatments & {
             "rerank_model",
             "rerank_binding",
@@ -470,7 +484,16 @@ def _policy_changed(
         if not run.experiment or config["adapter"].get(key, (None, None))[1] is None:
             return False
         values.append(run.experiment.adapter_config[key])
-    return _applied_contrast(runs, f"adapter.{key}", values, errors)
+    gateway = {
+        run.run_id
+        for run, config in zip(runs, configs, strict=True)
+        if run.experiment
+        and config["adapter"].get("model_transport", (None, None))[1]
+        == adapter_field_digests(
+            run.experiment.adapter_config, {"model_transport": "gateway"}
+        )["model_transport"]
+    }
+    return _applied_contrast(runs, f"adapter.{key}", values, errors, gateway=gateway)
 
 
 def _applied_contrast(
@@ -478,6 +501,8 @@ def _applied_contrast(
     factor: str,
     values: list[Any],
     errors: list[str],
+    *,
+    gateway: set[str] | None = None,
 ) -> bool:
     if not distinct_values(values):
         return False
@@ -500,6 +525,7 @@ def _applied_contrast(
                 factor,
                 value,
                 varied,
+                gateway=gateway is not None and run.run_id in gateway,
             )
         except (TypeError, ValueError):
             applied = None
@@ -514,7 +540,7 @@ def _index_equivalence_errors(
     summaries: dict[str, dict[str, Any]],
     *,
     require_match: bool,
-    treatments: frozenset[str],
+    declared: frozenset[str],
 ) -> list[str]:
     """A shared lookup key alone says nothing about a nondeterministic build."""
 
@@ -539,7 +565,7 @@ def _index_equivalence_errors(
             details = receipt.details
             # A mount retains the original build pin but reports this arm's own
             # settings. Compare any overlapping observations even on later rounds.
-            keys = details.keys() & (_RECEIPT_FIELDS | treatments)
+            keys = details.keys() & (_RECEIPT_FIELDS | declared)
             expected = adapter_field_digests(
                 {key: requested[key] for key in keys & requested.keys()},
                 {key: details[key] for key in keys},
