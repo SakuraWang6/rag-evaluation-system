@@ -27,13 +27,21 @@
       "client": {"method": "analyzeAuthoringDocument", "args": ["dataset-1"], "path": "/authoring/datasets/dataset-1/analyze"}
     },
     {
+      "id": "formal-release-plan",
+      "method": "GET",
+      "server_path": "/api/v1/authoring/datasets/{authoring_dataset_id}/publication-plan",
+      "success_status": "200",
+      "response_type": "object",
+      "client": {"method": "authoringPublicationPlan", "args": ["dataset-1"], "path": "/authoring/datasets/dataset-1/publication-plan"}
+    },
+    {
       "id": "formal-release-publish",
       "method": "POST",
       "server_path": "/api/v1/authoring/datasets/{authoring_dataset_id}/formal-releases",
       "success_status": "201",
       "request_schema": "AuthoringFormalReleaseRequest",
       "response_type": "object",
-      "client": {"method": "publishAuthoringFormalRelease", "args": ["dataset-1", "Fixture", "1.0.0", "contract-test"], "path": "/authoring/datasets/dataset-1/formal-releases"}
+      "client": {"method": "publishAuthoringFormalRelease", "args": ["dataset-1", {"display_name": "Fixture", "release_version": "1.0.0", "actor": "contract-test", "case_ids": ["case-1"], "selection_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}], "path": "/authoring/datasets/dataset-1/formal-releases"}
     },
     {
       "id": "formal-release-list",

@@ -705,6 +705,41 @@ export interface AuthoringTargetRevisionResponse {
   successor: AuthoringTarget
 }
 
+export interface PublicationMember {
+  case_id: string
+  candidate_id: string
+  question: string
+  target_id: string
+  eligible: boolean
+  reason: 'superseded' | 'missing_target' | 'not_admitted' | null
+  successor_target_id: string | null
+  replacement_case_ids: string[]
+}
+
+export interface PublicationPlan {
+  selection_digest: string
+  members: PublicationMember[]
+  eligible_case_ids: string[]
+}
+
+export interface PublicationRequest {
+  display_name: string
+  release_version: string
+  actor: string
+  case_ids: string[]
+  selection_digest: string
+}
+
+export interface PublishedAuthoringRelease {
+  release_id: string
+  dataset_id: string
+  name: string | null
+  version: string
+  case_ids: string[]
+  case_count: number
+  gold_count: number
+}
+
 export type AssessmentResult = 'PASS' | 'WARN' | 'FAIL' | 'REVIEW'
 export type AssessmentConfidence = 'HIGH' | 'MEDIUM' | 'LOW'
 export type AdmissionState = 'PENDING' | 'ADMITTED' | 'REJECTED'

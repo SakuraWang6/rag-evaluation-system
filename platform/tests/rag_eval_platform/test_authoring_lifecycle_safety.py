@@ -207,6 +207,8 @@ def test_formal_publication_rejects_every_active_background_job_kind(
     response = client.post(
         f"/api/v1/authoring/datasets/{dataset.authoring_dataset_id}/formal-releases",
         json={
+            "case_ids": ["case-unreachable"],
+            "selection_digest": "a" * 64,
             "display_name": "must-not-publish",
             "release_version": "1.0.0",
             "actor": "release-reviewer",

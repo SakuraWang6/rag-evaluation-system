@@ -74,29 +74,24 @@ class PublicationPlan(AuthoringModel):
             eligible_case_ids=tuple(item.case_id for item in members if item.eligible),
         )
 
-    def select(self, digest: str | None, case_ids: list[str] | None) -> tuple[str, ...]:
+    def select(self, digest: str, case_ids: list[str]) -> tuple[str, ...]:
         if not self.members:
             raise ValueError(
                 "at least one approved question is required before publication"
             )
-        if digest is None and case_ids is None:
-            # A correction must never silently reduce an implicitly selected set.
-            selected = [item.case_id for item in self.members]
-        elif digest != self.selection_digest or not case_ids:
+        if digest != self.selection_digest or not case_ids:
             raise LedgerConflictError(
                 "refresh the publication plan and confirm a non-empty selection"
             )
-        else:
-            selected = case_ids
-        if len(set(selected)) != len(selected):
+        if len(set(case_ids)) != len(case_ids):
             raise LedgerConflictError("publication selection contains duplicate Cases")
         reasons = {item.case_id: item.reason for item in self.members}
-        for case_id in selected:
+        for case_id in case_ids:
             if reason := reasons.get(case_id, "not_approved"):
                 raise LedgerConflictError(
                     f"Case {case_id} cannot be published ({reason})"
                 )
-        return tuple(sorted(selected))
+        return tuple(sorted(case_ids))
 
 
 def _member(

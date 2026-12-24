@@ -222,6 +222,12 @@ it('explains a self-approval refusal and sends only the next reviewer’s fresh 
       return Response.json(approved)
     }
     if (path.endsWith('/candidates')) return Response.json([approved])
+    if (path.endsWith('/publication-plan')) return Response.json({
+      selection_digest: '4'.repeat(64), eligible_case_ids: ['case-a'], members: [{
+        case_id: 'case-a', candidate_id: 'candidate-a', target_id: 'target', question: candidate.question,
+        eligible: true, reason: null, successor_target_id: null, replacement_case_ids: [],
+      }],
+    })
     throw new Error('Unexpected request ' + path)
   })
   await click('批准答案')
@@ -244,6 +250,7 @@ it('explains a self-approval refusal and sends only the next reviewer’s fresh 
     },
   ])
   expect(mount.textContent).toContain('候选题已审核通过')
+  expect(mount.querySelector('.publication-panel')?.textContent).toContain('交付地点在哪里？')
 })
 
 it('preserves an in-progress verification when returning from the source in the same revision', async () => {

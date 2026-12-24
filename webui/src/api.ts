@@ -30,6 +30,9 @@ import type {
   AuthoringDiscoveryJob,
   AuthoringGenerationJob,
   AuthoringQualityJob,
+  PublicationPlan,
+  PublicationRequest,
+  PublishedAuthoringRelease,
   CandidateQualityAssessment,
   HumanQualityDecision,
   AuthoringResolution,
@@ -197,7 +200,11 @@ export const api = {
   resolveAuthoringCandidate: (datasetId: string, candidateId: string, expectedCandidateVersion: number, resolution: AuthoringResolution) => request<AuthoringCandidate>(`/authoring/datasets/${encodeURIComponent(datasetId)}/candidates/${encodeURIComponent(candidateId)}/resolve`, { method: 'POST', body: JSON.stringify({ expected_candidate_version: expectedCandidateVersion, resolution }) }),
   generateAuthoringAnswer: (datasetId: string, candidateId: string, expectedCandidateVersion: number, provider: 'ollama' | 'remote' = 'ollama', remoteConsent = false) => request<AuthoringCandidate>(`/authoring/datasets/${encodeURIComponent(datasetId)}/candidates/${encodeURIComponent(candidateId)}/resolve/generate`, { method: 'POST', body: JSON.stringify({ expected_candidate_version: expectedCandidateVersion, provider, remote_consent: remoteConsent }) }),
   reviewAuthoringCandidate: (datasetId: string, candidateId: string, expectedCandidateVersion: number, decision: 'accept' | 'edit' | 'reject', reviewer: string, note = '', editedQuestion?: string, editedResolution?: AuthoringResolution, qualityDecision?: HumanQualityDecision) => request<AuthoringCandidate>(`/authoring/datasets/${encodeURIComponent(datasetId)}/candidates/${encodeURIComponent(candidateId)}/review`, { method: 'POST', body: JSON.stringify({ expected_candidate_version: expectedCandidateVersion, decision, reviewer, note, ...(editedQuestion === undefined ? {} : { edited_question: editedQuestion }), ...(editedResolution === undefined ? {} : { edited_resolution: editedResolution }), ...(qualityDecision === undefined ? {} : { quality_decision: qualityDecision }) }) }),
-  publishAuthoringFormalRelease: (datasetId: string, displayName: string, releaseVersion: string, actor: string) => request<{ release_id: string; dataset_id: string; name: string | null; version: string; case_count: number; gold_count: number }>(`/authoring/datasets/${encodeURIComponent(datasetId)}/formal-releases`, { method: 'POST', body: JSON.stringify({ display_name: displayName, release_version: releaseVersion, actor }) }),
+  authoringPublicationPlan: (datasetId: string) => request<PublicationPlan>(`/authoring/datasets/${encodeURIComponent(datasetId)}/publication-plan`),
+  publishAuthoringFormalRelease: (datasetId: string, selection: PublicationRequest) =>
+    request<PublishedAuthoringRelease>(`/authoring/datasets/${encodeURIComponent(datasetId)}/formal-releases`, {
+      method: 'POST', body: JSON.stringify(selection),
+    }),
   archiveAuthoringDataset: (datasetId: string) => request<AuthoringDataset>(`/authoring/datasets/${encodeURIComponent(datasetId)}/archive`, { method: 'POST' }),
   deleteAuthoringDataset: (datasetId: string) => request<void>(`/authoring/datasets/${encodeURIComponent(datasetId)}`, { method: 'DELETE' }),
   evaluationDrafts: () => request<EvaluationDraft[]>('/product/evaluation-drafts'),

@@ -10,12 +10,12 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+
 from rag_eval.api import create_app
 from rag_eval.authoring.models import DiscoveryMethod
 from rag_eval.datasets.formal import FormalDatasetError
 from rag_eval.service import PlatformService
 from rag_eval.storage.layout import PlatformPaths
-
 from tests.rag_eval_platform.test_authoring import mini_docx, verified_quality_decision
 
 
@@ -132,10 +132,21 @@ def _publication(dataset_id):
     }
 
 
+def _confirmed(client, dataset_id):
+    url, request = _publication(dataset_id)
+    plan = client.get(f"/api/v1/authoring/datasets/{dataset_id}/publication-plan")
+    assert plan.status_code == 200, plan.text
+    return url, {
+        **request,
+        "case_ids": plan.json()["eligible_case_ids"],
+        "selection_digest": plan.json()["selection_digest"],
+    }
+
+
 def test_publish_replay_has_one_release_and_no_self_parent(tmp_path: Path) -> None:
     platform, client, dataset_id, target = _start(tmp_path)
     case_id = _approve(platform, client, dataset_id, target)
-    url, request = _publication(dataset_id)
+    url, request = _confirmed(client, dataset_id)
     first = client.post(url, json=request)
     assert first.status_code == 201, first.text
     restored, after = _open(tmp_path)
@@ -156,7 +167,7 @@ def test_publication_rejects_a_changed_selection_after_snapshot_fault(
 ) -> None:
     platform, client, dataset_id, target = _start(tmp_path)
     first_case = _approve(platform, client, dataset_id, target)
-    url, request = _publication(dataset_id)
+    url, request = _confirmed(client, dataset_id)
     with monkeypatch.context() as fault:
         _interrupt_rename(fault, lambda p: p.parent.name == "source-snapshots")
         with pytest.raises(OSError, match="interrupted"):
@@ -170,7 +181,9 @@ def test_publication_rejects_a_changed_selection_after_snapshot_fault(
     assert conflict.status_code == 409, conflict.text
     assert restored.formal_datasets.releases.list(include_removed=True) == []
     assert restored.authoring.get(dataset_id).state.value == "approved"
-    published = after.post(url, json={**request, "release_version": "2.0"})
+    _, refreshed = _confirmed(after, dataset_id)
+    assert after.post(url, json=refreshed).status_code == 409
+    published = after.post(url, json={**refreshed, "release_version": "2.0"})
     assert published.status_code == 201, published.text
     formal = restored.formal_datasets
     (release,) = formal.releases.list()
@@ -194,7 +207,7 @@ def test_frozen_version_rejects_changed_inputs_before_another_snapshot(
 ) -> None:
     platform, client, dataset_id, target = _start(tmp_path)
     _approve(platform, client, dataset_id, target)
-    url, request = _publication(dataset_id)
+    url, request = _confirmed(client, dataset_id)
     with monkeypatch.context() as fault:
         _interrupt_rename(fault, lambda p: p.parent.name == "releases")
         with pytest.raises(OSError, match="interrupted"):
@@ -226,7 +239,7 @@ def test_retry_after_freeze_snapshot_catalog_or_response_loss(
 ) -> None:
     platform, client, dataset_id, target = _start(tmp_path)
     case_id = _approve(platform, client, dataset_id, target)
-    url, request = _publication(dataset_id)
+    url, request = _confirmed(client, dataset_id)
     releases = platform.formal_datasets.releases
     workspace = platform.authoring.store.workspace(dataset_id)
     replace = os.replace
@@ -294,7 +307,7 @@ def test_publication_verifies_staged_source_before_install(
 ) -> None:
     platform, client, dataset_id, target = _start(tmp_path)
     _approve(platform, client, dataset_id, target)
-    url, request = _publication(dataset_id)
+    url, request = _confirmed(client, dataset_id)
     replace = os.replace
 
     def corrupt_staged_docx(src, dest):
@@ -317,7 +330,7 @@ def test_committed_replay_checks_originals_without_rewriting_snapshots(
 ) -> None:
     platform, client, dataset_id, target = _start(tmp_path)
     _approve(platform, client, dataset_id, target)
-    url, request = _publication(dataset_id)
+    url, request = _confirmed(client, dataset_id)
     first = client.post(url, json=request)
     assert first.status_code == 201, first.text
     with monkeypatch.context() as fault:
@@ -342,7 +355,7 @@ def test_hard_exit_at_catalog_boundary_recovers_only_its_own_files(
 ) -> None:
     platform, client, dataset_id, target = _start(tmp_path)
     _approve(platform, client, dataset_id, target)
-    url, request = _publication(dataset_id)
+    url, request = _confirmed(client, dataset_id)
     other = platform.formal_datasets.releases.root / "source-snapshots" / "other.docx"
     other.parent.mkdir()
     other.write_bytes(b"belongs to another publisher")
@@ -399,7 +412,7 @@ def test_published_archive_listing_and_deletion_leave_release_intact(
 ) -> None:
     platform, client, dataset_id, target = _start(tmp_path)
     _approve(platform, client, dataset_id, target)
-    url, request = _publication(dataset_id)
+    url, request = _confirmed(client, dataset_id)
     release_id = client.post(url, json=request).json()["release_id"]
     root = f"/api/v1/authoring/datasets/{dataset_id}"
     formal = platform.formal_datasets

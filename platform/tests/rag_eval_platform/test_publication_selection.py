@@ -47,8 +47,7 @@ def test_superseded_approval_requires_an_explicit_verified_selection(
     assert {item["case_id"] for item in approved} == {old_case, new_case}
     history = platform.formal_datasets.ledger.case_history(dataset_id, old_case)
     implicit = client.post(url, json=request)
-    assert implicit.status_code == 409, implicit.text
-    assert old_case in implicit.json()["detail"]
+    assert implicit.status_code == 422, implicit.text
     plan = client.get(f"{root}/publication-plan").json()
     members = {item["case_id"]: item for item in plan["members"]}
     assert plan["eligible_case_ids"] == [new_case]
@@ -135,7 +134,12 @@ def test_excluding_superseded_cases_keeps_earlier_frozen_release_and_pins(
     pending = client.get(plan_url).json()
     assert pending["members"][0]["replacement_case_ids"] == []
     assert pending["eligible_case_ids"] == []
-    assert client.post(url, json=request).status_code == 409
+    rejected = client.post(
+        url,
+        json={**request, "case_ids": [old_case], "selection_digest": pending["selection_digest"]},
+    )
+    assert rejected.status_code == 409
+    assert old_case in rejected.json()["detail"] and "superseded" in rejected.json()["detail"]
     assert formal.releases.get(original.release_id) == original
     assert formal.resolve_native_benchmark(original.release_id) == before
 
@@ -151,8 +155,26 @@ def test_approval_selection_refuses_partial_unknown_empty_or_duplicate_requests(
         {"case_ids": [new_case]},
         {"selection_digest": digest},
         {"selection_digest": digest, "case_ids": []},
+    ):
+        result = client.post(url, json={**request, **invalid})
+        assert result.status_code == 422, result.text
+    for invalid in (
         {"selection_digest": digest, "case_ids": [new_case, new_case]},
         {"selection_digest": digest, "case_ids": ["other"]},
     ):
         result = client.post(url, json={**request, **invalid})
         assert result.status_code == 409, result.text
+
+
+def test_publish_requires_confirmed_members_even_when_all_are_current(
+    tmp_path: Path,
+) -> None:
+    platform, client, dataset_id, target = _start(tmp_path)
+    _approve(platform, client, dataset_id, target)
+    url, request = _publication(dataset_id)
+    missing = client.post(url, json=request)
+    assert missing.status_code == 422, missing.text
+    assert {failure["loc"][-1] for failure in missing.json()["detail"]} == {
+        "selection_digest", "case_ids"
+    }
+    assert not platform.formal_datasets.releases.list(include_removed=True)

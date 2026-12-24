@@ -19,6 +19,7 @@ import {
 } from 'lucide-react'
 import { api, ApiRequestError } from '../api'
 import { HumanReviewPanel } from './HumanReviewPanel'
+import { PublicationPanel } from './PublicationPanel'
 import { useCandidateReviews } from './useCandidateReviews'
 import {
   authoringJobProgressLabel,
@@ -102,13 +103,6 @@ type AuthoringWorkspaceSnapshot = {
 // complete. The server remains the source of truth and refreshes it below.
 const authoringWorkspaceSnapshots = new Map<string, AuthoringWorkspaceSnapshot>()
 
-// Formal validation keeps reviewer approval separate from the actor that
-// freezes a release.  The direct local flow has no release-manager field, so
-// use a stable local release-manager identity rather than reusing the
-// reviewer value and turning every approved Case/Gold into a self-approval
-// after it is frozen.
-const localReleaseManager = 'local-release-manager'
-
 export function distinctAcceptedAnswers(answer: Pick<FormalCaseContent['gold']['answer'], 'canonical' | 'accepted_values'>): string[] {
   const canonicalValues = Array.isArray(answer.canonical)
     ? answer.canonical
@@ -186,6 +180,12 @@ export function ProductDatasetsPage({ formalDatasets, refresh, authoringDatasets
     setResumedAuthoringDataset(null)
     setAuthoringDirty(false)
     setAuthoringJobActive(false)
+  }
+  const showPublishedRelease = async (count: number) => {
+    closeCreation(true)
+    setMessage(t('product.authoring.published', { count }))
+    try { await refreshAll() }
+    catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
   }
   useEffect(() => {
     setNavigationGuard(creationOpen && authoringDirty ? t('product.datasets.closeDirtyConfirm') : null)
@@ -493,7 +493,7 @@ export function ProductDatasetsPage({ formalDatasets, refresh, authoringDatasets
       onClose={() => closeCreation()}
     >
       <div className="creation-flow">
-        <DocumentAuthoring initialDataset={resumedAuthoringDataset} authoritativeDataset={resumedAuthoringDataset ? authoringDatasets.find((item) => item.authoring_dataset_id === resumedAuthoringDataset.authoring_dataset_id) ?? null : null} jobSnapshots={authoringJobs} onDirtyChange={setAuthoringDirty} onJobActiveChange={setAuthoringJobActive} onJobsObserved={observeAuthoringJobs} onForegroundDatasetChange={setForegroundAuthoringDataset} onChanged={handleAuthoringChanged} onRegistered={async () => { setAuthoringDirty(false); await refreshAll(); closeCreation(true) }} />
+        <DocumentAuthoring initialDataset={resumedAuthoringDataset} authoritativeDataset={resumedAuthoringDataset ? authoringDatasets.find((item) => item.authoring_dataset_id === resumedAuthoringDataset.authoring_dataset_id) ?? null : null} jobSnapshots={authoringJobs} onDirtyChange={setAuthoringDirty} onJobActiveChange={setAuthoringJobActive} onJobsObserved={observeAuthoringJobs} onForegroundDatasetChange={setForegroundAuthoringDataset} onChanged={handleAuthoringChanged} onRegistered={showPublishedRelease} />
       </div>
     </Modal>}
     {selectedRelease && <Modal className="formal-release-modal" title={t('product.datasets.formalDatasetTitle', { version: selectedRelease.version })} closeLabel={t('product.datasets.detailModalClose')} onClose={closeFormalRelease}>{indexLoading && <div className="formal-loading"><span className="loading__bar" /><p>{t('product.datasets.loadingDetails')}</p></div>}{formalError && <ErrorBanner message={formalError} />}{documentCase && documentView && <FormalDocumentViewer view={documentView} evidenceIds={documentEvidenceIds} highlightGroups={documentHighlightGroups} onBack={backToQuestions} sourceUrl={api.formalDatasetSourceUrl(selectedRelease.release_id)} nativeUrl={api.formalDatasetNativeDocumentUrl(selectedRelease.release_id)} />}{documentCase && !documentView && documentLoading && <div className="formal-loading"><span className="loading__bar" /><p>{t('product.datasets.loadingDocument')}</p></div>}{documentCase && !documentView && documentError && <div className="formal-document-error"><ErrorBanner message={documentError} /><Button variant="quiet" onClick={backToQuestions}>{t('product.datasets.backToQuestions')}</Button></div>}{formalCaseIndex && !documentCase && <FormalReleaseDetails index={formalCaseIndex} selectedCase={selectedFormalCase} loading={caseLoading} error={formalCaseError} onSelect={(item) => void selectFormalCase(selectedRelease.release_id, item)} onViewDocument={openFormalDocument} />}</Modal>}
@@ -547,7 +547,7 @@ function AuthoringSourcePreview({ preview, loading }: { preview?: AuthoringTarge
 }
 
 function DocumentAuthoring({ onRegistered, onChanged, onDirtyChange, onJobActiveChange, onJobsObserved, onForegroundDatasetChange, initialDataset = null, authoritativeDataset = null, jobSnapshots = {} }: {
-  onRegistered: () => Promise<void>
+  onRegistered: (count: number) => Promise<void>
   onChanged?: () => Promise<void>
   onDirtyChange?: (dirty: boolean) => void
   onJobActiveChange?: (active: boolean) => void
@@ -1467,20 +1467,6 @@ function DocumentAuthoring({ onRegistered, onChanged, onDirtyChange, onJobActive
     setDocumentLoading(false)
     setDocumentError('')
   }
-  const publishFormalRelease = async () => {
-    if (!dataset || !reviewer.trim()) return
-    setBusy(true); setError('')
-    try {
-      if (anyAuthoringJobActive) return
-      await api.publishAuthoringFormalRelease(dataset.authoring_dataset_id, releaseName, releaseVersion, localReleaseManager)
-      setMessage(t('product.authoring.published'))
-      await onRegistered()
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause))
-    } finally {
-      setBusy(false)
-    }
-  }
   const sourceSummary = (target: AuthoringTarget) => {
     const preview = targetPreviews[target.target_id]
     const source = preview?.source.find((item) => item.text.trim()) ?? preview?.source[0]
@@ -1519,7 +1505,11 @@ function DocumentAuthoring({ onRegistered, onChanged, onDirtyChange, onJobActive
   const rejectedCount = currentTargets.filter((target) => target.admission_state === 'REJECTED').length
   const legacyTargetCount = targets.filter((target) => target.migration_required || !target.primary_object_ids.length || !target.target_revision_digest).length
   const analysisProgress = analysisJob?.progress_percent ?? (analysisJob?.total_records && analysisJob.processed_records !== undefined ? Math.round(analysisJob.processed_records / analysisJob.total_records * 100) : null)
-  const hasApprovedCandidate = candidates.some((candidate) => candidate.state === 'approved')
+  const approvedRevisions = useMemo(() => candidates.filter(candidate => candidate.state === 'approved').map(candidate => {
+    const target = targetById.get(candidate.target_id)
+    return [candidate.candidate_id, candidate.version, candidate.target_id, target?.target_revision_digest,
+      target?.superseded_by_target_id, target?.generation_eligible]
+  }), [candidates, targetById])
   if (documentOpen) {
     return <div className="docx-authoring-panel docx-authoring-panel--reader">
       {authoringDocument && dataset && <FormalDocumentViewer view={authoringDocument} evidenceIds={documentEvidenceIds} highlightGroups={documentHighlightGroups} onBack={closeAuthoringDocument} sourceUrl={api.authoringSourceUrl(dataset.authoring_dataset_id)} nativeUrl={api.authoringNativeDocumentUrl(dataset.authoring_dataset_id)} />}
@@ -1673,7 +1663,14 @@ function DocumentAuthoring({ onRegistered, onChanged, onDirtyChange, onJobActive
         </article>
       })}</div>
     </section>}
-    {hasApprovedCandidate && <section className="publication-panel publication-panel--direct"><header><div><h4>{t('product.authoring.publishTitle')}</h4><small>{t('product.authoring.publishHint')}</small></div><ShieldCheck size={19} /></header><div className="publication-controls publication-controls--direct"><label className="publication-version"><span>{t('product.authoring.datasetName')}</span><input value={releaseName} onChange={(event) => setReleaseName(event.target.value)} placeholder={dataset?.source.original_filename.replace(/\.docx$/i, '') || t('product.authoring.datasetName')} /></label><label className="publication-version"><span>{t('product.authoring.version')}</span><input value={releaseVersion} onChange={(event) => setReleaseVersion(event.target.value)} placeholder="1.0.0" /></label><Button variant="primary" disabled={busy || anyAuthoringJobActive || !reviewer.trim() || !releaseName.trim() || !releaseVersion.trim()} onClick={() => void publishFormalRelease()}><ShieldCheck size={15} />{t('product.authoring.publish')}</Button></div></section>}
+    {dataset && approvedRevisions.length > 0 && <PublicationPanel
+      key={JSON.stringify([dataset.authoring_dataset_id, approvedRevisions])}
+      datasetId={dataset.authoring_dataset_id}
+      name={releaseName} version={releaseVersion}
+      onNameChange={setReleaseName} onVersionChange={setReleaseVersion}
+      disabled={busy || anyAuthoringJobActive || !reviewer.trim()}
+      onBusy={setBusy} onRegistered={onRegistered}
+    />}
     {message && <p className="product-message"><CheckCircle2 size={15} /> {message}</p>}
     {error && <ErrorBanner message={error} />}
   </div>

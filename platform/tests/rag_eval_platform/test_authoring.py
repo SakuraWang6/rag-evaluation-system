@@ -1505,9 +1505,12 @@ def test_authoring_api_publishes_and_removes_formal_catalog_version_without_eras
         },
     ).json()["state"] == "approved"
 
+    plan = client.get(f"/api/v1/authoring/datasets/{dataset_id}/publication-plan").json()
     published = client.post(
         f"/api/v1/authoring/datasets/{dataset_id}/formal-releases",
         json={
+            "case_ids": plan["eligible_case_ids"],
+            "selection_digest": plan["selection_digest"],
             "display_name": "网络安全测评",
             "release_version": "1.0.0",
             "actor": "release-manager",
@@ -1532,6 +1535,8 @@ def test_authoring_api_publishes_and_removes_formal_catalog_version_without_eras
     replay = client.post(
         f"/api/v1/authoring/datasets/{dataset_id}/formal-releases",
         json={
+            "case_ids": plan["eligible_case_ids"],
+            "selection_digest": plan["selection_digest"],
             "display_name": "网络安全测评",
             "release_version": "1.0.0",
             "actor": "release-manager",
