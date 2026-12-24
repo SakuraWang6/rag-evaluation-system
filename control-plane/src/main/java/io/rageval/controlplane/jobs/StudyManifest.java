@@ -13,7 +13,6 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
@@ -25,16 +24,16 @@ import org.springframework.stereotype.Component;
 @Component
 class StudyManifest {
     private final JobStore store;
-    private final JobAdmission admission;
+    private final StudyMatrix matrix;
     private final PythonClient python;
     private final StudyQualification qualification;
     private final SuiteCatalog catalog;
 
-    StudyManifest(JobStore store, JobAdmission admission, PythonClient python, StudyQualification qualification,
+    StudyManifest(JobStore store, StudyMatrix matrix, PythonClient python, StudyQualification qualification,
                   SuiteCatalog catalog) {
         this.catalog = catalog;
         this.store = store;
-        this.admission = admission;
+        this.matrix = matrix;
         this.python = python;
         this.qualification = qualification;
     }
@@ -59,9 +58,7 @@ class StudyManifest {
         require(!analysis.has("protocol"), 422, "INVALID_ANALYSIS");
         ((ObjectNode) analysis).set("protocol", protocol.definition());
         protocol.validateAnalysis(analysis);
-        require(execution.size() == 4 && execution.path("share_index").isBoolean()
-                && execution.path("allowed_models").isArray() && execution.hasNonNull("concurrency")
-                && execution.path("failure_policy").isTextual(), 422, "INVALID_POLICY");
+        StudyMatrix.checkExecution(execution);
         Set<String> codes = new TreeSet<>();
         for (var code : request.get("arm_codes")) {
             require(code.isTextual() && protocol.supports(code.asText()) && codes.add(code.asText()),
@@ -80,7 +77,6 @@ class StudyManifest {
         for (JsonNode value : request.get("suite_ids")) {
             require(selected.add(uuid(value.asText())), 422, "DUPLICATE_SUITE");
         }
-        long queries = 0, preparations = 0;
         for (UUID suite : selected) {
             var row = selectedBatch(suite, batches);
             UUID batch = (UUID) row.get("batch_id");
@@ -112,14 +108,7 @@ class StudyManifest {
                 var choices = byMember.get(member);
                 require(choices != null && choices.keySet().equals(codes), 409, "INCOMPLETE_MATRIX");
                 var baseline = choices.get(pair.getFirst());
-                protocol.validatePair(baseline, choices.get(pair.getLast()));
-                var scope = baseline.path("primary_scope");
-                var count = scope.path("answerable_cases");
-                require(scope.size() == 2 && count.isInt() && count.intValue() >= 0
-                        && count.intValue() <= baseline.path("case_ids").size()
-                        && scope.path("scope_digest").asText().matches("sha256:[0-9a-f]{64}"),
-                        409, "INVALID_PRIMARY_SCOPE");
-                if (count.intValue() > 0) {
+                if (StudyQualification.answerableCases(baseline) > 0) {
                     primaryFamilies++;
                 }
                 for (String code : codes) {
@@ -127,39 +116,20 @@ class StudyManifest {
                     var config = digest(plan, "config_digest");
                     require(!configs.has(code) || configs.get(code).asText().equals(config), 409, "CONFIG_DRIFT");
                     configs.put(code, config);
-                    for (String key : List.of("seed", "repetitions", "case_ids", "primary_scope", "formal_latency", "warmup_queries")) {
-                        require(baseline.path(key).equals(plan.path(key)), 409, "UNPAIRED_PLAN");
-                    }
                     var item = plans.addObject().put("suite_id", suite.toString()).put("member_id", member.toString())
                             .put("batch_id", batch.toString()).put("arm_code", code);
                     item.set("expected", plan);
-                    var policy = item.putObject("policy");
-                    for (String key : List.of("concurrency", "failure_policy", "allowed_models")) {
-                        policy.set(key, execution.get(key));
-                    }
-                    policy.set("formal_latency", plan.get("formal_latency"));
-                    policy.set("warmup_queries", plan.get("warmup_queries"));
-                    if (execution.get("share_index").asBoolean() && pair.contains(code)) {
-                        policy.putObject("index_snapshot").put("group_id", member.toString())
-                                .putArray("experiment_ids").add(field(choices.get(pair.getFirst()), "experiment_id"))
-                                .add(field(choices.get(pair.getLast()), "experiment_id"));
-                    } else if (plan.path("research").path("synthetic").asBoolean(false)) {
-                        policy.putObject("index_snapshot").put("group_id", member + ":" + code)
-                                .putArray("experiment_ids").add(field(plan, "experiment_id"));
-                    }
-                    queries += admission.validate(plan, policy);
-                    preparations += plan.get("repetitions").asInt();
+                    item.set("policy", StudyMatrix.policy(execution, protocol, member.toString(), code, choices));
                 }
             }
             frozen.put("primary_family_count", primaryFamilies)
                     .put("refusal_only_family_count", members.size() - primaryFamilies);
         }
-        var identities = new HashSet<String>();
-        configs.forEach(value -> require(identities.add(value.asText()), 409, "DUPLICATE_CONFIGURATION"));
-        ReportCapacity.check(manifest);
-        qualification.qualify(manifest);
-        StudyComparison.project(manifest);
-        return manifest.put("queries", queries).put("prepare_upper_bound", preparations);
+        var checked = matrix.check(manifest, protocol);
+        manifest.put("classification", checked.classification()).put("queries", checked.queries())
+                .put("prepare_upper_bound", checked.preparations());
+        qualification.verifyRoutes(manifest);
+        return manifest;
     }
 
     private Map<String, Object> selectedBatch(UUID suite, JsonNode batches) {
@@ -178,10 +148,7 @@ class StudyManifest {
     }
 
     void revalidate(JsonNode manifest) {
-        StudyProtocol.frozen(manifest.required("analysis"));
-        ReportCapacity.check(manifest);
-        StudyQualification.verifyHoldout(manifest);
-        StudyComparison.project(manifest);
+        matrix.validateFrozen(manifest);
         qualification.verifyRoutes(manifest);
         try {
             var suiteDigests = new ArrayList<String>();

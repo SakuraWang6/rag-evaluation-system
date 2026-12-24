@@ -13,22 +13,47 @@ import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
 import org.springframework.stereotype.Component;
+import org.springframework.util.ConcurrentLruCache;
 
 /** Read only the public projection. Never serialize an internal job, registration or raw event. */
 @Component
 class ProgressStore {
     private final JobStore store;
     private final ServiceTokens tokens;
+    private final StudyMatrix matrix;
+    // Each poll still checks ownership, decision, grants and progress in one fresh snapshot.
+    // eval_studies is immutable and freeze_manifest enforces an identical registration.
+    private final ConcurrentLruCache<UUID, FrozenProgress> frozen = new ConcurrentLruCache<>(512, this::frozenProgress);
 
-    ProgressStore(JobStore store, ServiceTokens tokens) {
+    ProgressStore(JobStore store, ServiceTokens tokens, StudyMatrix matrix) {
         this.store = store;
         this.tokens = tokens;
+        this.matrix = matrix;
     }
 
     record Target(UUID id, boolean run, String disclosure, String report) {
         String action() {
             return run ? "run.events" : "study.events";
         }
+    }
+
+    private record OwnerProgress(StudyApproval approval, String scope, long seq, ObjectNode body) {}
+
+    private record FrozenProgress(long total, String conflict) {}
+
+    private FrozenProgress frozenProgress(UUID study) {
+        return store.jdbc.queryForObject("""
+                SELECT manifest,preview_digest FROM eval_studies WHERE study_id=?
+                """, (rs, n) -> {
+            var manifest = store.json(rs.getString("manifest"));
+            require(StudyManifest.fingerprint(manifest).equals(rs.getString("preview_digest")), 409, "PREVIEW_DRIFT");
+            // Avoid the view's unconditional bigint cast on historical JSON, and
+            // avoid fetching that entire JSONB value for every SSE heartbeat.
+            var conflict = matrix.forRead(manifest).path("conflict").textValue();
+            long total = conflict == null ? manifest.required("queries").longValue()
+                    : ReportCapacity.historicalQueries(manifest);
+            return new FrozenProgress(total, conflict);
+        }, study);
     }
 
     record Snapshot(String scope, long seq, ObjectNode body) {
@@ -63,12 +88,13 @@ class ProgressStore {
                     """, (rs, n) -> {
                 boolean dev = rs.getBoolean("dev");
                 String scope = scope(actor, rs.getString("study_id"), target, target.disclosure());
-                var body = fields(rs, dev ? "DEV" : "DISCLOSED").put("run_id", id.toString().replace("-", ""));
+                var body = fields(rs, dev ? "DEV" : "DISCLOSED").put("total", rs.getLong("total"))
+                        .put("run_id", id.toString().replace("-", ""));
                 // Disclosed runs are verified and terminal. No pre-disclosure timeline is available.
                 return snapshot(scope, dev ? rs.getLong("seq") : 1, body);
             }, id, actor, target.disclosure(), target.report(), actor, target.disclosure(), target.report());
         } else {
-            rows = store.jdbc.query(StudyApproval.OWNER_PROGRESS + """
+            var owners = store.jdbc.query(StudyApproval.OWNER_PROGRESS + """
                     SELECT p.*, COALESCE(c.progress_seq,0) AS seq,
                        (SELECT d.disclosure_id FROM active_disclosures d
                         WHERE d.study_id=p.study_id AND d.subject_id=p.owner_id
@@ -86,9 +112,15 @@ class ProgressStore {
                 if (rs.getString("status").startsWith("STOPPED")) {
                     body.put("cancellation", rs.getString("status"));
                 }
-                return snapshot(scope(actor, id.toString(), target, disclosure),
-                        rs.getLong("seq") + approval.revision(), approval.describe(body));
+                return new OwnerProgress(approval,
+                        scope(actor, id.toString(), target, disclosure), rs.getLong("seq") + approval.revision(), body);
             }, id, actor);
+            require(!owners.isEmpty(), subscription ? 403 : 404, subscription ? "PROGRESS_FORBIDDEN" : "STUDY_NOT_FOUND");
+            var owner = owners.getFirst();
+            // Finish the aggregate query before a cache miss can need another connection on SSE.
+            var plan = frozen.get(id);
+            owner.body().put("total", plan.total());
+            return snapshot(owner.scope(), owner.seq(), owner.approval().describe(owner.body(), plan.conflict()));
         }
         require(!rows.isEmpty(), 403, "PROGRESS_FORBIDDEN");
         return rows.getFirst();
@@ -101,7 +133,7 @@ class ProgressStore {
 
     private ObjectNode fields(ResultSet rs, String visibility) throws SQLException {
         return store.mapper.createObjectNode().put("schema_version", 1).put("visibility", visibility)
-                .put("completed", rs.getLong("completed")).put("total", rs.getLong("total"))
+                .put("completed", rs.getLong("completed"))
                 .put("status", rs.getString("status"));
     }
 
@@ -140,7 +172,8 @@ class ProgressStore {
                 FROM run_events WHERE job_id=? AND visibility='DEV' AND seq>? AND seq<=?
                 ORDER BY seq LIMIT ?
                 """, (rs, n) -> {
-            var body = fields(rs, "DEV").put("run_id", high.body().required("run_id").asText())
+            var body = fields(rs, "DEV").put("total", rs.getLong("total"))
+                    .put("run_id", high.body().required("run_id").asText())
                     .put("transition", rs.getString("event_type"));
             if (rs.getString("case_id") != null) {
                 body.put("case_id", rs.getString("case_id")).put("repetition", rs.getInt("repetition"));

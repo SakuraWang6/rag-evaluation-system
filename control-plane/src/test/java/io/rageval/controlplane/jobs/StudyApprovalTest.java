@@ -18,7 +18,7 @@ class StudyApprovalTest {
     @EnumSource(State.class)
     void onlyApprovalCanExposeTheDeadlineBeforeStart(State state) {
         var approval = new StudyApproval(state, "PENDING", DEADLINE);
-        var safe = approval.describe(JsonNodeFactory.instance.objectNode());
+        var safe = approval.describe(JsonNodeFactory.instance.objectNode(), null);
         assertThat(safe.required("approval_status").asText()).isEqualTo(state.name());
         assertThat(safe.required("can_start").booleanValue()).isEqualTo(state == State.APPROVED);
         assertThat(safe.has("start_before")).isEqualTo(state == State.APPROVED);
@@ -31,12 +31,26 @@ class StudyApprovalTest {
             "STOPPED_PENDING_REVIEW", "COMPLETED", "FAILED"})
     void anExistingBatchOrCancellationNeverLooksStartable(String status) {
         var approval = new StudyApproval(State.APPROVED, status, DEADLINE);
-        assertThat(approval.canStart()).isFalse();
-        assertThat(approval.describe(JsonNodeFactory.instance.objectNode()).has("start_before")).isFalse();
+        assertThat(approval.requiresPlanCheck()).isFalse();
+        var result = approval.describe(JsonNodeFactory.instance.objectNode(), "PROTOCOL_DRIFT");
+        assertThat(result.path("can_start").booleanValue()).isFalse();
+        assertThat(result.has("start_before")).isFalse();
+        assertThat(result.has("start_conflict")).isFalse();
     }
 
     @Test
     void approvalWithoutADeadlineCannotStart() {
-        assertThat(new StudyApproval(State.APPROVED, "PENDING", null).canStart()).isFalse();
+        assertThat(new StudyApproval(State.APPROVED, "PENDING", null).requiresPlanCheck()).isFalse();
+    }
+
+    @Test
+    void anApprovedConflictDoesNotExposeADeadlineOrChangeTheDecision() {
+        var approval = new StudyApproval(State.APPROVED, "PENDING", DEADLINE);
+        var result = approval.describe(JsonNodeFactory.instance.objectNode(), "INVALID_INFERENCE_PLAN");
+        assertThat(result.required("approval_status").asText()).isEqualTo("APPROVED");
+        assertThat(result.required("can_start").booleanValue()).isFalse();
+        assertThat(result.required("start_conflict").asText()).isEqualTo("INVALID_INFERENCE_PLAN");
+        assertThat(result.has("start_before")).isFalse();
+        assertThat(approval.subscriptionAllowed()).isTrue();
     }
 }

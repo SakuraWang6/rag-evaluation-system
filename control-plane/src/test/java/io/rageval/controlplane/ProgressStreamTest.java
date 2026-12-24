@@ -4,16 +4,22 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.BooleanNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.micrometer.core.instrument.MeterRegistry;
+import io.rageval.controlplane.gateway.CanonicalJson;
 import java.io.IOException;
+import java.security.MessageDigest;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -24,6 +30,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.system.CapturedOutput;
@@ -31,6 +38,7 @@ import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
+import org.springframework.transaction.support.TransactionTemplate;
 
 @Timeout(50)
 @TestPropertySource(properties = {"jobs.progress-poll-ms=100", "jobs.progress-heartbeat-ms=250",
@@ -44,6 +52,7 @@ class ProgressStreamTest extends GovernanceSupport {
     private final OkHttpClient http = new OkHttpClient.Builder().readTimeout(Duration.ofSeconds(6)).build();
     @MockitoSpyBean StringRedisTemplate hints;
     @Autowired MeterRegistry metrics;
+    @Autowired TransactionTemplate transactions;
 
     private Response open(String path, Map<String, String> headers) throws IOException {
         var request = new Request.Builder().url("http://127.0.0.1:" + port + path).header("Accept", "text/event-stream");
@@ -195,6 +204,230 @@ class ProgressStreamTest extends GovernanceSupport {
             assertThat(outsider.code()).isEqualTo(403);
             assertThat(anonymous.code()).isEqualTo(401);
         }
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "inference,INVALID_INFERENCE_PLAN,422", "protocol,PROTOCOL_DRIFT,409",
+            "query,UNSUPPORTED_REGISTRATION,409", "families,INVALID_PRIMARY_SCOPE,409", "cases,INVALID_PRIMARY_SCOPE,409",
+            "absentPolicy,INVALID_POLICY,422", "missingCaseIds,INVALID_PLAN,422", "noShare,INVALID_POLICY,422",
+            "swapped,INVALID_PRIMARY_SCOPE,409", "otherRules,INFERENCE_FAMILY_MISMATCH,422",
+            "crossArm,UNPAIRED_PLAN,409", "changedQuery,UNPAIRED_PLAN,409", "privatePolicy,INVALID_POLICY,422",
+            "mixed,MATERIAL_KIND_MISMATCH,409", "policyDrift,INVALID_POLICY,422", "sharing,INVALID_POLICY,422",
+            "missingArm,INCOMPLETE_MATRIX,409", "queryTotal,CONFIG_DRIFT,409", "malformedTotal,CONFIG_DRIFT,409",
+            "classification,CONFIG_DRIFT,409", "missingPlanRef,INVALID_REQUEST,422",
+            "binding,SUITE_BINDING_DRIFT,409", "batch,SUITE_BINDING_DRIFT,409",
+            "duplicateReference,INVALID_PLAN_REFERENCE,422", "hugeTotal,CONFIG_DRIFT,409",
+            "negativeTotal,CONFIG_DRIFT,409", "overTotal,CONFIG_DRIFT,409",
+            "policyMismatch,INVALID_POLICY,422", "nullAnalysis,INVALID_POLICY,422",
+            "missingSharedMetric,INVALID_ANALYSIS,422", "tooManyFamilies,REPORT_CAPACITY_EXCEEDED,422"
+    })
+    void aHistoricalDecisionRemainsVisibleButCannotAuthorizeAnIncompatiblePlan(
+            String legacy, String failure, int status) throws Exception {
+        String digest = historicalApproval(legacy);
+        String code = switch (failure) {
+            case "INVALID_PLAN", "INVALID_POLICY", "UNPAIRED_PLAN", "MATERIAL_KIND_MISMATCH",
+                    "INVALID_REQUEST", "SUITE_BINDING_DRIFT", "INVALID_PLAN_REFERENCE" -> "UNSUPPORTED_REGISTRATION";
+            default -> failure;
+        };
+        clearInvocations(stubPython);
+        String path = API + "studies/" + study;
+        // Open the stream first, with no preceding preview to prime the local plan check.
+        JsonNode progress;
+        try (var stream = open(path + "/events", headers(OWNER, ROLE))) {
+            assertThat(stream.code()).isEqualTo(200);
+            progress = next(stream).payload();
+            assertThat(progress.required("total").longValue()).isBetween(0L, 120_000L);
+            if (legacy.endsWith("Total")) {
+                assertThat(progress.required("total").longValue()).isZero();
+            }
+            assertThat(snapshot(path)).isEqualTo(progress);
+            assertThat(stream.body().source().readUtf8Line()).isEqualTo(":heartbeat");
+        }
+        var preview = snapshot(path + "/preview");
+        assertThat(preview.at("/comparison/conflict").asText()).isEqualTo(code);
+        assertThat(preview.has("analysis")).isFalse();
+        assertThat(preview.has("execution_policy")).isFalse();
+        var review = exchange("GET", API + "registrations/" + registration, null, headers("reviewer", "approver"));
+        assertThat(review.status()).isEqualTo(200);
+        assertThat(review.body().required("decision").asText()).isEqualTo("APPROVED");
+        assertThat(review.body().required("comparison")).isEqualTo(preview.required("comparison"));
+        assertThat(review.body().toString()).doesNotContain("legacy-private", "internal-note", "execution_policy");
+        for (var body : List.of(progress, preview)) {
+            assertThat(body.required("approval_status").asText()).isEqualTo("APPROVED");
+            assertThat(body.required("can_start")).isEqualTo(BooleanNode.FALSE);
+            assertThat(body.has("start_before")).isFalse();
+            assertThat(body.required("start_conflict").asText()).isEqualTo(code);
+            assertThat(body.toString()).doesNotContain("legacy-private", "internal-note", "reviewer",
+                    "registration_id", "grant_id", "member_id", "case_id", "evidence_coverage");
+        }
+        for (String route : List.of(path, path + "/preview", path + "/events")) {
+            var other = exchange("GET", route, null, headers("other", ROLE));
+            assertThat(other.status()).isIn(403, 404);
+            assertThat(other.body().toString()).doesNotContain(code, "APPROVED", "start_conflict");
+        }
+        var request = mapper.createObjectNode().put("registration_id", registration.toString())
+                .put("registration_digest", digest);
+        for (int i = 0; i < 2; i++) {
+            var start = write(OWNER, ROLE, path + "/start", request, "start");
+            assertThat(start.status()).isEqualTo(status);
+            assertThat(start.body().required("code").asText()).isEqualTo(failure);
+        }
+        assertThat(count("""
+                SELECT count(*) FROM audit_logs WHERE resource_id=? AND actor_id=? AND decision='ALLOW'
+                AND action IN ('study.progress','study.preview')
+                """, study, OWNER)).isEqualTo(2);
+        assertThat(count("""
+                SELECT count(*) FROM audit_logs WHERE resource_id=? AND action='study.start'
+                AND decision='DENY' AND reason_code=?
+                """, study, failure)).isEqualTo(2);
+        assertThat(snapshot(path)).isEqualTo(progress);
+        assertThat(snapshot(path + "/preview")).isEqualTo(preview);
+        assertThat(count("SELECT count(*) FROM eval_jobs")).isZero();
+        assertThat(count("SELECT count(*) FROM job_admissions")).isZero();
+        assertThat(count("SELECT count(*) FROM sealed_test_grants")).isOne();
+        assertThat(count("SELECT count(*) FROM registration_decisions WHERE decision='APPROVED'")).isOne();
+        assertThat(count("""
+                SELECT count(*) FROM experiment_registrations r JOIN eval_studies s USING(study_id)
+                WHERE r.registration_id=? AND s.manifest=r.manifest AND r.registration_digest=?
+                """, registration, digest)).isOne();
+        verifyNoInteractions(stubPython);
+    }
+
+    @Test
+    void dispatchUsesExactlyTheRegisteredAnalysisEvenWhenTheArmsAlreadyCarryIt() throws Exception {
+        String digest = historicalApproval("boundAnalysis");
+        String path = API + "studies/" + study;
+        clearInvocations(stubPython);
+        var progress = snapshot(path);
+        var preview = snapshot(path + "/preview");
+        for (var body : List.of(progress, preview)) {
+            assertThat(body.required("approval_status").asText()).isEqualTo("APPROVED");
+            assertThat(body.required("can_start")).isEqualTo(BooleanNode.TRUE);
+            assertThat(body.has("start_conflict")).isFalse();
+        }
+        assertThat(progress.required("total")).isEqualTo(preview.required("queries"));
+        verifyNoInteractions(stubPython);
+        var request = mapper.createObjectNode().put("registration_id", registration.toString())
+                .put("registration_digest", digest);
+        for (int i = 0; i < 2; i++) {
+            assertThat(write(OWNER, ROLE, path + "/start", request, "start").status()).isEqualTo(202);
+        }
+        assertThat(count("""
+                SELECT count(*) FROM eval_jobs j JOIN experiment_registrations r USING(registration_id)
+                WHERE r.registration_id=? AND r.registration_digest=?
+                AND j.execution_policy->'analysis'=r.manifest->'analysis'
+                AND r.manifest#>'{plans,0,policy,analysis}'=r.manifest->'analysis'
+                """, registration, digest)).isEqualTo(3);
+    }
+
+    // The current API rejects these shapes. Simulate a previously approved, unexpired
+    // publication in the disposable database, keeping all deferred constraints enabled.
+    private String historicalApproval(String legacy) throws Exception {
+        UUID suiteId = createSuite("papers", 1);
+        var created = write(OWNER, ROLE, API + "studies", studyBody(List.of(suiteId)), "create");
+        assertThat(created.status()).isEqualTo(201);
+        UUID original = UUID.fromString(created.body().required("study_id").asText());
+        var manifest = (ObjectNode) mapper.readTree(jdbc.queryForObject(
+                "SELECT manifest::text FROM eval_studies WHERE study_id=?", String.class, original));
+        manifest.put("study_id", study.toString());
+        switch (legacy) {
+            case "protocol" -> manifest.withObject("/analysis/protocol").put("treatment", "legacy-private");
+            case "query" -> manifest.withObject("/plans/0/expected").remove("retrieval_candidate_k");
+            case "families" -> manifest.withObject("/suites/0").remove("primary_family_count");
+            case "cases" -> manifest.withObject("/plans/0/expected").remove("primary_scope");
+            case "absentPolicy" -> manifest.withObject("/plans/0/policy").remove("warmup_queries");
+            case "missingCaseIds" -> manifest.withObject("/plans/0/expected").remove("case_ids");
+            case "noShare" -> manifest.withObject("/execution_policy").remove("share_index");
+            case "swapped" -> manifest.withObject("/suites/0").put("primary_family_count", 0)
+                    .put("refusal_only_family_count", 1);
+            case "otherRules" -> {
+                var rules = manifest.withObject("/analysis/inference/domains");
+                rules.set("finance", rules.remove("papers"));
+            }
+            case "crossArm" -> manifest.withObject("/plans/0/expected/primary_scope").put("answerable_cases", 0);
+            case "changedQuery" -> manifest.withObject("/plans/1/expected").put("retrieval_candidate_k", 21);
+            case "privatePolicy" -> manifest.withObject("/execution_policy").put("failure_policy", "legacy-private");
+            case "mixed" -> manifest.withObject("/suites/0").put("synthetic_source", false);
+            case "policyDrift" -> manifest.withObject("/plans/1/policy").put("failure_policy", "unavailable");
+            case "sharing" -> manifest.withObject("/plans/0/policy/index_snapshot").put("group_id", "legacy-private");
+            case "missingArm" -> manifest.withArray("plans").remove(2);
+            case "queryTotal" -> manifest.put("queries", 1);
+            case "malformedTotal" -> manifest.put("queries", "legacy-private");
+            case "hugeTotal" -> manifest.put("queries", 9_007_199_254_740_992L);
+            case "negativeTotal" -> manifest.put("queries", -1);
+            case "overTotal" -> manifest.put("queries", 120_001);
+            case "tooManyFamilies" -> manifest.withObject("/suites/0").put("family_count", 12_001)
+                    .put("primary_family_count", 12_001);
+            case "duplicateReference" -> {
+                String experiment = manifest.at("/plans/0/expected/experiment_id").asText();
+                manifest.withObject("/plans/2/expected").put("experiment_id", experiment);
+                manifest.withObject("/plans/2/policy/index_snapshot").putArray("experiment_ids").add(experiment);
+            }
+            case "boundAnalysis", "policyMismatch", "nullAnalysis", "missingSharedMetric" -> {
+                manifest.required("plans").forEach(item -> ((ObjectNode) item.required("policy"))
+                        .set("analysis", manifest.required("analysis").deepCopy()));
+                if (legacy.equals("policyMismatch")) {
+                    manifest.withObject("/plans/1/policy/analysis/inference").put("seed", 8019);
+                } else if (legacy.equals("nullAnalysis")) {
+                    manifest.withObject("/plans/1/policy").putNull("analysis");
+                } else if (legacy.equals("missingSharedMetric")) {
+                    manifest.withObject("/analysis").remove("primary_metric");
+                }
+            }
+            case "missingPlanRef" -> manifest.withObject("/plans/0/expected").remove("plan_ref");
+            case "binding" -> manifest.withObject("/plans/1/expected/suite_binding").put("arm_code", "legacy-private");
+            case "batch" -> manifest.withObject("/plans/2/expected/suite_binding").put("batch_digest", EVIDENCE);
+            case "classification" -> manifest.put("classification", "legacy-private");
+            case "inference" -> {
+                var rule = manifest.withObject("/analysis/inference/domains/papers");
+                rule.set("evidence_coverage", rule.remove("minimum_evidence_observation_rate"));
+                manifest.withObject("/suites/0").remove(List.of("primary_family_count", "refusal_only_family_count"));
+                manifest.required("plans").forEach(item -> {
+                    ((ObjectNode) item.required("expected")).remove("primary_scope");
+                    ((ObjectNode) item.required("policy")).set("analysis", manifest.required("analysis"));
+                });
+            }
+            default -> throw new AssertionError(legacy);
+        }
+        String digest = "sha256:" + HexFormat.of().formatHex(
+                MessageDigest.getInstance("SHA-256").digest(CanonicalJson.bytes(manifest)));
+        UUID grantId = UUID.randomUUID();
+        transactions.executeWithoutResult(tx -> {
+            jdbc.update("INSERT INTO eval_studies(study_id,owner_id,preview_digest,manifest) VALUES (?,?,?,?::jsonb)",
+                    study, OWNER, digest, manifest.toString());
+            jdbc.update("""
+                    INSERT INTO study_arms(study_id,arm_code,config_digest)
+                    SELECT ?,arm_code,config_digest FROM study_arms WHERE study_id=?
+                    """, study, original);
+            jdbc.update("""
+                    INSERT INTO experiment_registrations(registration_id,study_id,registered_by,registration_digest,manifest)
+                    SELECT ?,study_id,owner_id,preview_digest,manifest FROM eval_studies WHERE study_id=?
+                    """, registration, study);
+            jdbc.update("""
+                    INSERT INTO registration_suites(registration_id,suite_id,pool_id,manifest_digest,batch_id)
+                    SELECT ?,suite_id,pool_id,manifest_digest,batch_id FROM benchmark_suites
+                    JOIN suite_plan_batches USING(suite_id) WHERE suite_id=?
+                    """, registration, suiteId);
+            jdbc.update("""
+                    INSERT INTO registration_decisions(registration_id,decision,decided_by,reason,registration_digest)
+                    VALUES (?,'APPROVED','reviewer','internal-note',?)
+                    """, registration, digest);
+            jdbc.update("""
+                    INSERT INTO job_grants(grant_id,registration_id,suite_id,expires_at)
+                    VALUES (?,?,?,clock_timestamp()+interval '1 day')
+                    """, grantId, registration, suiteId);
+            jdbc.update("""
+                    INSERT INTO sealed_test_grants(grant_id,registration_id,suite_id,pool_id,batch_slot)
+                    SELECT ?,?,suite_id,pool_id,1 FROM benchmark_suites WHERE suite_id=?
+                    """, grantId, registration, suiteId);
+            jdbc.update("""
+                    INSERT INTO grant_arms(grant_id,arm_id,pool_id,config_digest,arm_slot)
+                    SELECT ?,arm_id,pool_id,config_digest,1 FROM study_arms CROSS JOIN benchmark_suites
+                    WHERE suite_id=? AND study_id=?
+                    """, grantId, suiteId, study);
+        });
+        return digest;
     }
 
     @ParameterizedTest

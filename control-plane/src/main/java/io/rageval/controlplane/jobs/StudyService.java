@@ -22,8 +22,10 @@ class StudyService {
     private final StudyLaunch launch;
     private final StudyManifest manifests;
     private final ProgressStore progress;
+    private final StudyMatrix matrix;
 
-    StudyService(JobStore store, StudyLaunch launch, StudyManifest manifests, ProgressStore progress) {
+    StudyService(JobStore store, StudyLaunch launch, StudyManifest manifests, ProgressStore progress, StudyMatrix matrix) {
+        this.matrix = matrix;
         this.progress = progress;
         this.store = store;
         this.jdbc = store.jdbc;
@@ -63,24 +65,30 @@ class StudyService {
                 SELECT p.*,study_classification(p.registration_id) AS classification FROM owner_progress p
                 """, (rs, n) -> {
             String current = rs.getString("classification");
-            result.put("classification", current == null ? manifest.required("classification").textValue() : current);
-            return StudyApproval.read(rs).describe(result);
+            result.put("classification", current == null ? result.path("design_classification").textValue() : current);
+            return StudyApproval.read(rs).describe(result, result.at("/comparison/conflict").textValue());
         }, id, owner);
     }
 
     private void describe(ObjectNode result, JsonNode manifest) {
+        var comparison = matrix.forRead(manifest);
+        result.set("comparison", comparison);
+        if (comparison.has("conflict")) {
+            // Do not display arbitrary fields or interpret untrusted suite identifiers
+            // in the quota query when this registration failed local validation.
+            result.putObject("arms");
+            result.putArray("domains");
+            result.putArray("budgets");
+            return;
+        }
         result.put("run_count", manifest.required("plans").size())
                 .put("queries", manifest.required("queries").longValue())
                 .put("prepare_upper_bound", manifest.required("prepare_upper_bound").longValue());
         result.set("arms", manifest.required("arms"));
         result.set("design_classification", manifest.required("classification"));
-        var comparison = StudyComparison.forRead(manifest);
-        if (!comparison.has("conflict")) {
-            result.set("protocol", StudyProtocol.frozen(manifest.required("analysis")).definition());
-            result.set("analysis", StudyComparison.analysis(manifest.required("analysis")));
-            result.set("execution_policy", StudyComparison.executionPolicy(manifest.required("execution_policy")));
-        }
-        result.set("comparison", comparison);
+        result.set("protocol", manifest.at("/analysis/protocol"));
+        result.set("analysis", StudyComparison.analysis(manifest.required("analysis")));
+        result.set("execution_policy", StudyComparison.executionPolicy(manifest.required("execution_policy")));
 
         // Quota is a live balance. It may change independently of the signed-off comparison.
         var domains = result.putArray("domains");
@@ -215,7 +223,6 @@ class StudyService {
     }
 
     ObjectNode progress(UUID study, String owner) {
-        study(study, owner);
         return progress.read(new ProgressStore.Target(study, false, null, null), owner, false).body();
     }
 }

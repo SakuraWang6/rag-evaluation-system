@@ -347,7 +347,7 @@ class SuiteCatalog {
     }
 
     // Python's suite registry uses raw hex, unlike the plan and PostgreSQL digest domains.
-    private static String pin(JsonNode value, String name) {
+    static String pin(JsonNode value, String name) {
         String digest = field(value, name);
         return digest.matches("[0-9a-f]{64}") ? "sha256:" + digest : Job.digest(value, name);
     }

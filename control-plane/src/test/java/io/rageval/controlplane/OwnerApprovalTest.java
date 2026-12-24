@@ -1,6 +1,8 @@
 package io.rageval.controlplane;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.verifyNoInteractions;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.BooleanNode;
@@ -29,6 +31,7 @@ class OwnerApprovalTest extends GovernanceSupport {
             assertThat(body.required("approval_status").asText()).isEqualTo(state);
             assertThat(body.required("can_start")).isEqualTo(BooleanNode.valueOf(deadline != null));
             assertThat(body.has("start_before")).isEqualTo(deadline != null);
+            assertThat(body.has("start_conflict")).isFalse();
             if (deadline != null) {
                 assertThat(Instant.parse(body.required("start_before").asText())).isEqualTo(deadline);
             }
@@ -117,5 +120,71 @@ class OwnerApprovalTest extends GovernanceSupport {
         assertThat(write(OWNER, "researcher", path + "/start", registration, "start").status()).isEqualTo(403);
         assertThat(count("SELECT count(*) FROM eval_jobs")).isZero();
         assertThat(count("SELECT count(*) FROM sealed_test_grants")).isEqualTo(2);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {8_000, 8_001})
+    void executionCapacityCountsCasesAcrossAllArmsAndRepetitions(int repeats) throws Exception {
+        var catalog = suiteBody("papers", 1);
+        for (String arm : List.of("A", "B", "C")) {
+            plans.get("papers-1-" + arm).put("repetitions", repeats);
+        }
+        var suite = write("curator", "custodian", API + "suites", catalog, "publish");
+        assertThat(suite.status()).isEqualTo(201);
+        var proposal = studyBody(List.of(UUID.fromString(suite.body().required("suite_id").asText())));
+        var created = write(OWNER, "researcher", API + "studies", proposal, "propose");
+        if (repeats == 8_000) {
+            assertThat(created.status()).isEqualTo(201);
+            assertThat(created.body().required("queries").longValue()).isEqualTo(120_000);
+            assertThat(created.body().required("prepare_upper_bound").longValue()).isEqualTo(24_000);
+            String path = API + "studies/" + created.body().required("study_id").asText();
+            assertThat(check(path, "UNREGISTERED", null).required("total").longValue()).isEqualTo(120_000);
+        } else {
+            assertThat(created.status()).isEqualTo(422);
+            assertThat(created.body().required("code").asText()).isEqualTo("REPORT_CAPACITY_EXCEEDED");
+            assertThat(count("SELECT count(*) FROM eval_studies")).isZero();
+        }
+        assertThat(count("SELECT count(*) FROM job_admissions")).isZero();
+        assertThat(count("SELECT count(*) FROM eval_jobs")).isZero();
+    }
+
+    @Test
+    void aReferenceArmCanUseItsOwnQueryLimitAndARehearsalCanIncludeRefusalOnlyFamilies() throws Exception {
+        var catalog = suiteBody("papers", 2);
+        for (String arm : List.of("A", "B", "C")) {
+            plans.get("papers-1-" + arm).withObject("/primary_scope").put("answerable_cases", 0);
+        }
+        for (String id : List.of("papers-1-C", "papers-2-C")) {
+            plans.get(id).put("retrieval_candidate_k", 25);
+        }
+        var suite = write("curator", "custodian", API + "suites", catalog, "publish");
+        assertThat(suite.status()).isEqualTo(201);
+        var proposal = studyBody(List.of(UUID.fromString(suite.body().required("suite_id").asText())));
+        proposal.withObject("/execution_policy").put("failure_policy", "unavailable").put("share_index", false);
+        var preview = write(OWNER, "researcher", API + "studies", proposal, "propose");
+        assertThat(preview.status()).as(preview.body().toString()).isEqualTo(201);
+        var result = preview.body();
+        assertThat(result.at("/comparison/suites/0/primary_family_count").intValue()).isOne();
+        assertThat(result.at("/comparison/suites/0/refusal_only_family_count").intValue()).isOne();
+        var pins = mapper.createObjectNode().put("study_id", result.required("study_id").asText())
+                .put("preview_digest", result.required("preview_digest").asText());
+        var registered = write(OWNER, "researcher", API + "registrations", pins, "register");
+        assertThat(registered.status()).isEqualTo(201);
+        var registration = mapper.createObjectNode()
+                .put("registration_id", registered.body().required("registration_id").asText())
+                .put("registration_digest", registered.body().required("registration_digest").asText());
+        var expires = Instant.now().plusSeconds(600).truncatedTo(ChronoUnit.SECONDS);
+        var permission = registration.deepCopy().put("reason", "synthetic").put("expires_at", expires.toString());
+        assertThat(write(REVIEWER, "approver", API + "grants", permission, "approve").status()).isEqualTo(200);
+        clearInvocations(stubPython);
+        String path = API + "studies/" + result.required("study_id").asText();
+        var progress = check(path, "APPROVED", expires);
+        assertThat(check(path, "APPROVED", expires)).isEqualTo(progress);
+        verifyNoInteractions(stubPython);
+        for (int i = 0; i < 2; i++) {
+            assertThat(write(OWNER, "researcher", path + "/start", registration, "start").status()).isEqualTo(202);
+        }
+        assertThat(count("SELECT count(*) FROM eval_jobs")).isEqualTo(6);
+        assertThat(check(path, "APPROVED", null).required("status").asText()).isEqualTo("QUEUED");
     }
 }

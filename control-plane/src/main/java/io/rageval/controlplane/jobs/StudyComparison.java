@@ -22,28 +22,28 @@ final class StudyComparison {
                     + "(?:AKIA|ASIA)[A-Z0-9]{16}|bearer|secret|password|passwd|token|api[_-]?key|"
                     + "authorization|eyJ[\\w-]+\\.[\\w-]+\\.[\\w-]+))");
     private static final Pattern DIGEST = Pattern.compile("sha256:[0-9a-f]{64}");
+    // The same codes can appear in sealed owner progress. Never forward exception text,
+    // field values or domain-specific errors from the frozen registration.
+    private static final Set<String> PUBLIC_CONFLICTS = Set.of(
+            "PROTOCOL_DRIFT", "INVALID_ANALYSIS", "INFERENCE_PLAN_REQUIRED", "INVALID_INFERENCE_PLAN",
+            "INVALID_DOMAIN_RULE", "INFERENCE_FAMILY_MISMATCH", "INVALID_PRIMARY_SCOPE", "INVALID_ARM",
+            "ARM_BINDING_DRIFT", "CONFIG_DRIFT", "INCOMPLETE_MATRIX", "REPORT_CAPACITY_EXCEEDED",
+            "INVALID_REPORT_IDENTIFIER", "UNVERIFIED_DOMAIN", "DEPENDENT_DOMAINS");
 
     private StudyComparison() {}
 
-    static ObjectNode forRead(JsonNode manifest) {
-        try {
-            return project(manifest);
-        } catch (GatewayException conflict) {
-            if (conflict.status() != 422 && !Set.of("ARM_BINDING_DRIFT", "PROTOCOL_DRIFT",
-                    "UNSUPPORTED_REGISTRATION", "CONFIG_DRIFT", "INCOMPLETE_MATRIX").contains(conflict.code())) {
-                throw conflict;
-            }
-            // Before V9, suites with different seeds for one arm could be registered.
-            // Preserve the review and rejection path without selecting a representative.
-            return JsonNodeFactory.instance.objectNode().put("version", "execution-comparison/1")
-                    .put("conflict", conflict.code()).set("arms", JsonNodeFactory.instance.arrayNode());
+    static ObjectNode conflict(GatewayException conflict) {
+        if (conflict.status() != 422 && conflict.status() != 409) {
+            throw conflict;
         }
+        String code = PUBLIC_CONFLICTS.contains(conflict.code()) ? conflict.code() : "UNSUPPORTED_REGISTRATION";
+        return JsonNodeFactory.instance.objectNode().put("version", "execution-comparison/1")
+                .put("conflict", code).set("arms", JsonNodeFactory.instance.arrayNode());
     }
 
-    static ObjectNode project(JsonNode manifest) {
+    static ObjectNode project(JsonNode manifest, StudyProtocol protocol) {
         var analysis = manifest.required("analysis");
         var policy = manifest.required("execution_policy");
-        var protocol = StudyProtocol.frozen(analysis);
         var definition = protocol.definition();
         var result = JsonNodeFactory.instance.objectNode().put("version", "execution-comparison/1")
                 .put("protocol_version", field(definition, "version"))
@@ -65,7 +65,7 @@ final class StudyComparison {
                     .put("domain", domain);
             number(row, "revision", item.path("revision"));
             number(row, "family_count", item.path("family_count"));
-            number(row, "primary_family_count", item.path("primary_family_count"));
+            row.put("primary_family_count", StudyQualification.primaryFamilies(item));
             number(row, "refusal_only_family_count", item.path("refusal_only_family_count"));
             number(row, "minimum_documents", rule.path("minimum_documents"));
             row.put("source_dataset", label(item.path("source_dataset")));

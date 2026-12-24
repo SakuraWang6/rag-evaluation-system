@@ -5,7 +5,6 @@ import static io.rageval.controlplane.jobs.Job.field;
 import static io.rageval.controlplane.jobs.Job.require;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.rageval.controlplane.api.GatewayException;
 import io.rageval.controlplane.config.GatewayProperties;
 import java.util.HashSet;
@@ -13,34 +12,31 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.regex.Pattern;
 import org.springframework.stereotype.Component;
 
 /** Formal status is derived from the trusted plan identities, never a request flag. */
 @Component
 class StudyQualification {
+    private static final Pattern SCOPE_DIGEST = Pattern.compile("sha256:[0-9a-f]{64}");
     private final GatewayProperties gateway;
 
     StudyQualification(GatewayProperties gateway) {
         this.gateway = gateway;
     }
 
-    void qualify(ObjectNode manifest) {
-        var protocol = StudyProtocol.frozen(manifest.required("analysis"));
-        var pair = protocol.pair();
+    /** The local design check is also used on historical plans and never modifies them. */
+    static String classify(JsonNode manifest, StudyProtocol protocol) {
         var execution = manifest.required("execution_policy");
         var plans = manifest.required("plans");
         var required = new HashSet<String>();
         boolean rehearsal = plans.get(0).path("expected").path("research").path("synthetic").asBoolean(false);
-        JsonNode left = null;
         for (var plan : plans) {
             String arm = field(plan, "arm_code");
             var expected = plan.required("expected");
             var research = expected.path("research");
             require(research.path("synthetic").isBoolean() && research.get("synthetic").asBoolean() == rehearsal,
                     409, "MIXED_OR_UNVERIFIED_STUDY");
-            ObjectNode policy = (ObjectNode) plan.required("policy");
-            // The immutable analysis is common to all plans. approved_study_plans
-            // binds it to each dispatch at launch instead of duplicating it in the manifest.
             if (rehearsal) {
                 continue;
             }
@@ -50,20 +46,9 @@ class StudyQualification {
                     && research.path("identity_pinned").isBoolean() && research.path("identity_pinned").asBoolean()
                     && role.path("adapter").asText().equals(field(research, "adapter_id")), 409, "UNVERIFIED_IDENTITY");
             digest(research, "worker_identity_digest");
-            if (pair.getFirst().equals(arm)) {
-                left = expected;
-            } else {
-                require(left != null && field(left.required("research"), "generation_model")
-                        .equals(field(research, "generation_model")), 409, "GENERATION_MODEL_DRIFT");
-                if (pair.getLast().equals(arm)) {
-                    checkPair(left, expected, protocol);
-                }
-            }
             var models = lockedModels(expected);
             models.forEach(name -> required.add(name.textValue()));
-            policy.set("allowed_models", models);
-            policy.set("model_profile", role.required("metering"));
-            ModelStages.resolve(expected, policy);
+            ModelStages.resolve(expected, plan.path("policy"));
         }
         var analysis = manifest.required("analysis");
         var inference = analysis.path("inference");
@@ -87,9 +72,28 @@ class StudyQualification {
             execution.required("allowed_models").forEach(item -> allowed.add(item.textValue()));
             require(allowed.equals(required) && allowed.size() == execution.get("allowed_models").size(),
                     409, "MODEL_SCOPE_MISMATCH");
-            verifyRoutes(manifest);
         }
-        manifest.put("classification", rehearsal ? "EXPLORATORY" : "CONFIRMATORY");
+        return rehearsal ? "EXPLORATORY" : "CONFIRMATORY";
+    }
+
+    static int answerableCases(JsonNode plan) {
+        var scope = plan.path("primary_scope");
+        var count = scope.path("answerable_cases");
+        require(scope.size() == 2 && count.isInt() && count.intValue() >= 0
+                && count.intValue() <= plan.path("case_ids").size()
+                && SCOPE_DIGEST.matcher(scope.path("scope_digest").asText()).matches(),
+                409, "INVALID_PRIMARY_SCOPE");
+        return count.intValue();
+    }
+
+    static int primaryFamilies(JsonNode suite) {
+        var total = suite.path("family_count");
+        var primary = suite.path("primary_family_count");
+        var refusalOnly = suite.path("refusal_only_family_count");
+        require(total.isInt() && total.intValue() > 0 && primary.isInt() && primary.intValue() >= 0
+                && refusalOnly.isInt() && refusalOnly.intValue() >= 0
+                && primary.longValue() + refusalOnly.longValue() == total.longValue(), 409, "INVALID_PRIMARY_SCOPE");
+        return primary.intValue();
     }
 
     /** All selected members have distinct family keys, checked against the immutable catalog.
@@ -114,20 +118,15 @@ class StudyQualification {
                     && suite.path("synthetic_source").isBoolean() && !suite.get("synthetic_source").asBoolean()
                     && suite.path("family_count").isInt() && suite.get("family_count").asInt() > 0,
                     409, "UNVERIFIED_DOMAIN");
-            var primary = suite.path("primary_family_count");
-            var refusalOnly = suite.path("refusal_only_family_count");
-            require(primary.isInt() && primary.intValue() >= 0 && refusalOnly.isInt() && refusalOnly.intValue() >= 0
-                    && primary.longValue() + refusalOnly.longValue() == suite.get("family_count").longValue(),
-                    409, "INVALID_PRIMARY_SCOPE");
             sources.add(source);
-            counts.merge(domain, primary.longValue(), Long::sum);
+            counts.merge(domain, (long) primaryFamilies(suite), Long::sum);
         }
         require(counts.size() == 2 && sources.size() == 2, 409, "DEPENDENT_DOMAINS");
         counts.forEach((domain, count) -> require(count >= rules.required(domain).required("minimum_documents").asInt(),
                 409, "INSUFFICIENT_DOCUMENTS_" + domain.toUpperCase(Locale.ROOT)));
     }
 
-    private void checkPair(JsonNode left, JsonNode right, StudyProtocol protocol) {
+    static void checkPair(JsonNode left, JsonNode right, StudyProtocol protocol) {
         var a = left.required("research");
         var b = right.required("research");
         for (String key : List.of("comparison_spec_digest", "analysis_contract_digest",

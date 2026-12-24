@@ -14,7 +14,7 @@ record StudyApproval(State state, String progress, Instant deadline) {
     // A grant for one suite cannot authorize the batch or outlive its shortest permission.
     static final String OWNER_PROGRESS = """
             WITH owner_progress AS (
-                SELECT p.*,r.registration_id,g.deadline,
+                SELECT p.study_id,p.owner_id,p.status,p.completed,r.registration_id,g.deadline,
                        CASE
                            WHEN g.revoked THEN 'REVOKED'
                            WHEN g.deadline<=clock_timestamp() THEN 'EXPIRED'
@@ -46,7 +46,7 @@ record StudyApproval(State state, String progress, Instant deadline) {
                 deadline == null ? null : deadline.toInstant());
     }
 
-    boolean canStart() {
+    boolean requiresPlanCheck() {
         // Only a study without jobs or a cancellation has aggregate status PENDING.
         return state == State.APPROVED && "PENDING".equals(progress) && deadline != null;
     }
@@ -68,10 +68,13 @@ record StudyApproval(State state, String progress, Instant deadline) {
         };
     }
 
-    ObjectNode describe(ObjectNode result) {
-        result.put("approval_status", state.name()).put("can_start", canStart());
-        if (canStart()) {
+    ObjectNode describe(ObjectNode result, String conflict) {
+        boolean eligible = requiresPlanCheck();
+        result.put("approval_status", state.name()).put("can_start", eligible && conflict == null);
+        if (eligible && conflict == null) {
             result.put("start_before", deadline.toString());
+        } else if (eligible) {
+            result.put("start_conflict", conflict);
         }
         return result;
     }
