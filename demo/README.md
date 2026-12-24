@@ -8,7 +8,7 @@ python3 demo/quick_demo.py
 
 打开 [127.0.0.1:4179](http://127.0.0.1:4179)。开发任务列表会自动更新。每个任务可查看当前进度与 SSE 连接状态。脚本退出后服务继续运行。也可直接 `docker compose up --build`，在 `demo` 的日志查看结果，Ctrl+C 停止服务。推荐使用脚本，它还限制构建、启动和执行时间，并按阶段报告错误。
 
-演示固定使用仓库内的 **合成** `quick-demo-qasper` 和 `quick-demo-tatqa` 第 5 版，各 5 题。CLI 生成开发计划，研究者通过公开 HTTP 准入并提交两个任务。Java 调度 Python 引擎，引擎启动 Hybrid Worker 子进程并通过回环 HTTP 调用它。模型网关把向量和生成请求转发到确定性模拟服务。脚本检查 WebUI 可见的任务、完成题数和每份原件的 `rag-eval verify-run` 结果。预期输出如下。
+演示固定使用仓库内的 **合成** `quick-demo-qasper` 和 `quick-demo-tatqa` 第 6 版，各 5 题。CLI 生成开发计划，研究者通过公开 HTTP 准入并提交两个任务。Java 调度 Python 引擎，引擎启动 Hybrid Worker 子进程并通过回环 HTTP 调用它。模型网关把向量和生成请求转发到确定性模拟服务。脚本检查 WebUI 可见的任务、完成题数和每份原件的 `rag-eval verify-run` 结果。预期输出如下。
 
 ```text
 PASS · 10/10 synthetic cases · 2 verified Artifacts
