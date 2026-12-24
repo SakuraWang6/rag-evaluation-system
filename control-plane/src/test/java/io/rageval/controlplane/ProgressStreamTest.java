@@ -184,7 +184,9 @@ class ProgressStreamTest extends GovernanceSupport {
         UUID job = submit(admit("one"));
         String cursor = snapshot(path(job) + "/progress").required("cursor").asText();
         for (int i = 0; i < 9; i++) {
-            assertThat(jobs.claim("expire", 1)).isPresent();
+            var lease = jobs.claim("expire", 1).orElseThrow();
+            assertThat(lease.leaseEpoch()).isEqualTo(i + 1);
+            jobs.bind(lease, runId(job));
             expire(job);
             jobs.sweep();
         }

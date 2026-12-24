@@ -134,6 +134,8 @@ public class JobService {
             } else if (job.status().equals("QUEUED")) {
                 // The source is terminal. Rebuilding would violate the registered A/B comparison.
                 store.stop(job, "FAILED", "INDEX_SOURCE_UNAVAILABLE");
+            } else if (job.awaitingHandoff()) {
+                handoffFailed(job, "LEASE_EXPIRED");
             } else {
                 store.stop(job, "INTERRUPTED", "LEASE_EXPIRED");
             }
@@ -151,10 +153,7 @@ public class JobService {
             Job job = store.lock(lease.jobId());
             job.requireCurrent(lease.planDigest(), lease.leaseEpoch());
             store.checkGrant(job);
-            store.bind(job, runId);
-            if (job.epoch() > 1) {
-                store.resetHandoff(job);
-            }
+            store.confirmHandoff(job, runId);
             return null;
         });
     }

@@ -59,7 +59,8 @@ class JobStore {
         return new Job(rs.getObject("job_id", UUID.class), rs.getObject("study_id", UUID.class),
                 rs.getObject("registration_id", UUID.class), rs.getObject("grant_id", UUID.class),
                 rs.getString("owner_id"), rs.getString("status"), rs.getLong("version"),
-                rs.getLong("lease_epoch"), rs.getString("lease_owner") != null, rs.getBoolean("current_lease"),
+                rs.getLong("lease_epoch"), rs.getLong("handoff_epoch"),
+                rs.getString("lease_owner") != null, rs.getBoolean("current_lease"),
                 rs.getString("plan_digest"), json(rs.getString("expected")), json(rs.getString("execution_policy")),
                 rs.getInt("completed"), rs.getInt("total"), rs.getString("reason_code"), rs.getString("trace_id"));
     }
@@ -125,7 +126,17 @@ class JobStore {
                 """, job.id());
     }
 
-    void bind(Job job, String runId) {
+    void confirmHandoff(Job job, String runId) {
+        reserveRun(job, runId);
+        if (job.awaitingHandoff()) {
+            jdbc.update("""
+                    UPDATE eval_jobs SET handoff_epoch=lease_epoch, handoff_failures=0, handoff_due_at=NULL
+                    WHERE job_id=?
+                    """, job.id());
+        }
+    }
+
+    void reserveRun(Job job, String runId) {
         require(job.runId().equals(runId), 409, "RUN_CONFLICT");
         jdbc.update("""
                 INSERT INTO eval_runs (job_id, run_id, record_ref, record_state)

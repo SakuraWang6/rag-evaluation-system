@@ -16,7 +16,7 @@ class JobCacheScopeTest {
         plan.putObject("suite_binding").put("owner_id", binding);
         var policy = mapper.createObjectNode().put("formal_latency", formal).put("cache_policy", "OPT_IN_ENABLED");
         var job = new Job(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(),
-                granted ? UUID.randomUUID() : null, owner, "PREPARING", 1, 1, true, true,
+                granted ? UUID.randomUUID() : null, owner, "PREPARING", 1, 1, 1, true, true,
                 digest, plan, policy, 0, 5, null, "trace");
         return job.permit("ingestion", null, null, null, Instant.now().plusSeconds(20), 1, null);
     }

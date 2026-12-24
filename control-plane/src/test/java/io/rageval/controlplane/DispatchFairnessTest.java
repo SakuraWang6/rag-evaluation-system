@@ -17,6 +17,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.RecordedRequest;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.ApplicationContext;
 
@@ -58,6 +60,53 @@ class DispatchFairnessTest extends ManagedTestSupport {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void expiryBeforeHandoffYieldsTheOnlySlotToTheNextJobAfterRestart(boolean admitted) throws Exception {
+        UUID stalled = submit(admit("one"));
+        UUID ready = submit(admit("A"));
+        var expired = jobs.claim("first", 1).orElseThrow();
+        assertThat(expired.jobId()).isEqualTo(stalled);
+        if (admitted) {
+            var request = mapper.createObjectNode().put("registration_id", registration.toString()).putNull("grant_id");
+            assertThat(callback(stalled, "POST", "admit", request).status()).isEqualTo(200);
+        }
+        expire(stalled);
+        var stops = jobs.sweep();
+        assertThat(stops).extracting(Lease::jobId).containsExactly(stalled);
+        jobs.interrupt(expired, "ENGINE_UNREACHABLE");
+        var next = jobs.claim("restarted", 1).orElseThrow();
+        assertThat(next.jobId()).isEqualTo(ready);
+        assertThat(next.leaseEpoch()).isOne();
+        assertThat(job(stalled).required("reason_code").asText()).isEqualTo("LEASE_EXPIRED");
+    }
+
+    @Test
+    void aPriorRunCannotConfirmANewerHandoffOrBypassItsRetryBudget() throws Exception {
+        UUID id = submit(admit("one"));
+        var accepted = jobs.claim("initial", 1).orElseThrow();
+        jobs.bind(accepted, runId(id));
+        expire(id);
+        jobs.sweep();
+        // The confirmed lease recovers immediately. Each later handoff expires without confirmation.
+        for (long epoch = 2; epoch <= 6; epoch++) {
+            var recovery = jobs.claim("replica-" + epoch, 1).orElseThrow();
+            assertThat(recovery.jobId()).isEqualTo(id);
+            assertThat(recovery.leaseEpoch()).isEqualTo(epoch);
+            expire(id);
+            jobs.sweep();
+            jobs.interrupt(recovery, "ENGINE_UNREACHABLE");
+            assertThat(jobs.claim("early", 1)).isEmpty();
+            assertThat(job(id).required("reason_code").asText())
+                    .isEqualTo(epoch == 6 ? "HANDOFF_RETRY_EXHAUSTED" : "LEASE_EXPIRED");
+            if (epoch < 6) {
+                jdbc.update("UPDATE eval_jobs SET handoff_due_at=clock_timestamp() WHERE job_id=?", id);
+            }
+        }
+        assertThat(change(id, "resume", mapper.createObjectNode()).status()).isEqualTo(200);
+        assertThat(jobs.claim("reviewed", 1).orElseThrow().leaseEpoch()).isEqualTo(7);
+    }
+
     @Test
     void repeatedHandoffFailuresRequireAnExplicitResumeWithANewRetryBudget() throws Exception {
         UUID lost = submit(admit("one"));
@@ -97,6 +146,31 @@ class DispatchFairnessTest extends ManagedTestSupport {
         assertThat(change(lost, "resume", mapper.createObjectNode()).status()).isEqualTo(409);
         assertThat(callback(lost, "POST", "attempts", item).status()).isEqualTo(409);
         assertThat(jobs.claim("replacement", 1)).isEmpty();
+    }
+
+    @Test
+    void expiryDuringAnUnconfirmedRecoveryKeepsTheOriginalAttemptInReview() throws Exception {
+        var plan = python.resolve("model");
+        var id = submit(admit(plan, UUID.randomUUID(), null));
+        var first = jobs.claim("worker", 1).orElseThrow();
+        jobs.bind(first, runId(id));
+        assertThat(callback(id, "POST", "heartbeat", mapper.createObjectNode().put("phase", "RUNNING"))
+                .status()).isEqualTo(200);
+        var item = mapper.createObjectNode().put("case_id", plan.required("case_ids").get(0).asText())
+                .put("repetition", 1).put("seed", 17).put("binding_digest", EVIDENCE);
+        var issued = callback(id, "POST", "attempts", item).body();
+        assertThat(issued.required("permitted").asBoolean()).isTrue();
+        expire(id);
+        jobs.sweep();
+        var takeover = jobs.claim("recovery", 1).orElseThrow();
+        assertThat(takeover.payload().at("/recovery/0/attempt_id")).isEqualTo(issued.required("attempt_id"));
+        expire(id);
+        jobs.sweep();
+        var paused = job(id);
+        assertThat(paused.required("status").asText()).isEqualTo("NEEDS_REVIEW");
+        assertThat(paused.required("reason_code").asText()).isEqualTo("UNKNOWN_ATTEMPT");
+        assertThat(change(id, "resume", mapper.createObjectNode()).status()).isEqualTo(409);
+        assertThat(jobs.claim("no-replay", 1)).isEmpty();
     }
 
     private UUID cancelBoundRun(ObjectNode plan) throws Exception {

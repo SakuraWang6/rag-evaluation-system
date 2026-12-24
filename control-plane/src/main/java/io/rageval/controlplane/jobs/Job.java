@@ -12,7 +12,7 @@ import java.util.UUID;
 
 /** A locked job row with the immutable admission, never a caller-supplied plan. */
 record Job(UUID id, UUID studyId, UUID registrationId, UUID grantId, String owner,
-           String status, long version, long epoch, boolean leased, boolean current,
+           String status, long version, long epoch, long handoffEpoch, boolean leased, boolean current,
            String planDigest, JsonNode plan, JsonNode policy, int completed, int total, String reason, String traceId) {
     boolean formal() {
         return policy.path("formal_latency").asBoolean();
@@ -20,6 +20,10 @@ record Job(UUID id, UUID studyId, UUID registrationId, UUID grantId, String owne
 
     boolean failedOrCancelled() {
         return status.equals("FAILED") || status.equals("CANCELLED");
+    }
+
+    boolean awaitingHandoff() {
+        return leased && handoffEpoch < epoch;
     }
 
     int concurrency() {

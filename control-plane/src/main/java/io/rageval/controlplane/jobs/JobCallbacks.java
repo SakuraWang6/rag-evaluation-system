@@ -90,8 +90,8 @@ class JobCallbacks {
                     require(job.registrationId().equals(Job.uuid(body, "registration_id"))
                             && (job.grantId() == null ? body.path("grant_id").isNull()
                                 : job.grantId().equals(Job.uuid(body, "grant_id"))), 403, "INVALID_SCOPE");
-                    // Cancel/terminate can now find this run even if the acceptance reply is lost.
-                    store.bind(job, job.runId());
+                    // Reserve the Run for cancellation before Python persists acceptance of this lease.
+                    store.reserveRun(job, job.runId());
                     store.audit("engine", id, "ADMIT", "ALLOW", null, null, job.planDigest());
                 }
                 case "heartbeat" -> heartbeat(job, body, response, reply);
@@ -121,7 +121,8 @@ class JobCallbacks {
 
     private void heartbeat(Job job, JsonNode body, ResponseEntity.BodyBuilder response, ObjectNode reply) {
         String phase = field(body, "phase");
-        store.bind(job, job.runId());
+        // A live heartbeat proves acceptance even if the PUT response was lost.
+        store.confirmHandoff(job, job.runId());
         if (Set.of("NEEDS_REVIEW", "INTERRUPTED", "FAILED", "CANCELLED").contains(phase)) {
             String reason = body.path("reason_code").asText(phase);
             require(reason.matches("[A-Z0-9_]{1,64}"), 422, "INVALID_REASON");
