@@ -76,6 +76,7 @@ from rag_eval.contracts.canonical import (
     CanonicalRelation,
     RepresentationStatus,
 )
+from rag_eval.datasets import projection_policy
 from rag_eval.evaluation.answers import numeric_gold_targets
 from rag_eval.storage.atomic import atomic_write_bytes, atomic_write_json
 from rag_eval.storage.ids import safe_id
@@ -1018,12 +1019,10 @@ class FormalDatasetValidator:
             # Imported annotations use the custodian's exact-payload
             # attestation. Never fabricate a generated-candidate HUMAN_VERIFIED
             # assessment for a public dataset or a synthetic development fixture.
-            from rag_eval.datasets.public_release import projection_review_errors
-
             admission = self._fail_or_pass(
                 "case_gold.semantic_admission",
                 RuleSeverity.ERROR,
-                projection_review_errors(dataset, ledger, cases, gold),
+                projection_policy.review_errors(dataset, ledger, cases, gold),
                 "Custodian review matches the pinned external annotations",
             )
         else:
@@ -2006,9 +2005,11 @@ class FormalDatasetReleaseService:
             raise FormalDatasetError("Benchmark Release was removed from the catalog")
 
         if release.quality_profile == "public_projection":
-            from rag_eval.datasets.public_release import require_current_projection
-
-            require_current_projection(release)
+            reason = projection_policy.release_error(
+                release.origins, release.document.configuration_digest
+            )
+            if reason:
+                raise FormalDatasetError(reason)
 
         try:
             report = self.releases.reports.get(release.validation_report_digest)

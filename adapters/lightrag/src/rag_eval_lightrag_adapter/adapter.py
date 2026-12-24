@@ -23,6 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from rag_eval.adapters.installed import installed_identity, installed_version
 from rag_eval.adapters.native_observation import unavailable_native_result
 from rag_eval.adapters.query_controls import QueryExecution, lightrag_graph_limits
+from rag_eval.contracts.canonical import digest_json
 from rag_eval.contracts.native import (
     IngestionReceiptV2,
     NativeHealthReportV2,
@@ -39,8 +40,8 @@ from rag_eval.contracts.observation import (
 from rag_eval.contracts.wire import WorkerIdentityV2
 from rag_eval.managed.gateway import managed_call
 from rag_eval.managed.model_routes import EmbeddingDimension
-from rag_eval.runs.plans import digest_json
 from rag_eval.worker.app import WorkerDefinition
+from rag_eval.worker.index_snapshots import snapshot_details, verify_staged_index
 
 from rag_eval_lightrag_adapter.canonical_provenance import (
     SUPPORTED_NATIVE_DOCX_CANONICALIZERS,
@@ -516,8 +517,6 @@ class LightRAGAdapter:
             ):
                 raise RuntimeError("LightRAG prepared identities drifted after ingest")
         if resolved_config.index_snapshot is not None:
-            from rag_eval.runs.index_snapshots import snapshot_details
-
             ingestion.details.update(
                 snapshot_details(
                     resolved_config,
@@ -575,8 +574,6 @@ class LightRAGAdapter:
         if snapshot and effective.connection_mode == "direct_service":
             raise ValueError("unverified direct service cannot prepare index snapshots")
         if snapshot and snapshot.preparation_mode == "snapshot_mount":
-            from rag_eval.runs.index_snapshots import verify_staged_index
-
             verify_staged_index(resolved_config)
             if {path.name for path in work_dir.iterdir()} != {"storage"}:
                 raise RuntimeError("unexpected files beside staged index")

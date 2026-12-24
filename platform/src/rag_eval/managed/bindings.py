@@ -9,7 +9,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from rag_eval.runs.plans import digest_json
+from rag_eval.contracts.canonical import digest_json
 
 
 class PlanRequest(BaseModel):

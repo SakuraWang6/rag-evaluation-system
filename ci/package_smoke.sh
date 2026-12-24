@@ -54,6 +54,12 @@ if name == "platform":
 else:
     profile = profiles.latest(name)
     worker = load_factory(profile.adapter_factory)()
+    platform_only = {
+        "rag_eval.runs.plans",
+        "rag_eval.runs.index_snapshots",
+        "rag_eval.evaluation.unified.scorer",
+    }
+    assert platform_only.isdisjoint(sys.modules), sorted(platform_only.intersection(sys.modules))
     assert worker.identity.system_id == name
     assert worker.identity.adapter_id == profile.adapter_id
     assert worker.identity.system_version not in ("", "unknown")

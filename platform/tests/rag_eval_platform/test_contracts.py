@@ -195,6 +195,15 @@ def test_platform_source_has_no_lightrag_or_raganything_imports() -> None:
             assert all(not name.startswith(forbidden) for name in names), path
 
 
+def test_worker_and_plan_json_digests_preserve_existing_receipts() -> None:
+    from rag_eval.contracts.canonical import digest_json
+    from rag_eval.runs.plans import digest_json as plan_digest
+
+    payload = {"β": [None, True, {"title": "单位：元 / 金额", "zero": -0.0}], "A": 1}
+    expected = "sha256:ad84ca528332b91ec5ab7ca3aae3521758889f3e1ffb6bf6b2b0c0e0f358a68f"
+    assert digest_json(payload) == plan_digest(payload) == expected
+
+
 def test_contract_does_not_define_hallucination_metric() -> None:
     source_root = Path(__file__).resolve().parents[2] / "src"
     for path in source_root.rglob("*.py"):

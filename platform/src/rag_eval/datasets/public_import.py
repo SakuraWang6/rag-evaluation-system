@@ -41,8 +41,8 @@ from rag_eval.datasets._public_docx import (
 from rag_eval.datasets._public_gold import project_gold
 from rag_eval.datasets.families import has_document_family
 from rag_eval.datasets.formal import FormalDatasetReleaseService, benchmark_answer
+from rag_eval.datasets.projection_policy import PUBLIC_PROJECTION_VERSION
 from rag_eval.datasets.public_release import (
-    PUBLIC_PROJECTION_VERSION,
     PublicCase,
     projection_dataset_id,
     publish_public_release,

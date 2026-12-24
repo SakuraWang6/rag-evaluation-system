@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 from rag_eval.authoring.models import AuthoringState
-from rag_eval.datasets import public_release
+from rag_eval.datasets import projection_policy
 from rag_eval.datasets.formal import FormalDatasetError, RuleResult
 from rag_eval.datasets.public_release import PublicCase, publish_public_release
 from rag_eval.service import PlatformService
@@ -115,6 +117,40 @@ def projection(tmp_path: Path):
     return publish, source, case
 
 
+def test_catalog_and_rebuild_read_public_evidence_without_loading_the_importer(
+    tmp_path: Path, projection
+) -> None:
+    publish, _, _ = projection
+    service = PlatformService(PlatformPaths(tmp_path / "home")).formal_datasets
+    release = publish(service)
+    inspect = """
+import sys
+from pathlib import Path
+from rag_eval.authoring.storage import AuthoringWorkspaceStore
+from rag_eval.datasets.formal import FormalDatasetReleaseService
+
+service = FormalDatasetReleaseService(
+    authoring_store=AuthoringWorkspaceStore(Path(sys.argv[1])),
+    release_root=Path(sys.argv[2]),
+)
+service.native_benchmark_catalog_readiness(sys.argv[3])
+assert service.rebuild(sys.argv[3]).reproducible
+assert "rag_eval.datasets.public_release" not in sys.modules
+"""
+    subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            inspect,
+            service.authoring_store.root,
+            service.releases.root,
+            release.release_id,
+        ],
+        check=True,
+    )
+
+
 def test_standalone_development_copy_refuses_a_retired_projection(
     tmp_path, projection, monkeypatch
 ):
@@ -122,7 +158,7 @@ def test_standalone_development_copy_refuses_a_retired_projection(
     home = PlatformPaths(tmp_path / "development")
     formal = PlatformService(home).formal_datasets
     with monkeypatch.context() as previous:
-        previous.setattr(public_release, "PUBLIC_PROJECTION_VERSION", "1")
+        previous.setattr(projection_policy, "PUBLIC_PROJECTION_VERSION", "1")
         retired = publish(formal)
         formal.native_benchmark_catalog_readiness(retired.release_id)
 

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from importlib.resources import files
 from typing import Any
 
-from rag_eval.runs.plans import digest_json
+from rag_eval.contracts.canonical import digest_json
 
 ORIGINAL = "native-context/1"
 VERSION_TREATMENT = "system.system_config_digest"

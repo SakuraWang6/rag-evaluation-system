@@ -12,6 +12,10 @@ from rag_eval.adapters.fake import create_worker_definition
 from rag_eval.api import create_app
 from rag_eval.cli import main
 from rag_eval.comparison import ArtifactComparisonRunV2, validate_artifact_comparison_v2
+from rag_eval.contracts.index_snapshots import (
+    index_artifact_digest,
+    index_build_config_digest,
+)
 from rag_eval.contracts.native import (
     IngestionReceiptV2,
     PreparedSystemV2,
@@ -22,16 +26,10 @@ from rag_eval.contracts.run import ComparisonTier, ExperimentSpec
 from rag_eval.execution import stage_original_document
 from rag_eval.runs import RunArtifactCaseV2, RunRecordStateV2
 from rag_eval.runs.checkpoints import RoundCheckpoints
-from rag_eval.runs.index_snapshots import (
-    IndexRegistration,
-    PreparedIndexStore,
-    index_artifact_digest,
-    index_build_config_digest,
-    snapshot_details,
-    verify_staged_index,
-)
+from rag_eval.runs.index_snapshots import IndexRegistration, PreparedIndexStore
 from rag_eval.runs.plans import digest_json
 from rag_eval.systems import SystemRegistration
+from rag_eval.worker.index_snapshots import snapshot_details, verify_staged_index
 from tests.rag_eval_platform.test_comparison import LOCKS, MODEL_LOCK, _formal_fields
 from tests.rag_eval_platform.test_resolved_run_plan_v2 import _native_experiment
 
@@ -73,6 +71,7 @@ def _build_digest(**updates):
 
 def test_query_only_changes_do_not_move_snapshot_lookup_key():
     baseline = _build_digest()
+    assert baseline == "sha256:d395ffb1a061eb824afd93fb66d97ff5cd03d284436abf501f5e790dd7c071fb"
     assert baseline == _build_digest(
         adapter_config={
             "query_mode": "mix",

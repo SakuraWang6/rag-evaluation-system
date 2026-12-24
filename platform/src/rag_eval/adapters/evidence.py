@@ -7,7 +7,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from rag_eval.runs.plans import digest_json
+from rag_eval.contracts.canonical import digest_json
 
 
 def adapter_field_digests(

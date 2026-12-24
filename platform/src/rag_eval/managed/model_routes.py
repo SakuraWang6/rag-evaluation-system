@@ -11,9 +11,9 @@ from typing import Annotated, Any
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
+from rag_eval.contracts.canonical import digest_json
 from rag_eval.contracts.research import ModelArtifactIdentity
 from rag_eval.managed.gateway import GatewayFailure, gateway_call
-from rag_eval.runs.plans import digest_json
 
 EmbeddingDimension = Annotated[int, Field(strict=True, gt=0, le=65536)]
 validate_dimension = TypeAdapter(EmbeddingDimension).validate_python

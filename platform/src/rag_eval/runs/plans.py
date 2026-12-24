@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 import threading
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
@@ -20,6 +18,7 @@ from pydantic import (
 
 from rag_eval.artifact_contract import artifact_digest, canonical_artifact_bytes
 from rag_eval.contracts.benchmark import BenchmarkAnswerKindV2, NativeBenchmarkReleaseV2
+from rag_eval.contracts.canonical import digest_json
 from rag_eval.contracts.observation import StageName
 from rag_eval.contracts.run import ExperimentSpec
 from rag_eval.evaluation.unified.models import (
@@ -235,16 +234,6 @@ class ResolvedRunPlanV2(RunPlanModel):
 class ResolvedRunPlanReferenceV2(RunPlanModel):
     path: str = Field(min_length=1)
     digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
-
-
-def digest_json(value: object) -> str:
-    payload = json.dumps(
-        value,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return "sha256:" + hashlib.sha256(payload).hexdigest()
 
 
 def formal_metric_descriptors(

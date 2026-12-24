@@ -595,6 +595,12 @@ def canonical_json(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
+def digest_json(value: object) -> str:
+    """Bind shared Worker, receipt and plan inputs to the same UTF-8 bytes."""
+
+    return "sha256:" + hashlib.sha256(canonical_json(value).encode("utf-8")).hexdigest()
+
+
 def records_digest(values: tuple[CanonicalObject, ...] | tuple[CanonicalRelation, ...]) -> str:
     key = "object_id" if values and isinstance(values[0], CanonicalObject) else "relation_id"
     payload = "".join(

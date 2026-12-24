@@ -1,12 +1,13 @@
 """Isolated test Worker with a nondeterministic graph and a query audit trail."""
 
+import sys
 from pathlib import Path
 from uuid import uuid4
 
 from rag_eval.adapters.fake import FakeAdapter, create_worker_definition
 from rag_eval.contracts.native import IngestionReceiptV2, PreparedSystemV2
-from rag_eval.runs.index_snapshots import snapshot_details, verify_staged_index
 from rag_eval.worker.app import WorkerDefinition
+from rag_eval.worker.index_snapshots import snapshot_details, verify_staged_index
 
 
 class NondeterministicGraph(FakeAdapter):
@@ -52,6 +53,8 @@ class NondeterministicGraph(FakeAdapter):
 
 
 def worker() -> WorkerDefinition:
+    assert "rag_eval.runs.index_snapshots" not in sys.modules
+    assert "rag_eval.evaluation.unified.scorer" not in sys.modules
     return WorkerDefinition(
         NondeterministicGraph(), create_worker_definition().identity
     )
