@@ -2,6 +2,7 @@ package io.rageval.controlplane.jobs;
 
 import static io.rageval.controlplane.jobs.GovernanceController.created;
 import static io.rageval.controlplane.jobs.Job.require;
+import static java.nio.charset.StandardCharsets.UTF_8;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -15,6 +16,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.util.UriUtils;
 
 @RestController
 @ConditionalOnProperty(name = "jobs.governance-enabled", havingValue = "true")
@@ -75,6 +77,13 @@ class DisclosureController {
         UUID study = queryId(request, "study_id");
         return requests.run(request, "researcher", "disclosure.list", study, null, (actor, target, replay) -> {
             require(study != null && request.getParameterMap().size() == 1, 422, "STUDY_REQUIRED");
+            // Only the trusted actor selects rows. Compare its canonical encoding
+            // directly so repeated, merged or malformed conditions cannot match.
+            var expected = request.getHeaders("If-Disclosure-Recipient");
+            if (expected.hasMoreElements()) {
+                require(UriUtils.encode(actor, UTF_8).equals(expected.nextElement()) && !expected.hasMoreElements(),
+                        412, "PRECONDITION_FAILED");
+            }
             return disclosures.list(study, actor);
         });
     }

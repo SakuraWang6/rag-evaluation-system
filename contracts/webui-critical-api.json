@@ -168,7 +168,7 @@
     {"id": "study", "method": "GET", "server_path": "/api/v1/studies/{id}", "success_status": "200", "response_type": "application/json"},
     {"id": "preview", "method": "GET", "server_path": "/api/v1/studies/{id}/preview", "success_status": "200", "response_type": "application/json"},
     {"id": "studyEvents", "method": "GET", "server_path": "/api/v1/studies/{id}/events", "query": ["after"],"success_status": "200", "response_type": "text/event-stream"},
-    {"id": "disclosures", "method": "GET", "server_path": "/api/v1/disclosures", "query": ["study_id"],"success_status": "200", "response_type": "application/json"},
+    {"id": "disclosures", "method": "GET", "server_path": "/api/v1/disclosures", "query": ["study_id"], "recipient_header": "If-Disclosure-Recipient", "success_status": "200", "response_type": "application/json"},
     {"id": "report", "method": "GET", "server_path": "/api/v1/studies/{id}/report", "query": ["disclosure_id", "report_digest"],"success_status": "200", "response_type": "application/json"},
     {"id": "inspect", "method": "GET", "server_path": "/api/v1/runs/{run}/cases/{caseId}", "query": ["disclosure_id", "report_digest", "repetition"],"success_status": "200", "response_type": "application/json"},
     {"id": "history", "method": "GET", "server_path": "/api/v1/registration-history", "success_status": "200", "response_type": "application/json"},
