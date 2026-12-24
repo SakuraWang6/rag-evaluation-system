@@ -1836,7 +1836,8 @@ class FormalDatasetReleaseService:
         if existing is not None and self.releases.is_removed(existing.release_id):
             raise LedgerConflictError("release version was removed from the catalog")
         current_cases = tuple(self.ledger.current_case(dataset_id, case_id) for case_id in case_ids)
-        current_gold = tuple(self.ledger.current_gold_for_case(dataset_id, case.case_id) for case in current_cases)
+        gold_index = self.ledger.current_gold_index(dataset_id)
+        current_gold = tuple(gold_index.for_case(case.case_id) for case in current_cases)
         preflight = self.validator.validate(
             dataset,
             self.ledger,

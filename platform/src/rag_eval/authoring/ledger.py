@@ -10,12 +10,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import uuid
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -805,11 +806,12 @@ class AuthoringLedger:
 
         root = self._root(dataset.authoring_dataset_id)
         path = root / "releases" / f"{safe_id(release_id)}.json"
+        gold_index = self.current_gold_index(dataset.authoring_dataset_id)
         if self.store.exists(path):
             marker = self.store.load_model(path, AuthoringRelease)
             current = [self.current_case(dataset.authoring_dataset_id, key) for key in sorted(case_ids)]
             gold_pins = tuple(
-                self.current_gold_for_case(dataset.authoring_dataset_id, case.case_id).gold_revision_id
+                gold_index.for_case(case.case_id).gold_revision_id
                 for case in current
             )
             if (
@@ -826,7 +828,7 @@ class AuthoringLedger:
             case = self.current_case(dataset.authoring_dataset_id, case_id)
             if case.lifecycle not in {LifecycleState.APPROVED, LifecycleState.FROZEN}:
                 raise LedgerError("only approved or already frozen cases can enter a frozen authoring release")
-            gold = self.current_gold_for_case(dataset.authoring_dataset_id, case_id)
+            gold = gold_index.for_case(case_id)
             if gold.lifecycle not in {LifecycleState.APPROVED, LifecycleState.FROZEN}:
                 raise LedgerError("only approved or already frozen Gold can enter a frozen authoring release")
             frozen_case = (
@@ -1119,15 +1121,34 @@ class AuthoringLedger:
         self._event(dataset.authoring_dataset_id, "gold_revision_created", TargetKind.GOLD, current.gold_id, actor, reason, result.gold_revision_id)
         return result
 
-    def _revision_by_id(self, dataset_id: str, target_kind: TargetKind, revision_id: str) -> CaseRevision | GoldRevision:
-        root_name = "cases" if target_kind == TargetKind.CASE else "gold"
-        model: type[CaseRevision | GoldRevision] = CaseRevision if target_kind == TargetKind.CASE else GoldRevision
-        for folder in (self._root(dataset_id) / root_name).iterdir():
-            for value in self.store.models(folder, model):
-                current = value.case_revision_id if isinstance(value, CaseRevision) else value.gold_revision_id
-                if current == revision_id:
-                    return value
-        raise LedgerError("unknown ledger revision")
+    def _revision_by_id(
+        self, dataset_id: str, target_kind: TargetKind, revision_id: str
+    ) -> CaseRevision | GoldRevision:
+        """Address the immutable file directly and verify the identity inside it."""
+        match = re.fullmatch(
+            rf"{target_kind.value}-revision-([A-Za-z0-9_-]+)-([0-9]{{6,}})", revision_id
+        )
+        if match is None:
+            raise LedgerError("unknown ledger revision")
+        entity_id, number = match.groups()
+        is_case = target_kind == TargetKind.CASE
+        root = self._root(dataset_id) / ("cases" if is_case else "gold")
+        path = root / entity_id / f"{number}.json"
+        if not self.store.exists(path):
+            raise LedgerError("unknown ledger revision")
+        if is_case:
+            value = self.store.load_model(path, CaseRevision)
+            stored_id = value.case_revision_id
+        else:
+            value = self.store.load_model(path, GoldRevision)
+            stored_id = value.gold_revision_id
+        if (
+            stored_id != revision_id
+            or self._entity_id(value) != entity_id
+            or _revision_id(target_kind.value, entity_id, value.revision) != revision_id
+        ):
+            raise LedgerError("ledger revision identity does not match its path")
+        return value
 
     @staticmethod
     def _entity_id(value: CaseRevision | GoldRevision) -> str:

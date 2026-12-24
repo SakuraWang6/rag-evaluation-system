@@ -122,6 +122,19 @@ def inspect_docx_package(payload: bytes) -> dict[str, Any]:
         raise AuthoringStorageError("uploaded file is not a readable OOXML ZIP package") from exc
 
 
+class _Decision:
+    """Keep pending writes and immutable reads local to one locked decision."""
+
+    def __init__(self) -> None:
+        self.writes: dict[Path, BaseModel] = {}
+        self.directories: dict[Path, set[Path]] = {}
+        self.immutable: dict[Path, BaseModel] = {}
+
+    def stage(self, path: Path, value: BaseModel) -> None:
+        self.writes[path] = value
+        self.directories.setdefault(path.parent, set()).add(path)
+
+
 class AuthoringWorkspaceStore:
     """Owns editable workspace files; it never reads or writes run inputs."""
 
@@ -158,23 +171,23 @@ class AuthoringWorkspaceStore:
         """Accumulate a synchronous decision in memory until validation passes."""
         with self.mutation(dataset_id):
             workspace = self.workspace(dataset_id)
-            if self._writes is not None:
+            if self._decision is not None:
                 raise RuntimeError("cannot nest authoring decisions")
-            writes: dict[Path, BaseModel] = {}
-            self._local.writes = writes
+            decision = _Decision()
+            self._local.decision = decision
             try:
                 yield
             finally:
-                del self._local.writes
-            if writes:
-                commit = WorkspaceCommit.prepare(workspace, writes)
+                del self._local.decision
+            if decision.writes:
+                commit = WorkspaceCommit.prepare(workspace, decision.writes)
                 journal = self._journals / f"{dataset_id}.json"
                 atomic_write_json(journal, commit.model_dump(mode="json"))
                 commit.install(workspace, journal)
 
     @property
-    def _writes(self) -> dict[Path, BaseModel] | None:
-        return getattr(self._local, "writes", None)
+    def _decision(self) -> _Decision | None:
+        return getattr(self._local, "decision", None)
 
     def workspace(self, authoring_dataset_id: str) -> Path:
         identifier = safe_id(authoring_dataset_id)
@@ -362,13 +375,14 @@ class AuthoringWorkspaceStore:
         return self.workspace(authoring_dataset_id) / "ledger" / "approved" / f"{safe_id(case_id)}.json"
 
     def exists(self, path: Path) -> bool:
-        return (self._writes is not None and path in self._writes) or path.exists()
+        decision = self._decision
+        return (decision is not None and path in decision.writes) or path.exists()
 
     def models(self, root: Path, model: type[ModelT]) -> Iterator[ModelT]:
         """Include validated, not-yet-installed revisions in an active decision."""
         paths = set(root.glob("*.json"))
-        if self._writes:
-            paths.update(path for path in self._writes if path.parent == root)
+        if decision := self._decision:
+            paths.update(decision.directories.get(root, ()))
         for path in sorted(paths):
             yield self.load_model(path, model)
 
@@ -376,17 +390,25 @@ class AuthoringWorkspaceStore:
         workspace = self.workspace_from_path(path)
         if not workspace.is_dir():
             raise FileNotFoundError(workspace.name)
-        if self._writes is not None:
-            self._writes[path] = value
+        if decision := self._decision:
+            decision.stage(path, value)
         else:
             atomic_write_json(path, value.model_dump(mode="json"))
 
     def load_model(self, path: Path, model: type[ModelT]) -> ModelT:
-        if self._writes is not None and path in self._writes:
-            return model.model_validate(self._writes[path])
+        decision = self._decision
+        if decision is not None:
+            if path in decision.writes:
+                return model.model_validate(decision.writes[path])
+            cached = decision.immutable.get(path)
+            if isinstance(cached, model):
+                return cached
         if not path.is_file():
             raise FileNotFoundError(path.name)
-        return model.model_validate_json(path.read_text(encoding="utf-8"))
+        value = model.model_validate_json(path.read_text(encoding="utf-8"))
+        if decision is not None and model.model_config.get("frozen"):
+            decision.immutable[path] = value
+        return value
 
     def workspace_from_path(self, path: Path) -> Path:
         """Return the direct workspace child that owns a known authoring path."""

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -577,3 +579,47 @@ def test_interrupted_release_pins_its_original_parent_after_another_publication(
     assert releases.get(newer.json()["release_id"]).parent_release_id == parent
     assert after.post(url, json=request).json() == retry.json()
     assert len(releases.list()) == 2 + int(existing_parent)
+
+
+def test_one_publication_reads_each_immutable_revision_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    platform, client, dataset_id, target = _start(tmp_path)
+    cases = {
+        _approve(
+            platform, client, dataset_id, target,
+            question=f"第{n}次核验中，延迟指标对应的数值是多少？",
+        )
+        for n in range(4)
+    }
+    url, request = _confirmed(client, dataset_id)
+    reads: Counter[Path] = Counter()
+    scanned: Counter[Path] = Counter()
+    io_open = io.open
+
+    def measure_enumeration(enumerate_files):
+        def enumerate_directory(folder="."):
+            if isinstance(folder, (Path, str)) and Path(folder).name == "gold":
+                scanned[Path(folder)] += 1
+            return enumerate_files(folder)
+
+        return enumerate_directory
+
+    def counted(file, mode="r", *args, **kwargs):
+        if "r" in mode and isinstance(file, Path) and file.suffix == ".json":
+            if file.parent.parent.name in {"cases", "gold"}:
+                reads[file] += 1
+        return io_open(file, mode, *args, **kwargs)
+
+    with monkeypatch.context() as probe:
+        probe.setattr(io, "open", counted)
+        probe.setattr(os, "scandir", measure_enumeration(os.scandir))
+        probe.setattr(os, "listdir", measure_enumeration(os.listdir))
+        published = client.post(url, json=request)
+    assert published.status_code == 201, published.text
+    release = platform.formal_datasets.releases.get(published.json()["release_id"])
+    assert {item.case_id for item in release.cases} == cases
+    assert {path.parent.parent.name for path in reads} == {"cases", "gold"}
+    assert max(reads.values()) == 1
+    # Preflight and freeze each select one consistent set of current Gold.
+    assert 0 < sum(scanned.values()) <= 2

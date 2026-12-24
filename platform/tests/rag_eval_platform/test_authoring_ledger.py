@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import os
 from pathlib import Path
 
@@ -422,3 +423,31 @@ def test_ledger_read_in_another_workspace_cannot_redirect_audit_events(
     assert [event.entity_id for event in ledger.list_events(source.authoring_dataset_id)
             if event.revision_id == revision.case_revision_id] == ["case-a"]
     assert not any(event.entity_id == "case-a" for event in ledger.list_events(other.authoring_dataset_id))
+
+
+def test_exact_revision_reads_are_independent_of_unrelated_histories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, dataset, ledger = _dataset(tmp_path)
+    dataset_id = dataset.authoring_dataset_id
+    cases = [
+        ledger.create_case(
+            dataset, draft=_draft(dataset, name), actor="writer", reason="propose"
+        )
+        for name in ("first-case", "final-case-000009")
+    ]
+    reads: list[str] = []
+    open_file = io.open
+
+    def counted(file, mode="r", *args, **kwargs):
+        if isinstance(file, Path) and file.parent.parent.name == "cases" and "r" in mode:
+            reads.append(file.parent.name)
+        return open_file(file, mode, *args, **kwargs)
+
+    with monkeypatch.context() as probe:
+        probe.setattr(io, "open", counted)
+        for case in cases:
+            assert ledger.get_case_revision(dataset_id, case.case_revision_id) == case
+        with pytest.raises(LedgerError, match="unknown ledger revision"):
+            ledger.get_case_revision(dataset_id, "case-revision-../other-000001")
+    assert reads == [case.case_id for case in cases]
