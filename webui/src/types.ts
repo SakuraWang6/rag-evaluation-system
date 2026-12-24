@@ -60,6 +60,7 @@ export interface SemanticReviewBatchStatus {
 
 interface ReviewOutcome {
   reviewable: boolean
+  semantic_reviewable: boolean
   effective_verdict: string
   effective_source: 'human' | 'llm' | 'rule' | 'none'
   review_revision: number | null

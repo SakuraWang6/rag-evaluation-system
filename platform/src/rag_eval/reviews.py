@@ -364,8 +364,25 @@ def can_review_answer(case: RunArtifactCaseV2) -> bool:
     )
 
 
+def _can_request_semantic_review(case: RunArtifactCaseV2, *, support: bool) -> bool:
+    """Share model eligibility between the batch queue and the review UI."""
+    if not can_review_answer(case):
+        return False
+    if support:
+        return (
+            case.adapter_result is not None
+            and case.adapter_result.trace.final_context.observation_status
+            == ObservationStatus.OBSERVED
+        )
+    return (
+        case.gold_answer.kind in {BenchmarkAnswerKindV2.TEXT, BenchmarkAnswerKindV2.FORMULA}
+        and case.answer_judgment.status == ArtifactAnswerStatus.NEEDS_REVIEW
+    )
+
+
 class _Outcome(TypedDict):
     reviewable: bool
+    semantic_reviewable: bool
     effective_verdict: str
     effective_source: str
     review_revision: int | None
@@ -380,6 +397,7 @@ def _outcome(
     if decision:
         return _Outcome(
             reviewable=True,
+            semantic_reviewable=False,
             effective_verdict=decision.verdict.value,
             effective_source=decision.source.value,
             review_revision=decision.revision,
@@ -393,6 +411,7 @@ def _outcome(
         )
     return _Outcome(
         reviewable=reviewable,
+        semantic_reviewable=_can_request_semantic_review(case, support=not correctness),
         effective_verdict=verdict,
         effective_source="rule" if correctness else "none",
         review_revision=None,
@@ -588,14 +607,7 @@ class SemanticAnswerReviewer:
     def eligible(self, run_id: str, case: RunArtifactCaseV2) -> bool:
         """Return whether one Case still needs a first semantic proposal."""
 
-        if not can_review_answer(case):
-            return False
-        if case.gold_answer.kind not in {
-            BenchmarkAnswerKindV2.TEXT,
-            BenchmarkAnswerKindV2.FORMULA,
-        }:
-            return False
-        if case.answer_judgment.status != ArtifactAnswerStatus.NEEDS_REVIEW:
+        if not _can_request_semantic_review(case, support=False):
             return False
         record = self.store.get(
             run_id,
@@ -603,10 +615,7 @@ class SemanticAnswerReviewer:
             case.repetition,
             artifact_case_digest=case.case_digest,
         )
-        return record.latest_human is None and not any(
-            decision.source == CaseReviewSource.LLM
-            for decision in record.decisions
-        )
+        return not record.decisions
 
     def review(
         self,
@@ -789,16 +798,8 @@ class SemanticAnswerSupportReviewer:
             return False, "the semantic-review model is not selected"
         return True, "local semantic review is available"
 
-    @staticmethod
-    def _requires_review(case: RunArtifactCaseV2) -> bool:
-        return (
-            can_review_answer(case)
-            and case.adapter_result is not None
-            and case.adapter_result.trace.final_context.observation_status == ObservationStatus.OBSERVED
-        )
-
     def eligible(self, run_id: str, case: RunArtifactCaseV2) -> bool:
-        if not self._requires_review(case):
+        if not _can_request_semantic_review(case, support=True):
             return False
         record = self.store.get(
             run_id,
@@ -806,10 +807,7 @@ class SemanticAnswerSupportReviewer:
             case.repetition,
             artifact_case_digest=case.case_digest,
         )
-        return record.latest_human is None and not any(
-            decision.source == CaseReviewSource.LLM
-            for decision in record.decisions
-        )
+        return not record.decisions
 
     def review(
         self,
@@ -818,7 +816,7 @@ class SemanticAnswerSupportReviewer:
         *,
         remote_consent: bool = False,
     ) -> AnswerSupportReviewRecord:
-        if case.adapter_result is None or not self._requires_review(case):
+        if case.adapter_result is None or not _can_request_semantic_review(case, support=True):
             raise SemanticReviewError("support review requires a complete answer and observed context")
         existing = self.store.get(
             run_id,

@@ -1,18 +1,25 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { api } from '../api'
 import type { CaseReviewOverlay } from '../types'
-import { reviewForCase } from './presentation'
+import { canRequestSemanticReview, reviewForCase } from './presentation'
 
 afterEach(() => vi.unstubAllGlobals())
 
 describe('semantic case reviews', () => {
+  it('requires both a reviewable answer and explicit model eligibility for the selected axis', () => {
+    expect(canRequestSemanticReview(undefined)).toBe(false)
+    expect(canRequestSemanticReview({ reviewable: false, semantic_reviewable: true })).toBe(false)
+    expect(canRequestSemanticReview({ reviewable: true, semantic_reviewable: false })).toBe(false)
+    expect(canRequestSemanticReview({ reviewable: true, semantic_reviewable: true })).toBe(true)
+  })
+
   it('retains the history of an unavailable answer without enabling edits', () => {
     const identity = { case_id: 'case-1', repetition: 1, case_digest: 'before' }
     const overlay = {
       schema_version: 'case-review-overlay/2', run_id: 'run-1', case_id: 'case-1',
       repetition: 1, artifact_case_digest: 'before',
       answer_correctness: {
-        reviewable: false, effective_verdict: 'unavailable', effective_source: 'rule',
+        reviewable: false, semantic_reviewable: false, effective_verdict: 'unavailable', effective_source: 'rule',
         review_revision: null, review: { history: [{ verdict: 'correct' }] },
       },
     } as CaseReviewOverlay

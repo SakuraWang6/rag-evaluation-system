@@ -20,6 +20,12 @@ export function reviewForCase(
   return overlay
 }
 
+export function canRequestSemanticReview(
+  outcome: Pick<CaseReviewOverlay['answer_correctness'], 'reviewable' | 'semantic_reviewable'> | undefined,
+) {
+  return outcome?.reviewable === true && outcome.semantic_reviewable === true
+}
+
 export interface ResolvedMetricDescriptor {
   descriptor: MetricDescriptorV2 | null
   conflict: boolean

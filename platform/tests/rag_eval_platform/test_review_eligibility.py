@@ -162,6 +162,7 @@ def test_ineligible_responses_never_acquire_an_effective_review(
         assert len(overlay[axis]["review"]["history"]) == 2
         for entry in (overlay[axis], summary[key]["cases"][0]):
             assert entry["reviewable"] is False
+            assert entry["semantic_reviewable"] is False
             assert entry["effective_verdict"] == effective
             assert entry["effective_source"] == origin
             assert entry["review_revision"] is None
@@ -176,6 +177,28 @@ def test_ineligible_responses_never_acquire_an_effective_review(
     assert stats["answerable"] == 1 and stats["judged"] == 0
 
 
+@pytest.mark.parametrize("text", ["25%", "42 ms or 20 ms"])
+def test_model_review_requires_eligible_gold_or_observed_context(tmp_path, monkeypatch, text):
+    benchmark, _ = fx._evaluated_case()
+    case = _evaluated(_artifact(benchmark, text))
+    service, client = _publish(tmp_path, monkeypatch, case)
+    if text == "42 ms or 20 ms":
+        assert case.answer_judgment.status == "needs_review"
+    overlay = client.get(CASE + "/reviews").raise_for_status().json()
+    summary = client.get(BASE + "/reviews/summary").raise_for_status().json()
+    for axis, key, route in (
+        ("answer_correctness", "correctness", "/semantic-review"),
+        ("answer_support", "answer_support", "/semantic-answer-support-review"),
+    ):
+        for entry in (overlay[axis], summary[key]["cases"][0]):
+            assert entry["reviewable"] is True
+            assert entry["semantic_reviewable"] is False
+        assert client.post(CASE + route, json={}).status_code == 422
+    assert not service.semantic_reviewer.eligible(RUN, case)
+    assert not service.semantic_support_reviewer.eligible(RUN, case)
+    assert client.post(CASE + "/review", json={"verdict": "incorrect"}).status_code == 200
+
+
 def test_complete_pending_answer_is_reviewable_and_prior_freeze_is_immutable(
     tmp_path, monkeypatch
 ):
@@ -183,6 +206,8 @@ def test_complete_pending_answer_is_reviewable_and_prior_freeze_is_immutable(
     service, client = _publish(tmp_path, monkeypatch, case)
     before = _managed(service, case)
     assert before.verdict == "needs_review"
+    initial = client.get(CASE + "/reviews").raise_for_status().json()
+    assert initial["answer_correctness"]["semantic_reviewable"] is True
     assert client.post(CASE + "/review", json={"verdict": "correct"}).status_code == 200
     overlay = (
         client.get(CASE + "/reviews").raise_for_status().json()["answer_correctness"]
@@ -192,6 +217,7 @@ def test_complete_pending_answer_is_reviewable_and_prior_freeze_is_immutable(
     )
     for entry in (overlay, summary["cases"][0]):
         assert entry["reviewable"] is True
+        assert entry["semantic_reviewable"] is False
         assert entry["effective_verdict"] == "correct"
         assert entry["effective_source"] == "human"
         assert entry["review_revision"] == 1
