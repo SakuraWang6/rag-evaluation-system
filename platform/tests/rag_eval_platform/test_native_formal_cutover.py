@@ -438,7 +438,9 @@ def test_webui_exposes_only_release_based_evaluation_creation() -> None:
     assert "registerDataset" not in api_source
     assert "uploadDataset" not in api_source
     assert "selectedLegacyBundle" not in wizard_source
-    assert "dataset_release_id: selectedRelease!.release_id" in wizard_source
+    assert "formalDatasets.releases.find(" in wizard_source
+    assert "!selectedRelease?.runnable" in wizard_source
+    assert "dataset_release_id: selectedRelease.release_id" in wizard_source
     assert "bundle_id:" not in wizard_source
 
 

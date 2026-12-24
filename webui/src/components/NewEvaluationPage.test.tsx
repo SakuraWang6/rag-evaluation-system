@@ -237,7 +237,10 @@ it('offers a clean form independent of the previously submitted draft', async ()
   await click('检查配置')
   expect(saves).toHaveLength(1)
   expect(saves[0]).not.toHaveProperty('draft_id')
-  expect(saves[0]).toMatchObject({ display_name: '', seed: 0, repetitions: 1, case_ids: null, metric_overrides: {} })
+  expect(saves[0]).not.toHaveProperty('bundle_id')
+  expect(saves[0]).toMatchObject({
+    dataset_release_id: 'release-a', display_name: '', seed: 0, repetitions: 1, case_ids: null, metric_overrides: {},
+  })
   expect(submissions).toEqual([])
 })
 
