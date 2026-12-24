@@ -7,6 +7,8 @@ from pydantic import ValidationError
 
 from rag_eval.adapters.observation_tck import assert_unified_observation_tck
 from rag_eval.contracts.observation import (
+    ContentObservation,
+    ObservationCompleteness,
     ObservationStatus,
     ProvenanceEdge,
     StageTransitionMode,
@@ -47,6 +49,23 @@ def test_shared_tck_accepts_observed_partial_stages_with_rank_gaps() -> None:
 
     assert not result.trace.raw_retrieval.proves_prefix(1)
     assert [item.native_rank for item in result.trace.raw_retrieval.items] == [1, 3]
+
+
+def test_length_limit_overrides_an_untruncated_envelope() -> None:
+    answer = ContentObservation.generated(
+        "42 ms", truncated=False, stop_reason="length"
+    )
+
+    assert answer.content == "42 ms"
+    assert answer.completeness == ObservationCompleteness.TRUNCATED
+    assert answer.diagnostics["stop_reason"] == "length"
+
+
+def test_explicit_truncation_survives_an_unrecognized_provider_reason() -> None:
+    answer = ContentObservation.generated("42 ms", truncated=True, stop_reason="secret")
+
+    assert answer.completeness == ObservationCompleteness.TRUNCATED
+    assert "secret" not in answer.model_dump_json()
 
 
 def test_shared_tck_accepts_unobserved_stages_and_unobservable_transitions() -> None:

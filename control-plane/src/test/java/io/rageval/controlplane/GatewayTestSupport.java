@@ -49,7 +49,7 @@ public abstract class GatewayTestSupport {
             {"model":"test-chat","messages":[{"role":"user","content":"private-prompt"}],"temperature":0,"seed":73}
             """;
     protected static final String ANSWER = """
-            {"choices":[{"message":{"content":"private-answer"}}],"usage":{"prompt_tokens":21,"completion_tokens":5}}
+            {"choices":[{"message":{"content":"private-answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":21,"completion_tokens":5}}
             """;
     protected static final String EMBEDDING_REQUEST = """
             {"model":"test-embed","input":"private-prompt"}

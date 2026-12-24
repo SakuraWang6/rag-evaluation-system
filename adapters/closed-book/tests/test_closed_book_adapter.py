@@ -13,6 +13,8 @@ import pytest
 from pydantic import ValidationError
 from rag_eval.adapters.observation_tck import assert_unified_observation_tck
 from rag_eval.adapters.profiles import SystemProfileRegistry
+from rag_eval.contracts.benchmark import BenchmarkEvidenceV2
+from rag_eval.contracts.canonical import SourceSpan
 from rag_eval.contracts.native import (
     NativeQueryV2,
     OriginalDocumentV2,
@@ -26,6 +28,8 @@ from rag_eval.contracts.observation import (
 from rag_eval.runs.plans import digest_json
 from rag_eval_closed_book_adapter import ClosedBookAdapter, create_worker_definition
 
+PRIVATE_EVIDENCE = "SECRET_PARAGRAPH 20 + 22 = 42"
+
 
 @pytest.fixture
 def document(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> OriginalDocumentV2:
@@ -36,7 +40,7 @@ def document(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> OriginalDocumen
         archive.writestr(
             "word/document.xml",
             '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
-            "<w:body><w:p><w:r><w:t>SECRET_PARAGRAPH</w:t></w:r></w:p>"
+            f"<w:body><w:p><w:r><w:t>{PRIVATE_EVIDENCE}</w:t></w:r></w:p>"
             "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>SECRET_TABLE</w:t></w:r></w:p>"
             "</w:tc></w:tr></w:tbl></w:body></w:document>",
         )
@@ -160,15 +164,15 @@ async def test_model_receives_only_instructions_and_question(
     generation_stop,
     check_generation_stop,
 ) -> None:
-    binding, reason = generation_stop
+    binding, metadata, expected = generation_stop
     requests: list[httpx.Request] = []
 
     def capture(request: httpx.Request) -> httpx.Response:
         requests.append(request)
         reply = (
-            {"choices": [{"message": {"content": "42"}, "finish_reason": reason}]}
+            {"choices": [{"message": {"content": "42"}, **metadata}]}
             if binding == "openai"
-            else {"response": "42", "done_reason": reason}
+            else {"response": "42", **metadata}
         )
         return httpx.Response(200, json=reply)
 
@@ -193,7 +197,30 @@ async def test_model_receives_only_instructions_and_question(
     prompt = f"Use digits only.\n\nQuestion: {query.question}"
     assert result.trace.prompt_trace.content == prompt
     assert result.trace.answer.content == "42"
-    check_generation_stop(result.trace.answer)
+    _, support = check_generation_stop(
+        result,
+        document,
+        query,
+        adapter_id="closed-book",
+        reference="42",
+        evidence=BenchmarkEvidenceV2(
+            evidence_id="addition",
+            document_id=document.document_id,
+            canonical_object_id="secret-paragraph",
+            role="required",
+            canonical_object_type="paragraph",
+            source_spans=(
+                SourceSpan(part="word/document.xml", coordinates={"body_ordinal": 0}),
+            ),
+            canonical_value=PRIVATE_EVIDENCE,
+            canonical_witness_sha256=hashlib.sha256(
+                PRIVATE_EVIDENCE.encode()
+            ).hexdigest(),
+        ),
+    )
+    assert not support["reviewable"]
+    if expected == ObservationCompleteness.COMPLETE:
+        assert support["unavailable_reason"] == "context_unobserved"
     assert "sensitive-key" not in prepared.model_dump_json() + result.model_dump_json()
     assert b"SECRET" not in request.content
     if binding == "openai":

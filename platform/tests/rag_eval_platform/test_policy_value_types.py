@@ -11,6 +11,7 @@ from rag_eval.contracts.native import (
     PreparedSystemV2,
     ResolvedAdapterConfigV2,
 )
+from rag_eval.contracts.observation import ObservationCompleteness
 from rag_eval.contracts.run import ComparisonTier
 from rag_eval.execution import adapter_field_digests, validate_prepared_v2
 from rag_eval.runs.plans import digest_json
@@ -622,8 +623,8 @@ async def _closed_book_compare(
     async def capture(host, route, payload, api_key):
         requests.append((route, payload))
         if route == "/api/generate":
-            return {"response": "42"}
-        return {"choices": [{"message": {"content": "42"}}]}
+            return {"response": "42", "done": True, "done_reason": "stop"}
+        return {"choices": [{"message": {"content": "42"}, "finish_reason": "stop"}]}
 
     monkeypatch.setattr("rag_eval.adapters.generation.post_model", capture)
     spec = _strict_spec().model_copy(update={"treatment_factors": [factor]})
@@ -664,7 +665,7 @@ async def _closed_book_compare(
             prepared = await worker.prepare(document, resolved)
             for key, value in config.items():
                 assert prepared.effective_config[key] == value
-            await worker.query(
+            result = await worker.query(
                 prepared,
                 NativeQueryV2(
                     case_id=plan.case_ids[0],
@@ -672,6 +673,10 @@ async def _closed_book_compare(
                     **query.model_dump(),
                 ),
             )
+            if generate:
+                assert (
+                    result.trace.answer.completeness == ObservationCompleteness.COMPLETE
+                )
         finally:
             await worker.close()
         # Supply the usual synthetic metric so only the treatment determines eligibility.

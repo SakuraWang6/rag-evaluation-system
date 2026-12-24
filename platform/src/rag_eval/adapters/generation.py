@@ -141,6 +141,8 @@ async def generate_answer(
         )
         answer = data.get("response")
         stop_reason = data.get("done_reason")
+        if stop_reason == "stop" and "done" in data and data["done"] is not True:
+            stop_reason = None
     else:
         data = await post_model(
             host or "",
@@ -160,6 +162,4 @@ async def generate_answer(
             raise ValueError("invalid chat completion response") from None
     if not isinstance(answer, str) or not answer.strip():
         raise ValueError("generator did not return a non-empty answer")
-    return ContentObservation.generated(
-        answer, truncated=stop_reason == "length", stop_reason=stop_reason
-    )
+    return ContentObservation.generated(answer, stop_reason=stop_reason)

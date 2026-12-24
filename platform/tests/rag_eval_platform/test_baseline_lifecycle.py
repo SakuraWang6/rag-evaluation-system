@@ -522,7 +522,11 @@ def gateway(tmp_path: Path, baselines, monkeypatch: pytest.MonkeyPatch):
                     ]
                 }
             elif self.path == "/v1/chat/completions":
-                response = {"choices": [{"message": {"content": "25%"}}]}
+                response = {
+                    "choices": [
+                        {"message": {"content": "25%"}, "finish_reason": "stop"}
+                    ]
+                }
             else:
                 self.send_error(404)
                 return

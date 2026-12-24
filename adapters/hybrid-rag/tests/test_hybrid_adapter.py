@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from functools import partial
 from pathlib import Path
@@ -11,12 +12,14 @@ import pytest
 from pydantic import ValidationError
 from rag_eval.adapters.observation_tck import assert_unified_observation_tck
 from rag_eval.adapters.profiles import SystemProfileRegistry
+from rag_eval.contracts.benchmark import BenchmarkEvidenceV2
 from rag_eval.contracts.native import NativeQueryV2, ResolvedAdapterConfigV2
 from rag_eval.contracts.observation import (
     ObservationCompleteness,
     ObservationStatus,
     StageTransitionMode,
 )
+from rag_eval.evaluation.unified import FailureKind
 from rag_eval.runs.plans import digest_json
 from rag_eval_hybrid_rag_adapter.adapter import create_worker_definition
 from rag_eval_hybrid_rag_adapter.config import HybridConfig
@@ -164,7 +167,7 @@ async def test_observes_one_real_query_pipeline(
     staged_docx, monkeypatch, generation_stop, check_generation_stop
 ) -> None:
     """Exercise the entire HTTP stack with out-of-order batched responses."""
-    binding, reason = generation_stop
+    binding, metadata, expected = generation_stop
     doc, root = staged_docx
     requests: list[httpx.Request] = []
 
@@ -184,8 +187,9 @@ async def test_observes_one_real_query_pipeline(
             assert request.headers["authorization"] == "Bearer rerank-secret"
             assert body["top_n"] == len(body["documents"]) == 5
             assert body["model"] == "cross-encoder"
+            scores = {"Report": 0.99, "Revenue\nAsia | 99\n↑ | 100": 0.95}
             rows = [
-                {"index": i, "relevance_score": 0.99 if text == "Report" else 0.01}
+                {"index": i, "relevance_score": scores.get(text, 0.01)}
                 for i, text in enumerate(body["documents"])
             ]
             return httpx.Response(200, json={"results": rows[::-1]})
@@ -194,13 +198,13 @@ async def test_observes_one_real_query_pipeline(
         if binding == "openai":
             assert body["max_tokens"] == 27 and body["temperature"] == 0.3
             return httpx.Response(
-                200, json={"choices": [{"message": {"content": "99"}, "finish_reason": reason}]}
+                200, json={"choices": [{"message": {"content": "99"}, **metadata}]}
             )
         assert (
             body["options"]["num_predict"] == 27
             and body["options"]["temperature"] == 0.3
         )
-        return httpx.Response(200, json={"response": "99", "done_reason": reason})
+        return httpx.Response(200, json={"response": "99", **metadata})
 
     monkeypatch.setattr(
         httpx,
@@ -234,7 +238,7 @@ async def test_observes_one_real_query_pipeline(
     )
     adapter = create_worker_definition().adapter
     prepared = await adapter.prepare(doc, config)
-    query = _query(generation_options={"max_tokens": 27}, final_context_k=1)
+    query = _query(generation_options={"max_tokens": 27}, final_context_k=2)
     result = assert_unified_observation_tck(
         await adapter.query(prepared, query),
         adapter_id="hybrid-rag",
@@ -258,7 +262,7 @@ async def test_observes_one_real_query_pipeline(
     assert trace.raw_retrieval.items[1].metadata["cosine_score"] == pytest.approx(-1.0)
     assert "Asia" in trace.raw_retrieval.items[0].content
     assert trace.ranked_retrieval.items[0].content == "Report"
-    assert trace.final_context.items == trace.ranked_retrieval.items[:1]
+    assert trace.final_context.items == trace.ranked_retrieval.items[:2]
     prompt = (
         bodies[-1]["messages"][0]["content"]
         if binding == "openai"
@@ -267,10 +271,38 @@ async def test_observes_one_real_query_pipeline(
     assert (
         prompt
         == trace.prompt_trace.content
-        == "Answer briefly.\n\nContext:\nReport\n\nQuestion: Revenue Asia"
+        == "Answer briefly.\n\nContext:\nReport\n\nRevenue\nAsia | 99\n↑ | 100\n\nQuestion: Revenue Asia"
     )
     assert trace.answer.content == "99"
-    check_generation_stop(trace.answer)
+    catalog = (root / doc.canonical_catalog_path).read_bytes().splitlines()
+    cell = next(
+        item
+        for item in map(json.loads, catalog)
+        if item["object_type"] == "logical_cell" and item["canonical_value"] == "99"
+    )
+    case, support = check_generation_stop(
+        result,
+        doc,
+        query,
+        adapter_id="hybrid-rag",
+        reference="99",
+        evidence=BenchmarkEvidenceV2(
+            evidence_id="asia",
+            document_id=doc.document_id,
+            canonical_object_id=cell["object_id"],
+            role="required",
+            canonical_object_type="logical_cell",
+            source_spans=cell["provenance"]["source_spans"],
+            canonical_value="99",
+            canonical_witness_sha256=hashlib.sha256(b"99").hexdigest(),
+        ),
+    )
+    assert support["reviewable"] == (expected == ObservationCompleteness.COMPLETE)
+    assert case.evaluation.metric("ranked_complete_evidence_recall@5").value == 1
+    if expected == ObservationCompleteness.COMPLETE:
+        assert case.evaluation.failure is None
+    else:
+        assert case.evaluation.failure.kind == FailureKind.UNOBSERVABLE
     for serialized in (prepared.model_dump_json(), result.model_dump_json()):
         assert "-secret" not in serialized and ".invalid" not in serialized
     assert all(query.case_id not in str(body) for body in bodies)

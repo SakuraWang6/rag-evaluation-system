@@ -894,29 +894,33 @@ class ContentObservation(ObservationModel):
 
     @classmethod
     def generated(
-        cls, content: str, *, truncated: object, stop_reason: str | None = None
+        cls, content: str, *, truncated: object = None, stop_reason: object = None
     ) -> ContentObservation:
-        if not isinstance(truncated, bool) or stop_reason not in (None, "stop", "length"):
-            return cls(
-                observation_status=ObservationStatus.OBSERVED,
-                completeness=ObservationCompleteness.UNKNOWN,
-                content=content,
-                content_sha256=_content_digest(content),
-                reason="generation stop metadata is unrecognized",
-            )
-        if truncated and stop_reason is None:
-            stop_reason = "length"
+        """A native truncation flag or a provider stop reason must prove completion."""
+        if truncated is False and stop_reason is None:
+            return cls.observed(content)
+        if truncated is True or stop_reason == "length":
+            completeness = ObservationCompleteness.TRUNCATED
+            reason = "generated answer was truncated"
+            if stop_reason is None:
+                stop_reason = "length"
+        elif stop_reason == "stop" and (truncated is None or truncated is False):
+            completeness = ObservationCompleteness.COMPLETE
+            reason = None
+        else:
+            completeness = ObservationCompleteness.UNKNOWN
+            reason = "generation stop metadata is missing or unrecognized"
         return cls(
             observation_status=ObservationStatus.OBSERVED,
-            completeness=(
-                ObservationCompleteness.TRUNCATED
-                if truncated
-                else ObservationCompleteness.COMPLETE
-            ),
+            completeness=completeness,
             content=content,
             content_sha256=_content_digest(content),
-            reason="generated answer was truncated" if truncated else None,
-            diagnostics={"stop_reason": stop_reason} if stop_reason else {},
+            reason=reason,
+            diagnostics=(
+                {"stop_reason": stop_reason}
+                if stop_reason in ("stop", "length")
+                else {}
+            ),
         )
 
 
