@@ -49,7 +49,7 @@ import { PageHeader } from './AppShell'
 import { configuredProfile, connectionKey, runtimeModelOwner } from '../systems/profiles'
 import { RuntimeModelFields } from '../systems/RuntimeModelFields'
 
-export function OverviewPage({ formalDatasets, systems, runs, onNewEvaluation, onAddDataset, onAddSystem }: { formalDatasets: FormalDatasetsResponse; systems: ProductSystemSummary[]; runs: number; onNewEvaluation: () => void; onAddDataset: () => void; onAddSystem: () => void }) {
+export function OverviewPage({ formalDatasets, systems, runs, onNewEvaluation, onAddDataset, onAddSystem }: { formalDatasets: FormalDatasetsResponse; systems: ProductSystemSummary[]; runs: number | string; onNewEvaluation: () => void; onAddDataset: () => void; onAddSystem: () => void }) {
   const { t } = useLocale()
   // Only an immutable, runnable Benchmark Release can start a native evaluation.
   const datasetCount = formalDatasets.releases.length

@@ -9,7 +9,7 @@ import { LocaleProvider } from '../i18n/LocaleProvider'
 import { localeStorageKey } from '../i18n'
 import type {
   ArtifactCaseIndexViewV2, ArtifactCaseViewV2, CaseReviewOverlay, LLMConfigRevision,
-  RunRecordViewV2, RunReviewSummary, SemanticReviewBatchStatus,
+  RunReviewSummary, SemanticReviewBatchStatus,
 } from '../types'
 
 const run = 'run-a'
@@ -88,6 +88,24 @@ function deferred<T>() {
   return { promise, resolve }
 }
 
+function stubCatalog(post?: (url: string) => Promise<Response>) {
+  vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (post && init?.method === 'POST') return post(String(input))
+    const path = new URL(String(input)).pathname
+    if (path === '/api/v1/health') return Response.json({ status: 'ok', producer: 'test', schema_version: 1 })
+    if (path === '/api/v1/product/formal-datasets') return Response.json({ releases: [] })
+    if (path === '/api/v1/jobs') return Response.json({ items: [], next_cursor: null })
+    if (path === '/api/v1/runs') return Response.json({
+      items: [run, 'run-b'].map(run_id => ({
+        run_id, state: 'completed', created_at: '2026-01-01', started_at: null, experiment_id: run_id,
+      })),
+      next_cursor: null,
+    })
+    if (['/api/v1/jobs/active', '/api/v1/experiments', '/api/v1/systems'].includes(path)) return Response.json([])
+    throw new Error('Unexpected request ' + path)
+  })
+}
+
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   vi.useFakeTimers()
@@ -101,14 +119,7 @@ beforeEach(() => {
   unavailable = null
   verdicts = {}
   vi.spyOn(window, 'confirm').mockReturnValue(true)
-  vi.spyOn(api, 'health').mockResolvedValue({ status: 'ok', producer: 'test', schema_version: 1 })
-  vi.spyOn(api, 'formalDatasets').mockResolvedValue({ releases: [] })
-  vi.spyOn(api, 'jobs').mockResolvedValue([])
-  vi.spyOn(api, 'experiments').mockResolvedValue([])
-  vi.spyOn(api, 'systems').mockResolvedValue([])
-  vi.spyOn(api, 'runs').mockResolvedValue([run, 'run-b'].map(run_id => ({
-    run_id, state: 'completed', created_at: '2026-01-01', started_at: null, experiment_id: run_id,
-  })) as RunRecordViewV2[])
+  stubCatalog()
   vi.spyOn(api, 'llmConfig').mockResolvedValue({
     bindings: [{ stage: 'review_assist', enabled: true, provider_id: 'local' }],
     providers: [{ enabled: true, health_status: 'healthy', kind: 'ollama', review_transport: 'local', provider_id: 'local', model: 'fixture' }],
@@ -454,7 +465,7 @@ describe('semantic batch submission', () => {
   ] as const)('explains HTTP %d on an explicit retry', async (status, message) => {
     correctness = batch('completed_with_errors', 3, 1)
     const post = vi.fn(async (_url: string) => Response.json(status === 409 ? { detail: 'conflict' } : batch('queued'), { status }))
-    vi.stubGlobal('fetch', post)
+    stubCatalog(post)
     await mount()
     await click(button('重试待定答案'))
     expect(post).toHaveBeenCalledTimes(1)
@@ -466,7 +477,7 @@ describe('semantic batch submission', () => {
     support = batch('cancelled')
     support.batch_id = 91
     const post = vi.fn(async (_url: string) => Response.json(batch('queued'), { status: 202 }))
-    vi.stubGlobal('fetch', post)
+    stubCatalog(post)
     await mount()
     await click(button('重试待定依据'))
     await click(button('批量复核待定答案'))

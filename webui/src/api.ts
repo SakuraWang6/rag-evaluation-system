@@ -41,6 +41,12 @@ import type {
 
 const API_ROOT = (import.meta.env.VITE_RAG_EVAL_API || 'http://127.0.0.1:8765/api/v1').replace(/\/$/, '')
 
+export type HistoryPage<T> = { items: T[]; next_cursor: string | null }
+
+function historyPage<T>(path: string, cursor?: string) {
+  return request<HistoryPage<T>>(cursor ? path + '?cursor=' + encodeURIComponent(cursor) : path)
+}
+
 export class ApiRequestError extends Error {
   constructor(public readonly status: number, message: string) {
     super(message)
@@ -96,9 +102,11 @@ export const api = {
   deleteFormalDataset: (releaseId: string) => request<{ release_id: string; deleted: boolean }>(`/product/formal-datasets/${encodeURIComponent(releaseId)}`, { method: 'DELETE' }),
   systems: () => request<SystemSummary[]>('/systems'),
   experiments: () => request<ExperimentSpec[]>('/experiments'),
-  jobs: () => request<JobRecord[]>('/jobs'),
+  jobs: (cursor?: string) => historyPage<JobRecord>('/jobs', cursor),
+  activeJobs: () => request<JobRecord[]>('/jobs/active'),
+  job: (jobId: string) => request<JobRecord>(`/jobs/${encodeURIComponent(jobId)}`),
   cancelJob: (jobId: string) => request<JobRecord>(`/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' }),
-  runs: () => request<RunRecordViewV2[]>('/runs'),
+  runs: (cursor?: string) => historyPage<RunRecordViewV2>('/runs', cursor),
   run: (runId: string) => request<RunRecordViewV2>(`/runs/${encodeURIComponent(runId)}`),
   summary: (runId: string) => request<ArtifactOverviewV2>(`/runs/${encodeURIComponent(runId)}/summary`),
   reviewProgress: (runId: string, signal?: AbortSignal) => request<ReviewProgress>(`/runs/${encodeURIComponent(runId)}/reviews/progress`, { signal }),

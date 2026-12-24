@@ -158,6 +158,8 @@
   "page.experiments.bundleSummary": "bundle {{id}}… · {{repetitions}}",
   "page.experiments.empty": "No frozen experiments.",
   "page.runs.title": "Runs",
+  "page.runs.moreJobs": "Load more jobs",
+  "page.runs.moreRuns": "Load more runs",
   "page.runs.description": "Timeouts, crashes, empty answers, and unavailable capabilities remain visible.",
   "page.runs.select": "Select a completed schema-v2 run.",
   "page.runs.empty": "No run records are available in this Platform home. Start the project with the bundled launcher to attach history.",

@@ -6,33 +6,32 @@ import { api } from './client'
 import { Approvals, Custody } from './Governance'
 import { ReviewPanel } from './ReviewPanel'
 import { Notice, SessionContext, shortId, useCopy, useRead, type ActiveSession } from './shared'
-import type { Job, Session, Study } from './types'
+import type { Session, Study } from './types'
 
 function Development() {
   const { m, code } = useCopy()
-  const load = useCallback(async (signal: AbortSignal) => {
-    const jobs: Job[] = []
-    let next: string | undefined
-    do {
-      const page = await api.jobs(next, signal)
-      jobs.push(...page.items)
-      next = page.next_cursor || undefined
-    } while (next && !signal.aborted)
-    return jobs
-  }, [])
+  const [cursors, setCursors] = useState<string[]>([])
+  const cursor = cursors.at(-1)
+  const load = useCallback((signal: AbortSignal) => api.jobs(cursor, signal), [cursor])
   const { data, failed } = useRead(load, 10000)
   const [id, select] = useState<string>()
-  if (!data) return <Notice failed={failed} />
-  const active = data.find(item => item.run_id === id) ?? data[0]
-  if (!active) return <Notice text={m('empty')} />
+  const next = data?.next_cursor
+  const previousPage = cursor && <button type="button" onClick={() => setCursors(cursors.slice(0, -1))}>
+    {m('previousPage')}
+  </button>
+  if (!data) return <>{previousPage}<Notice failed={failed} /></>
+  const active = data.items.find(item => item.run_id === id) ?? data.items[0]
+  if (!active) return <>{previousPage}<Notice text={m('empty')} /></>
   return <div className="columns">
     <nav className="index" aria-label={m('runs')}>
-      <h2>{m('runs')}<span>{data.length}</span></h2>
-      {data.map(item => <button type="button" key={item.job_id} onClick={() => select(item.run_id)}
+      <h2>{m('runs')}<span>{data.items.length}</span></h2>
+      {previousPage}
+      {data.items.map(item => <button type="button" key={item.job_id} onClick={() => select(item.run_id)}
         aria-current={item === active} title={item.run_id}>
         <span><small>{m('run')}</small><code>{shortId(item.run_id)}</code></span>
         <ArrowRight size={16} />
       </button>)}
+      {next && <button type="button" onClick={() => setCursors([...cursors, next])}>{m('nextPage')}</button>}
     </nav>
     <div className="paper">
       <ReviewPanel key={active.run_id} target={{ kind: 'run', id: active.run_id }} />

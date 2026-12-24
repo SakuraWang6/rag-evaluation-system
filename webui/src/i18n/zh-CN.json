@@ -158,6 +158,8 @@
   "page.experiments.bundleSummary": "Bundle {{id}}… · {{repetitions}}",
   "page.experiments.empty": "没有已冻结的实验。",
   "page.runs.title": "运行记录",
+  "page.runs.moreJobs": "加载更多任务",
+  "page.runs.moreRuns": "加载更多运行",
   "page.runs.description": "超时、崩溃、空答案和不可用能力都会被保留显示。",
   "page.runs.select": "请选择一个已完成的 schema-v2 运行。",
   "page.runs.empty": "当前 Platform Home 没有可查看的运行记录；请确认使用项目启动脚本。",
