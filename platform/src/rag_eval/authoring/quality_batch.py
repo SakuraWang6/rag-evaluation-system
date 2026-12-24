@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections import defaultdict
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -70,6 +71,29 @@ class QualityInputVersions:
             return False
 
 
+class EvidenceRelations:
+    """Keep only the bidirectional edges used to find alternative evidence."""
+
+    def __init__(self, rows: Iterable[dict[str, Any]] = ()):
+        self._edges: dict[str, list[tuple[str, str]]] = defaultdict(list)
+        for row in rows:
+            if not isinstance(row, dict):
+                raise TypeError("expected a canonical relation object")
+            source = str(row.get("source_object_id") or "")
+            target = str(row.get("target_object_id") or "")
+            kind = str(row.get("relation_type") or "unknown")
+            self._edges[source].append((target, kind))
+            self._edges[target].append((source, kind))
+
+    def neighbours(self, registered: set[str]) -> dict[str, set[str]]:
+        result: dict[str, set[str]] = defaultdict(set)
+        for source in registered:
+            for target, kind in self._edges.get(source, ()):
+                if target not in registered:
+                    result[target].add(kind)
+        return result
+
+
 @dataclass(frozen=True)
 class QualityBatch:
     """One job's read-only inputs. Do not share them across jobs or retries."""
@@ -81,5 +105,5 @@ class QualityBatch:
     gold: CurrentGold
     targets: Mapping[str, BenchmarkTargetCandidate]
     records: Mapping[str, dict[str, Any]]
-    relations: tuple[dict[str, Any], ...]
+    relations: EvidenceRelations
     peers: tuple[dict[str, Any], ...]

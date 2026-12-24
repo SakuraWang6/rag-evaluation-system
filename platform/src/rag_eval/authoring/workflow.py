@@ -82,7 +82,7 @@ from rag_eval.authoring.quality import (
     TargetAdmissionAssessment,
     canonical_digest,
 )
-from rag_eval.authoring.quality_batch import QualityBatch, QualityInputVersions
+from rag_eval.authoring.quality_batch import EvidenceRelations, QualityBatch, QualityInputVersions
 from rag_eval.authoring.storage import AuthoringWorkspaceStore
 from rag_eval.llm import LLMConfigurationService, LLMStage
 from rag_eval.storage.atomic import atomic_write_json
@@ -1631,16 +1631,8 @@ class AuthoringWorkflow:
             for record in eligible_records
         }
         bm25 = _bm25_scores(_semantic_terms(semantic_query), terms_by_object)
-        relation_neighbours: dict[str, set[str]] = defaultdict(set)
         relations = self._canonical_relations(dataset) if batch is None else batch.relations
-        for relation in relations:
-            source_id = str(relation.get("source_object_id") or "")
-            target_id = str(relation.get("target_object_id") or "")
-            relation_type = str(relation.get("relation_type") or "unknown")
-            if source_id in registered and target_id not in registered:
-                relation_neighbours[target_id].add(relation_type)
-            if target_id in registered and source_id not in registered:
-                relation_neighbours[source_id].add(relation_type)
+        relation_neighbours = relations.neighbours(registered)
 
         registered_cells = [
             record
@@ -1965,7 +1957,11 @@ class AuthoringWorkflow:
             dataset_id = current.authoring_dataset_id
             versions = QualityInputVersions.capture(self.store.workspace(dataset_id))
             candidates = {row.candidate_id: row for row in self.list_candidates(current)}
-            targets = {row.target_id: row for row in self.list_targets(current)}
+            referenced = {row.target_id for row in candidates.values()}
+            targets = {
+                row.target_id: row for row in self.list_targets(current)
+                if row.target_id in referenced
+            }
             gold = self.ledger.current_gold_index(dataset_id)
             cases = {}
             peers = []
@@ -2002,7 +1998,7 @@ class AuthoringWorkflow:
                 records=MappingProxyType({
                     str(row["object_id"]): row for row in self._records(dataset_id)
                 }),
-                relations=tuple(self._canonical_relations(current)),
+                relations=self._canonical_relations(current),
                 peers=tuple(peers),
             )
 
@@ -5133,11 +5129,12 @@ class AuthoringWorkflow:
         path = workspace / "canonical" / "evidence.jsonl"
         if not path.is_file():
             raise AuthoringWorkflowError("canonical evidence view is unavailable")
-        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        with path.open(encoding="utf-8") as stream:
+            return [json.loads(line) for line in stream if line.strip()]
 
     def _canonical_relations(
         self, dataset: AuthoringDataset
-    ) -> list[dict[str, Any]]:
+    ) -> EvidenceRelations:
         view = dataset.analysis.get("canonical_view")
         relative = (
             view.get("canonical_contract_relations_path")
@@ -5145,7 +5142,7 @@ class AuthoringWorkflow:
             else None
         )
         if not isinstance(relative, str) or not relative:
-            return []
+            return EvidenceRelations()
         workspace = self.store.workspace(dataset.authoring_dataset_id).resolve()
         path = (workspace / relative).resolve()
         if workspace not in path.parents or not path.is_file():
@@ -5153,12 +5150,9 @@ class AuthoringWorkflow:
                 "canonical relation snapshot is unavailable or outside the workspace"
             )
         try:
-            return [
-                json.loads(line)
-                for line in path.read_text(encoding="utf-8").splitlines()
-                if line.strip()
-            ]
-        except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            with path.open(encoding="utf-8") as stream:
+                return EvidenceRelations(json.loads(line) for line in stream if line.strip())
+        except (OSError, TypeError, ValueError) as exc:
             raise AuthoringWorkflowError(
                 f"canonical relation snapshot is invalid: {exc}"
             ) from exc
