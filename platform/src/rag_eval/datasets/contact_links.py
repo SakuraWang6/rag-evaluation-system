@@ -10,7 +10,12 @@ from __future__ import annotations
 from collections.abc import Iterator
 from dataclasses import dataclass
 
-from rag_eval.datasets.families import AliasEdge, FamilyEvidence, family_components
+from rag_eval.datasets.families import (
+    AliasEdge,
+    FamilyEvidence,
+    ShingleIndex,
+    family_components,
+)
 
 
 @dataclass(frozen=True)
@@ -152,23 +157,37 @@ def quoted_originals(
     ids = {key for item in registered for key in item.identifiers}
     passages = {paragraph for item in registered for paragraph in item.excerpts()}
     contents = {(item.dataset, item.paragraphs) for item in registered}
+    index = ShingleIndex()
+    for position, source in enumerate(registered):
+        index.add(position, set(source.shingles()))
     originals = {}
     for item in reported:
         # A second observation of the very same original is a direct contact,
         # including when only its material label has changed.
         if item.primary in ids or (item.dataset, item.paragraphs) in contents:
             continue
-        shared = passages.intersection(item.excerpts())
+        shared = {i for i, p in enumerate(item.paragraphs) if p in passages}
+        # The same long quote can be reflowed or lightly edited. Use exactly
+        # the near-duplicate evidence accepted by family_components, retaining
+        # independent lines such as the reporting paper's short abstract.
+        near = False
+        for _, overlap in index.matches(set(item.shingles())):
+            near = True
+            shared.update(item.matching_lines(overlap))
         uids = {k for k in item.identifiers if k.startswith("tatqa:paragraph:")}
         shared_ids = uids & ids
-        if not shared and not shared_ids:
+        # Even if no single line can be isolated, preserve the source ID.
+        # independent_bodies verifies the remaining content separately.
+        if not (shared or shared_ids or near):
             continue
         originals[item] = item.model_copy(
             update={
                 "identifiers": tuple(
                     k for k in item.identifiers if k not in shared_ids
                 ),
-                "paragraphs": tuple(p for p in item.paragraphs if p not in shared),
+                "paragraphs": tuple(
+                    p for i, p in enumerate(item.paragraphs) if i not in shared
+                ),
             }
         )
     return originals
@@ -230,10 +249,19 @@ def separate_observations(
             continue
         for raw, body in by_id.get(item.primary, ()):
             omitted = set(raw.paragraphs).difference(body.paragraphs)
+            shared = {i for i, p in enumerate(item.paragraphs) if p in omitted}
+            if omitted:
+                # This revision can predate a reflow or correction to the
+                # quotation. Strip only material from that same source.
+                cited = tuple(p for p in raw.paragraphs if p in omitted)
+                quote = raw.model_copy(update={"paragraphs": cited})
+                shared.update(item.matching_lines(set(quote.shingles())))
             ignored = set(raw.identifiers).difference(body.identifiers)
             item = item.model_copy(
                 update={
-                    "paragraphs": tuple(p for p in item.paragraphs if p not in omitted),
+                    "paragraphs": tuple(
+                        p for i, p in enumerate(item.paragraphs) if i not in shared
+                    ),
                     "identifiers": tuple(
                         k for k in item.identifiers if k not in ignored
                     ),

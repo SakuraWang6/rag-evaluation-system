@@ -6,7 +6,7 @@ import hashlib
 import re
 import unicodedata
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
 
 AliasEdge = tuple[str, str]  # grouping digest, specifically asserted identifier
+_MIN_SHINGLES = 6
 
 
 def _words(text: str) -> str:
@@ -135,17 +136,55 @@ class FamilyEvidence(BaseModel):
     def grouping_digest(self) -> str:
         return _hash("document-family/2\n" + canonical_json(self))
 
-    def shingle_terms(self) -> list[str]:
+    def _shingle_lines(self) -> Iterator[tuple[int, list[str]]]:
         # A long sequence of identical accounting periods can swamp a small
         # table. Keep the first row in the exact digest, not the overlap test.
-        terms = []
         header_seen = False
-        for paragraph in self.paragraphs:
+        for line, paragraph in enumerate(self.paragraphs):
             if paragraph.startswith("| ") and not header_seen:
                 header_seen = True
                 continue
-            terms.extend(paragraph.removeprefix("| ").split())
-        return terms
+            yield line, paragraph.removeprefix("| ").split()
+
+    def shingles(self) -> Iterator[int]:
+        terms = [word for _, words in self._shingle_lines() for word in words]
+        for j in range(len(terms) - 2):
+            yield int(_hash(" ".join(terms[j : j + 3]))[:16], 16)
+
+    def matching_lines(self, overlap: set[int]) -> set[int]:
+        """Locate reflowed quotes without losing prose sharing a short phrase."""
+        covered = set()
+        crossed = set()
+        grams = list(self.shingles())
+        for i, gram in enumerate(grams):
+            if gram in overlap:
+                # One edited word between matching trigrams still belongs
+                # to the quote, even if the text was reflowed word by word.
+                if i - 2 in covered and i - 1 not in covered:
+                    covered.add(i - 1)
+                    crossed.update((i - 1, i))
+                covered.update((i, i + 1, i + 2))
+                crossed.update((i + 1, i + 2))
+
+        start = 0
+        shared = set()
+        for line, terms in self._shingle_lines():
+            stop = start + len(terms)
+            # Count word positions, including single-word lines in a reflow.
+            # A phrase too short to identify a source on its own must be
+            # connected to the quotation across a line break.
+            if len(terms) - 2 >= _MIN_SHINGLES or start in crossed or stop in crossed:
+                hits = sum(i in covered for i in range(start, stop))
+                # Repeated words can dominate a line while contributing a
+                # single distinct trigram to the document-level comparison.
+                distinct = set(grams[start : max(start, stop - 2)])
+                if 4 * hits >= 3 * len(terms) or (
+                    len(distinct) >= _MIN_SHINGLES
+                    and 4 * len(distinct & overlap) >= 3 * len(distinct)
+                ):
+                    shared.add(line)
+            start = stop
+        return shared
 
     def alias_edges(self, detached: frozenset[AliasEdge]) -> Iterable[AliasEdge]:
         if self.aliases:
@@ -180,6 +219,41 @@ class FamilyAssignments:
     evidence: dict[str, tuple[FamilyEvidence, ...]]
 
 
+class ShingleIndex:
+    """Use one threshold and prefix index for grouping and quote isolation."""
+
+    def __init__(self) -> None:
+        self._index: dict[int, list[tuple[int, set[int]]]] = defaultdict(list)
+
+    @staticmethod
+    def _prefix(grams: set[int]) -> list[int]:
+        # For >= 75% overlap of the larger trigram set, the lowest
+        # floor(n/4)+1 hashes of both sets must intersect.
+        if len(grams) < _MIN_SHINGLES:
+            return []
+        return sorted(grams)[: len(grams) // 4 + 1]
+
+    def add(self, position: int, grams: set[int]) -> None:
+        entry = position, grams
+        for key in self._prefix(grams):
+            self._index[key].append(entry)
+
+    def matches(
+        self, grams: set[int], *, connected: Callable[[int], bool] | None = None
+    ) -> Iterator[tuple[int, set[int]]]:
+        seen = set()
+        for key in self._prefix(grams):
+            for other, candidate in self._index.get(key, ()):
+                if other in seen or (connected and connected(other)):
+                    continue
+                seen.add(other)
+                required = 3 * max(len(grams), len(candidate))
+                if 4 * min(len(grams), len(candidate)) >= required:
+                    shared = grams & candidate
+                    if 4 * len(shared) >= required:
+                        yield other, shared
+
+
 def family_components(
     evidence: Iterable[FamilyEvidence],
     *,
@@ -197,8 +271,7 @@ def family_components(
     contacts: set[tuple[int, int]] = set()
     parents = list(range(len(nodes)))
     keys: dict[str, int] = {}
-    shingles: list[set[int]] = []
-    index: dict[int, list[int]] = defaultdict(list)
+    index = ShingleIndex()
 
     def root(position: int) -> int:
         while parents[position] != position:
@@ -218,32 +291,13 @@ def family_components(
                 connect(i, keys[key])
             elif i < ordinary:
                 keys[key] = i
-        # For >= 75% overlap of the larger trigram set, the lowest
-        # floor(n/4)+1 hashes of both sets must intersect. This prefix index
-        # avoids comparing every pair of long, unrelated papers.
-        tokens = item.shingle_terms()
-        grams = {
-            int(_hash(" ".join(tokens[j : j + 3]))[:16], 16)
-            for j in range(len(tokens) - 2)
-        }
-        shingles.append(grams)
-        if len(grams) < 6:
-            continue
-        seen = set()
-        for key in sorted(grams)[: len(grams) // 4 + 1]:
-            for other in index[key]:
-                if other in seen or root(i) == root(other):
-                    continue
-                seen.add(other)
-                candidate = shingles[other]
-                required = 3 * max(len(grams), len(candidate))
-                if (
-                    4 * min(len(grams), len(candidate)) >= required
-                    and 4 * len(grams & candidate) >= required
-                ):
-                    connect(i, other)
-            if i < ordinary:
-                index[key].append(i)
+        grams = set(item.shingles())
+        for other, _ in index.matches(
+            grams, connected=lambda p, current=i: root(current) == root(p)
+        ):
+            connect(i, other)
+        if i < ordinary:
+            index.add(i, grams)
 
     clusters: dict[int, list[FamilyEvidence]] = defaultdict(list)
     for i in range(ordinary):

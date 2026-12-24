@@ -1,9 +1,9 @@
 """An observed document and the sources quoted in it have distinct histories."""
 
 import pytest
+
 from rag_eval.managed.admission import resolve
 from rag_eval.service import PlatformService
-
 from tests.rag_eval_platform import test_managed_planning
 from tests.rag_eval_platform.test_family_conflicts import _decision, _review, _source
 from tests.rag_eval_platform.test_family_isolation import (
@@ -19,6 +19,13 @@ custodian = test_managed_planning.custodian
 
 TIDES = "Measured tidal water levels and rainfall totals were recorded for every month."
 WIND = "Global wind and cloud observations were available for the full calendar year."
+COAST = (
+    TIDES
+    + " The weather station near the docks gathered additional observations from fishermen. "
+    "Some of the original entries mention unusually low temperatures around the end of the year. "
+    "A second data logger will be installed by the municipal administration next summer, "
+    "after the old wind meter is replaced. Another outpost is now under construction."
+)
 
 
 def _finance(cli, tmp, excerpt):
@@ -141,6 +148,162 @@ def test_contact_follows_independent_identity_after_review_and_restart(
     (dev,) = reopened.freeze(_request(revised, "edited", split="dev"))
     assert dev.split == "dev"
     assert reopened.verify("finance", 1) == sealed
+
+
+@pytest.mark.parametrize("dataset", ["qasper", "tatqa"])
+@pytest.mark.parametrize(
+    "paragraphs",
+    [
+        COAST.split(". ", 1),
+        [COAST.replace("fishermen", "sailors")],
+        COAST.split(),
+        COAST.split(" ", 1),
+        COAST.replace("fishermen", "sailors").split(),
+        [COAST + " Missing value." * 24],
+    ],
+    ids=[
+        "split",
+        "edited",
+        "reflowed",
+        "short-first-line",
+        "edited-reflow",
+        "repeated",
+    ],
+)
+def test_near_duplicate_contact_survives_an_edited_or_removed_quotation(
+    tmp_path, dataset, paragraphs
+):
+    store = _open(tmp_path)
+    prior = (
+        _paper("a", COAST)
+        if dataset == "qasper"
+        else _table("city", "report", "Kyoto", COAST)
+    )
+    (original,) = store.freeze(_request(_import(store, prior), "prior"))
+    # "Weather" also occurs as a one-word line in a reflowed quote.
+    base = _paper("forest-v1", "Weather.", "Forest plots")
+    quoted = dict(
+        base, full_text=[{"section_name": "Appendix", "paragraphs": paragraphs}]
+    )
+    report = _import(store, quoted)
+    with pytest.raises(ValueError, match="contact"):
+        store.record_development_contact(report)
+    (incident,) = store.family_conflicts()
+    with pytest.raises(ValueError, match="pending"):
+        store.verify("prior", 1)
+    with pytest.raises(ValueError, match="contact"):
+        _open(tmp_path).record_development_contact(report)
+    assert store.family_conflicts() == [incident]
+
+    # A failed submission can itself connect later revisions. Try the
+    # abstract alone before any clean copy can reveal its ID to the registry.
+    store.review_conflict(_decision(incident["conflict_digest"]))
+    reopened = _open(tmp_path)
+    assert reopened.verify("prior", 1) == original
+    clean = _import(store, base)
+    renamed = _import(reopened, _paper("other", "Weather.", "New title"))
+    with pytest.raises(ValueError, match="development contact"):
+        reopened.freeze(_request(renamed, "copy"))
+    with pytest.raises(ValueError, match="development contact"):
+        reopened.freeze(_request(clean, "also-new"))
+    reopened.freeze(_request(clean, "dev", split="dev"))
+    reopened.freeze(_request(_import(reopened, _paper("new", "Trees.")), "unrelated"))
+
+
+def test_document_overlap_keeps_its_identity_even_without_a_clear_line_cut(tmp_path):
+    store = _open(tmp_path)
+    lines = [f"date item number {i} was missing from the report" for i in range(16)]
+    cited = _table("city", "report", "Kyoto", " ".join(lines))
+    (prior,) = store.freeze(_request(_import(store, cited), "prior"))
+    # Each line has a repeated footer. Distinct trigrams match across the
+    # document, though no individual line reaches the threshold.
+    parts = [line + " value" * 6 for line in lines]
+    base = _paper("paper", "Forests.")
+    quoted = dict(base, full_text=[{"paragraphs": parts}])
+    with pytest.raises(ValueError, match="contact"):
+        store.record_development_contact(_import(store, quoted))
+    (incident,) = store.family_conflicts()
+    with pytest.raises(ValueError, match="development contact"):
+        _open(tmp_path).freeze(_request(_import(store, base), "new"))
+    store.review_conflict(_decision(incident["conflict_digest"]))
+    assert _open(tmp_path).verify("prior", 1) == prior
+    with pytest.raises(ValueError, match="development contact"):
+        _open(tmp_path).freeze(_request(_import(store, base), "renamed"))
+
+
+@pytest.mark.parametrize("earlier", [True, False])
+@pytest.mark.parametrize(
+    "intro",
+    [
+        "A short study of sediment quality surveyed new wetlands near the docks.",
+        "The weather station received a new permit to record environmental metrics.",
+        "Near the docks.",
+    ],
+)
+def test_shared_phrase_preserves_the_independent_abstract_across_quote_edits(
+    tmp_path, earlier, intro
+):
+    store = _open(tmp_path)
+    (prior,) = store.freeze(_request(_import(store, _paper("old", COAST)), "old"))
+    base = _paper("new", intro)
+    if earlier:
+        previous = dict(base, full_text=[{"paragraphs": COAST.split(". ", 1)}])
+        store.observe_rejected(_import(store, previous))
+    quoted = dict(base, full_text=[{"paragraphs": [COAST]}])
+    report = _import(store, quoted)
+    with pytest.raises(ValueError, match="contact"):
+        store.record_development_contact(report)
+    (incident,) = store.family_conflicts()
+    with pytest.raises(ValueError, match="pending"):
+        _open(tmp_path).verify("old", 1)
+    store.review_conflict(_decision(incident["conflict_digest"]))
+    reopened = _open(tmp_path)
+    assert reopened.verify("old", 1) == prior
+    revised = _import(reopened, _paper("copy", intro))
+    with pytest.raises(ValueError, match="development contact"):
+        reopened.freeze(_request(revised, "renamed"))
+    reopened.freeze(_request(revised, "dev", split="dev"))
+
+
+@pytest.mark.parametrize("dataset", ["qasper", "tatqa"])
+@pytest.mark.parametrize("previous", ["quoted", "dev"])
+def test_later_quotation_report_retains_a_new_alias_of_the_exposed_source(
+    tmp_path, dataset, previous
+):
+    store = _open(tmp_path)
+    cited = (
+        _paper("old", COAST)
+        if dataset == "qasper"
+        else _table("city", "report", "Kyoto", COAST)
+    )
+    (original,) = store.freeze(_request(_import(store, cited), "prior"))
+    paper = _paper("paper", "Forests.")
+    reports = [(COAST.split(". ", 1), ["later"])]
+    if previous == "dev":
+        (dev,) = store.freeze(_request(_import(store, paper), "dev0", split="dev"))
+    else:
+        reports.insert(0, ([COAST], []))
+    for quote, aliases in reports:
+        source = dict(paper, family_aliases=aliases, full_text=[{"paragraphs": quote}])
+        report = _import(store, source)
+        with pytest.raises(ValueError, match="contact|overlap"):
+            store.record_development_contact(report)
+        pending = store.family_conflicts()
+        with pytest.raises(ValueError):
+            _open(tmp_path).record_development_contact(report)
+        assert store.family_conflicts() == pending
+        with pytest.raises(ValueError, match="pending"):
+            store.verify("prior", 1)
+        for item in pending:
+            if item["status"] == "pending":
+                store.review_conflict(_decision(item["conflict_digest"]))
+        assert _open(tmp_path).verify("prior", 1) == original
+    if previous == "dev":
+        assert store.verify("dev0", 1) == dev
+    revised = _import(store, _paper("later", "Ferns."))
+    with pytest.raises(ValueError, match="development contact"):
+        _open(tmp_path).freeze(_request(revised, "renamed"))
+    store.freeze(_request(revised, "dev", split="dev"))
 
 
 @pytest.mark.parametrize("attempts", [1, 3])

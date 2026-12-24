@@ -492,10 +492,17 @@ def inspect_links(
     originals = {}
     bodies = {}
     if report_contact:
-        # Another observed revision of the reporting source is not an
-        # independent basis for treating it as a registered original.
+        # An older development copy of the reporting source is not a
+        # citation target. Its presence must not hide a new quotation or
+        # prevent the new revision from contributing additional aliases.
         subjects = {e.primary for e in reported}
-        background = set(prior).union(e for e in retained if e.primary not in subjects)
+        developed = {
+            row[0] for row in db.execute("SELECT family_key FROM development_contacts")
+        }
+        background = {
+            e for e in prior if e.primary not in subjects or prior[e] not in developed
+        }
+        background.update(e for e in retained if e.primary not in subjects)
         originals = quoted_originals(set(reported), prior, background, detached)
         bodies = independent_bodies(originals, background, detached)
         if bodies:
