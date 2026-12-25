@@ -29,7 +29,7 @@ PASS · verified demo progress, evidence, metrics and ledger
 需要 Git、[uv](https://docs.astral.sh/uv/) 和可用的本机回环端口。在 Bash 或 zsh 中运行下面的命令。已有工作副本可以直接从安装步骤开始。
 
 ```bash
-git clone --branch codex/organize-rag-evaluation https://github.com/SakuraWang6/rag-evaluation-system.git
+git clone https://github.com/SakuraWang6/rag-evaluation-system.git
 cd rag-evaluation-system
 uv sync --locked --python 3.12.12 --package rag-eval-platform --extra test
 
