@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import sqlite3
 import sys
 from dataclasses import asdict
 from pathlib import Path
@@ -12,7 +14,7 @@ import uvicorn
 
 from rag_eval.api import create_app
 from rag_eval.artifact_contract import freeze_artifact
-from rag_eval.comparison import validate_comparison
+from rag_eval.comparison import compare_persisted_runs_v2
 from rag_eval.contracts.research import (
     AnalysisContract,
     ComparisonSpec,
@@ -22,9 +24,8 @@ from rag_eval.contracts.research import (
 from rag_eval.contracts.run import ComparisonTier, ExperimentSpec
 from rag_eval.contracts.schema import export_json_schemas
 from rag_eval.datasets.blind import validate_blind_layout
-from rag_eval.replay import replay_mismatches
 from rag_eval.service import PlatformService
-from rag_eval.storage.atomic import atomic_write_json
+from rag_eval.storage.home_access import ManagedHomeError
 from rag_eval.storage.layout import PlatformPaths
 from rag_eval.systems import SystemRegistration
 
@@ -33,10 +34,62 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--home", type=Path)
     subparsers = parser.add_subparsers(dest="command", required=True)
-    subparsers.add_parser("init")
+    init = subparsers.add_parser("init")
+    deployment = subparsers.add_parser("managed-deploy", help="pin an operator-reviewed gateway deployment")
+    deployment.add_argument("config", type=Path)
+    planning = subparsers.add_parser("create-suite-plans", help="freeze all controlled member plans")
+    planning.add_argument("suite_key")
+    planning.add_argument("revision", type=int)
+    planning.add_argument("--digest", required=True)
+    planning.add_argument("--deployment", required=True, help="managed-deploy digest")
+    planning.add_argument("--owner", help="required researcher subject for development only")
+    planning.add_argument("--seed", type=int, required=True)
+    planning.add_argument("--repetitions", type=int, default=1)
 
-    dataset = subparsers.add_parser("register-dataset")
-    dataset.add_argument("path", type=Path)
+    public = subparsers.add_parser(
+        "import-public", help="project a reviewed QASPER or TAT-QA JSON file and freeze suites"
+    )
+    public.add_argument("source", type=Path)
+    public.add_argument("--metadata", type=Path, required=True, help="pinned source and custodian review JSON")
+    public.add_argument("--suite-key", help="defaults to the dataset name")
+    public.add_argument("--revision", type=int, default=1, help="immutable suite revision")
+    public.add_argument("--review-digest", help="require this exact preview import digest before freezing")
+    mode = public.add_mutually_exclusive_group()
+    mode.add_argument("--split", choices=["dev", "sealed_test"], default="dev")
+    mode.add_argument("--holdout-families", type=int, help="reserve N untouched families before development")
+    mode.add_argument("--record-development-contact", action="store_true", help="record prior use without a suite")
+    mode.add_argument("--review-output", type=Path, help="write a private preview of Gold, coordinates and exclusions only")
+
+    suite = subparsers.add_parser("verify-suite", help="verify a frozen suite and its family isolation")
+    suite.add_argument("suite_key")
+    suite.add_argument("revision", type=int)
+    suite.add_argument("--digest", help="expected manifest SHA-256")
+    suite.add_argument(
+        "--history-only",
+        action="store_true",
+        help="read the frozen receipt and conflict status without certifying eligibility",
+    )
+    incidents = subparsers.add_parser(
+        "suite-conflicts", help="list private family overlap incidents"
+    )
+    incidents.add_argument(
+        "--audit-output", type=Path, help="create a private custodian audit file"
+    )
+    review = subparsers.add_parser(
+        "review-conflict", help="record one immutable custodian decision"
+    )
+    review.add_argument("conflict_digest")
+    review.add_argument(
+        "--decision", required=True, choices=["false_link", "confirmed"]
+    )
+    review.add_argument("--reviewer", required=True)
+    review.add_argument("--reason", required=True)
+
+    demo = subparsers.add_parser("quick-demo", help="build and verify ten synthetic development cases")
+    demo.add_argument("--build-only", action="store_true", help="freeze suites without running the fake worker")
+
+    for command in (init, public, suite, incidents, review, demo):
+        command.add_argument("--managed", action="store_true", help="use a dedicated controlled home")
 
     system = subparsers.add_parser("register-system")
     system.add_argument("system_id")
@@ -84,15 +137,11 @@ def build_parser() -> argparse.ArgumentParser:
     verify = subparsers.add_parser("verify-run")
     verify.add_argument("run_id")
 
-    replay = subparsers.add_parser("replay")
-    replay.add_argument("run_id")
-    replay.add_argument("--new-run-id")
-    replay.add_argument("--allow-drift", action="store_true")
-
     schemas = subparsers.add_parser("export-schemas")
     schemas.add_argument("output", type=Path)
 
     serve = subparsers.add_parser("serve")
+    serve.add_argument("--managed-worker", action="store_true", help="only serve Java-managed executions")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8765)
     return parser
@@ -100,12 +149,90 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    try:
+        return _run(args)
+    except ManagedHomeError as exc:
+        print(f"{args.command}: {exc}", file=sys.stderr)
+        return 2
+
+
+def _controlled(paths: PlatformPaths, args: argparse.Namespace) -> object:
+    from rag_eval.datasets.curation import run_dataset_command
+    from rag_eval.evaluation.unified.scorer import scorer_source_digest
+    from rag_eval.managed.bindings import PlanRequest
+    from rag_eval.managed.deployment import Configuration, provision
+    from rag_eval.managed.engine import _exclusive
+    from rag_eval.managed.planning import create_plans
+
+    secret = os.environ.get("RAG_EVAL_SERVICE_SECRET")
+    if not secret or len(secret.encode()) < 32 or not secret.strip():
+        raise ManagedHomeError
+    if (
+        args.command == "init" and paths.home.exists() and any(paths.home.iterdir())
+        and not (paths.home / ".rag-eval-managed-v1").is_file()
+    ):
+        raise ManagedHomeError
+    service = PlatformService(paths, managed_secret=secret, automatic_semantic_reviews=False)
+    if args.command == "init":
+        service.home_access.protect(secret)
+        return {"managed": True}
+    service.home_access.require_managed()
+    with _exclusive(paths.home / "managed" / "custodian.lock"):
+        if args.command == "managed-deploy":
+            return provision(service, Configuration.model_validate_json(args.config.read_bytes()))
+        if args.command == "create-suite-plans":
+            return create_plans(service, PlanRequest(
+                suite_key=args.suite_key, revision=args.revision,
+                manifest_digest=args.digest.removeprefix("sha256:"),
+                deployment_digest=args.deployment, owner_id=args.owner,
+                scorer_digest=scorer_source_digest(),
+                seed=args.seed, repetitions=args.repetitions,
+            ))
+        if args.command == "quick-demo" and not args.build_only:
+            raise ValueError("controlled quick-demo only supports --build-only")
+        return run_dataset_command(service, args)
+
+
+def _run(args: argparse.Namespace) -> int:
     paths = PlatformPaths(args.home.expanduser() if args.home else PlatformPaths.from_environment().home)
-    service = PlatformService(paths)
+    if getattr(args, "managed", False) or args.command in {"managed-deploy", "create-suite-plans"}:
+        try:
+            result = _controlled(paths, args)
+        except ManagedHomeError:
+            raise
+        except (ValueError, OSError, RuntimeError, KeyError, sqlite3.Error) as exc:
+            # Controlled errors may otherwise print source values, paths or credentials.
+            print(f"{args.command}: controlled operation rejected ({type(exc).__name__})", file=sys.stderr)
+            return 2
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    if args.command in {
+        "import-public",
+        "verify-suite",
+        "suite-conflicts",
+        "review-conflict",
+        "quick-demo",
+    }:
+        from rag_eval.datasets.curation import run_dataset_command
+
+        try:
+            result = run_dataset_command(
+                PlatformService(paths, automatic_semantic_reviews=False), args
+            )
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            print(f"{args.command}: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return 0
+    internal = args.command == "verify-run" or (
+        args.command == "serve" and args.managed_worker
+    )
+    service = PlatformService(
+        paths,
+        managed_secret=os.environ.get("RAG_EVAL_SERVICE_SECRET") if internal else None,
+    )
     if args.command == "init":
         print(paths.home)
-    elif args.command == "register-dataset":
-        print(service.datasets.register(args.path).bundle_id)
     elif args.command == "register-system":
         environment = json.loads(args.environment_json)
         registration = SystemRegistration(
@@ -127,16 +254,17 @@ def main(argv: list[str] | None = None) -> int:
             system_id="fake-rag",
             adapter_id="fake",
             adapter_factory="rag_eval.adapters.fake:create_worker_definition",
-            python_executable=str(Path(args.python).resolve()),
+            python_executable=str(Path(args.python).expanduser().absolute()),
             environment=environment,
         )
         print(service.systems.register(registration))
     elif args.command == "create-experiment":
         experiment = ExperimentSpec.model_validate_json(args.spec.read_text(encoding="utf-8"))
+        service.admit_new_public_experiment(experiment)
         print(service.experiments.create(experiment))
     elif args.command == "run":
         experiment = service.experiments.get(args.experiment_id)
-        job = service.jobs.create(experiment)
+        job = service.queue_new_public_experiment(experiment)
         service.supervisor.run_once()
         print(service.jobs.get(job.job_id).model_dump_json(indent=2))
     elif args.command == "compare":
@@ -145,67 +273,17 @@ def main(argv: list[str] | None = None) -> int:
             if args.spec
             else None
         )
-        manifests = [service.runs.get(run_id) for run_id in args.run_ids]
-        summaries = {
-            manifest.run_id: json.loads(
-                (service.paths.runs / manifest.run_id / "summary.json").read_text(
-                    encoding="utf-8"
-                )
-            )
-            for manifest in manifests
-        }
-        decision = validate_comparison(
-            manifests,
-            ComparisonTier(args.tier),
-            summaries=summaries,
-            spec=spec,
+        decision = compare_persisted_runs_v2(
+            service, args.run_ids, ComparisonTier(args.tier), spec=spec
         )
         print(json.dumps(asdict(decision), default=str, indent=2))
         return 0 if decision.compatible else 2
     elif args.command == "verify-run":
-        verification = service.runs.verify_artifacts(args.run_id)
-        print(json.dumps(asdict(verification), indent=2))
+        verification = service.run_history.artifact_overview(
+            args.run_id
+        ).verification
+        print(verification.model_dump_json(indent=2))
         return 0 if verification.valid else 2
-    elif args.command == "replay":
-        verification = service.runs.verify_artifacts(args.run_id)
-        if not verification.valid:
-            print(json.dumps(asdict(verification), indent=2), file=sys.stderr)
-            return 2
-        original = service.runs.get(args.run_id)
-        experiment = service.runs.experiment(args.run_id)
-        resolved = service.system_resolver.resolve(experiment.system_id)
-        replayed = service.executor.execute(
-            experiment,
-            resolved.command,
-            run_id=args.new_run_id,
-            replay_of_run_id=original.run_id,
-            execution_metadata=resolved.execution_metadata,
-        )
-        mismatches = replay_mismatches(original, replayed)
-        report = {
-            "replay_of_run_id": original.run_id,
-            "run_id": replayed.run_id,
-            "allow_drift": args.allow_drift,
-            "mismatches": mismatches,
-        }
-        mismatch_path = service.paths.runs / replayed.run_id / "replay-mismatch.json"
-        atomic_write_json(mismatch_path, report)
-        replayed = replayed.model_copy(
-            update={
-                "artifacts": {
-                    **replayed.artifacts,
-                    "replay_mismatch": "replay-mismatch.json",
-                }
-            }
-        )
-        service.runs.write_manifest(replayed)
-        replayed = replayed.model_copy(
-            update={"artifact_checksums": service.runs.artifact_hashes(replayed.run_id)}
-        )
-        service.runs.write_manifest(replayed)
-        print(json.dumps({"manifest": replayed.model_dump(mode="json"), **report}, indent=2))
-        if mismatches and not args.allow_drift:
-            return 2
     elif args.command == "freeze-model-lock":
         lock = ModelLock.model_validate_json(args.source.read_text(encoding="utf-8"))
         digest = freeze_artifact(lock, args.destination)
@@ -246,7 +324,7 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "serve":
         if args.host != "127.0.0.1":
             raise SystemExit("the local-first server binds only to 127.0.0.1")
-        uvicorn.run(create_app(service), host=args.host, port=args.port)
+        uvicorn.run(create_app(service, managed=args.managed_worker), host=args.host, port=args.port)
     return 0
 
 

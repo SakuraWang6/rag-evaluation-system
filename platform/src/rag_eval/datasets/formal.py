@@ -1,8 +1,8 @@
 """The Platform's single formal Dataset validator and immutable release lineage.
 
 This contract sits above the versioned Canonical Data Model and the append-only
-Authoring Ledger.  It deliberately does not alter Bundle 2.0: a Bundle is an
-optional, explicitly assessed compatibility projection of a formal release.
+Authoring Ledger. Native execution resolves exactly one release-pinned original
+DOCX plus its Platform-owned Benchmark and Canonical snapshots.
 """
 
 from __future__ import annotations
@@ -12,15 +12,18 @@ import json
 import re
 import shutil
 import zipfile
+from contextlib import ExitStack
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Lock
-from typing import Literal
+from typing import Literal, TypedDict
 
 from lxml import etree
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from rag_eval.authoring.disclosure import disclosed_answers
 from rag_eval.authoring.ledger import (
     LEDGER_SCHEMA_VERSION,
     Adjudication,
@@ -28,42 +31,67 @@ from rag_eval.authoring.ledger import (
     AuthoringLedger,
     AuthoringOrigin,
     AuthoringRelease,
-    BundleV2Projection,
     CaseRevision,
     EvidenceRole,
+    GoldAnswer,
     GoldRevision,
-    LifecycleState,
+    LedgerConflictError,
     LedgerError,
+    LifecycleState,
     Review,
 )
-from rag_eval.authoring.models import AuthoringDataset, CanonicalView
-from rag_eval.authoring.storage import AuthoringWorkspaceStore
-from rag_eval.datasets.bundle import DatasetBundle, DatasetBundleStore
-from rag_eval.datasets.benchmark_contract import (
-    formal_release_benchmark_contract_path,
-    load_benchmark_dataset,
-    publish_benchmark_dataset,
+from rag_eval.authoring.models import (
+    AuthoringDataset,
+    BenchmarkTargetCandidate,
+    CanonicalView,
 )
-from rag_eval.contracts.benchmark import BenchmarkDataset
+from rag_eval.authoring.quality import (
+    AUTHORING_QUALITY_POLICY_VERSION,
+    AuditMethod,
+    QualityInputBinding,
+)
+from rag_eval.authoring.storage import AuthoringWorkspaceStore
+from rag_eval.contracts.benchmark import (
+    BenchmarkAnswerV2,
+    BenchmarkCaseV2,
+    BenchmarkEvidenceDependencyV2,
+    BenchmarkEvidenceV2,
+    BenchmarkGoldV2,
+    BenchmarkMsesClauseV2,
+    BenchmarkMsesPathV2,
+    BenchmarkSourceIdentityV2,
+    NativeBenchmarkReleaseV2,
+    benchmark_case_selection_id,
+    native_benchmark_snapshot_digest,
+    native_canonical_catalog_bytes,
+)
 from rag_eval.contracts.canonical import (
+    CANONICAL_GOLD_ELIGIBILITY_POLICY_IDENTITY,
     CANONICAL_SCHEMA_VERSION,
     LEGACY_CANONICAL_SCHEMA_VERSION,
     PREVIOUS_CANONICAL_SCHEMA_VERSION,
+    CanonicalConformanceReport,
     CanonicalDocument,
     CanonicalObject,
     CanonicalRelation,
     RepresentationStatus,
 )
-from rag_eval.contracts.run import RunManifest
+from rag_eval.datasets import projection_policy
+from rag_eval.evaluation.answers import numeric_gold_targets
 from rag_eval.storage.atomic import atomic_write_bytes, atomic_write_json
-from rag_eval.storage.runs import safe_id
+from rag_eval.storage.ids import safe_id
 
-
-FORMAL_VALIDATOR_VERSION = "formal-dataset-validator/1.0"
+QualityProfile = Literal["standard", "successor_pilot", "public_projection"]
+FORMAL_VALIDATOR_VERSION = "formal-dataset-validator/2.2"
 FORMAL_REPORT_SCHEMA_VERSION = "formal-validation-report/1.0"
-FORMAL_RELEASE_SCHEMA_VERSION = "formal-dataset-release/1.0"
+FORMAL_RELEASE_SCHEMA_VERSION = "formal-dataset-release/2.0"
 FORMAL_READ_MODEL_SCHEMA_VERSION = "formal-release-read-model/1"
 _WORDPROCESSINGML = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+
+
+def benchmark_answer(answer: GoldAnswer, question: str) -> BenchmarkAnswerV2:
+    """Bind published Gold to the same question at resolution and verification."""
+    return BenchmarkAnswerV2(**answer.model_dump(), scoring_question=question)
 
 
 class FormalDatasetError(ValueError):
@@ -84,19 +112,6 @@ class RuleResult(StrEnum):
     PASS = "PASS"
     FAIL = "FAIL"
     NOT_APPLICABLE = "NOT_APPLICABLE"
-
-
-class BundleProjectionStatus(StrEnum):
-    NO_BUNDLE = "no_bundle"
-    LOSSLESS_RUNNABLE = "lossless_runnable"
-    LOSSY_NON_RUNNABLE = "lossy_non_runnable"
-
-
-class HistoricalRunReleaseStatus(StrEnum):
-    EXACT = "exact"
-    LEGACY_UNPINNED = "legacy_unpinned"
-    BUNDLE_MISMATCH = "bundle_mismatch"
-    UNKNOWN_RELEASE = "unknown_release"
 
 
 def _canonical_digest(value: object) -> str:
@@ -277,26 +292,30 @@ class ReleaseOriginPin(FormalModel):
     source_document_ids: tuple[str, ...] = ()
 
 
+class _Publication(FormalModel):
+    """The first validated version binds the request and its complete output."""
+
+    input_digest: str
+    release_digest: str
+    parent_release_id: str | None
+    selection_digest: str | None
+    case_ids: tuple[str, ...]
+
+
+class _FrozenPayload(TypedDict):
+    cases: tuple[CaseRevision, ...]
+    gold: tuple[GoldRevision, ...]
+    case_history: dict[str, tuple[CaseRevision, ...]]
+    gold_history: dict[str, tuple[GoldRevision, ...]]
+    reviews: tuple[Review, ...]
+    approvals: tuple[Approval, ...]
+    adjudications: tuple[Adjudication, ...]
+
+
 class ReleaseLedgerState(FormalModel):
     ledger_selection_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
     source_event_ids: tuple[str, ...] = ()
     authoring_freeze_id: str = Field(pattern=r"^[A-Za-z0-9_-]+$")
-
-
-class ReleaseBundleProjection(FormalModel):
-    status: BundleProjectionStatus
-    bundle_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
-    projections: tuple[BundleV2Projection, ...]
-
-    @model_validator(mode="after")
-    def _prevent_false_bundle_claim(self) -> "ReleaseBundleProjection":
-        if self.status == BundleProjectionStatus.LOSSY_NON_RUNNABLE and self.bundle_id is not None:
-            raise ValueError("a lossy/non-runnable formal release cannot claim a Bundle 2.0 ID")
-        if self.status == BundleProjectionStatus.LOSSLESS_RUNNABLE and self.bundle_id is None:
-            raise ValueError("a runnable Bundle projection requires a Bundle ID")
-        if self.status == BundleProjectionStatus.NO_BUNDLE and self.bundle_id is not None:
-            raise ValueError("no_bundle projection cannot carry a Bundle ID")
-        return self
 
 
 class DatasetRelease(FormalModel):
@@ -307,18 +326,19 @@ class DatasetRelease(FormalModel):
     # leaves their immutable identities readable and unchanged.
     display_name: str | None = Field(default=None, min_length=1, max_length=200)
     release_version: str = Field(min_length=1)
+    quality_profile: QualityProfile = "standard"
     parent_release_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]+$")
     document: ReleaseDocumentPin
     cases: tuple[ReleaseCasePin, ...] = Field(min_length=1)
     gold: tuple[ReleaseGoldPin, ...] = Field(min_length=1)
     validation_report_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    payload_snapshot_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
     validation_report_version: Literal[FORMAL_VALIDATOR_VERSION] = FORMAL_VALIDATOR_VERSION
     schema_versions: ReleaseSchemaVersions
     ledger_state: ReleaseLedgerState
     reviews: tuple[ReleaseReviewPin, ...]
     approvals: tuple[ReleaseApprovalPin, ...] = Field(min_length=1)
     origins: tuple[ReleaseOriginPin, ...]
-    bundle_projection: ReleaseBundleProjection
     created_by: str = Field(min_length=1)
     created_at: datetime
     release_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
@@ -329,6 +349,12 @@ class DatasetRelease(FormalModel):
             raise ValueError("release Case pins must be sorted")
         if tuple(sorted(self.gold, key=lambda item: item.gold_id)) != self.gold:
             raise ValueError("release Gold pins must be sorted")
+        case_ids = [item.case_id for item in self.cases]
+        gold_case_ids = [item.case_id for item in self.gold]
+        if len(case_ids) != len(set(case_ids)):
+            raise ValueError("release Case pins must have unique Case IDs")
+        if len(gold_case_ids) != len(set(gold_case_ids)):
+            raise ValueError("release Gold pins must have unique Case IDs")
         if {item.case_id for item in self.cases} != {item.case_id for item in self.gold}:
             raise ValueError("every released Case needs exactly one released Gold")
         if any(item.case_revision_id not in {case.case_revision_id for case in self.cases} for item in self.gold):
@@ -344,6 +370,8 @@ class DatasetRelease(FormalModel):
         value.pop("release_id", None)
         if value.get("display_name") is None:
             value.pop("display_name", None)
+        if value.get("quality_profile") == "standard":
+            value.pop("quality_profile", None)
         # Audit time is recorded but does not change the reproducible identity
         # of an otherwise identical frozen release.
         value.pop("created_at", None)
@@ -357,7 +385,12 @@ class DatasetRelease(FormalModel):
         payload["gold"] = tuple(sorted(payload["gold"], key=lambda item: item.gold_id))  # type: ignore[index,union-attr]
         identity_payload = {
             "schema_version": FORMAL_RELEASE_SCHEMA_VERSION,
-            **{key: value for key, value in payload.items() if key not in {"created_at", "release_id"}},
+            **{
+                key: value
+                for key, value in payload.items()
+                if key not in {"created_at", "release_id"}
+                and not (key == "quality_profile" and value == "standard")
+            },
         }
         release_digest = _canonical_digest(identity_payload)
         payload["release_id"] = f"dataset-release-{release_digest[:24]}"
@@ -449,13 +482,6 @@ class RebuildVerification(FormalModel):
     reason: str | None = None
 
 
-class HistoricalRunReleaseResolution(FormalModel):
-    run_id: str = Field(min_length=1)
-    bundle_id: str = Field(min_length=1)
-    status: HistoricalRunReleaseStatus
-    release_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]+$")
-
-
 class FormalValidationReportStore:
     def __init__(self, root: Path) -> None:
         self.root = root
@@ -482,8 +508,10 @@ class DatasetReleaseStore:
         self.root = root
         self.root.mkdir(parents=True, exist_ok=True)
         self.reports = FormalValidationReportStore(root / "validation-reports")
+        self._canonical_cache: dict[str, tuple[str, CanonicalDocument]] = {}
+        self._canonical_cache_lock = Lock()
 
-    def put(self, release: DatasetRelease) -> DatasetRelease:
+    def _existing(self, release: DatasetRelease) -> DatasetRelease | None:
         for existing in self.list(include_removed=True):
             if existing.dataset_id == release.dataset_id and existing.release_version == release.release_version:
                 if existing.release_digest != release.release_digest:
@@ -499,8 +527,70 @@ class DatasetReleaseStore:
             if existing.release_digest != release.release_digest:
                 raise FormalDatasetError("release ID collision")
             return existing
-        atomic_write_json(path, release.model_dump(mode="json"))
+        return None
+
+    def put(self, release: DatasetRelease) -> DatasetRelease:
+        existing = self._existing(release)
+        if existing is not None:
+            return existing
+        atomic_write_json(self.root / f"{release.release_id}.json", release.model_dump(mode="json"))
         return release
+
+    def install(self, staged: DatasetReleaseStore, release: DatasetRelease) -> DatasetRelease:
+        """Verify every destination before exposing any sidecar or catalog row."""
+        existing = self._existing(release)
+        if existing is not None:
+            return existing
+        destinations = []
+        for path in sorted(staged.root.rglob("*")):
+            if not path.is_file():
+                continue
+            target = self.root / path.relative_to(staged.root)
+            if target.is_symlink() or not target.parent.resolve().is_relative_to(self.root.resolve()):
+                raise FormalDatasetError("invalid snapshot destination")
+            if target.exists():
+                if _file_digest(target) != _file_digest(path):
+                    raise FormalDatasetError("immutable snapshot bytes conflict")
+            else:
+                destinations.append((path, target))
+        staged.put(release)
+        if staged.get(release.release_id) != release:
+            raise FormalDatasetError("staged catalog record differs from verified inputs")
+        marker = f"{release.release_id}.json"
+        with ExitStack() as undo:
+            for path, target in destinations:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                # The stage is on this volume. A hard link preserves ownership
+                # evidence across an abrupt exit, without replacing any writer.
+                target.hardlink_to(path)
+                undo.callback(target.unlink)
+            try:
+                (staged.root / marker).replace(self.root / marker)
+                return release
+            finally:
+                # The rename may have committed even when the caller saw an
+                # exception. Never roll back files referenced by a catalog row.
+                if (self.root / marker).is_file():
+                    undo.pop_all()
+
+    def discard_interrupted_stage(self, release_id: str, *, published: bool) -> None:
+        """Unlink only private stage files and their uncommitted, same-inode links."""
+        for stage in self.root.glob(f".prepare-{safe_id(release_id)}-*"):
+            if stage.is_symlink() or not stage.is_dir():
+                raise FormalDatasetError("invalid publication stage")
+            if not published:
+                for path in stage.rglob("*"):
+                    if not path.is_file() or path.is_symlink():
+                        continue
+                    dest = self.root / path.relative_to(stage)
+                    if (
+                        dest.is_file()
+                        and not dest.is_symlink()
+                        and dest.resolve().is_relative_to(self.root.resolve())
+                        and path.samefile(dest)
+                    ):
+                        dest.unlink()
+            shutil.rmtree(stage)
 
     def get(self, release_id: str) -> DatasetRelease:
         return DatasetRelease.model_validate_json(
@@ -556,12 +646,22 @@ class DatasetReleaseStore:
         if path.exists():
             if json.loads(path.read_text(encoding="utf-8")) != value:
                 raise FormalDatasetError("canonical snapshot is immutable")
-            return
-        atomic_write_json(path, value)
+        else:
+            atomic_write_json(path, value)
+        if self.canonical_snapshot(release.release_id) != document:
+            raise FormalDatasetError("canonical snapshot does not match verified input")
 
     def canonical_snapshot(self, release_id: str) -> CanonicalDocument:
         path = self.root / "canonical-snapshots" / f"{safe_id(release_id)}.json"
-        return CanonicalDocument.model_validate_json(path.read_text(encoding="utf-8"))
+        payload = path.read_bytes()
+        payload_digest = hashlib.sha256(payload).hexdigest()
+        with self._canonical_cache_lock:
+            cached = self._canonical_cache.get(release_id)
+            if cached is not None and cached[0] == payload_digest:
+                return cached[1]
+            document = CanonicalDocument.model_validate_json(payload)
+            self._canonical_cache[release_id] = (payload_digest, document)
+            return document
 
     def put_source_snapshot(self, release: DatasetRelease, source: Path) -> None:
         if not source.is_file():
@@ -604,12 +704,50 @@ class DatasetReleaseStore:
         already-frozen Case/Gold payloads and their audit lineage.
         """
 
+        content = self.payload_snapshot_content(
+            cases=cases,
+            gold=gold,
+            case_history=case_history,
+            gold_history=gold_history,
+            reviews=reviews,
+            approvals=approvals,
+            adjudications=adjudications,
+        )
+        payload_digest = _canonical_digest(content)
+        if payload_digest != release.payload_snapshot_digest:
+            raise FormalDatasetError(
+                "release payload snapshot digest does not match its immutable pin"
+            )
         root = self.root / "payload-snapshots"
         root.mkdir(exist_ok=True)
         path = root / f"{safe_id(release.release_id)}.json"
         value = {
             "release_id": release.release_id,
             "release_digest": release.release_digest,
+            "payload_snapshot_digest": payload_digest,
+            **content,
+        }
+        if path.is_file():
+            existing = json.loads(path.read_text(encoding="utf-8"))
+            if existing != value:
+                raise FormalDatasetError("release payload snapshot is immutable")
+            return
+        atomic_write_json(path, value)
+
+    @staticmethod
+    def payload_snapshot_content(
+        *,
+        cases: tuple[CaseRevision, ...],
+        gold: tuple[GoldRevision, ...],
+        case_history: dict[str, tuple[CaseRevision, ...]],
+        gold_history: dict[str, tuple[GoldRevision, ...]],
+        reviews: tuple[Review, ...],
+        approvals: tuple[Approval, ...],
+        adjudications: tuple[Adjudication, ...],
+    ) -> dict[str, object]:
+        """Canonical content protected by ``DatasetRelease`` identity."""
+
+        return {
             "cases": [item.model_dump(mode="json") for item in sorted(cases, key=lambda item: item.case_revision_id)],
             "gold": [item.model_dump(mode="json") for item in sorted(gold, key=lambda item: item.gold_revision_id)],
             "case_history": {
@@ -624,12 +762,30 @@ class DatasetReleaseStore:
             "approvals": [item.model_dump(mode="json") for item in sorted(approvals, key=lambda item: item.approval_id)],
             "adjudications": [item.model_dump(mode="json") for item in sorted(adjudications, key=lambda item: item.adjudication_id)],
         }
-        if path.is_file():
-            existing = json.loads(path.read_text(encoding="utf-8"))
-            if existing.get("release_id") != release.release_id or existing.get("release_digest") != release.release_digest:
-                raise FormalDatasetError("release payload snapshot identity mismatch")
-            return
-        atomic_write_json(path, value)
+
+    @classmethod
+    def payload_snapshot_digest(
+        cls,
+        *,
+        cases: tuple[CaseRevision, ...],
+        gold: tuple[GoldRevision, ...],
+        case_history: dict[str, tuple[CaseRevision, ...]],
+        gold_history: dict[str, tuple[GoldRevision, ...]],
+        reviews: tuple[Review, ...],
+        approvals: tuple[Approval, ...],
+        adjudications: tuple[Adjudication, ...],
+    ) -> str:
+        return _canonical_digest(
+            cls.payload_snapshot_content(
+                cases=cases,
+                gold=gold,
+                case_history=case_history,
+                gold_history=gold_history,
+                reviews=reviews,
+                approvals=approvals,
+                adjudications=adjudications,
+            )
+        )
 
     def payload_snapshots(self, release_id: str) -> dict[str, object]:
         path = self.root / "payload-snapshots" / f"{safe_id(release_id)}.json"
@@ -772,6 +928,9 @@ class FormalDatasetValidator:
         document_revision_id: str | None = None,
         canonical_snapshot: CanonicalDocument | None = None,
         source_snapshot: Path | None = None,
+        require_quality_admission: bool = False,
+        quality_profile: QualityProfile = "standard",
+        known_p0_regressions: tuple[str, ...] = (),
     ) -> ValidationReport:
         findings: list[ValidationFinding] = []
         canonical: CanonicalDocument | None = None
@@ -800,6 +959,20 @@ class FormalDatasetValidator:
                 RuleSeverity.ERROR,
                 case_errors + gold_errors,
                 "Selected Case and Gold revisions are immutable, parseable ledger records",
+            )
+        )
+        findings.append(
+            self._successor_pilot_gate(
+                dataset,
+                ledger,
+                cases,
+                known_p0_regressions=known_p0_regressions,
+            )
+            if quality_profile == "successor_pilot"
+            else self._na(
+                "release.successor_pilot_gate",
+                RuleSeverity.ERROR,
+                "successor pilot quotas apply only to the explicit successor_pilot profile",
             )
         )
 
@@ -837,8 +1010,25 @@ class FormalDatasetValidator:
         findings.append(self._leakage(cases, gold))
         findings.append(self._ambiguity(gold))
         findings.append(self._review_approval(ledger, dataset.authoring_dataset_id, cases, gold))
-        findings.append(self._bundle_projection(gold))
-
+        if not require_quality_admission:
+            admission = self._na(
+                "case_gold.semantic_admission",
+                RuleSeverity.ERROR,
+                "quality admission is enforced for new freeze operations only",
+            )
+        elif quality_profile == "public_projection":
+            # Imported annotations use the custodian's exact-payload
+            # attestation. Never fabricate a generated-candidate HUMAN_VERIFIED
+            # assessment for a public dataset or a synthetic development fixture.
+            admission = self._fail_or_pass(
+                "case_gold.semantic_admission",
+                RuleSeverity.ERROR,
+                projection_policy.review_errors(dataset, ledger, cases, gold),
+                "Custodian review matches the pinned external annotations",
+            )
+        else:
+            admission = self._quality_admission(dataset, ledger, cases, gold)
+        findings.append(admission)
         digests = self._input_digests(dataset, ledger, document_revision, cases, gold, canonical)
         return ValidationReport.build(
             dataset_id=dataset.authoring_dataset_id,
@@ -867,7 +1057,99 @@ class FormalDatasetValidator:
         document = CanonicalDocument.model_validate({"manifest": manifest, "objects": objects, "relations": relations})
         if dataset.canonical_contract_digest != document.manifest.canonical_digest:
             raise FormalDatasetError("dataset canonical contract digest does not match canonical manifest")
+        FormalDatasetValidator._validate_canonical_conformance(
+            document=document,
+            view=view,
+            root=root,
+        )
         return document
+
+    @staticmethod
+    def _validate_canonical_conformance(
+        *,
+        document: CanonicalDocument,
+        view: CanonicalView,
+        root: Path,
+    ) -> None:
+        references = (
+            view.canonical_conformance_path,
+            view.canonical_conformance_digest,
+            view.canonical_conformance_sha256,
+        )
+        has_current_policy = any(
+            item.attributes.get("gold_eligibility_policy")
+            == CANONICAL_GOLD_ELIGIBILITY_POLICY_IDENTITY
+            for item in document.objects
+        )
+        if not any(references):
+            if has_current_policy:
+                raise FormalDatasetError(
+                    "current canonical snapshot has no conformance artifact"
+                )
+            return
+        if not all(references):
+            raise FormalDatasetError("canonical conformance references are incomplete")
+
+        path = root / str(view.canonical_conformance_path)
+        if not path.is_file():
+            raise FormalDatasetError("canonical conformance artifact is missing")
+        payload = path.read_bytes()
+        if hashlib.sha256(payload).hexdigest() != view.canonical_conformance_sha256:
+            raise FormalDatasetError("canonical conformance artifact checksum mismatch")
+        try:
+            report = CanonicalConformanceReport.model_validate_json(payload)
+        except ValueError as exc:
+            raise FormalDatasetError(
+                f"canonical conformance artifact is invalid: {exc}"
+            ) from exc
+        if report.report_digest != view.canonical_conformance_digest:
+            raise FormalDatasetError("canonical conformance report digest mismatch")
+
+        manifest = document.manifest
+        bindings = {
+            "canonical digest": (report.canonical_digest, manifest.canonical_digest),
+            "source digest": (report.source_sha256, manifest.source_sha256),
+            "parser identity": (report.parser_identity, manifest.parser_identity),
+            "canonicalizer identity": (
+                report.canonicalizer_identity,
+                manifest.canonicalizer_identity,
+            ),
+            "configuration digest": (
+                report.configuration_digest,
+                manifest.configuration_digest,
+            ),
+        }
+        mismatches = [name for name, values in bindings.items() if values[0] != values[1]]
+        if mismatches:
+            raise FormalDatasetError(
+                "canonical conformance artifact is bound to a different snapshot: "
+                + ", ".join(mismatches)
+            )
+
+        results = {item.object_id: item for item in report.object_results}
+        if set(results) != {item.object_id for item in document.objects}:
+            raise FormalDatasetError(
+                "canonical conformance artifact does not cover the exact object set"
+            )
+        for item in document.objects:
+            result = results[item.object_id]
+            expected = (
+                item.object_type,
+                item.attributes.get("gold_evidence_eligible"),
+                item.attributes.get("gold_eligibility_subtype"),
+                tuple(item.attributes.get("gold_eligibility_reasons") or ()),
+            )
+            observed = (
+                result.object_type,
+                result.gold_evidence_eligible,
+                result.subtype,
+                result.reason_codes,
+            )
+            if observed != expected:
+                raise FormalDatasetError(
+                    "canonical conformance decision disagrees with canonical object "
+                    f"{item.object_id!r}"
+                )
 
     @staticmethod
     def _load_cases(ledger: AuthoringLedger, dataset_id: str, ids: tuple[str, ...]) -> tuple[list[CaseRevision], list[str]]:
@@ -1079,25 +1361,40 @@ class FormalDatasetValidator:
             case = by_case.get(item.case_id)
             if case is None or item.payload.answer.kind == "abstain":
                 continue
-            canonical = item.payload.answer.canonical
-            values = canonical if isinstance(canonical, tuple) else (canonical,)
-            question = re.sub(r"\s+", "", case.draft.question).casefold()
-            if any(isinstance(value, str) and len(re.sub(r"\s+", "", value)) >= 3 and re.sub(r"\s+", "", value).casefold() in question for value in values):
+            answer = item.payload.answer
+            if disclosed_answers(case.draft.question, answer.canonical, answer.accepted_values, answer.unit):
                 leaked.append(case.case_id)
-        return self._fail_or_pass("case.answer_leakage", RuleSeverity.ERROR, ["question contains its Gold answer" for _ in leaked], "No Case question leaks its canonical Gold answer", affected=tuple(sorted(leaked)))
+        return self._fail_or_pass(
+            "case.answer_leakage", RuleSeverity.ERROR,
+            ["question contains the Gold answer or an accepted alias" for _ in leaked],
+            "No Case question discloses a Gold answer or an accepted alias",
+            affected=tuple(sorted(leaked)),
+        )
 
     def _ambiguity(self, gold: list[GoldRevision]) -> ValidationFinding:
         errors: list[str] = []
+        affected: set[str] = set()
         warns: list[str] = []
         for item in gold:
-            values = [value.casefold() for value in item.payload.answer.accepted_values]
+            answer = item.payload.answer
+            if answer.kind == "numeric":
+                try:
+                    numeric_gold_targets(answer.canonical, answer.accepted_values, answer.unit)
+                except ValueError as error:
+                    errors.append(f"Gold {item.gold_id} {error}")
+                    affected.add(item.gold_id)
+            values = [value.casefold() for value in answer.accepted_values]
             if len(values) != len(set(values)):
                 errors.append(f"Gold {item.gold_id} has duplicate accepted answers")
+                affected.add(item.gold_id)
             conflicting = [evidence for evidence in item.payload.evidence if evidence.role == EvidenceRole.CONFLICTING]
             if any(not evidence.rationale for evidence in conflicting):
                 warns.append(item.gold_id)
         if errors:
-            return self._fail_or_pass("gold.ambiguity", RuleSeverity.ERROR, errors, "Gold answer values are unambiguous")
+            return self._fail_or_pass(
+                "gold.ambiguity", RuleSeverity.ERROR, errors,
+                "Gold answer values are unambiguous", affected=tuple(sorted(affected)),
+            )
         if warns:
             return self._fail("gold.ambiguity", RuleSeverity.WARN, "Conflicting evidence lacks an adjudication rationale", affected=tuple(sorted(warns)))
         return self._pass("gold.ambiguity", RuleSeverity.ERROR, "Gold answer values are unambiguous")
@@ -1120,12 +1417,193 @@ class FormalDatasetValidator:
                 errors.append(f"{self._revision_id(item)} has no review in its revision lineage")
         return self._fail_or_pass("ledger.review_approval_integrity", RuleSeverity.ERROR, errors, "Every released Case and Gold has independent review and approval lineage")
 
-    def _bundle_projection(self, gold: list[GoldRevision]) -> ValidationFinding:
-        projections = [AuthoringLedger.assess_bundle_v2(item) for item in gold]
-        reasons = sorted({reason for item in projections for reason in item.reasons})
-        if reasons:
-            return self._fail("bundle_v2.projection_lossiness", RuleSeverity.WARN, "Bundle 2.0 is lossy/non-runnable for this formal Gold selection", affected=tuple(reasons))
-        return self._pass("bundle_v2.projection_lossiness", RuleSeverity.INFO, "Bundle 2.0 projection is lossless for this selection")
+    def _quality_admission(
+        self,
+        dataset: AuthoringDataset,
+        ledger: AuthoringLedger,
+        cases: list[CaseRevision],
+        gold: list[GoldRevision],
+    ) -> ValidationFinding:
+        """Require a Human PASS bound to the exact semantic payload being frozen."""
+
+        errors: list[str] = []
+        affected: list[str] = []
+        reviews = ledger.list_reviews(dataset.authoring_dataset_id)
+        gold_by_case = {item.case_id: item for item in gold}
+        target_path = ledger.store.target_path(dataset.authoring_dataset_id)
+        targets: dict[str, BenchmarkTargetCandidate] = {}
+        if target_path.is_file():
+            try:
+                target_payload = json.loads(target_path.read_text(encoding="utf-8"))
+                targets = {
+                    item.target_id: item
+                    for item in (
+                        BenchmarkTargetCandidate.model_validate(value)
+                        for value in target_payload.get("targets", [])
+                    )
+                }
+            except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
+                errors.append(f"target snapshot cannot be validated: {exc}")
+        else:
+            errors.append("target snapshot is missing")
+
+        for case in cases:
+            gold_item = gold_by_case.get(case.case_id)
+            if gold_item is None:
+                continue
+            target = targets.get(case.draft.target_id)
+            if target is None or target.target_revision_digest is None:
+                errors.append(f"Case {case.case_id} has no quality-bound target revision")
+                affected.append(case.case_revision_id)
+                continue
+            if not target.generation_eligible:
+                errors.append(
+                    f"Case {case.case_id} target is no longer ADMITTED"
+                )
+                affected.append(case.case_revision_id)
+                continue
+            case_history = ledger.case_history(dataset.authoring_dataset_id, case.case_id)
+            gold_history = ledger.gold_history(dataset.authoring_dataset_id, gold_item.gold_id)
+            case_lineage = {item.case_revision_id: item for item in case_history}
+            gold_lineage = {item.gold_revision_id: item for item in gold_history}
+            allowed_case_revision_ids = {case.case_revision_id}
+            if case.lifecycle == LifecycleState.FROZEN:
+                case_index = next(
+                    index
+                    for index, item in enumerate(case_history)
+                    if item.case_revision_id == case.case_revision_id
+                )
+                if case_index > 0:
+                    allowed_case_revision_ids.add(
+                        case_history[case_index - 1].case_revision_id
+                    )
+            allowed_gold_revision_ids = {gold_item.gold_revision_id}
+            if gold_item.lifecycle == LifecycleState.FROZEN:
+                gold_index = next(
+                    index
+                    for index, item in enumerate(gold_history)
+                    if item.gold_revision_id == gold_item.gold_revision_id
+                )
+                if gold_index > 0:
+                    allowed_gold_revision_ids.add(
+                        gold_history[gold_index - 1].gold_revision_id
+                    )
+            valid = False
+            candidate_decisions = [
+                review.quality_decision
+                for review in reviews
+                if review.decision.value == "approve"
+                and review.quality_decision is not None
+                and review.reviewed_revision_id in {*case_lineage, *gold_lineage}
+                and review.reviewer_identity == review.quality_decision.assessor_identity
+                and review.reviewer_identity not in {case.actor, gold_item.actor}
+                and review.quality_decision.audit_method == AuditMethod.HUMAN_VERIFIED
+                and review.quality_decision.human_release_eligible
+            ]
+            for decision in candidate_decisions:
+                assert decision is not None
+                if (
+                    decision.binding.case_revision_id not in allowed_case_revision_ids
+                    or decision.binding.gold_revision_id not in allowed_gold_revision_ids
+                ):
+                    continue
+                if decision.binding.policy_version != AUTHORING_QUALITY_POLICY_VERSION:
+                    continue
+                reviewed_case = case_lineage.get(decision.binding.case_revision_id)
+                reviewed_gold = gold_lineage.get(decision.binding.gold_revision_id)
+                if reviewed_case is None or reviewed_gold is None:
+                    continue
+                # Approval/freeze appends lifecycle revisions.  The human
+                # reviewed the parent content; any later content change makes
+                # the decision stale even when stable entity IDs are reused.
+                if reviewed_case.draft != case.draft or reviewed_gold.payload != gold_item.payload:
+                    continue
+                question = {
+                    "question": reviewed_case.draft.question,
+                    "language": reviewed_case.draft.language,
+                    "capability": target.capability,
+                    "target_id": reviewed_case.draft.target_id,
+                    "source_object_ids": list(reviewed_case.draft.source_object_ids),
+                }
+                answer = reviewed_gold.payload.answer.model_dump(mode="json")
+                semantics = reviewed_gold.payload.model_dump(mode="json")
+                semantics.pop("answer", None)
+                recomputed = QualityInputBinding.build(
+                    case_revision_id=reviewed_case.case_revision_id,
+                    gold_revision_id=reviewed_gold.gold_revision_id,
+                    question=question,
+                    answer=answer,
+                    gold_semantics=semantics,
+                    target_revision_digest=target.target_revision_digest,
+                    canonical_document_digest=(
+                        dataset.canonical_contract_digest
+                        or dataset.canonical_digest
+                        or "0" * 64
+                    ),
+                    policy_version=AUTHORING_QUALITY_POLICY_VERSION,
+                )
+                if recomputed != decision.binding:
+                    continue
+                valid = True
+                break
+            if not valid:
+                errors.append(
+                    f"Case {case.case_id} has no exact-payload HUMAN_VERIFIED PASS"
+                )
+                affected.extend((case.case_revision_id, gold_item.gold_revision_id))
+        return self._fail_or_pass(
+            "case_gold.semantic_admission",
+            RuleSeverity.ERROR,
+            errors,
+            "Every selected Case/Gold payload has an exact HUMAN_VERIFIED PASS",
+            affected=tuple(sorted(set(affected))),
+        )
+
+    def _successor_pilot_gate(
+        self,
+        dataset: AuthoringDataset,
+        ledger: AuthoringLedger,
+        cases: list[CaseRevision],
+        *,
+        known_p0_regressions: tuple[str, ...],
+    ) -> ValidationFinding:
+        errors: list[str] = []
+        if len(cases) < 8:
+            errors.append(f"successor pilot has {len(cases)} Cases; at least 8 are required")
+        target_path = ledger.store.target_path(dataset.authoring_dataset_id)
+        targets: dict[str, BenchmarkTargetCandidate] = {}
+        try:
+            payload = json.loads(target_path.read_text(encoding="utf-8"))
+            targets = {
+                item.target_id: item
+                for item in (
+                    BenchmarkTargetCandidate.model_validate(value)
+                    for value in payload.get("targets", [])
+                )
+            }
+        except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            errors.append(f"successor pilot target census cannot be validated: {exc}")
+        table_count = sum(
+            targets.get(item.draft.target_id) is not None
+            and targets[item.draft.target_id].capability == "table_lookup"
+            for item in cases
+        )
+        prose_count = len(cases) - table_count
+        if prose_count < 4:
+            errors.append(f"successor pilot has {prose_count} prose Cases; at least 4 are required")
+        if table_count < 4:
+            errors.append(f"successor pilot has {table_count} table Cases; at least 4 are required")
+        if known_p0_regressions:
+            errors.append(
+                "successor pilot has unresolved P0 regression(s): "
+                + ", ".join(sorted(set(known_p0_regressions)))
+            )
+        return self._fail_or_pass(
+            "release.successor_pilot_gate",
+            RuleSeverity.ERROR,
+            errors,
+            "Successor pilot has >=8 exact Human PASS Cases, >=4 prose, >=4 table, and zero known P0 regressions",
+        )
 
     def _input_digests(self, dataset: AuthoringDataset, ledger: AuthoringLedger, document_revision, cases: list[CaseRevision], gold: list[GoldRevision], canonical: CanonicalDocument | None) -> tuple[InputDigest, ...]:
         lineage_ids = {
@@ -1200,6 +1678,32 @@ class FormalDatasetReleaseService:
         self._document_views: dict[str, FormalDocumentView] = {}
         self._read_model_locks: dict[str, Lock] = {}
         self._read_model_locks_guard = Lock()
+        self._closing = release_root / ".closing"
+
+    def recover_authoring_publications(self) -> None:
+        """Attach the product workspace. Staged importers have no product flow."""
+        self.authoring_store.bind_publication_recovery(self._recover_closure)
+        for pending in self._closing.glob("*.json"):
+            with self.authoring_store.mutation(pending.stem):
+                pass
+
+    def _recover_closure(self, dataset_id: str) -> None:
+        pending = self._closing / f"{safe_id(dataset_id)}.json"
+        if not pending.is_file():
+            return
+        release_id = safe_id(json.loads(pending.read_bytes()))
+        try:
+            release = self.releases.get(release_id)
+        except FileNotFoundError:
+            # The catalog did not commit. The immutable freeze remains pinned.
+            self.releases.discard_interrupted_stage(release_id, published=False)
+            pending.unlink()
+            return
+        if release.dataset_id != dataset_id or release.release_id != release_id:
+            raise FormalDatasetError("catalog entry does not match pending workspace closure")
+        self.releases.discard_interrupted_stage(release_id, published=True)
+        self.authoring_store.mark_formal_released(dataset_id, release_id)
+        pending.unlink()
 
     def validate(
         self,
@@ -1211,6 +1715,9 @@ class FormalDatasetReleaseService:
         document_revision_id: str | None = None,
         canonical_snapshot: CanonicalDocument | None = None,
         source_snapshot: Path | None = None,
+        require_quality_admission: bool = False,
+        quality_profile: QualityProfile = "standard",
+        known_p0_regressions: tuple[str, ...] = (),
     ) -> ValidationReport:
         dataset = self.authoring_store.get(dataset_id)
         report = self.validator.validate(
@@ -1222,8 +1729,28 @@ class FormalDatasetReleaseService:
             document_revision_id=document_revision_id,
             canonical_snapshot=canonical_snapshot,
             source_snapshot=source_snapshot,
+            require_quality_admission=require_quality_admission,
+            quality_profile=quality_profile,
+            known_p0_regressions=known_p0_regressions,
         )
         return self.releases.reports.put(report)
+
+    def _publication_path(self, dataset_id: str, version: str) -> Path:
+        suffix = _canonical_digest({"release_version": version.strip()})[:16]
+        ledger = self.authoring_store.workspace(dataset_id) / "ledger"
+        return ledger / "publications" / f"formal-{dataset_id}-{suffix}.json"
+
+    def publication_parent(self, dataset_id: str, version: str) -> str | None:
+        """Choose the latest parent once, under the publishing workspace lock."""
+        path = self._publication_path(dataset_id, version)
+        if path.is_file():
+            return self.authoring_store.load_model(path, _Publication).parent_release_id
+        predecessors = (
+            item for item in self.releases.list(include_removed=True)
+            if item.dataset_id == dataset_id
+        )
+        latest = max(predecessors, key=lambda item: item.created_at, default=None)
+        return latest.release_id if latest else None
 
     def freeze(
         self,
@@ -1234,21 +1761,91 @@ class FormalDatasetReleaseService:
         actor: str,
         display_name: str | None = None,
         parent_release_id: str | None = None,
-        bundle_id: str | None = None,
+        quality_profile: QualityProfile = "standard",
+        known_p0_regressions: tuple[str, ...] = (),
+        close_workspace: bool = False,
+        selection_digest: str | None = None,
     ) -> DatasetRelease:
-        if not release_version.strip() or not actor.strip() or not case_ids:
+        release_version = release_version.strip()
+        if not release_version or not actor.strip() or not case_ids:
             raise FormalDatasetError("release version, actor, and at least one Case are required")
-        dataset = self.authoring_store.get(dataset_id)
-        display_name = (display_name or "").strip() or Path(dataset.source.original_filename).stem
-        if not display_name:
-            display_name = dataset_id
-        current_cases = tuple(self.ledger.current_case(dataset_id, case_id) for case_id in sorted(set(case_ids)))
-        current_gold = tuple(self.ledger.current_gold_for_case(dataset_id, case.case_id) for case in current_cases)
+        if len(case_ids) != len(set(case_ids)):
+            raise FormalDatasetError("release Case IDs must be unique")
+        with self.authoring_store.mutation(dataset_id):
+            dataset = self.authoring_store.get(dataset_id)
+            display_name = (display_name or "").strip() or Path(dataset.source.original_filename).stem
+            if not display_name:
+                display_name = dataset_id
+            with self.authoring_store.decision(dataset_id):
+                release, payload = self._prepare_publication(
+                    dataset,
+                    display_name=display_name,
+                    release_version=release_version,
+                    case_ids=tuple(sorted(case_ids)),
+                    actor=actor.strip(),
+                    parent_release_id=parent_release_id,
+                    quality_profile=quality_profile,
+                    known_p0_regressions=tuple(sorted(set(known_p0_regressions))),
+                    selection_digest=selection_digest,
+                )
+            if close_workspace:
+                atomic_write_json(self._closing / f"{dataset_id}.json", release.release_id)
+            published = self._publish_snapshots(dataset, release, payload)
+            if close_workspace:
+                self._recover_closure(dataset_id)
+            return published
+
+    def _prepare_publication(
+        self,
+        dataset: AuthoringDataset,
+        *,
+        display_name: str,
+        release_version: str,
+        case_ids: tuple[str, ...],
+        actor: str,
+        parent_release_id: str | None,
+        quality_profile: QualityProfile,
+        known_p0_regressions: tuple[str, ...],
+        selection_digest: str | None,
+    ) -> tuple[DatasetRelease, _FrozenPayload]:
+        dataset_id = dataset.authoring_dataset_id
+        path = self._publication_path(dataset_id, release_version)
+        marker_id = path.stem
+        binding = _canonical_digest({
+            "version": release_version,
+            "dataset": dataset_id,
+            "name": display_name,
+            "actor": actor,
+            "parent": parent_release_id,
+            "cases": case_ids,
+            "selection": selection_digest,
+            "source": dataset.source.sha256,
+            "canonical": dataset.canonical_digest,
+            "validator": FORMAL_VALIDATOR_VERSION,
+            "quality": AUTHORING_QUALITY_POLICY_VERSION,
+            "profile": quality_profile,
+            "regressions": known_p0_regressions,
+        })
+        previous = self.authoring_store.load_model(path, _Publication) if path.exists() else None
+        if previous is not None and previous.input_digest != binding:
+            raise LedgerConflictError("release version already pins different publication inputs")
+        existing = next((
+            item for item in self.releases.list(include_removed=True)
+            if item.dataset_id == dataset_id and item.release_version == release_version
+        ), None)
+        if existing is not None and self.releases.is_removed(existing.release_id):
+            raise LedgerConflictError("release version was removed from the catalog")
+        current_cases = tuple(self.ledger.current_case(dataset_id, case_id) for case_id in case_ids)
+        gold_index = self.ledger.current_gold_index(dataset_id)
+        current_gold = tuple(gold_index.for_case(case.case_id) for case in current_cases)
         preflight = self.validator.validate(
             dataset,
             self.ledger,
             case_revision_ids=tuple(item.case_revision_id for item in current_cases),
             gold_revision_ids=tuple(item.gold_revision_id for item in current_gold),
+            require_quality_admission=True,
+            quality_profile=quality_profile,
+            known_p0_regressions=known_p0_regressions,
         )
         self.releases.reports.put(preflight)
         if preflight.has_errors:
@@ -1259,7 +1856,7 @@ class FormalDatasetReleaseService:
                 raise FormalDatasetError("parent release belongs to a different dataset")
         freeze_marker = self.ledger.freeze_release(
             dataset,
-            release_id=f"formal-{dataset_id}-{_canonical_digest({'release_version': release_version})[:16]}",
+            release_id=marker_id,
             case_ids=tuple(item.case_id for item in current_cases),
             actor=actor.strip(),
             reason="freeze revisions selected for formal Dataset Release",
@@ -1270,35 +1867,50 @@ class FormalDatasetReleaseService:
             case_revision_ids=freeze_marker.case_revision_ids,
             gold_revision_ids=freeze_marker.gold_revision_ids,
             required_lifecycle=LifecycleState.FROZEN,
+            require_quality_admission=True,
+            quality_profile=quality_profile,
+            known_p0_regressions=known_p0_regressions,
         )
         self.releases.reports.put(report)
         if report.has_errors:
             raise FormalDatasetError(f"formal validation failed after freeze; report={report.report_digest}")
-        projection = self._bundle_projection(freeze_marker.bundle_v2_projection, bundle_id)
-        if projection.status == BundleProjectionStatus.LOSSY_NON_RUNNABLE and bundle_id is not None:
-            raise FormalDatasetError("lossy/non-runnable Gold cannot claim a formal Bundle 2.0 release")
+        payload = self._frozen_payload(dataset_id, freeze_marker)
         release = self._build_release(
             dataset,
             freeze_marker,
             report,
             display_name=display_name,
-            release_version=release_version.strip(),
+            release_version=release_version,
             actor=actor.strip(),
             parent_release_id=parent_release_id,
-            projection=projection,
+            payload_snapshot_digest=self.releases.payload_snapshot_digest(**payload),
+            quality_profile=quality_profile,
         )
-        canonical = self.validator._load_canonical_document(dataset, self.authoring_store)
-        self.releases.put_canonical_snapshot(release, canonical)
-        self.releases.put_source_snapshot(
-            release, self.authoring_store.source_path(dataset.authoring_dataset_id)
+        intent = _Publication(
+            input_digest=binding,
+            release_digest=release.release_digest,
+            parent_release_id=parent_release_id,
+            selection_digest=selection_digest,
+            case_ids=case_ids,
         )
+        if previous is not None and intent != previous:
+            raise LedgerConflictError("release version already pins different revisions or audit inputs")
+        if existing is not None and existing.release_digest != release.release_digest:
+            raise LedgerConflictError("release version is immutable")
+        if previous is None:
+            self.authoring_store.save_model(path, intent)
+        return release, payload
+
+    def _frozen_payload(
+        self, dataset_id: str, freeze_marker: AuthoringRelease
+    ) -> _FrozenPayload:
         frozen_cases = tuple(
-            self.ledger.get_case_revision(dataset_id, item.case_revision_id)
-            for item in release.cases
+            self.ledger.get_case_revision(dataset_id, item)
+            for item in freeze_marker.case_revision_ids
         )
         frozen_gold = tuple(
-            self.ledger.get_gold_revision(dataset_id, item.gold_revision_id)
-            for item in release.gold
+            self.ledger.get_gold_revision(dataset_id, item)
+            for item in freeze_marker.gold_revision_ids
         )
         case_history = {
             item.case_id: tuple(self.ledger.case_history(dataset_id, item.case_id))
@@ -1317,33 +1929,68 @@ class FormalDatasetReleaseService:
             for history in gold_history.values()
             for revision in history
         }
-        self.releases.put_payload_snapshots(
-            release,
+        payload_reviews = tuple(
+            item
+            for item in self.ledger.list_reviews(dataset_id)
+            if item.reviewed_revision_id in lineage_ids
+        )
+        payload_approvals = tuple(
+            item
+            for item in self.ledger.list_approvals(dataset_id)
+            if item.approved_revision_id in lineage_ids
+        )
+        payload_adjudications = tuple(
+            item
+            for item in self.ledger.list_adjudications(dataset_id)
+            if item.target_revision_id in lineage_ids
+        )
+        return _FrozenPayload(
             cases=frozen_cases,
             gold=frozen_gold,
             case_history=case_history,
             gold_history=gold_history,
-            reviews=tuple(
-                item
-                for item in self.ledger.list_reviews(dataset_id)
-                if item.reviewed_revision_id in lineage_ids
-            ),
-            approvals=tuple(
-                item
-                for item in self.ledger.list_approvals(dataset_id)
-                if item.approved_revision_id in lineage_ids
-            ),
-            adjudications=tuple(
-                item
-                for item in self.ledger.list_adjudications(dataset_id)
-                if item.target_revision_id in lineage_ids
-            ),
+            reviews=payload_reviews,
+            approvals=payload_approvals,
+            adjudications=payload_adjudications,
         )
-        # Build the small product-facing projections once, when the immutable
-        # release is published.  The full Canonical snapshot stays available
-        # for audit/rebuild work but is never the normal page-read path.
-        self._materialize_read_models(release)
-        return self.releases.put(release)
+
+    def _publish_snapshots(
+        self, dataset: AuthoringDataset, release: DatasetRelease, payload: _FrozenPayload
+    ) -> DatasetRelease:
+        canonical = self.validator._load_canonical_document(dataset, self.authoring_store)
+        try:
+            published = self.releases.get(release.release_id)
+        except FileNotFoundError:
+            published = None
+        if published is not None:
+            if published.release_digest != release.release_digest:
+                raise LedgerConflictError("release ID collision")
+            try:
+                source = self.releases.source_snapshot(published.release_id)
+                if _file_digest(source) != published.document.source_digest:
+                    raise FormalDatasetError("invalid source snapshot")
+                if self.releases.canonical_snapshot(published.release_id) != canonical:
+                    raise FormalDatasetError("invalid canonical snapshot")
+                self._load_pinned_payload_snapshot(published)
+            except (OSError, ValueError) as exc:
+                raise FormalDatasetError("committed release snapshots are missing or invalid") from exc
+            return published
+
+        with TemporaryDirectory(
+            dir=self.releases.root, prefix=f".prepare-{release.release_id}-"
+        ) as temporary:
+            staged = FormalDatasetReleaseService(
+                authoring_store=self.authoring_store, release_root=Path(temporary)
+            )
+            staged.releases.put_canonical_snapshot(release, canonical)
+            staged.releases.put_source_snapshot(
+                release, self.authoring_store.source_path(dataset.authoring_dataset_id)
+            )
+            staged.releases.put_payload_snapshots(release, **payload)
+            if _file_digest(staged.releases.source_snapshot(release.release_id)) != release.document.source_digest:
+                raise FormalDatasetError("staged source does not match its pinned digest")
+            staged._materialize_read_models(release)
+            return self.releases.install(staged.releases, release)
 
     def remove_from_catalog(self, release_id: str, *, actor: str) -> DatasetRelease:
         """Remove an immutable release from the current product catalog only."""
@@ -1363,6 +2010,344 @@ class FormalDatasetReleaseService:
             origins=release.origins,
             changes_from_parent=self._diff(parent, release),
         )
+
+    def _admit_native_release(
+        self, release_id: str
+    ) -> tuple[DatasetRelease, ValidationReport]:
+        """Apply one admission policy to catalog readiness and execution."""
+        try:
+            release = self.releases.get(release_id)
+        except (OSError, ValueError) as exc:
+            raise FormalDatasetError(
+                "immutable Benchmark Release is unavailable or invalid"
+            ) from exc
+        if self.releases.is_removed(release.release_id):
+            raise FormalDatasetError("Benchmark Release was removed from the catalog")
+
+        if release.quality_profile == "public_projection":
+            reason = projection_policy.release_error(
+                release.origins, release.document.configuration_digest
+            )
+            if reason:
+                raise FormalDatasetError(reason)
+
+        try:
+            report = self.releases.reports.get(release.validation_report_digest)
+        except (OSError, ValueError) as exc:
+            raise FormalDatasetError(
+                "Benchmark Release validation report is unavailable or invalid"
+            ) from exc
+        expected_case_revisions = tuple(
+            sorted(item.case_revision_id for item in release.cases)
+        )
+        expected_gold_revisions = tuple(
+            sorted(item.gold_revision_id for item in release.gold)
+        )
+        if (
+            report.dataset_id != release.dataset_id
+            or report.report_digest != release.validation_report_digest
+            or report.case_revision_ids != expected_case_revisions
+            or report.gold_revision_ids != expected_gold_revisions
+            or report.has_errors
+        ):
+            raise FormalDatasetError(
+                "Benchmark Release validation report does not admit its exact payload"
+            )
+        return release, report
+
+    def resolve_native_benchmark(
+        self,
+        release_id: str,
+        *,
+        case_ids: tuple[str, ...] | None = None,
+        seed: int = 0,
+        expected_case_selection_id: str | None = None,
+    ) -> NativeBenchmarkReleaseV2:
+        """Resolve one Release directly into a verified Native v2 Benchmark.
+
+        This path intentionally requires every immutable Release sidecar.  It
+        never falls back to the editable Authoring Ledger or an exported
+        Bundle, so admission can fail closed without changing Benchmark Gold.
+        """
+
+        release, report = self._admit_native_release(release_id)
+
+        try:
+            source_path = self.releases.source_snapshot(release.release_id)
+            canonical = self.releases.canonical_snapshot(release.release_id)
+            payload = self._load_pinned_payload_snapshot(release)
+        except (OSError, ValueError, LedgerError) as exc:
+            raise FormalDatasetError(
+                "immutable Benchmark Release sidecars are unavailable or invalid"
+            ) from exc
+
+        if hashlib.sha256(source_path.read_bytes()).hexdigest() != release.document.source_digest:
+            raise FormalDatasetError("Benchmark Release source snapshot digest mismatch")
+        manifest = canonical.manifest
+        if (
+            manifest.document_id != release.document.document_id
+            or manifest.source_sha256 != release.document.source_digest
+            or manifest.canonical_digest != release.document.canonical_digest
+            or manifest.parser_identity != release.document.parser_identity
+            or manifest.canonicalizer_identity != release.document.canonicalizer_identity
+            or manifest.configuration_digest != release.document.configuration_digest
+        ):
+            raise FormalDatasetError(
+                "Benchmark Release Canonical snapshot does not match its document pin"
+            )
+        report_inputs = {item.name: item.digest for item in report.input_digests}
+        if (
+            report_inputs.get("source") != release.document.source_digest
+            or report_inputs.get("canonical_document")
+            != release.document.canonical_digest
+            or report_inputs.get("canonical_objects") != manifest.objects_digest
+            or report_inputs.get("canonical_relations") != manifest.relations_digest
+            or report_inputs.get("authoring_config")
+            != release.document.configuration_digest
+        ):
+            raise FormalDatasetError(
+                "Benchmark Release validation inputs do not match its source pins"
+            )
+
+        case_revisions = payload["cases"]
+        gold_revisions = payload["gold"]
+        assert isinstance(case_revisions, dict)
+        assert isinstance(gold_revisions, dict)
+        if set(case_revisions) != set(report.case_revision_ids) or set(
+            gold_revisions
+        ) != set(report.gold_revision_ids):
+            raise FormalDatasetError(
+                "Benchmark Release payload contains unpinned or missing revisions"
+            )
+
+        objects = {item.object_id: item for item in canonical.objects}
+        source_identity = BenchmarkSourceIdentityV2(
+            document_id=release.document.document_id,
+            source_sha256=release.document.source_digest,
+            canonical_schema_version=manifest.schema_version,
+            canonical_digest=manifest.canonical_digest,
+            canonical_catalog_sha256=hashlib.sha256(
+                native_canonical_catalog_bytes(canonical)
+            ).hexdigest(),
+            parser_identity=manifest.parser_identity,
+            canonicalizer_identity=manifest.canonicalizer_identity,
+            configuration_digest=manifest.configuration_digest,
+        )
+        gold_pin_by_case = {item.case_id: item for item in release.gold}
+        resolved_cases: dict[str, BenchmarkCaseV2] = {}
+        for case_pin in release.cases:
+            case = case_revisions[case_pin.case_revision_id]
+            if not isinstance(case, CaseRevision):
+                raise FormalDatasetError("release payload contains an invalid Case revision")
+            gold_pin = gold_pin_by_case[case_pin.case_id]
+            gold = gold_revisions[gold_pin.gold_revision_id]
+            if not isinstance(gold, GoldRevision):
+                raise FormalDatasetError("release payload contains an invalid Gold revision")
+            self._verify_release_case_and_gold_pins(
+                release=release,
+                case_pin=case_pin,
+                case=case,
+                gold_pin=gold_pin,
+                gold=gold,
+            )
+            unknown_source_objects = sorted(
+                set(case.draft.source_object_ids).difference(objects)
+            )
+            if unknown_source_objects:
+                raise FormalDatasetError(
+                    "released Case references unknown Canonical objects: "
+                    f"{unknown_source_objects}"
+                )
+            evidence: list[BenchmarkEvidenceV2] = []
+            for item in gold.payload.evidence:
+                canonical_object = objects.get(item.canonical_object_id)
+                if (
+                    canonical_object is None
+                    or not canonical_object.gold_evidence_eligible
+                    or canonical_object.representation_status
+                    != RepresentationStatus.COMPLETE
+                    or canonical_object.canonical_value is None
+                    or not canonical_object.provenance.source_spans
+                ):
+                    raise FormalDatasetError(
+                        f"Gold evidence {item.evidence_id!r} lacks a complete, "
+                        "eligible Canonical witness"
+                    )
+                evidence.append(
+                    BenchmarkEvidenceV2(
+                        evidence_id=item.evidence_id,
+                        document_id=canonical_object.document_id,
+                        canonical_object_id=canonical_object.object_id,
+                        role=item.role.value,
+                        rationale=item.rationale,
+                        canonical_object_type=canonical_object.object_type,
+                        source_spans=canonical_object.provenance.source_spans,
+                        canonical_value=canonical_object.canonical_value,
+                        canonical_witness_sha256=hashlib.sha256(
+                            canonical_object.canonical_value.encode("utf-8")
+                        ).hexdigest(),
+                    )
+                )
+            benchmark_gold = BenchmarkGoldV2(
+                gold_id=gold.gold_id,
+                gold_revision_id=gold.gold_revision_id,
+                case_id=gold.case_id,
+                case_revision_id=gold.case_revision_id,
+                source_identity=source_identity,
+                answer=benchmark_answer(gold.payload.answer, case.draft.question),
+                evidence=tuple(evidence),
+                mses_paths=tuple(
+                    BenchmarkMsesPathV2(
+                        path_id=path.path_id,
+                        clauses=tuple(
+                            BenchmarkMsesClauseV2(
+                                clause_id=clause.clause_id,
+                                alternatives=clause.alternatives,
+                            )
+                            for clause in path.clauses
+                        ),
+                    )
+                    for path in gold.payload.mses_paths
+                ),
+                dependencies=tuple(
+                    BenchmarkEvidenceDependencyV2(
+                        dependency_id=item.dependency_id,
+                        depends_on=item.depends_on,
+                        description=item.description,
+                    )
+                    for item in gold.payload.dependencies
+                ),
+                negative_scope_object_ids=gold.payload.negative_scope_object_ids,
+                negative_rationale=gold.payload.negative_rationale,
+            )
+            resolved_cases[case.case_id] = BenchmarkCaseV2(
+                case_id=case.case_id,
+                case_revision_id=case.case_revision_id,
+                target_id=case.draft.target_id,
+                question=case.draft.question,
+                language=case.draft.language,
+                source_object_ids=case.draft.source_object_ids,
+                gold=benchmark_gold,
+            )
+
+        available_case_ids = tuple(sorted(resolved_cases))
+        selection_policy = "all" if case_ids is None else "explicit"
+        selected_case_ids = (
+            available_case_ids if case_ids is None else tuple(sorted(case_ids))
+        )
+        if not selected_case_ids:
+            raise FormalDatasetError("Native Benchmark must select at least one Case")
+        if len(selected_case_ids) != len(set(selected_case_ids)):
+            raise FormalDatasetError("Native Benchmark Case selection contains duplicates")
+        unknown = sorted(set(selected_case_ids).difference(available_case_ids))
+        if unknown:
+            raise FormalDatasetError(
+                f"Native Benchmark references unknown Cases: {unknown}"
+            )
+        selection_id = benchmark_case_selection_id(
+            selected_case_ids,
+            policy=selection_policy,
+            seed=seed,
+        )
+        if (
+            expected_case_selection_id is not None
+            and expected_case_selection_id != selection_id
+        ):
+            raise FormalDatasetError(
+                "Native Benchmark case selection ID does not match its inputs"
+            )
+        selected_cases = tuple(resolved_cases[item] for item in selected_case_ids)
+        snapshot_digest = native_benchmark_snapshot_digest(
+            release_id=release.release_id,
+            release_digest=release.release_digest,
+            validation_report_digest=release.validation_report_digest,
+            payload_snapshot_digest=release.payload_snapshot_digest,
+            dataset_id=release.dataset_id,
+            release_version=release.release_version,
+            source_identity=source_identity,
+            cases=selected_cases,
+            case_selection_policy=selection_policy,
+            case_selection_seed=seed,
+            case_selection_id=selection_id,
+        )
+        return NativeBenchmarkReleaseV2(
+            release_id=release.release_id,
+            release_digest=release.release_digest,
+            validation_report_digest=release.validation_report_digest,
+            payload_snapshot_digest=release.payload_snapshot_digest,
+            dataset_id=release.dataset_id,
+            release_version=release.release_version,
+            source_identity=source_identity,
+            original_docx_path=source_path.resolve(),
+            canonical_snapshot=canonical,
+            cases=selected_cases,
+            case_ids=selected_case_ids,
+            case_selection_policy=selection_policy,
+            case_selection_seed=seed,
+            case_selection_id=selection_id,
+            snapshot_digest=snapshot_digest,
+        )
+
+    def native_benchmark_catalog_readiness(self, release_id: str) -> None:
+        """Perform the cheap availability checks used by the product catalog.
+
+        Resolving a Native benchmark intentionally validates and materializes
+        the complete Canonical object graph.  A large DOCX can contain tens of
+        thousands of objects, so doing that work on every global page refresh
+        makes job polling and navigation appear hung.  The catalog only needs
+        to know whether the immutable release and its required sidecars are
+        present and consistently pinned; the preview/finalize path still calls
+        :meth:`resolve_native_benchmark` and therefore remains the fail-closed
+        execution gate.
+        """
+
+        release, _ = self._admit_native_release(release_id)
+
+        source_path = self.releases.source_snapshot(release.release_id)
+        if _file_digest(source_path) != release.document.source_digest:
+            raise FormalDatasetError("Benchmark Release source snapshot digest mismatch")
+        canonical_path = (
+            self.releases.root
+            / "canonical-snapshots"
+            / f"{safe_id(release.release_id)}.json"
+        )
+        if not canonical_path.is_file():
+            raise FormalDatasetError("Benchmark Release Canonical snapshot is unavailable")
+        # Payload snapshots are small and their digest/typed lineage can be
+        # verified without parsing the document-scale Canonical snapshot.
+        self._load_pinned_payload_snapshot(release)
+
+    @staticmethod
+    def _verify_release_case_and_gold_pins(
+        *,
+        release: DatasetRelease,
+        case_pin: ReleaseCasePin,
+        case: CaseRevision,
+        gold_pin: ReleaseGoldPin,
+        gold: GoldRevision,
+    ) -> None:
+        if (
+            case.lifecycle != LifecycleState.FROZEN
+            or case.case_id != case_pin.case_id
+            or case.case_revision_id != case_pin.case_revision_id
+            or case.draft.source_digest != case_pin.source_digest
+            or case.draft.canonical_contract_digest != case_pin.canonical_digest
+            or case.draft.source_digest != release.document.source_digest
+            or case.draft.canonical_contract_digest
+            != release.document.canonical_digest
+        ):
+            raise FormalDatasetError("released Case does not match its immutable pin")
+        if (
+            gold.lifecycle != LifecycleState.FROZEN
+            or gold.gold_id != gold_pin.gold_id
+            or gold.gold_revision_id != gold_pin.gold_revision_id
+            or gold.case_id != case.case_id
+            or gold.case_revision_id != case.case_revision_id
+            or gold.origin.kind.value != gold_pin.origin_kind
+            or gold.origin.configuration_digest
+            != gold_pin.origin_configuration_digest
+        ):
+            raise FormalDatasetError("released Gold does not match its immutable pin")
 
     @staticmethod
     def _payload_from_json(value: dict[str, object]) -> dict[str, object]:
@@ -1423,19 +2408,6 @@ class FormalDatasetReleaseService:
             "adjudications": adjudications,
         }
 
-    @staticmethod
-    def _read_jsonl(path: Path) -> list[dict[str, object]]:
-        if not path.is_file():
-            return []
-        values: list[dict[str, object]] = []
-        for line in path.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            value = json.loads(line)
-            if isinstance(value, dict):
-                values.append(value)
-        return values
-
     def _validate_payload_for_release(
         self, release: DatasetRelease, payload: dict[str, object]
     ) -> dict[str, object]:
@@ -1460,422 +2432,42 @@ class FormalDatasetReleaseService:
             )
         return payload
 
-    def _payload_from_ledger(self, release: DatasetRelease) -> dict[str, object]:
-        """Read a release payload from the editable ledger when it is available."""
-
-        cases = tuple(
-            self.ledger.get_case_revision(release.dataset_id, item.case_revision_id)
-            for item in release.cases
-        )
-        gold = tuple(
-            self.ledger.get_gold_revision(release.dataset_id, item.gold_revision_id)
-            for item in release.gold
-        )
-        case_history = {
-            item.case_id: tuple(self.ledger.case_history(release.dataset_id, item.case_id))
-            for item in cases
-        }
-        gold_history = {
-            item.gold_id: tuple(self.ledger.gold_history(release.dataset_id, item.gold_id))
-            for item in gold
-        }
-        lineage_ids = {item.case_revision_id for item in cases} | {
-            item.gold_revision_id for item in gold
-        }
-        for history in case_history.values():
-            lineage_ids.update(item.case_revision_id for item in history)
-        for history in gold_history.values():
-            lineage_ids.update(item.gold_revision_id for item in history)
-        payload = {
-            "cases": {item.case_revision_id: item for item in cases},
-            "gold": {item.gold_revision_id: item for item in gold},
-            "case_history": case_history,
-            "gold_history": gold_history,
-            "reviews": tuple(
-                item
-                for item in self.ledger.list_reviews(release.dataset_id)
-                if item.reviewed_revision_id in lineage_ids
-            ),
-            "approvals": tuple(
-                item
-                for item in self.ledger.list_approvals(release.dataset_id)
-                if item.approved_revision_id in lineage_ids
-            ),
-            "adjudications": tuple(
-                item
-                for item in self.ledger.list_adjudications(release.dataset_id)
-                if item.target_revision_id in lineage_ids
-            ),
-        }
-        return self._validate_payload_for_release(release, payload)
-
-    def _payload_from_legacy_bundle(self, release: DatasetRelease) -> dict[str, object]:
-        """Recover old releases whose authoring workspace was not snapshotted.
-
-        Bundle V3 private lineage artifacts contain the full frozen Case/Gold
-        records.  They are used only as a read-only migration fallback for
-        releases created before payload sidecars were introduced.
-        """
-
-        bundle_root = self.authoring_store.root.parent.parent / "dataset-bundles-v3"
-        if not bundle_root.is_dir():
-            raise LedgerError("immutable release payload is unavailable")
-        for private in sorted(bundle_root.glob("*/private")):
-            lineage_release = next(
-                (
-                    item
-                    for item in self._read_jsonl(private / "lineage" / "releases.jsonl")
-                    if item.get("release_id") == release.release_id
-                    and item.get("release_digest") == release.release_digest
-                ),
-                None,
-            )
-            if lineage_release is None:
-                continue
-            case_records = self._read_jsonl(private / "cases.jsonl")
-            gold_records = self._read_jsonl(private / "gold.jsonl")
-            case_by_revision = {
-                item["case_revision_id"]: item
-                for record in case_records
-                if isinstance(item := record.get("case"), dict)
-                and isinstance(item.get("case_revision_id"), str)
-            }
-            gold_by_revision = {
-                item["gold_revision_id"]: item
-                for record in gold_records
-                if isinstance(item := record.get("gold"), dict)
-                and isinstance(item.get("gold_revision_id"), str)
-            }
-            selected_cases = [
-                case_by_revision[item.case_revision_id]
-                for item in release.cases
-                if item.case_revision_id in case_by_revision
-            ]
-            selected_gold = [
-                gold_by_revision[item.gold_revision_id]
-                for item in release.gold
-                if item.gold_revision_id in gold_by_revision
-            ]
-            payload = self._payload_from_json(
-                {
-                    "cases": selected_cases,
-                    "gold": selected_gold,
-                    # Bundle V3 stores the frozen projection, not every prior
-                    # editable revision.  A one-item history is still enough
-                    # to render immutable release lineage correctly.
-                    "case_history": {
-                        item["case_id"]: [item] for item in selected_cases
-                    },
-                    "gold_history": {
-                        item["gold_id"]: [item] for item in selected_gold
-                    },
-                    "reviews": self._read_jsonl(private / "lineage" / "reviews.jsonl"),
-                    "approvals": self._read_jsonl(private / "lineage" / "approvals.jsonl"),
-                    "adjudications": self._read_jsonl(
-                        private / "lineage" / "adjudications.jsonl"
-                    ),
-                }
-            )
-            return self._validate_payload_for_release(release, payload)
-        raise LedgerError("immutable release payload is unavailable")
-
-    def _load_release_payload(self, release: DatasetRelease) -> dict[str, object]:
-        """Load release content without making the authoring workspace a dependency."""
-
-        try:
-            snapshot = self.releases.payload_snapshots(release.release_id)
-        except FileNotFoundError:
-            snapshot = None
-        if snapshot is not None:
-            if (
-                snapshot.get("release_id") != release.release_id
-                or snapshot.get("release_digest") != release.release_digest
-            ):
-                raise FormalDatasetError("release payload snapshot identity mismatch")
-            return self._validate_payload_for_release(
-                release, self._payload_from_json(snapshot)
-            )
-        try:
-            return self._payload_from_ledger(release)
-        except (LedgerError, FileNotFoundError, OSError, ValueError) as ledger_error:
-            try:
-                return self._payload_from_legacy_bundle(release)
-            except (LedgerError, FileNotFoundError, OSError, ValueError) as bundle_error:
-                raise FormalDatasetError(
-                    "immutable release payload is unavailable"
-                    f" (ledger: {ledger_error}; bundle: {bundle_error})"
-                ) from bundle_error
-
-    def materialize_runtime_bundle(
-        self, release_id: str, bundles: DatasetBundleStore
-    ) -> DatasetBundle:
-        """Build a read-only Bundle 2.0 execution projection from a Release.
-
-        The selected formal release remains the only Dataset authority.  This
-        writes a deterministic, content-addressed runtime input beside normal
-        Bundles.  Legacy Bundle 2.0 representability is recorded separately:
-        this projection retains formal MSES alternatives rather than silently
-        flattening them into the legacy ``required_groups`` shape.
-        """
-
-        release = self.releases.get(release_id)
-        if not release.bundle_projection.projections:
-            raise FormalDatasetError("formal Dataset Release has no runtime projection assessment")
-
-        canonical = self.releases.canonical_snapshot(release.release_id)
-        objects = {item.object_id: item for item in canonical.objects}
-        payload = self._load_release_payload(release)
-        case_revisions = payload["cases"]
-        gold_revisions = payload["gold"]
-        assert isinstance(case_revisions, dict)
-        assert isinstance(gold_revisions, dict)
-        source = self.releases.source_snapshot(release.release_id)
-        if hashlib.sha256(source.read_bytes()).hexdigest() != release.document.source_digest:
-            raise FormalDatasetError("formal release source snapshot digest does not match its pin")
-
-        staging = bundles.root / f".formal-runtime-{safe_id(release.release_id)}"
-        shutil.rmtree(staging, ignore_errors=True)
-        documents = staging / "documents"
-        canonical_root = staging / "canonical"
-        documents.mkdir(parents=True)
-        canonical_root.mkdir()
-        try:
-            source_name = f"{release.document.document_id}.docx"
-            destination_source = documents / source_name
-            shutil.copyfile(source, destination_source)
-            canonical_records = [self._runtime_canonical_record(item) for item in canonical.objects]
-            (canonical_root / "evidence.jsonl").write_text(
-                "".join(
-                    json.dumps(item, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n"
-                    for item in canonical_records
-                ),
-                encoding="utf-8",
-            )
-
-            questions: list[dict[str, object]] = []
-            answers: list[dict[str, object]] = []
-            evidence_sets: list[dict[str, object]] = []
-            gold_by_case = {item.case_id: item for item in release.gold}
-            for case_pin in release.cases:
-                case = case_revisions[case_pin.case_revision_id]
-                gold_pin = gold_by_case[case.case_id]
-                gold = gold_revisions[gold_pin.gold_revision_id]
-                answer_id = f"answer-{case.case_id}"
-                evidence_set_id = f"evidence-set-{case.case_id}"
-                questions.append(
-                    {
-                        "case_id": case.case_id,
-                        "question": case.draft.question,
-                        "gold_answer_id": answer_id,
-                        "gold_evidence_set_id": evidence_set_id,
-                        "tags": [case.draft.target_id],
-                        "metadata": {
-                            "dataset_release_id": release.release_id,
-                            "case_revision_id": case.case_revision_id,
-                            "gold_revision_id": gold.gold_revision_id,
-                        },
-                    }
-                )
-                answer = gold.payload.answer
-                answers.append(
-                    {
-                        "gold_answer_id": answer_id,
-                        "kind": answer.kind,
-                        "canonical": list(answer.canonical)
-                        if isinstance(answer.canonical, tuple)
-                        else answer.canonical,
-                        "accepted_values": list(answer.accepted_values),
-                        "locale": answer.locale,
-                        "unit": answer.unit,
-                        "tolerance": answer.tolerance,
-                    }
-                )
-                evidence_sets.append(
-                    self._runtime_evidence_set(
-                        case_id=case.case_id,
-                        gold=gold,
-                        objects=objects,
-                    )
-                )
-
-            manifest = {
-                "schema_version": 2,
-                "name": f"formal-{release.dataset_id}",
-                "version": release.release_version,
-                "created_at": release.created_at.isoformat(),
-                "documents": [
-                    {
-                        "document_id": release.document.document_id,
-                        "path": f"documents/{source_name}",
-                        "canonical_path": "canonical/evidence.jsonl",
-                        "sha256": release.document.source_digest,
-                        "mime_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                        "metadata": {"execution_view": "formal-release-canonical"},
-                    }
-                ],
-                "metadata": {
-                    "validation_profile": "formal",
-                    # The immutable canonical object graph is the primary
-                    # retrieval corpus.  The adjacent DOCX stays only as the
-                    # source/presentation artifact; a worker must materialize
-                    # and verify canonical segments before querying.
-                    "primary_evaluation_corpus": "canonical_segments",
-                    "formal_runtime_projection": {
-                        "release_id": release.release_id,
-                        "release_digest": release.release_digest,
-                        "validation_report_digest": release.validation_report_digest,
-                        "projection_version": "3",
-                        "evidence_semantics": "OR(paths) of AND(clauses) of OR(evidence alternatives)",
-                    },
-                },
-            }
-            atomic_write_json(staging / "manifest.json", manifest)
-            (staging / "questions.jsonl").write_text(self._runtime_json_lines(questions), encoding="utf-8")
-            (staging / "gold_answers.jsonl").write_text(self._runtime_json_lines(answers), encoding="utf-8")
-            (staging / "gold_evidence.jsonl").write_text(self._runtime_json_lines(evidence_sets), encoding="utf-8")
-            return bundles.register(staging)
-        finally:
-            shutil.rmtree(staging, ignore_errors=True)
-
-    def benchmark_contract_path(self, release_id: str) -> Path:
-        """Return the immutable v1 benchmark package location for a release."""
-
-        return formal_release_benchmark_contract_path(self.releases.root, release_id)
-
-    def publish_benchmark_contract(
-        self,
-        release_id: str,
-        bundles: DatasetBundleStore,
-    ) -> BenchmarkDataset:
-        """Publish the release's independent segment-native benchmark package.
-
-        The Bundle used here is a transient compatibility projection of the
-        frozen release.  Publishing never edits that Bundle, the DOCX source,
-        the Release record, or any historical run.  Repeating the call only
-        verifies and returns the already-published immutable contract.
-        """
-
-        release = self.releases.get(release_id)
-        bundle = self.materialize_runtime_bundle(release_id, bundles)
-        return publish_benchmark_dataset(
-            bundle,
-            self.benchmark_contract_path(release_id),
-            source_release_id=release.release_id,
-            source_release_digest=release.release_digest,
-        )
-
-    def get_benchmark_contract(self, release_id: str) -> BenchmarkDataset:
-        """Load a release-pinned benchmark package after checksum validation."""
-
-        release = self.releases.get(release_id)
-        dataset = load_benchmark_dataset(self.benchmark_contract_path(release_id))
-        if (
-            dataset.manifest.source_release_id != release.release_id
-            or dataset.manifest.source_release_digest != release.release_digest
-        ):
-            raise FormalDatasetError(
-                "benchmark contract source release pin does not match the selected release"
-            )
-        return dataset
-
-    @staticmethod
-    def _runtime_json_lines(values: list[dict[str, object]]) -> str:
-        return "".join(
-            json.dumps(item, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str) + "\n"
-            for item in values
-        )
-
-    @staticmethod
-    def _runtime_canonical_record(item: CanonicalObject) -> dict[str, object]:
-        """Keep the full canonical object plus top-level locator witness keys."""
-
-        record = item.model_dump(mode="json")
-        attributes = record.pop("attributes", {})
-        if isinstance(attributes, dict):
-            for key in ("table_id", "row", "column", "page", "x0", "y0", "x1", "y1"):
-                if key in attributes:
-                    record[key] = attributes[key]
-        if isinstance(record.get("canonical_value"), str):
-            record["canonical_value"] = FormalDatasetReleaseService._runtime_witness_value(record["canonical_value"])
-        return record
-
-    @staticmethod
-    def _runtime_witness_value(value: str) -> str:
-        """Use one-line JSON witnesses without changing text-match semantics."""
-
-        return " ".join(value.split())
-
-    @staticmethod
-    def _runtime_locator(item: CanonicalObject) -> dict[str, object]:
-        attributes = item.attributes
-        if item.object_type.value == "cell":
-            missing = [key for key in ("table_id", "row", "column") if key not in attributes]
-            if missing:
-                raise FormalDatasetError(
-                    f"canonical cell {item.object_id} lacks runtime locator fields: {', '.join(missing)}"
-                )
-            return {
-                "type": "table_cell",
-                "table_id": attributes["table_id"],
-                "row": attributes["row"],
-                "column": attributes["column"],
-            }
-        return {"type": "object", "object_type": item.object_type.value, "object_id": item.object_id}
-
-    def _runtime_evidence_set(
-        self,
-        *,
-        case_id: str,
-        gold: GoldRevision,
-        objects: dict[str, CanonicalObject],
+    def _load_pinned_payload_snapshot(
+        self, release: DatasetRelease
     ) -> dict[str, object]:
-        values: list[dict[str, object]] = []
-        rendered: dict[str, str] = {}
+        """Load only the immutable, Release-digested payload sidecar."""
 
-        def append_evidence(evidence_id: str, object_id: str) -> str:
-            canonical = objects.get(object_id)
-            if canonical is None or canonical.canonical_value is None:
-                raise FormalDatasetError(
-                    f"released evidence {evidence_id} has no complete canonical witness"
-                )
-            runtime_id = f"evidence-{case_id}-{evidence_id}"
-            if runtime_id not in rendered:
-                values.append(
-                    {
-                        "evidence_id": runtime_id,
-                        "document_id": canonical.document_id,
-                        "locator": self._runtime_locator(canonical),
-                        "canonical_value": self._runtime_witness_value(canonical.canonical_value),
-                        "quote_anchor": None,
-                    }
-                )
-                rendered[runtime_id] = runtime_id
-            return runtime_id
-
-        if gold.payload.answer.kind == "abstain":
-            object_id = gold.payload.negative_scope_object_ids[0]
-            required_groups = [[append_evidence("negative-scope", object_id)]]
-            mses_paths = None
-        else:
-            object_by_evidence = {item.evidence_id: item.canonical_object_id for item in gold.payload.evidence}
-            # Retain all evidence roles in the immutable runtime package; only
-            # REQUIRED evidence participates in the MSES score below.
-            for item in gold.payload.evidence:
-                append_evidence(item.evidence_id, item.canonical_object_id)
-            mses_paths = [
-                [
-                    [append_evidence(evidence_id, object_by_evidence[evidence_id]) for evidence_id in clause.alternatives]
-                    for clause in path.clauses
-                ]
-                for path in gold.payload.mses_paths
-            ]
-            required_groups = mses_paths[0]
-        return {
-            "gold_evidence_set_id": f"evidence-set-{case_id}",
-            "evidence": values,
-            "required_groups": required_groups,
-            **({} if mses_paths is None else {"mses_paths": mses_paths}),
+        snapshot = self.releases.payload_snapshots(release.release_id)
+        content_keys = {
+            "cases",
+            "gold",
+            "case_history",
+            "gold_history",
+            "reviews",
+            "approvals",
+            "adjudications",
         }
+        expected_keys = content_keys | {
+            "release_id",
+            "release_digest",
+            "payload_snapshot_digest",
+        }
+        if set(snapshot) != expected_keys:
+            raise FormalDatasetError(
+                "release payload snapshot has an unexpected contract shape"
+            )
+        content = {key: snapshot[key] for key in sorted(content_keys)}
+        payload_digest = _canonical_digest(content)
+        if (
+            snapshot.get("release_id") != release.release_id
+            or snapshot.get("release_digest") != release.release_digest
+            or snapshot.get("payload_snapshot_digest") != payload_digest
+            or payload_digest != release.payload_snapshot_digest
+        ):
+            raise FormalDatasetError("release payload snapshot identity mismatch")
+        return self._validate_payload_for_release(
+            release, self._payload_from_json(snapshot)
+        )
 
     def _build_content_from_snapshot(self, release: DatasetRelease) -> FormalReleaseContent:
         """Join pinned Case/Gold revisions with Canonical evidence.
@@ -1892,7 +2484,7 @@ class FormalDatasetReleaseService:
             for item in canonical.relations
             if item.source_object_id in objects and item.target_object_id in objects
         )
-        payload = self._load_release_payload(release)
+        payload = self._load_pinned_payload_snapshot(release)
         case_revisions = payload["cases"]
         gold_revisions = payload["gold"]
         case_histories = payload["case_history"]
@@ -2067,7 +2659,7 @@ class FormalDatasetReleaseService:
     def content(self, release_id: str) -> FormalReleaseContent:
         """Return a complete local inspection view without parsing Canonical JSON.
 
-        Compatibility callers may still ask for all Cases at once.  The data is
+        The product reader may ask for all Cases at once.  The data is
         assembled from the per-Case read models, never from the full snapshot.
         """
 
@@ -2460,6 +3052,14 @@ class FormalDatasetReleaseService:
 
     def rebuild(self, release_id: str) -> RebuildVerification:
         release = self.releases.get(release_id)
+        with self.authoring_store.mutation(release.dataset_id):
+            if not (self.authoring_store.workspace(release.dataset_id) / "authoring.json").is_file():
+                raise FormalDatasetError(
+                    "cannot rebuild without the retained authoring workspace and review ledger"
+                )
+            return self._rebuild_retained(release)
+
+    def _rebuild_retained(self, release: DatasetRelease) -> RebuildVerification:
         report = self.validate(
             release.dataset_id,
             case_revision_ids=tuple(item.case_revision_id for item in release.cases),
@@ -2468,6 +3068,8 @@ class FormalDatasetReleaseService:
             document_revision_id=release.document.document_revision_id,
             canonical_snapshot=self.releases.canonical_snapshot(release.release_id),
             source_snapshot=self.releases.source_snapshot(release.release_id),
+            require_quality_admission=True,
+            quality_profile=release.quality_profile,
         )
         reproducible = report.report_digest == release.validation_report_digest
         return RebuildVerification(
@@ -2478,19 +3080,7 @@ class FormalDatasetReleaseService:
             reason=None if reproducible else "pinned input checksum, revision, or validation state changed",
         )
 
-    def resolve_historical_run(self, manifest: RunManifest) -> HistoricalRunReleaseResolution:
-        release_id = manifest.dataset_release_id
-        if not release_id:
-            return HistoricalRunReleaseResolution(run_id=manifest.run_id, bundle_id=manifest.bundle_id, status=HistoricalRunReleaseStatus.LEGACY_UNPINNED)
-        try:
-            release = self.releases.get(release_id)
-        except FileNotFoundError:
-            return HistoricalRunReleaseResolution(run_id=manifest.run_id, bundle_id=manifest.bundle_id, status=HistoricalRunReleaseStatus.UNKNOWN_RELEASE, release_id=release_id)
-        if release.bundle_projection.bundle_id != manifest.bundle_id:
-            return HistoricalRunReleaseResolution(run_id=manifest.run_id, bundle_id=manifest.bundle_id, status=HistoricalRunReleaseStatus.BUNDLE_MISMATCH, release_id=release_id)
-        return HistoricalRunReleaseResolution(run_id=manifest.run_id, bundle_id=manifest.bundle_id, status=HistoricalRunReleaseStatus.EXACT, release_id=release_id)
-
-    def _build_release(self, dataset: AuthoringDataset, marker: AuthoringRelease, report: ValidationReport, *, display_name: str, release_version: str, actor: str, parent_release_id: str | None, projection: ReleaseBundleProjection) -> DatasetRelease:
+    def _build_release(self, dataset: AuthoringDataset, marker: AuthoringRelease, report: ValidationReport, *, display_name: str, release_version: str, actor: str, parent_release_id: str | None, payload_snapshot_digest: str, quality_profile: QualityProfile = "standard") -> DatasetRelease:
         document = self.ledger.document_history(dataset.authoring_dataset_id)[-1]
         cases = tuple(self.ledger.get_case_revision(dataset.authoring_dataset_id, item) for item in marker.case_revision_ids)
         gold = tuple(self.ledger.get_gold_revision(dataset.authoring_dataset_id, item) for item in marker.gold_revision_ids)
@@ -2554,19 +3144,20 @@ class FormalDatasetReleaseService:
             dataset_id=dataset.authoring_dataset_id,
             display_name=display_name,
             release_version=release_version,
+            quality_profile=quality_profile,
             parent_release_id=parent_release_id,
             document=source_document,
             cases=case_pins,
             gold=gold_pins,
             validation_report_digest=report.report_digest,
+            payload_snapshot_digest=payload_snapshot_digest,
             schema_versions=ReleaseSchemaVersions(),
             ledger_state=ReleaseLedgerState(ledger_selection_digest=_canonical_digest(selection), source_event_ids=tuple(sorted(events)), authoring_freeze_id=marker.ledger_release_id),
             reviews=tuple(sorted(reviews, key=lambda item: item.review_id)),
             approvals=tuple(sorted(approvals, key=lambda item: item.approval_id)),
             origins=origins,
-            bundle_projection=projection,
             created_by=actor,
-            created_at=datetime.now(UTC),
+            created_at=marker.created_at,
         )
 
     @staticmethod
@@ -2580,14 +3171,6 @@ class FormalDatasetReleaseService:
             source_world=origin.source_world,
             source_document_ids=origin.source_document_ids,
         )
-
-    @staticmethod
-    def _bundle_projection(projections: tuple[BundleV2Projection, ...], bundle_id: str | None) -> ReleaseBundleProjection:
-        if any(item.lossy or not item.runnable for item in projections):
-            return ReleaseBundleProjection(status=BundleProjectionStatus.LOSSY_NON_RUNNABLE, projections=projections)
-        if bundle_id is not None:
-            return ReleaseBundleProjection(status=BundleProjectionStatus.LOSSLESS_RUNNABLE, bundle_id=bundle_id, projections=projections)
-        return ReleaseBundleProjection(status=BundleProjectionStatus.NO_BUNDLE, projections=projections)
 
     @staticmethod
     def _diff(parent: DatasetRelease | None, current: DatasetRelease) -> ReleaseChangeSet:

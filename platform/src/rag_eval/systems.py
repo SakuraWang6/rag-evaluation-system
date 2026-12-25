@@ -2,18 +2,39 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
 import os
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
+import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
-from rag_eval.storage.atomic import atomic_write_json
-from rag_eval.storage.runs import safe_id
-from rag_eval.worker.process import WorkerCommand
+from rag_eval.adapters.model_binding import (
+    ModelReadinessRequirement,
+    model_probes,
+    validate_selection,
+)
+from rag_eval.adapters.profiles import requires_product_profile
+from rag_eval.contracts.run import ExperimentSpec, RuntimeModelSelection
 from rag_eval.execution_provider import runtime_endpoint
-from rag_eval.products import ProductResources, SystemConnection
+from rag_eval.llm import LLMConfigurationService
+from rag_eval.products import (
+    ConnectionComponentStatus,
+    ProductResources,
+    SystemConnection,
+    direct_service_endpoint_metadata,
+    effective_query_settings,
+)
+from rag_eval.runs.plans import ResolvedSystemIdentityV2, digest_json
 from rag_eval.secrets import SecretStore
+from rag_eval.storage.atomic import atomic_write_json
+from rag_eval.storage.ids import safe_id
+from rag_eval.worker.process import WorkerCommand
+
+_TRANSIENT_READINESS_DIGEST_KEY = os.urandom(32)
 
 
 class SystemRegistration(BaseModel):
@@ -27,7 +48,16 @@ class SystemRegistration(BaseModel):
     request_timeout_seconds: float = Field(default=180.0, gt=0)
     description: str = ""
 
+    def require_custom_worker(self) -> None:
+        if requires_product_profile(
+            self.system_id, self.adapter_id, self.adapter_factory
+        ):
+            raise ValueError(
+                "a bundled Worker requires a versioned product profile connection"
+            )
+
     def worker_command(self) -> WorkerCommand:
+        self.require_custom_worker()
         return WorkerCommand(
             adapter_id=self.adapter_id,
             adapter_factory=self.adapter_factory,
@@ -43,6 +73,7 @@ class SystemRegistry:
         self.root.mkdir(parents=True, exist_ok=True)
 
     def register(self, registration: SystemRegistration) -> Path:
+        registration.require_custom_worker()
         executable = Path(registration.python_executable)
         if not executable.is_absolute() or not executable.is_file():
             raise ValueError("python_executable must be an existing absolute file")
@@ -52,12 +83,25 @@ class SystemRegistry:
 
     def get(self, system_id: str) -> SystemRegistration:
         path = self.root / f"{safe_id(system_id)}.json"
-        return SystemRegistration.model_validate_json(path.read_text(encoding="utf-8"))
+        registration = SystemRegistration.model_validate_json(
+            path.read_text(encoding="utf-8")
+        )
+        if registration.system_id != system_id:
+            raise ValueError("registered system identity differs from its filename")
+        registration.require_custom_worker()
+        return registration
 
     def list(self) -> list[SystemRegistration]:
-        return [
+        registrations = (
             SystemRegistration.model_validate_json(path.read_text(encoding="utf-8"))
             for path in sorted(self.root.glob("*.json"))
+        )
+        return [
+            item
+            for item in registrations
+            if not requires_product_profile(
+                item.system_id, item.adapter_id, item.adapter_factory
+            )
         ]
 
 
@@ -76,27 +120,317 @@ class ResolvedSystem:
         self.execution_metadata = execution_metadata
 
 
+@dataclass(frozen=True, slots=True)
+class SystemReadinessRequirements:
+    """Internal launch inputs for a no-persistence candidate test."""
+
+    configuration_digest: str
+    effective_endpoint_identity_digest: str
+    system: ResolvedSystem
+    adapter_config: dict[str, object]
+    generation: ModelReadinessRequirement | None
+    embedding: ModelReadinessRequirement | None
+
+
+def probe_model_requirement(
+    requirement: ModelReadinessRequirement,
+    *,
+    timeout_seconds: float = 8.0,
+) -> tuple[ConnectionComponentStatus, str | None]:
+    """Verify catalogue presence and one minimal role-specific invocation.
+
+    A generation check can consume one output token and an embedding check can
+    consume one tiny embedding request on a metered remote provider.  Both use
+    a bounded timeout and contain no user/document content.
+    """
+
+    binding = requirement.binding.casefold()
+    if requirement.role not in {"generation", "embedding"}:
+        return (
+            ConnectionComponentStatus.FAILED,
+            f"unsupported model role {requirement.role!r}",
+        )
+    endpoint = requirement.endpoint.rstrip("/")
+    headers = (
+        {"Authorization": f"Bearer {requirement.api_key}"}
+        if requirement.api_key
+        else {}
+    )
+    try:
+        if binding == "ollama":
+            for suffix in ("/api/generate", "/api/chat", "/api/tags", "/api/version"):
+                if endpoint.endswith(suffix):
+                    endpoint = endpoint[: -len(suffix)]
+                    break
+            response = httpx.get(
+                f"{endpoint}/api/tags",
+                headers=headers,
+                timeout=timeout_seconds,
+                trust_env=False,
+            )
+            response.raise_for_status()
+            payload = response.json()
+            rows = payload.get("models", []) if isinstance(payload, dict) else []
+            models = {
+                str(item.get("name") or item.get("model"))
+                for item in rows
+                if isinstance(item, dict) and (item.get("name") or item.get("model"))
+            }
+            matched = next(
+                (
+                    item
+                    for item in rows
+                    if isinstance(item, dict)
+                    and str(item.get("name") or item.get("model"))
+                    == requirement.model
+                ),
+                None,
+            )
+            capabilities = {
+                str(value).casefold()
+                for value in (
+                    matched.get("capabilities", [])
+                    if isinstance(matched, dict)
+                    else []
+                )
+                if isinstance(value, str)
+            }
+        elif binding == "openai":
+            if endpoint.endswith("/chat/completions"):
+                endpoint = endpoint[: -len("/chat/completions")]
+            elif endpoint.endswith("/completions"):
+                endpoint = endpoint[: -len("/completions")]
+            models_endpoint = endpoint if endpoint.endswith("/models") else f"{endpoint}/models"
+            response = httpx.get(
+                models_endpoint,
+                headers=headers,
+                timeout=timeout_seconds,
+                trust_env=False,
+            )
+            response.raise_for_status()
+            payload = response.json()
+            rows = payload.get("data", []) if isinstance(payload, dict) else []
+            models = {
+                str(item.get("id"))
+                for item in rows
+                if isinstance(item, dict) and item.get("id")
+            }
+        else:
+            return (
+                ConnectionComponentStatus.FAILED,
+                f"unsupported model binding {requirement.binding!r}",
+            )
+    except (httpx.HTTPError, httpx.InvalidURL, OSError, RuntimeError, TypeError, ValueError) as exc:
+        return ConnectionComponentStatus.FAILED, str(exc)[:500]
+    if requirement.model not in models:
+        return (
+            ConnectionComponentStatus.FAILED,
+            f"model {requirement.model!r} is not advertised by the endpoint",
+        )
+    if binding == "ollama" and capabilities:
+        expected_capabilities = (
+            {"embedding", "embed"}
+            if requirement.role == "embedding"
+            else {"completion", "chat", "tools"}
+        )
+        if capabilities.isdisjoint(expected_capabilities):
+            return (
+                ConnectionComponentStatus.FAILED,
+                f"model {requirement.model!r} does not advertise {requirement.role} capability",
+            )
+    try:
+        if binding == "ollama":
+            _probe_ollama_model(
+                endpoint,
+                requirement,
+                headers=headers,
+                timeout_seconds=timeout_seconds,
+            )
+        else:
+            _probe_openai_model(
+                endpoint,
+                requirement,
+                headers=headers,
+                timeout_seconds=timeout_seconds,
+            )
+    except (httpx.HTTPError, httpx.InvalidURL, OSError, RuntimeError, TypeError, ValueError) as exc:
+        return ConnectionComponentStatus.FAILED, str(exc)[:500]
+    return ConnectionComponentStatus.PASSED, None
+
+
+def _probe_ollama_model(
+    endpoint: str,
+    requirement: ModelReadinessRequirement,
+    *,
+    headers: dict[str, str],
+    timeout_seconds: float,
+) -> None:
+    if requirement.role == "generation":
+        response = httpx.post(
+            f"{endpoint}/api/generate",
+            headers=headers,
+            json={
+                "model": requirement.model,
+                "prompt": "Reply with OK.",
+                "stream": False,
+                "options": {"num_predict": 1},
+            },
+            timeout=timeout_seconds,
+            trust_env=False,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, dict) or not isinstance(
+            payload.get("response"), str
+        ):
+            raise ValueError("generation probe returned an invalid Ollama response")
+        return
+
+    response = httpx.post(
+        f"{endpoint}/api/embed",
+        headers=headers,
+        json={"model": requirement.model, "input": "readiness probe"},
+        timeout=timeout_seconds,
+        trust_env=False,
+    )
+    try:
+        response.raise_for_status()
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code != 404:
+            raise
+        # Ollama releases before /api/embed used the singular endpoint.
+        response = httpx.post(
+            f"{endpoint}/api/embeddings",
+            headers=headers,
+            json={"model": requirement.model, "prompt": "readiness probe"},
+            timeout=timeout_seconds,
+            trust_env=False,
+        )
+        response.raise_for_status()
+    payload = response.json()
+    embeddings = payload.get("embeddings") if isinstance(payload, dict) else None
+    embedding = payload.get("embedding") if isinstance(payload, dict) else None
+    batch_vector = (
+        embeddings[0]
+        if isinstance(embeddings, list) and embeddings
+        else None
+    )
+    if not (
+        (isinstance(batch_vector, list) and batch_vector)
+        or (isinstance(embedding, list) and embedding)
+    ):
+        raise ValueError("embedding probe returned an invalid Ollama response")
+
+
+def _openai_endpoint(endpoint: str, suffix: str) -> str:
+    value = endpoint.rstrip("/")
+    for known in ("/chat/completions", "/completions", "/embeddings", "/models"):
+        if value.endswith(known):
+            value = value[: -len(known)]
+            break
+    return value + suffix
+
+
+def _probe_openai_model(
+    endpoint: str,
+    requirement: ModelReadinessRequirement,
+    *,
+    headers: dict[str, str],
+    timeout_seconds: float,
+) -> None:
+    if requirement.role == "generation":
+        response = httpx.post(
+            _openai_endpoint(endpoint, "/chat/completions"),
+            headers=headers,
+            json={
+                "model": requirement.model,
+                "messages": [{"role": "user", "content": "Reply with OK."}],
+                "max_tokens": 1,
+                "temperature": 0,
+            },
+            timeout=timeout_seconds,
+            trust_env=False,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        choices = payload.get("choices") if isinstance(payload, dict) else None
+        choice = choices[0] if isinstance(choices, list) and choices else None
+        if not isinstance(choice, dict) or not (
+            isinstance(choice.get("message"), dict)
+            or isinstance(choice.get("text"), str)
+        ):
+            raise ValueError("generation probe returned an invalid OpenAI response")
+        return
+
+    response = httpx.post(
+        _openai_endpoint(endpoint, "/embeddings"),
+        headers=headers,
+        json={"model": requirement.model, "input": "readiness probe"},
+        timeout=timeout_seconds,
+        trust_env=False,
+    )
+    response.raise_for_status()
+    payload = response.json()
+    data = payload.get("data") if isinstance(payload, dict) else None
+    row = data[0] if isinstance(data, list) and data else None
+    if not (
+        isinstance(row, dict)
+        and isinstance(row.get("embedding"), list)
+        and row["embedding"]
+    ):
+        raise ValueError("embedding probe returned an invalid OpenAI response")
+
+
 class SystemResolver:
-    """Resolves product connections first, then retains every legacy registration."""
+    """Resolve versioned product connections or custom local Workers."""
 
     def __init__(
         self,
         legacy: SystemRegistry,
         products: ProductResources | None = None,
         secrets: SecretStore | None = None,
+        llm: LLMConfigurationService | None = None,
     ) -> None:
         self.legacy = legacy
         self.products = products
         self.secrets = secrets
+        self.llm = llm
 
-    def resolve(self, system_id: str, *, provider: str | None = None) -> ResolvedSystem:
+    def experiment_key(self, experiment: ExperimentSpec) -> str:
+        """Never fall back to a default connection if a named one changed or disappeared."""
+        if experiment.connection_id:
+            if self.products is None:
+                raise ValueError("named system connections are unavailable")
+            connection = self.products.get_connection(experiment.connection_id)
+            if (
+                connection.system_id != experiment.system_id
+                or connection.configuration_digest() != experiment.connection_digest
+            ):
+                raise ValueError("selected system connection changed after admission")
+        return experiment.connection_key
+
+    def resolve(
+        self,
+        system_id: str,
+        *,
+        provider: str | None = None,
+        runtime_model_selection: RuntimeModelSelection | None = None,
+    ) -> ResolvedSystem:
         if self.products is not None:
             try:
                 connection = self.products.get_connection(system_id)
             except FileNotFoundError:
                 connection = None
             if connection is not None:
-                return self._resolve_connection(connection, provider=provider)
+                return self.resolve_candidate(
+                    connection,
+                    provider=provider,
+                    runtime_model_selection=runtime_model_selection,
+                )
+        if runtime_model_selection is not None:
+            raise ValueError(
+                "provider-aware runtime models require a product system connection"
+            )
         registration = self.legacy.get(system_id)
         return ResolvedSystem(
             registration.worker_command(),
@@ -117,38 +451,236 @@ class SystemResolver:
         except FileNotFoundError:
             return False
 
-    def _resolve_connection(
-        self, connection: SystemConnection, *, provider: str | None
+    def plan_identity(
+        self,
+        system_id: str,
+        *,
+        expected_adapter_id: str,
+        provider: str | None = None,
+        runtime_model_selection: RuntimeModelSelection | None = None,
+    ) -> ResolvedSystemIdentityV2:
+        """Resolve a secret-free, reproducible identity before queue admission."""
+
+        if self.products is not None:
+            try:
+                connection = self.products.get_connection(system_id)
+            except FileNotFoundError:
+                connection = None
+            if connection is not None:
+                connection = self.products.validate_connection_candidate(connection)
+                profile = self.products.profiles.get(
+                    connection.profile_id, connection.profile_version
+                )
+                if connection.system_id != profile.system_id:
+                    raise ValueError(
+                        "system connection does not match its worker profile"
+                    )
+                selected_provider = provider or connection.execution_provider
+                if selected_provider != connection.execution_provider:
+                    raise ValueError(
+                        "execution provider must match the selected system connection"
+                    )
+                if profile.adapter_id != expected_adapter_id:
+                    raise ValueError(
+                        "Experiment adapter_id does not match the selected worker profile"
+                    )
+                validate_selection(profile, connection.connection_mode, runtime_model_selection)
+                if connection.connection_mode == "direct_service":
+                    endpoint_metadata = direct_service_endpoint_metadata(
+                        connection.service_url or ""
+                    )
+                else:
+                    _, endpoint_metadata = runtime_endpoint(
+                        connection.logical_endpoint_ref,
+                        selected_provider,
+                    )
+                secret_digests: dict[str, str] = {}
+                if connection.secret_bindings:
+                    if self.secrets is None:
+                        raise ValueError("secret storage is unavailable")
+                    for environment_key, reference in sorted(
+                        connection.secret_bindings.items()
+                    ):
+                        if environment_key not in profile.credential_keys(connection.connection_mode):
+                            continue
+                        secret = self.secrets.get(reference)
+                        secret_digests[environment_key] = _private_value_digest(
+                            reference, secret
+                        )
+                runtime_model_identity: dict[str, object] | None = None
+                if runtime_model_selection is not None:
+                    if self.llm is None:
+                        raise ValueError("runtime LLM configuration is unavailable")
+                    runtime_model_identity = self.llm.resolve_runtime_model_selection(
+                        runtime_model_selection,
+                        execution_provider=selected_provider,
+                        secret_store=self.secrets,
+                        include_embedding=profile.retrieval_supported,
+                    ).identity
+                profile_digest = digest_json(profile.model_dump(mode="json"))
+                config_identity = {
+                    "system_id": connection.system_id,
+                    "profile_id": connection.profile_id,
+                    "profile_version": connection.profile_version,
+                    "execution_provider": selected_provider,
+                    "connection_mode": connection.connection_mode,
+                    "service_url": connection.service_url,
+                    "provenance_capability": connection.provenance_for(profile),
+                    "logical_endpoint_ref": connection.logical_endpoint_ref,
+                    "effective_endpoint_identity_digest": endpoint_metadata[
+                        "effective_endpoint_identity_digest"
+                    ],
+                    "python_executable": connection.python_executable,
+                    "non_secret_environment": connection.non_secret_environment,
+                    "secret_binding_digests": secret_digests,
+                    # Named connections are separately frozen on ExperimentSpec.
+                    # Keep the shared Worker identity independent of the Mix treatment.
+                    "adapter_overrides": {
+                        key: value for key, value in connection.adapter_overrides.items()
+                        if not (connection.connection_id and profile.adapter_id == "lightrag" and key == "context_policy")
+                    },
+                    "query_overrides": connection.query_overrides,
+                    "metric_overrides": connection.metric_overrides,
+                    "request_timeout_seconds": connection.request_timeout_seconds,
+                    "worker_profile_digest": profile_digest,
+                    "runtime_model_selection": (
+                        runtime_model_selection.model_dump(mode="json")
+                        if runtime_model_selection is not None
+                        else None
+                    ),
+                    "runtime_model_identity": runtime_model_identity,
+                }
+                return ResolvedSystemIdentityV2(
+                    system_id=connection.system_id,
+                    adapter_id=profile.adapter_id,
+                    adapter_factory=profile.adapter_factory,
+                    worker_profile_kind="product_profile",
+                    worker_profile_id=profile.profile_id,
+                    worker_profile_version=profile.profile_version,
+                    worker_profile_digest=profile_digest,
+                    system_config_digest=digest_json(config_identity),
+                    installation_controls_digest=(
+                        digest_json({k: v for k, v in config_identity.items() if k != "python_executable"})
+                        if connection.connection_id else None
+                    ),
+                    execution_provider=selected_provider,
+                    worker_request_timeout_seconds=connection.request_timeout_seconds,
+                )
+
+        if runtime_model_selection is not None:
+            raise ValueError(
+                "provider-aware runtime models require a product system connection"
+            )
+        registration = self.legacy.get(system_id)
+        selected_provider = provider or "local"
+        if selected_provider != "local":
+            raise ValueError("registered systems support only the local provider")
+        if registration.adapter_id != expected_adapter_id:
+            raise ValueError(
+                "Experiment adapter_id does not match the registered worker profile"
+            )
+        environment_digests = {
+            key: _private_value_digest(key, value)
+            for key, value in sorted(registration.environment.items())
+        }
+        profile_identity = {
+            "system_id": registration.system_id,
+            "adapter_id": registration.adapter_id,
+            "adapter_factory": registration.adapter_factory,
+        }
+        config_identity = {
+            **profile_identity,
+            "python_executable": registration.python_executable,
+            "environment_digests": environment_digests,
+            "request_timeout_seconds": registration.request_timeout_seconds,
+            "execution_provider": selected_provider,
+        }
+        return ResolvedSystemIdentityV2(
+            system_id=registration.system_id,
+            adapter_id=registration.adapter_id,
+            adapter_factory=registration.adapter_factory,
+            worker_profile_kind="registered_system",
+            worker_profile_id=f"registered-{registration.system_id}",
+            worker_profile_version="unversioned",
+            worker_profile_digest=digest_json(profile_identity),
+            system_config_digest=digest_json(config_identity),
+            execution_provider=selected_provider,
+            worker_request_timeout_seconds=registration.request_timeout_seconds,
+        )
+
+    def resolve_candidate(
+        self,
+        connection: SystemConnection,
+        *,
+        provider: str | None = None,
+        runtime_model_selection: RuntimeModelSelection | None = None,
+        transient_secrets: dict[str, str] | None = None,
     ) -> ResolvedSystem:
+        """Resolve a validated connection candidate without persisting it."""
+
         if self.products is None:
             raise RuntimeError("product resources are disabled")
+        connection = self.products.validate_connection_candidate(connection)
         profile = self.products.profiles.get(connection.profile_id, connection.profile_version)
+        active_keys = profile.credential_keys(connection.connection_mode)
+        unknown_transient_secrets = sorted(set(transient_secrets or {}).difference(active_keys))
+        if unknown_transient_secrets:
+            raise ValueError(
+                "unsupported transient secret environment key(s): "
+                + ", ".join(unknown_transient_secrets)
+            )
         selected_provider = provider or connection.execution_provider
-        endpoint, endpoint_metadata = runtime_endpoint(
-            connection.logical_endpoint_ref, selected_provider
-        )
+        if selected_provider != connection.execution_provider:
+            raise ValueError(
+                "execution provider must match the selected system connection"
+            )
+        validate_selection(profile, connection.connection_mode, runtime_model_selection)
+        if connection.connection_mode == "direct_service":
+            endpoint = None
+            endpoint_metadata = direct_service_endpoint_metadata(
+                connection.service_url or ""
+            )
+        else:
+            endpoint, endpoint_metadata = runtime_endpoint(
+                connection.logical_endpoint_ref, selected_provider
+            )
         environment = dict(connection.non_secret_environment)
-        if selected_provider == "local":
-            runtime_sources = _local_standard_runtime_sources(profile.profile_id)
-            if runtime_sources:
-                existing = environment.get("PYTHONPATH", "")
-                environment.setdefault(
-                    "PYTHONPATH",
-                    os.pathsep.join([*runtime_sources, *( [existing] if existing else [])]),
-                )
-        environment.setdefault("OLLAMA_HOST", endpoint)
-        # Standard Adapter profiles may delegate to an upstream server whose
-        # binding-specific host variables are distinct from OLLAMA_HOST.
-        # These are launch-only values resolved by the Provider, never Spec
-        # fields or persisted raw endpoint artifacts.
-        environment.setdefault("LLM_BINDING_HOST", endpoint)
-        environment.setdefault("QUERY_LLM_BINDING_HOST", endpoint)
-        environment.setdefault("EMBEDDING_BINDING_HOST", endpoint)
+        environment["RAG_EVAL_CONNECTION_MODE"] = connection.connection_mode
+        if connection.connection_mode == "direct_service":
+            environment["RAG_EVAL_SERVICE_URL"] = connection.service_url or ""
+        if endpoint is not None:
+            environment.setdefault("OLLAMA_HOST", endpoint)
+            # Standard Adapter profiles may delegate to an upstream server whose
+            # binding-specific host variables are distinct from OLLAMA_HOST.
+            # These are launch-only values resolved by the Provider, never Spec
+            # fields or persisted raw endpoint artifacts.
+            environment.setdefault("LLM_BINDING_HOST", endpoint)
+            environment.setdefault("QUERY_LLM_BINDING_HOST", endpoint)
+            if profile.retrieval_supported:
+                environment.setdefault("EMBEDDING_BINDING_HOST", endpoint)
         if connection.secret_bindings:
             if self.secrets is None:
                 raise RuntimeError("secret storage is unavailable")
             for environment_key, reference in connection.secret_bindings.items():
-                environment[environment_key] = self.secrets.get(reference)
+                if environment_key in active_keys:
+                    environment[environment_key] = self.secrets.get(reference)
+        environment.update(transient_secrets or {})
+        runtime_model_identity: dict[str, object] | None = None
+        if runtime_model_selection is not None:
+            if self.llm is None:
+                raise ValueError("runtime LLM configuration is unavailable")
+            runtime_models = self.llm.resolve_runtime_model_selection(
+                runtime_model_selection,
+                execution_provider=selected_provider,
+                secret_store=self.secrets,
+                include_embedding=profile.retrieval_supported,
+            )
+            environment.update(runtime_models.environment)
+            runtime_model_identity = runtime_models.identity
+            if profile.model_binding == "shared_ollama":
+                environment["OLLAMA_HOST"] = runtime_models.environment[
+                    "LLM_BINDING_HOST"
+                ]
         return ResolvedSystem(
             WorkerCommand(
                 adapter_id=profile.adapter_id,
@@ -163,28 +695,81 @@ class SystemResolver:
                 "system_source": "product_connection",
                 "profile_id": profile.profile_id,
                 "profile_version": profile.profile_version,
+                "connection_mode": connection.connection_mode,
+                "provenance_capability": connection.provenance_for(profile),
+                "runtime_model_identity": runtime_model_identity,
                 **endpoint_metadata,
             },
         )
 
+    def readiness_requirements(
+        self,
+        connection: SystemConnection,
+        *,
+        transient_secrets: dict[str, str] | None = None,
+    ) -> SystemReadinessRequirements:
+        """Resolve everything a draft connection test needs, without writes."""
 
-def _local_standard_runtime_sources(profile_id: str) -> tuple[str, ...]:
-    """Prefer checked-out standard adapter sources for isolated local Workers.
+        if self.products is None:
+            raise RuntimeError("product resources are disabled")
+        candidate = self.products.validate_connection_candidate(connection)
+        profile = self.products.profiles.get(
+            candidate.profile_id,
+            candidate.profile_version,
+        )
+        resolved = self.resolve_candidate(
+            candidate,
+            provider=candidate.execution_provider,
+            transient_secrets=transient_secrets,
+        )
+        adapter_config, _ = effective_query_settings(candidate, profile)
+        generation, embedding = model_probes(
+            profile,
+            candidate.connection_mode,
+            adapter_config,
+            resolved.command.environment,
+        )
+        return SystemReadinessRequirements(
+            configuration_digest=_candidate_readiness_digest(
+                candidate,
+                transient_secrets=transient_secrets,
+            ),
+            effective_endpoint_identity_digest=str(
+                resolved.execution_metadata["effective_endpoint_identity_digest"]
+            ),
+            system=resolved,
+            adapter_config=adapter_config,
+            generation=generation,
+            embedding=embedding,
+        )
 
-    Dedicated virtual environments may retain a historical editable checkout.
-    Product connections stay provider-neutral, but a local Standard Profile must
-    execute the current Platform/Adapter sources.  Docker images contain their
-    own sources and intentionally never receive host paths.
-    """
-    monorepo = Path(__file__).resolve().parents[3]
-    adapter_directory = {
-        "lightrag": "lightrag",
-        "rag-anything": "rag-anything",
-    }.get(profile_id)
-    if adapter_directory is None:
-        return ()
-    adapter_source = monorepo / "adapters" / adapter_directory / "src"
-    platform_source = monorepo / "platform" / "src"
-    if adapter_source.is_dir() and platform_source.is_dir():
-        return (str(platform_source), str(adapter_source))
-    return ()
+
+def _candidate_readiness_digest(
+    connection: SystemConnection,
+    *,
+    transient_secrets: dict[str, str] | None,
+) -> str:
+    base = connection.configuration_digest()
+    if not transient_secrets:
+        return base
+    payload = {
+        "connection_config_digest": base,
+        "transient_secret_value_digests": {
+            key: hmac.new(
+                _TRANSIENT_READINESS_DIGEST_KEY,
+                f"{key}\0{value}".encode(),
+                hashlib.sha256,
+            ).hexdigest()
+            for key, value in sorted(transient_secrets.items())
+        },
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode(
+        "utf-8"
+    )
+    return "sha256:" + hashlib.sha256(encoded).hexdigest()
+
+
+def _private_value_digest(label: str, value: str) -> str:
+    """Bind mutable secret/environment values without persisting their content."""
+
+    return "sha256:" + hashlib.sha256(f"{label}\0{value}".encode()).hexdigest()

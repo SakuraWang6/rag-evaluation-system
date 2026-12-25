@@ -1,0 +1,127 @@
+name: rag-eval-demo
+
+x-ready: &ready
+  interval: 3s
+  timeout: 4s
+  retries: 30
+  start_period: 10s
+
+x-build: &build
+  context: .
+  dockerfile: demo/Dockerfile
+
+services:
+  bootstrap:
+    build:
+      <<: *build
+      target: bootstrap
+    network_mode: none
+    volumes:
+      - gate:/volumes/gate
+      - worker-key:/volumes/worker
+      - identity:/volumes/identity
+      - db-key:/volumes/database
+      - evaluation:/volumes/evaluation
+
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_PASSWORD_FILE: /run/credentials/password
+      POSTGRES_USER: rag_eval
+      POSTGRES_DB: rag_eval
+    volumes:
+      - database:/var/lib/postgresql
+      - db-key:/run/credentials:ro
+    depends_on:
+      bootstrap: { condition: service_completed_successfully }
+    healthcheck:
+      <<: *ready
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "rag_eval", "-d", "rag_eval"]
+
+  redis:
+    image: redis:8-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    tmpfs: [/data]
+    healthcheck:
+      <<: *ready
+      test: ["CMD", "redis-cli", "ping"]
+
+  # Share loopback, never filesystems. Only this fixed, read-only demo edge is published.
+  webui:
+    build:
+      <<: *build
+      target: webui
+    ports:
+      - "127.0.0.1:${DEMO_PORT:-4179}:8088"
+    volumes:
+      - identity:/run/identity:ro
+    depends_on:
+      bootstrap: { condition: service_completed_successfully }
+    healthcheck:
+      <<: *ready
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8088/', timeout=2).read()"]
+
+  mock:
+    build:
+      <<: *build
+      target: mock
+    network_mode: service:webui
+    healthcheck:
+      <<: *ready
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:9099/health', timeout=2).read()"]
+
+  engine:
+    build:
+      <<: *build
+      target: engine
+    image: ${COMPOSE_PROJECT_NAME}-engine:local
+    pull_policy: never
+    init: true
+    network_mode: service:webui
+    volumes:
+      - worker-key:/run/worker:ro
+      - evaluation:/data
+    depends_on:
+      bootstrap: { condition: service_completed_successfully }
+    healthcheck:
+      <<: *ready
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8765/internal/v1/health', timeout=2).read()"]
+
+  control:
+    build:
+      <<: *build
+      target: control
+    network_mode: service:webui
+    environment:
+      SPRING_PROFILES_ACTIVE: demo
+    volumes:
+      - gate:/run/gate:ro
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      engine: { condition: service_healthy }
+      mock: { condition: service_healthy }
+    healthcheck:
+      <<: *ready
+      test: ["CMD", "curl", "--fail", "--silent", "--max-time", "3", "http://127.0.0.1:8080/actuator/health"]
+
+  demo:
+    image: ${COMPOSE_PROJECT_NAME}-engine:local
+    pull_policy: never
+    command: ["run"]
+    network_mode: service:webui
+    volumes:
+      - worker-key:/run/worker:ro
+      - identity:/run/identity:ro
+      - evaluation:/data
+    depends_on:
+      control: { condition: service_healthy }
+      webui: { condition: service_healthy }
+
+volumes:
+  database:
+  db-key:
+  evaluation:
+  gate:
+  worker-key:
+  identity:

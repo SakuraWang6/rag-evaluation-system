@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-import json
+import io
+import os
 from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
-
 from rag_eval.authoring.ledger import (
-    ActorRole,
     AuthoringOrigin,
     CaseDraft,
     EvidenceDependency,
@@ -24,11 +23,15 @@ from rag_eval.authoring.ledger import (
     TargetKind,
     TrustLevel,
 )
-from rag_eval.authoring.models import AnswerEvidenceCandidate, CandidateEvidence, CandidateState, DiscoveryMethod
+from rag_eval.authoring.models import (
+    AnswerEvidenceCandidate,
+    CandidateEvidence,
+    CandidateState,
+    DiscoveryMethod,
+)
 from rag_eval.authoring.service import AuthoringService
-from rag_eval.datasets.bundle import load_bundle
-from rag_eval.datasets.registry import FROZEN_20_CASE_BUNDLE_ID
-from tests.rag_eval_platform.test_authoring import mini_docx
+
+from tests.rag_eval_platform.test_authoring import mini_docx, verified_quality_decision
 
 
 def _dataset(tmp_path: Path):
@@ -311,7 +314,9 @@ def test_disagreement_adjudication_and_synthetic_auto_approval_fail_closed(tmp_p
         )
 
 
-def test_mses_alternatives_multihop_and_negative_scope_are_formal_and_bundle_v2_is_explicitly_lossy(tmp_path: Path) -> None:
+def test_mses_alternatives_multihop_and_negative_scope_remain_lossless_in_ledger(
+    tmp_path: Path,
+) -> None:
     rich = _payload(alternative=True, dependency=True)
     assert len(rich.mses_paths) == 2  # Alternative MSES paths (OR).
     assert rich.mses_paths[0].clauses[0].alternatives == ("required-a", "required-b")  # Clause OR.
@@ -339,37 +344,31 @@ def test_mses_alternatives_multihop_and_negative_scope_are_formal_and_bundle_v2_
         actor="fixture-author",
         reason="express alternative MSES paths and multi-hop evidence",
     )
-    assessment = ledger.assess_bundle_v2(rich_revision)
-    assert not assessment.runnable and assessment.lossy
-    assert set(assessment.reasons).issuperset(
-        {
-            "alternative_mses_paths_are_not_representable",
-            "or_alternatives_within_mses_clause_are_not_representable",
-            "multi_hop_dependencies_are_not_representable",
-            "non_required_evidence_roles_are_not_representable",
-        }
-    )
+    assert rich_revision.payload == rich
+    assert not hasattr(ledger, "assess_bundle_v2")
 
 
-def test_docx_authoring_projects_to_ledger_without_changing_bundle_v2_or_frozen_registry(tmp_path: Path) -> None:
+def test_docx_authoring_freezes_the_native_benchmark_ledger(tmp_path: Path) -> None:
     service, dataset, ledger = _dataset(tmp_path)
     target = next(
         item
         for item in service.workflow.discover_targets(dataset, provider=DiscoveryMethod.RULE)
-        if item.capability == "table_lookup" and not item.flags
+        if item.capability == "table_lookup" and item.generation_eligible
     )
     candidate = service.workflow.create_question(
         service.get(dataset.authoring_dataset_id),
+        editor="authoring-author",
         target_id=target.target_id,
         question="延迟指标对应的数值是多少？",
     )
     resolved = service.workflow.resolve_answer_evidence(
         service.get(dataset.authoring_dataset_id),
+        editor="authoring-author",
         candidate_id=candidate.candidate_id,
         resolution=AnswerEvidenceCandidate(
             answer_kind="text",
             canonical_answer="42 ms",
-            evidence=[CandidateEvidence(source_object_id=target.source_object_ids[0])],
+            evidence=[CandidateEvidence(source_object_id=target.primary_object_ids[0])],
         ),
     )
     assert resolved.state == CandidateState.REVIEW_REQUIRED
@@ -378,20 +377,77 @@ def test_docx_authoring_projects_to_ledger_without_changing_bundle_v2_or_frozen_
         candidate_id=candidate.candidate_id,
         decision="accept",
         reviewer="fixture-reviewer",
+        quality_decision=verified_quality_decision(
+            service, dataset, candidate.candidate_id
+        ),
     )
-    exported = service.workflow.export(
-        service.get(dataset.authoring_dataset_id), name="ledger-fixture", version="1.0.0"
-    )
-    assert exported.ledger_release_id
-    bundle = load_bundle(
-        service.store.workspace(dataset.authoring_dataset_id) / exported.views["canonical-text"]
-    )
-    assert bundle.manifest.schema_version == 2
     case_id = ledger.case_id_for_candidate(candidate.candidate_id)
+    frozen = ledger.freeze_release(
+        service.get(dataset.authoring_dataset_id),
+        release_id="ledger-fixture",
+        case_ids=(case_id,),
+        actor="fixture-release-manager",
+        reason="freeze approved native benchmark state",
+    )
+    assert frozen.ledger_release_id == "ledger-ledger-fixture"
     gold_id = ledger.gold_id_for_case(case_id)
     assert ledger.current_case(dataset.authoring_dataset_id, case_id).lifecycle == LifecycleState.FROZEN
     assert ledger.current_gold(dataset.authoring_dataset_id, gold_id).lifecycle == LifecycleState.FROZEN
-    report_registry = Path(__file__).resolve().parents[2] / "registries" / "reference-datasets" / f"{FROZEN_20_CASE_BUNDLE_ID}.json"
-    frozen_record = json.loads(report_registry.read_text(encoding="utf-8"))
-    assert frozen_record["bundle_id"] == FROZEN_20_CASE_BUNDLE_ID
-    assert frozen_record["metadata"]["bundle_mutated"] is False
+    assert not list(
+        (
+            Path(__file__).resolve().parents[2]
+            / "registries"
+            / "reference-datasets"
+        ).glob("*.json")
+    )
+
+
+def test_ledger_read_in_another_workspace_cannot_redirect_audit_events(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, source, ledger = _dataset(tmp_path)
+    other = service.analyze(
+        service.upload_docx(filename="other.docx", payload=mini_docx()).authoring_dataset_id
+    )
+    replace = os.replace
+
+    def interleaved_read(src, dest):
+        replace(src, dest)
+        if dest.parent.name == "case-a":
+            ledger.list_events(other.authoring_dataset_id)
+
+    monkeypatch.setattr(os, "replace", interleaved_read)
+    revision = ledger.create_case(
+        source, draft=_draft(source, "case-a"), actor="author", reason="new question"
+    )
+    assert [event.entity_id for event in ledger.list_events(source.authoring_dataset_id)
+            if event.revision_id == revision.case_revision_id] == ["case-a"]
+    assert not any(event.entity_id == "case-a" for event in ledger.list_events(other.authoring_dataset_id))
+
+
+def test_exact_revision_reads_are_independent_of_unrelated_histories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, dataset, ledger = _dataset(tmp_path)
+    dataset_id = dataset.authoring_dataset_id
+    cases = [
+        ledger.create_case(
+            dataset, draft=_draft(dataset, name), actor="writer", reason="propose"
+        )
+        for name in ("first-case", "final-case-000009")
+    ]
+    reads: list[str] = []
+    open_file = io.open
+
+    def counted(file, mode="r", *args, **kwargs):
+        if isinstance(file, Path) and file.parent.parent.name == "cases" and "r" in mode:
+            reads.append(file.parent.name)
+        return open_file(file, mode, *args, **kwargs)
+
+    with monkeypatch.context() as probe:
+        probe.setattr(io, "open", counted)
+        for case in cases:
+            assert ledger.get_case_revision(dataset_id, case.case_revision_id) == case
+        with pytest.raises(LedgerError, match="unknown ledger revision"):
+            ledger.get_case_revision(dataset_id, "case-revision-../other-000001")
+    assert reads == [case.case_id for case in cases]

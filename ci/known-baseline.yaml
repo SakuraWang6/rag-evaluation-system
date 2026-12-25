@@ -1,119 +1,783 @@
-schema_version: 1
-captured_at: "2026-09-08T00:00:00+08:00"
+schema_version: 2
+captured_at: "2026-12-25T00:51:10+08:00"
 
 adapter_pytest:
-  python: "3.12.12"
+  python: "3.11.15"
   pytest: "9.1.1"
   pytest_asyncio: "1.4.0"
   command: >-
     pytest -q --tb=short
-    tests/rag_eval_adapters/test_canonical_provenance.py
-    tests/rag_eval_adapters/test_lightrag_adapter.py
+    adapters/lightrag/tests/test_canonical_provenance.py
+    adapters/lightrag/tests/test_lightrag_adapter.py
   test_paths:
-    - tests/rag_eval_adapters/test_canonical_provenance.py
-    - tests/rag_eval_adapters/test_lightrag_adapter.py
-  expected_passed: 21
+    - adapters/lightrag/tests/test_canonical_provenance.py
+    - adapters/lightrag/tests/test_lightrag_adapter.py
+  expected_passed: 28
   exact_failed_node_ids: []
   required_passed_node_ids:
-    - tests/rag_eval_adapters/test_canonical_provenance.py::test_gold_matches_projected_full_object_without_gold_aware_mapping
-    - tests/rag_eval_adapters/test_canonical_provenance.py::test_structure_bridge_preserves_hierarchy_table_topology_and_round_trips
-    - tests/rag_eval_adapters/test_lightrag_adapter.py::test_capabilities_claim_object_provenance_and_prompt_trace
+    - adapters/lightrag/tests/test_canonical_provenance.py::test_structure_bridge_preserves_hierarchy_table_topology_and_round_trips
+    - adapters/lightrag/tests/test_lightrag_adapter.py::test_capabilities_claim_object_provenance_and_prompt_trace
+    - adapters/lightrag/tests/test_lightrag_adapter.py::test_server_ignores_external_sources_and_uses_only_explicit_tokenizer_cache
+    - adapters/lightrag/tests/test_lightrag_adapter.py::test_managed_worker_reports_the_installed_git_commit_without_scanning_repos
+    - adapters/lightrag/tests/test_lightrag_adapter.py::test_published_profiles_load_with_native_naive_defaults[1.1.0]
   policy:
     xfail: forbidden
     skip: forbidden
     missing_node: forbidden
     additional_failure: forbidden
 
-adapter_dirty_tests:
-  python: "3.12.12"
+lightrag_native_pytest:
+  gate_kind: adapter_pytest
+  python: "3.11.15"
   pytest: "9.1.1"
   pytest_asyncio: "1.4.0"
   command: >-
-    PYTHONPATH=platform/src:adapters/lightrag/src pytest -q
-    adapters/lightrag/tests/test_benchmark_segment_trace.py
-    adapters/lightrag/tests/test_canonical_segment_provenance.py
+    pytest -q --tb=short
+    adapters/lightrag/tests/test_native_input_contract.py
+    adapters/lightrag/tests/test_native_unified_trace.py
     adapters/lightrag/tests/test_runtime_docx_and_trace.py
+    adapters/lightrag/tests/test_runtime_secret_forwarding.py
+    adapters/lightrag/tests/test_direct_service_worker.py
+    adapters/lightrag/tests/test_lightrag_modes.py
+    adapters/lightrag/tests/test_gateway_bridge.py
   test_paths:
-    - adapters/lightrag/tests/test_benchmark_segment_trace.py
-    - adapters/lightrag/tests/test_canonical_segment_provenance.py
+    - adapters/lightrag/tests/test_native_input_contract.py
+    - adapters/lightrag/tests/test_native_unified_trace.py
     - adapters/lightrag/tests/test_runtime_docx_and_trace.py
-  expected_passed: 17
+    - adapters/lightrag/tests/test_runtime_secret_forwarding.py
+    - adapters/lightrag/tests/test_direct_service_worker.py
+    - adapters/lightrag/tests/test_lightrag_modes.py
+    - adapters/lightrag/tests/test_gateway_bridge.py
+  expected_passed: 170
+  exact_failed_node_ids: []
   required_passed_node_ids:
+    - "adapters/lightrag/tests/test_native_unified_trace.py::test_table_witness_failure_cannot_hide_a_failed_cell_in_the_same_chunk"
+    - "adapters/lightrag/tests/test_gateway_bridge.py::test_query_role_completion_reaches_real_adapter_grading[null]"
+    - "adapters/lightrag/tests/test_gateway_bridge.py::test_query_role_completion_reaches_real_adapter_grading[missing]"
+    - "adapters/lightrag/tests/test_gateway_bridge.py::test_query_role_completion_reaches_real_adapter_grading[unknown]"
+    - "adapters/lightrag/tests/test_gateway_bridge.py::test_query_role_completion_reaches_real_adapter_grading[stop]"
+    - "adapters/lightrag/tests/test_gateway_bridge.py::test_query_role_completion_reaches_real_adapter_grading[length]"
+    - "adapters/lightrag/tests/test_gateway_bridge.py::test_query_role_completion_reaches_real_adapter_grading[native-limit]"
+    - "adapters/lightrag/tests/test_gateway_bridge.py::test_query_role_completion_reaches_real_adapter_grading[multiple-answer-calls]"
+    - "adapters/lightrag/tests/test_gateway_bridge.py::test_query_role_stop_cannot_certify_changed_native_answer"
+    - "adapters/lightrag/tests/test_native_unified_trace.py::test_proved_fragment_cannot_make_its_text_span_child_complete"
+    - "adapters/lightrag/tests/test_native_unified_trace.py::test_ambiguous_fragment_cannot_prove_absence_of_its_text_span_child"
+    - "adapters/lightrag/tests/test_native_unified_trace.py::test_lost_native_locator_cannot_turn_unidentified_text_into_a_miss"
+    - "adapters/lightrag/tests/test_native_unified_trace.py::test_sparse_tables_keep_exact_merged_cells_and_chunk_membership"
+    - "adapters/lightrag/tests/test_lightrag_modes.py::test_native_truncation_reaches_grading_and_both_review_axes[False]"
+    - "adapters/lightrag/tests/test_lightrag_modes.py::test_native_truncation_reaches_grading_and_both_review_axes[True]"
+    - "adapters/lightrag/tests/test_lightrag_modes.py::test_answer_only_paths_preserve_stop_metadata_and_never_invent_support[False-direct]"
+    - "adapters/lightrag/tests/test_lightrag_modes.py::test_answer_only_paths_preserve_stop_metadata_and_never_invent_support[False-malformed-trace]"
+    - "adapters/lightrag/tests/test_lightrag_modes.py::test_answer_only_paths_preserve_stop_metadata_and_never_invent_support[False-missing-stages]"
+    - "adapters/lightrag/tests/test_lightrag_modes.py::test_answer_only_paths_preserve_stop_metadata_and_never_invent_support[True-direct]"
+    - "adapters/lightrag/tests/test_lightrag_modes.py::test_answer_only_paths_preserve_stop_metadata_and_never_invent_support[True-malformed-trace]"
+    - "adapters/lightrag/tests/test_lightrag_modes.py::test_answer_only_paths_preserve_stop_metadata_and_never_invent_support[True-missing-stages]"
+    - "adapters/lightrag/tests/test_lightrag_modes.py::test_invalid_truncation_marker_cannot_certify_answer_completeness"
+    - "adapters/lightrag/tests/test_lightrag_modes.py::test_native_retrieval_prefix[top1]"
+    - "adapters/lightrag/tests/test_lightrag_modes.py::test_native_retrieval_prefix[top3]"
+    - "adapters/lightrag/tests/test_lightrag_modes.py::test_native_retrieval_prefix[top5]"
+    - "adapters/lightrag/tests/test_lightrag_modes.py::test_native_retrieval_prefix[empty]"
+    - "adapters/lightrag/tests/test_lightrag_modes.py::test_native_retrieval_prefix[exhausted]"
+    - "adapters/lightrag/tests/test_lightrag_modes.py::test_over_limit_ranked_response_cannot_prove_exhaustion"
+    - "adapters/lightrag/tests/test_lightrag_modes.py::test_unlocatable_partial_paragraph_does_not_prove_parser_loss[fragments0-unsupported-0]"
+    - "adapters/lightrag/tests/test_lightrag_modes.py::test_unlocatable_partial_paragraph_does_not_prove_parser_loss[fragments1-partial-0.4]"
+    - "adapters/lightrag/tests/test_lightrag_modes.py::test_verified_paragraph_fragments_complete_gold_only_at_second_rank"
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_absent_policy_proof_is_not_ordinary_retrieval_loss[context_policy]
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_absent_policy_proof_is_not_ordinary_retrieval_loss[protected_text_tokens]
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_absent_policy_proof_is_not_ordinary_retrieval_loss[user_query]
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_absent_policy_proof_is_not_ordinary_retrieval_loss[answer_cache_hit]
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_absent_policy_proof_is_not_ordinary_retrieval_loss[system_prompt]
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_absent_policy_proof_is_not_ordinary_retrieval_loss[final_prompt]
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_absent_policy_proof_is_not_ordinary_retrieval_loss[max_entity_tokens]
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_absent_policy_proof_is_not_ordinary_retrieval_loss[max_relation_tokens]
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_prompt_and_cache_bypass_require_a_native_reason[empty]
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_prompt_and_cache_bypass_require_a_native_reason[no-keywords]
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_prompt_and_cache_bypass_require_a_native_reason[retrieval-only]
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_prompt_and_cache_bypass_require_a_native_reason[spurious]
+    - adapters/lightrag/tests/test_gateway_bridge.py::test_invalid_native_call_never_reaches_control[resize]
+    - adapters/lightrag/tests/test_gateway_bridge.py::test_invalid_native_call_never_reaches_control[chat-dimension]
+    - adapters/lightrag/tests/test_native_unified_trace.py::test_native_snapshot_projects_one_chunk_to_paragraph_and_text_span
+    - adapters/lightrag/tests/test_native_unified_trace.py::test_split_merged_table_chunks_union_to_complete_logical_evidence
+    - adapters/lightrag/tests/test_native_unified_trace.py::test_run_result_v2_observes_same_native_stage_items_without_second_execution
     - adapters/lightrag/tests/test_runtime_docx_and_trace.py::test_query_retains_native_trace_and_exposes_rendered_prompt
-    - adapters/lightrag/tests/test_runtime_docx_and_trace.py::test_adapter_keeps_one_item_for_many_native_edges
+    - adapters/lightrag/tests/test_runtime_docx_and_trace.py::test_direct_service_is_answer_only_and_never_ingests_or_stops_service
+    - adapters/lightrag/tests/test_runtime_docx_and_trace.py::test_direct_service_health_does_not_report_unhealthy_payload_as_ready
+    - adapters/lightrag/tests/test_runtime_secret_forwarding.py::test_binding_api_keys_reach_child_environment_but_not_runtime_identity
+    - adapters/lightrag/tests/test_direct_service_worker.py::test_direct_worker_probes_before_prepare_and_keeps_external_identity
+    - adapters/lightrag/tests/test_direct_service_worker.py::test_direct_launch_requires_a_service_endpoint
+    - adapters/lightrag/tests/test_direct_service_worker.py::test_direct_worker_exposes_only_supported_query_capabilities
+    - adapters/lightrag/tests/test_direct_service_worker.py::test_direct_worker_rejects_malformed_capability_declarations
+    - adapters/lightrag/tests/test_direct_service_worker.py::test_direct_worker_rechecks_policy_at_prepare
+    - adapters/lightrag/tests/test_native_input_contract.py::test_lightrag_native_input_contract_rejects_non_docx_source
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_one_native_query_passes_tck[naive-native]
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_one_native_query_passes_tck[local-native]
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_one_native_query_passes_tck[local-protected_text_kg]
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_one_native_query_passes_tck[global-native]
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_one_native_query_passes_tck[global-protected_text_kg]
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_one_native_query_passes_tck[hybrid-native]
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_one_native_query_passes_tck[hybrid-protected_text_kg]
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_one_native_query_passes_tck[mix-native]
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_one_native_query_passes_tck[mix-protected_text_kg]
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_unchanged_release_version_cannot_mask_target_source_drift
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_target_trace_drift_does_not_produce_evidence_or_a_second_query[naive-query_mode]
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_adapter_reopens_staged_index_without_native_upload[none]
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_unknown_graph_or_source_coverage_never_scores_as_a_miss[graph-only]
+    - adapters/lightrag/tests/test_lightrag_modes.py::test_unknown_graph_or_source_coverage_never_scores_as_a_miss[no-recall]
+    - adapters/lightrag/tests/test_gateway_bridge.py::test_pinned_native_vectors_bind_the_index_and_reject_drift
+    - adapters/lightrag/tests/test_gateway_bridge.py::test_concurrent_operations_forward_only_the_current_permit
+    - adapters/lightrag/tests/test_gateway_bridge.py::test_idle_missing_authority_and_snapshot_mount_cannot_call_models
+    - adapters/lightrag/tests/test_gateway_bridge.py::test_failure_stops_forwarding_and_prevents_retry[uncertain]
+    - adapters/lightrag/tests/test_gateway_bridge.py::test_unfinished_requests_prevent_handoff_to_the_next_permit
+    - adapters/lightrag/tests/test_gateway_bridge.py::test_managed_environment_and_health_pin_all_native_roles
+    - adapters/lightrag/tests/test_gateway_bridge.py::test_missing_required_model_calls_invalidate_the_operation[answer]
+
+rag_anything_pytest:
+  gate_kind: adapter_pytest
+  python: "3.11.15"
+  pytest: "9.1.1"
+  pytest_asyncio: "1.4.0"
+  command: >-
+    pytest -q --tb=short
+    adapters/rag-anything/tests/test_rag_anything_adapter.py
+    adapters/rag-anything/tests/test_rag_anything_native_observation.py
+  test_paths:
+    - adapters/rag-anything/tests/test_rag_anything_adapter.py
+    - adapters/rag-anything/tests/test_rag_anything_native_observation.py
+  expected_passed: 46
+  exact_failed_node_ids: []
+  required_passed_node_ids:
+    - "adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_native_answer_grading_requires_completion_evidence[no-marker]"
+    - "adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_native_answer_grading_requires_completion_evidence[complete]"
+    - "adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_authored_block_and_its_full_text_span_share_one_source_occurrence[Normal-paragraph-paragraph]"
+    - "adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_authored_block_and_its_full_text_span_share_one_source_occurrence[Normal-paragraph-text_span]"
+    - "adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_authored_block_and_its_full_text_span_share_one_source_occurrence[Heading1-heading-text_span]"
+    - "adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_unverified_parent_and_span_cannot_share_a_parser_occurrence[attributes-change0]"
+    - "adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_unverified_parent_and_span_cannot_share_a_parser_occurrence[coordinates-change1]"
+    - "adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_unverified_parent_and_span_cannot_share_a_parser_occurrence[coordinates-change2]"
+    - "adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_unverified_parent_and_span_cannot_share_a_parser_occurrence[span-change3]"
+    - "adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_unverified_parent_and_span_cannot_share_a_parser_occurrence[span-change4]"
+    - "adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_unverified_parent_and_span_cannot_share_a_parser_occurrence[span-change5]"
+    - "adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_unverified_parent_and_span_cannot_share_a_parser_occurrence[span-change6]"
+    - "adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_missing_ingestion_proof_does_not_erase_native_truncation[missing]"
+    - "adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_missing_ingestion_proof_does_not_erase_native_truncation[corrupt]"
+    - "adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_unobservable_reranking_retains_same_execution_truncation"
+    - "adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_native_llm_response_preserves_truncation_and_retrieval"
+    - "adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_native_retrieval_prefix[top1]"
+    - "adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_native_retrieval_prefix[top3]"
+    - "adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_native_retrieval_prefix[top5]"
+    - "adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_native_retrieval_prefix[empty]"
+    - "adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_native_retrieval_prefix[exhausted]"
+    - "adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_cutoff_equal_to_the_entire_catalog_can_prove_full_credit"
+    - "adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_complete_chunk_list_without_reliable_alignment_cannot_prove_absence[missing-stream]"
+    - "adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_complete_chunk_list_without_reliable_alignment_cannot_prove_absence[empty-stream]"
+    - "adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_complete_chunk_list_without_reliable_alignment_cannot_prove_absence[ambiguous-chunks]"
+    - "adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_unlocated_chunk_keeps_verified_union_but_cannot_certify_other_ranks"
+    - "adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_unique_aligned_chunks_can_prove_a_real_parser_miss"
+    - "adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_single_parser_occurrence_cannot_identify_two_source_paragraphs"
+    - adapters/rag-anything/tests/test_rag_anything_adapter.py::test_config_is_strict_and_model_identity_is_explicit
+    - adapters/rag-anything/tests/test_rag_anything_adapter.py::test_worker_binds_managed_profile_and_installed_revision
+    - adapters/rag-anything/tests/test_rag_anything_adapter.py::test_native_docx_prepare_ingests_one_source_and_records_liveness
+    - adapters/rag-anything/tests/test_rag_anything_adapter.py::test_direct_query_preserves_unobservable_stage_semantics
+    - adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_native_query_hook_captures_one_execution_without_changing_answer
+    - adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_native_query_observation_failure_does_not_change_answer
+    - adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_adapter_emits_typed_native_trace_and_unions_split_evidence
+    - adapters/rag-anything/tests/test_rag_anything_native_observation.py::test_duplicate_parser_text_fails_closed_instead_of_guessing
+  policy:
+    xfail: forbidden
+    skip: forbidden
+    missing_node: forbidden
+    additional_failure: forbidden
+
+hybrid_rag_pytest:
+  gate_kind: adapter_pytest
+  python: "3.11.15"
+  pytest: "9.1.1"
+  pytest_asyncio: "1.4.0"
+  command: pytest -q --tb=short adapters/hybrid-rag/tests
+  test_paths:
+    - adapters/hybrid-rag/tests
+  expected_passed: 68
+  exact_failed_node_ids: []
+  required_passed_node_ids:
+    - "adapters/hybrid-rag/tests/test_hybrid_adapter.py::test_observes_one_real_query_pipeline[openai-null]"
+    - "adapters/hybrid-rag/tests/test_hybrid_adapter.py::test_observes_one_real_query_pipeline[openai-missing]"
+    - "adapters/hybrid-rag/tests/test_hybrid_adapter.py::test_observes_one_real_query_pipeline[ollama-missing]"
+    - "adapters/hybrid-rag/tests/test_hybrid_adapter.py::test_observes_one_real_query_pipeline[ollama-in-progress]"
+    - "adapters/hybrid-rag/tests/test_hybrid_adapter.py::test_observes_one_real_query_pipeline[ollama-conflict]"
+    - "adapters/hybrid-rag/tests/test_hybrid_adapter.py::test_observes_one_real_query_pipeline[ollama-invalid-done]"
+    - "adapters/hybrid-rag/tests/test_hybrid_adapter.py::test_observes_one_real_query_pipeline[ollama-no-reason]"
+    - "adapters/hybrid-rag/tests/test_hybrid_adapter.py::test_observes_one_real_query_pipeline[ollama-finished]"
+    - "adapters/hybrid-rag/tests/test_hybrid_adapter.py::test_observes_one_real_query_pipeline[ollama-limit]"
+    - "adapters/hybrid-rag/tests/test_hybrid_adapter.py::test_hybrid_retrieval_depth_is_proved_by_the_full_fusion_input[1]"
+    - "adapters/hybrid-rag/tests/test_hybrid_adapter.py::test_hybrid_retrieval_depth_is_proved_by_the_full_fusion_input[3]"
+    - "adapters/hybrid-rag/tests/test_hybrid_adapter.py::test_hybrid_retrieval_depth_is_proved_by_the_full_fusion_input[5]"
+    - "adapters/hybrid-rag/tests/test_hybrid_adapter.py::test_observes_one_real_query_pipeline[openai-length]"
+    - "adapters/hybrid-rag/tests/test_hybrid_adapter.py::test_observes_one_real_query_pipeline[ollama-length]"
+    - "adapters/hybrid-rag/tests/test_hybrid_adapter.py::test_observes_one_real_query_pipeline[unknown-stop]"
+    - adapters/hybrid-rag/tests/test_hybrid_adapter.py::test_hybrid_observation_tck
+    - adapters/hybrid-rag/tests/test_hybrid_adapter.py::test_observes_one_real_query_pipeline[openai]
+    - adapters/hybrid-rag/tests/test_hybrid_adapter.py::test_observes_one_real_query_pipeline[ollama]
+    - adapters/hybrid-rag/tests/test_hybrid_native.py::test_split_vertical_merge_requires_each_physical_footprint
+    - adapters/hybrid-rag/tests/test_hybrid_native.py::test_overlapping_text_windows_prove_ranges_without_double_counting
+    - adapters/hybrid-rag/tests/test_hybrid_retrieval.py::test_fusion_uses_both_ranks_and_breaks_ties_by_source_position[60]
+    - adapters/hybrid-rag/tests/test_hybrid_retrieval.py::test_whole_chunks_obey_count_and_token_cutoffs
+  policy:
+    xfail: forbidden
+    skip: forbidden
+    missing_node: forbidden
+    additional_failure: forbidden
+
+closed_book_pytest:
+  gate_kind: adapter_pytest
+  python: "3.11.15"
+  pytest: "9.1.1"
+  pytest_asyncio: "1.4.0"
+  command: pytest -q --tb=short adapters/closed-book/tests
+  test_paths:
+    - adapters/closed-book/tests
+  expected_passed: 22
+  exact_failed_node_ids: []
+  required_passed_node_ids:
+    - "adapters/closed-book/tests/test_closed_book_adapter.py::test_model_receives_only_instructions_and_question[openai-null]"
+    - "adapters/closed-book/tests/test_closed_book_adapter.py::test_model_receives_only_instructions_and_question[openai-missing]"
+    - "adapters/closed-book/tests/test_closed_book_adapter.py::test_model_receives_only_instructions_and_question[ollama-missing]"
+    - "adapters/closed-book/tests/test_closed_book_adapter.py::test_model_receives_only_instructions_and_question[ollama-in-progress]"
+    - "adapters/closed-book/tests/test_closed_book_adapter.py::test_model_receives_only_instructions_and_question[ollama-conflict]"
+    - "adapters/closed-book/tests/test_closed_book_adapter.py::test_model_receives_only_instructions_and_question[ollama-invalid-done]"
+    - "adapters/closed-book/tests/test_closed_book_adapter.py::test_model_receives_only_instructions_and_question[ollama-no-reason]"
+    - "adapters/closed-book/tests/test_closed_book_adapter.py::test_model_receives_only_instructions_and_question[ollama-finished]"
+    - "adapters/closed-book/tests/test_closed_book_adapter.py::test_model_receives_only_instructions_and_question[ollama-limit]"
+    - "adapters/closed-book/tests/test_closed_book_adapter.py::test_model_receives_only_instructions_and_question[openai-length]"
+    - "adapters/closed-book/tests/test_closed_book_adapter.py::test_model_receives_only_instructions_and_question[ollama-length]"
+    - "adapters/closed-book/tests/test_closed_book_adapter.py::test_model_receives_only_instructions_and_question[unknown-stop]"
+    - adapters/closed-book/tests/test_closed_book_adapter.py::test_closed_book_observation_tck
+    - adapters/closed-book/tests/test_closed_book_adapter.py::test_model_receives_only_instructions_and_question[openai]
+    - adapters/closed-book/tests/test_closed_book_adapter.py::test_model_receives_only_instructions_and_question[ollama]
+  policy:
+    xfail: forbidden
+    skip: forbidden
+    missing_node: forbidden
+    additional_failure: forbidden
 
 platform_pytest:
-  python: "3.12.12"
+  python: "3.11.15"
   pytest: "9.1.1"
   test_paths:
     - platform/tests
-  minimum_passed_local: 264
-  minimum_passed_ci: 267
+  expected_collected: 2925
   required_passed_node_ids:
-    - platform/tests/rag_eval_platform/test_history_provenance.py::test_real_reconstruction_proves_stream_and_native_join
-    - platform/tests/rag_eval_platform/test_history_provenance.py::test_real_matrix_is_exact_gold_not_semantic_duplicate
-    - platform/tests/rag_eval_platform/test_history_provenance.py::test_split_table_has_partial_table_and_full_row_cells
-    - platform/tests/rag_eval_platform/test_history_provenance.py::test_shared_evidence_index_round_trips_map_and_digest
-    - platform/tests/rag_eval_platform/test_history_provenance.py::test_production_localizer_is_audited_without_catalog_bypass
-    - platform/tests/rag_eval_platform/test_history_provenance.py::test_baseline_and_destination_guards_are_read_only
-    - platform/tests/rag_eval_platform/test_history_provenance.py::test_real_versioned_rescore_uses_production_metrics_and_pins_inputs
+    - "platform/tests/rag_eval_platform/test_authoring_transport.py::test_superseded_target_invalidates_the_same_single_and_batch_receipt"
+    - "platform/tests/rag_eval_platform/test_adapter_observation_tck.py::test_length_limit_overrides_an_untruncated_envelope"
+    - "platform/tests/rag_eval_platform/test_adapter_observation_tck.py::test_explicit_truncation_survives_an_unrecognized_provider_reason"
+    - "platform/tests/rag_eval_platform/test_authoring_http_isolation.py::test_health_remains_available_while_an_editor_waits_for_publication[approve]"
+    - "platform/tests/rag_eval_platform/test_authoring_http_isolation.py::test_health_remains_available_while_an_editor_waits_for_publication[admit]"
+    - "platform/tests/rag_eval_platform/test_authoring_ledger.py::test_exact_revision_reads_are_independent_of_unrelated_histories"
+    - "platform/tests/rag_eval_platform/test_authoring_transport.py::test_terminal_quality_receipts_load_once_and_mark_only_the_edited_item_stale"
+    - "platform/tests/rag_eval_platform/test_authoring_transport.py::test_regenerating_changed_gold_binds_the_actual_proposal_origin"
+    - "platform/tests/rag_eval_platform/test_history_reads.py::test_submissions_read_only_the_matching_active_experiment_across_instances"
+    - "platform/tests/rag_eval_platform/test_history_reads.py::test_missing_index_row_cannot_duplicate_an_active_job_or_skip_the_queue_head"
+    - "platform/tests/rag_eval_platform/test_history_reads.py::test_corrupted_index_is_rebuilt_once_before_claiming_a_job"
+    - "platform/tests/rag_eval_platform/test_history_reads.py::test_restart_reconciles_started_jobs_without_reading_the_waiting_queue"
+    - "platform/tests/rag_eval_platform/test_jobs_and_api.py::test_job_store_requires_run_records_for_publication_recovery[omitted]"
+    - "platform/tests/rag_eval_platform/test_jobs_and_api.py::test_job_store_requires_run_records_for_publication_recovery[null]"
+    - "platform/tests/rag_eval_platform/test_publication_recovery.py::test_manual_case_and_revised_gold_have_independent_editors"
+    - "platform/tests/rag_eval_platform/test_publication_recovery.py::test_manual_resolution_cannot_claim_a_model_as_provenance"
+    - "platform/tests/rag_eval_platform/test_publication_recovery.py::test_missing_authorship_cannot_be_recreated_from_candidate[cases]"
+    - "platform/tests/rag_eval_platform/test_publication_recovery.py::test_missing_authorship_cannot_be_recreated_from_candidate[gold]"
+    - "platform/tests/rag_eval_platform/test_publication_recovery.py::test_interrupted_release_pins_its_original_parent_after_another_publication[False]"
+    - "platform/tests/rag_eval_platform/test_publication_recovery.py::test_interrupted_release_pins_its_original_parent_after_another_publication[True]"
+    - "platform/tests/rag_eval_platform/test_publication_recovery.py::test_one_publication_reads_each_immutable_revision_once"
+    - "platform/tests/rag_eval_platform/test_publication_recovery.py::test_aborted_first_gold_cannot_block_an_unrelated_approved_release"
+    - "platform/tests/rag_eval_platform/test_publication_selection.py::test_publish_requires_confirmed_members_even_when_all_are_current"
+    - "platform/tests/rag_eval_platform/test_unified_evaluation_v2.py::test_unified_scorer_identity_covers_shared_interval_rules"
+    - "platform/tests/rag_eval_platform/test_authoring_ledger.py::test_ledger_read_in_another_workspace_cannot_redirect_audit_events"
+    - "platform/tests/rag_eval_platform/test_authoring_quality_gate.py::test_current_editor_requires_a_different_reviewer_to_approve"
+    - "platform/tests/rag_eval_platform/test_authoring_quality_gate.py::test_question_and_gold_keep_their_own_editors_across_independent_revisions"
+    - "platform/tests/rag_eval_platform/test_authoring_quality_gate.py::test_continuing_ones_own_edit_is_a_revision_and_never_an_independent_review"
+    - "platform/tests/rag_eval_platform/test_authoring_quality_gate.py::test_resolving_an_edited_draft_keeps_its_editor_on_the_proposed_case"
+    - "platform/tests/rag_eval_platform/test_authoring_quality_gate.py::test_resubmitting_the_same_answer_cannot_erase_the_gold_editor"
+    - "platform/tests/rag_eval_platform/test_authoring_transport.py::test_remote_generation_and_health_use_the_same_bound_origin[/v1]"
+    - "platform/tests/rag_eval_platform/test_authoring_transport.py::test_remote_generation_and_health_use_the_same_bound_origin[/v1/models]"
+    - "platform/tests/rag_eval_platform/test_authoring_transport.py::test_remote_generation_and_health_use_the_same_bound_origin[/v1/chat/completions]"
+    - "platform/tests/rag_eval_platform/test_authoring_transport.py::test_remote_generation_and_health_use_the_same_bound_origin[/v1/completions/]"
+    - "platform/tests/rag_eval_platform/test_authoring_transport.py::test_remote_auth_failure_is_explicit_without_rule_fallback[generate]"
+    - "platform/tests/rag_eval_platform/test_authoring_transport.py::test_remote_auth_failure_is_explicit_without_rule_fallback[generate-proposal]"
+    - "platform/tests/rag_eval_platform/test_authoring_transport.py::test_remote_auth_failure_is_explicit_without_rule_fallback[resolve/generate]"
+    - "platform/tests/rag_eval_platform/test_authoring_transport.py::test_outdated_candidate_is_rejected_before_model_io"
+    - "platform/tests/rag_eval_platform/test_authoring_transport.py::test_provider_reply_cannot_overwrite_a_newer_resolution"
+    - "platform/tests/rag_eval_platform/test_authoring_transport.py::test_missing_key_cannot_switch_the_request_to_an_environment_gateway"
+    - "platform/tests/rag_eval_platform/test_authoring_transport.py::test_dedicated_gateway_is_not_advertised_as_chat_and_requires_consent"
+    - "platform/tests/rag_eval_platform/test_authoring_transport.py::test_local_unavailability_records_rule_source_and_original_http_failure"
+    - "platform/tests/rag_eval_platform/test_authoring_transport.py::test_remote_discovery_honors_the_requested_timeout"
+    - "platform/tests/rag_eval_platform/test_authoring_transport.py::test_question_reply_cannot_create_a_candidate_after_archive"
+    - "platform/tests/rag_eval_platform/test_authoring_transport.py::test_quality_result_requires_the_same_subject_and_peer_revisions[None]"
+    - "platform/tests/rag_eval_platform/test_authoring_transport.py::test_quality_result_requires_the_same_subject_and_peer_revisions[subject]"
+    - "platform/tests/rag_eval_platform/test_authoring_transport.py::test_quality_result_requires_the_same_subject_and_peer_revisions[peer]"
+    - "platform/tests/rag_eval_platform/test_authoring_transport.py::test_quality_batch_reads_gold_and_targets_once_for_the_cohort"
+    - "platform/tests/rag_eval_platform/test_authoring_transport.py::test_quality_job_excludes_candidates_of_superseded_targets"
+    - "platform/tests/rag_eval_platform/test_contracts.py::test_worker_and_plan_json_digests_preserve_existing_receipts"
+    - "platform/tests/rag_eval_platform/test_draft_preview.py::test_preview_identifies_the_saved_draft_even_when_another_page_saves_first"
+    - "platform/tests/rag_eval_platform/test_draft_preview.py::test_first_submission_must_match_exact_preview_after_another_page_edited"
+    - "platform/tests/rag_eval_platform/test_draft_preview.py::test_old_unversioned_submission_cannot_queue_an_unseen_revision"
+    - "platform/tests/rag_eval_platform/test_draft_preview.py::test_retesting_the_same_connection_invalidates_an_outstanding_preview"
+    - "platform/tests/rag_eval_platform/test_draft_preview.py::test_reloading_a_finalized_draft_recovers_cancelled_job_after_configuration_drift"
+    - "platform/tests/rag_eval_platform/test_draft_preview.py::test_idempotency_requires_the_original_queue_choice_and_preview[True]"
+    - "platform/tests/rag_eval_platform/test_draft_preview.py::test_idempotency_requires_the_original_queue_choice_and_preview[False]"
+    - "platform/tests/rag_eval_platform/test_draft_preview.py::test_server_requires_confirmation_of_the_previewed_remote_role_before_dispatch[generation-openai_compatible]"
+    - "platform/tests/rag_eval_platform/test_draft_preview.py::test_server_requires_confirmation_of_the_previewed_remote_role_before_dispatch[embedding-openai_compatible]"
+    - "platform/tests/rag_eval_platform/test_draft_preview.py::test_server_requires_confirmation_of_the_previewed_remote_role_before_dispatch[embedding-ollama]"
+    - "platform/tests/rag_eval_platform/test_draft_preview.py::test_remote_system_routes_require_confirmation_without_a_catalogue_override[direct_service]"
+    - "platform/tests/rag_eval_platform/test_draft_preview.py::test_remote_system_routes_require_confirmation_without_a_catalogue_override[managed_worker]"
+    - "platform/tests/rag_eval_platform/test_draft_preview.py::test_draft_cannot_override_the_host_covered_by_the_server_model_route"
+    - "platform/tests/rag_eval_platform/test_draft_preview.py::test_interrupted_submission_recovers_only_the_original_approved_run[False]"
+    - "platform/tests/rag_eval_platform/test_draft_preview.py::test_interrupted_submission_recovers_only_the_original_approved_run[True]"
+    - "platform/tests/rag_eval_platform/test_draft_preview.py::test_other_api_cannot_replace_inputs_between_preview_validation_and_submission[draft]"
+    - "platform/tests/rag_eval_platform/test_draft_preview.py::test_other_api_cannot_replace_inputs_between_preview_validation_and_submission[connection]"
+    - "platform/tests/rag_eval_platform/test_draft_preview.py::test_replay_rejects_a_job_with_a_different_frozen_plan"
+    - "platform/tests/rag_eval_platform/test_history_reads.py::test_active_job_poll_reads_only_current_jobs_across_instances"
+    - "platform/tests/rag_eval_platform/test_history_reads.py::test_idle_scheduler_does_not_read_completed_jobs_and_sees_a_new_queue"
+    - "platform/tests/rag_eval_platform/test_history_reads.py::test_job_history_pages_read_only_requested_records_and_survive_newer_insertions"
+    - "platform/tests/rag_eval_platform/test_history_reads.py::test_run_pages_order_ties_and_read_each_record_and_shared_plan_once"
+    - "platform/tests/rag_eval_platform/test_history_reads.py::test_blocked_artifact_io_does_not_stop_health_checks[report]"
+    - "platform/tests/rag_eval_platform/test_history_reads.py::test_blocked_artifact_io_does_not_stop_health_checks[comparison]"
+    - "platform/tests/rag_eval_platform/test_history_reads.py::test_case_reads_each_member_once_and_rechecks_same_size_edits"
+    - "platform/tests/rag_eval_platform/test_history_reads.py::test_report_renders_the_verified_snapshot_and_rejects_substituted_members"
+    - "platform/tests/rag_eval_platform/test_history_reads.py::test_comparison_reuses_each_verified_run_for_both_decision_and_display"
+    - "platform/tests/rag_eval_platform/test_history_reads.py::test_first_page_rebuilds_missing_index_once_from_the_record_files"
+    - "platform/tests/rag_eval_platform/test_history_reads.py::test_history_rejects_replacing_a_member_with_an_external_link"
+    - "platform/tests/rag_eval_platform/test_history_reads.py::test_full_artifact_verification_checks_one_consistent_read_per_member"
+    - "platform/tests/rag_eval_platform/test_job_publication.py::test_cancel_after_atomic_publication_recovers_verified_completion"
+    - "platform/tests/rag_eval_platform/test_job_publication.py::test_cancellation_during_staging_prevents_publication"
+    - "platform/tests/rag_eval_platform/test_job_publication.py::test_restart_finishes_published_artifact_without_a_worker[publication]"
+    - "platform/tests/rag_eval_platform/test_job_publication.py::test_restart_finishes_published_artifact_without_a_worker[completion]"
+    - "platform/tests/rag_eval_platform/test_job_publication.py::test_acknowledgement_error_after_install_cannot_fail_a_valid_publication"
+    - "platform/tests/rag_eval_platform/test_job_publication.py::test_recovery_isolates_a_corrupt_publication_and_keeps_the_supervisor_available"
+    - "platform/tests/rag_eval_platform/test_job_publication.py::test_another_api_instance_cannot_cancel_inside_the_commit"
+    - "platform/tests/rag_eval_platform/test_job_publication.py::test_lost_job_acknowledgement_notifies_once_after_verification"
+    - "platform/tests/rag_eval_platform/test_job_publication.py::test_restart_converges_a_prepublication_cancellation[cancel_requested]"
+    - "platform/tests/rag_eval_platform/test_job_publication.py::test_restart_converges_a_prepublication_cancellation[run_cancelled]"
+    - "platform/tests/rag_eval_platform/test_job_publication.py::test_run_is_recoverable_even_when_the_worker_has_no_host_pid"
+    - "platform/tests/rag_eval_platform/test_job_publication.py::test_a_verified_artifact_from_another_run_cannot_repair_this_job"
+    - "platform/tests/rag_eval_platform/test_public_release.py::test_catalog_and_rebuild_read_public_evidence_without_loading_the_importer"
+    - "platform/tests/rag_eval_platform/test_publication_recovery.py::test_approval_replay_restores_review_and_membership_once[approved]"
+    - "platform/tests/rag_eval_platform/test_publication_recovery.py::test_approval_replay_restores_review_and_membership_once[approvals]"
+    - "platform/tests/rag_eval_platform/test_publication_recovery.py::test_approval_replay_restores_review_and_membership_once[reviews]"
+    - "platform/tests/rag_eval_platform/test_publication_recovery.py::test_approval_replay_restores_review_and_membership_once[events]"
+    - "platform/tests/rag_eval_platform/test_publication_recovery.py::test_approval_replay_restores_review_and_membership_once[candidates]"
+    - "platform/tests/rag_eval_platform/test_publication_recovery.py::test_publish_replay_has_one_release_and_no_self_parent"
+    - "platform/tests/rag_eval_platform/test_publication_recovery.py::test_publication_rejects_a_changed_selection_after_snapshot_fault"
+    - "platform/tests/rag_eval_platform/test_publication_recovery.py::test_frozen_version_rejects_changed_inputs_before_another_snapshot[changed0]"
+    - "platform/tests/rag_eval_platform/test_publication_recovery.py::test_frozen_version_rejects_changed_inputs_before_another_snapshot[changed1]"
+    - "platform/tests/rag_eval_platform/test_publication_recovery.py::test_frozen_version_rejects_changed_inputs_before_another_snapshot[changed2]"
+    - "platform/tests/rag_eval_platform/test_publication_recovery.py::test_frozen_version_rejects_changed_inputs_before_another_snapshot[changed3]"
+    - "platform/tests/rag_eval_platform/test_publication_recovery.py::test_retry_after_freeze_snapshot_catalog_or_response_loss[canonical-snapshots]"
+    - "platform/tests/rag_eval_platform/test_publication_recovery.py::test_retry_after_freeze_snapshot_catalog_or_response_loss[source-snapshots]"
+    - "platform/tests/rag_eval_platform/test_publication_recovery.py::test_retry_after_freeze_snapshot_catalog_or_response_loss[payload-snapshots]"
+    - "platform/tests/rag_eval_platform/test_publication_recovery.py::test_retry_after_freeze_snapshot_catalog_or_response_loss[catalog]"
+    - "platform/tests/rag_eval_platform/test_publication_recovery.py::test_retry_after_freeze_snapshot_catalog_or_response_loss[catalog_committed]"
+    - "platform/tests/rag_eval_platform/test_publication_recovery.py::test_retry_after_freeze_snapshot_catalog_or_response_loss[workspace]"
+    - "platform/tests/rag_eval_platform/test_publication_recovery.py::test_retry_after_freeze_snapshot_catalog_or_response_loss[response]"
+    - "platform/tests/rag_eval_platform/test_publication_recovery.py::test_publication_verifies_staged_source_before_install"
+    - "platform/tests/rag_eval_platform/test_publication_recovery.py::test_committed_replay_checks_originals_without_rewriting_snapshots"
+    - "platform/tests/rag_eval_platform/test_publication_recovery.py::test_hard_exit_at_catalog_boundary_recovers_only_its_own_files[False]"
+    - "platform/tests/rag_eval_platform/test_publication_recovery.py::test_hard_exit_at_catalog_boundary_recovers_only_its_own_files[True]"
+    - "platform/tests/rag_eval_platform/test_publication_recovery.py::test_published_archive_listing_and_deletion_leave_release_intact[False]"
+    - "platform/tests/rag_eval_platform/test_publication_recovery.py::test_published_archive_listing_and_deletion_leave_release_intact[True]"
+    - "platform/tests/rag_eval_platform/test_publication_selection.py::test_superseded_approval_requires_an_explicit_verified_selection"
+    - "platform/tests/rag_eval_platform/test_publication_selection.py::test_confirmed_selection_binds_the_approval_set_across_interrupted_publication"
+    - "platform/tests/rag_eval_platform/test_publication_selection.py::test_excluding_superseded_cases_keeps_earlier_frozen_release_and_pins"
+    - "platform/tests/rag_eval_platform/test_publication_selection.py::test_approval_selection_refuses_partial_unknown_empty_or_duplicate_requests"
+    - "platform/tests/rag_eval_platform/test_system_routing_and_readiness.py::test_stale_submission_does_not_probe_a_new_worker_target"
+    - "platform/tests/rag_eval_platform/test_system_routing_and_readiness.py::test_edit_during_worker_probe_wins_and_requires_another_preview"
+    - "platform/tests/rag_eval_platform/test_target_commits.py::test_accepted_correction_survives_discovery_final_save"
+    - "platform/tests/rag_eval_platform/test_target_commits.py::test_initial_rule_snapshot_and_correction_from_another_service_serialize"
+    - "platform/tests/rag_eval_platform/test_target_commits.py::test_recreating_manual_target_cannot_restart_its_revision_history"
+    - "platform/tests/rag_eval_platform/test_target_commits.py::test_discovery_rejects_an_existing_id_without_a_matching_revision"
+    - "platform/tests/rag_eval_platform/test_target_commits.py::test_reassessment_detects_a_newer_decision_before_replacing_snapshot"
+    - "platform/tests/rag_eval_platform/test_target_commits.py::test_target_review_and_concurrent_correction_both_survive[False]"
+    - "platform/tests/rag_eval_platform/test_target_commits.py::test_target_review_and_concurrent_correction_both_survive[True]"
+    - "platform/tests/rag_eval_platform/test_target_commits.py::test_synchronous_analysis_cannot_reopen_an_archived_workspace[False]"
+    - "platform/tests/rag_eval_platform/test_target_commits.py::test_synchronous_analysis_cannot_reopen_an_archived_workspace[True]"
+    - "platform/tests/rag_eval_platform/test_unified_evaluation_v2.py::test_disjoint_gold_ranges_at_the_same_coordinate_count_both_halves[first]"
+    - "platform/tests/rag_eval_platform/test_unified_evaluation_v2.py::test_disjoint_gold_ranges_at_the_same_coordinate_count_both_halves[second]"
+    - "platform/tests/rag_eval_platform/test_unified_evaluation_v2.py::test_overlapping_and_touching_ranges_count_their_union_once"
+    - "platform/tests/rag_eval_platform/test_unified_evaluation_v2.py::test_unsupported_gold_alignment_invalidates_a_missing_claim"
+    - "platform/tests/rag_eval_platform/test_formal_reassessment.py::test_refresh_rebinds_obsolete_alternative_ids"
+    - "platform/tests/rag_eval_platform/test_formal_reassessment.py::test_reassess_approved_revision[case-clean]"
+    - "platform/tests/rag_eval_platform/test_formal_reassessment.py::test_reassess_approved_revision[case-leak]"
+    - "platform/tests/rag_eval_platform/test_formal_reassessment.py::test_reassess_approved_revision[gold-clean]"
+    - "platform/tests/rag_eval_platform/test_formal_reassessment.py::test_reassess_approved_revision[gold-leak]"
+    - "platform/tests/rag_eval_platform/test_formal_reassessment.py::test_reassess_approved_revision[successor-clean]"
+    - "platform/tests/rag_eval_platform/test_formal_reassessment.py::test_reassess_approved_revision[successor-leak]"
+    - "platform/tests/rag_eval_platform/test_managed_probe.py::test_explicit_health_refresh_does_not_overwrite_startup_observation"
+    - "platform/tests/rag_eval_platform/test_managed_probe.py::test_probe_reuses_only_the_current_launch_readiness"
+    - "platform/tests/rag_eval_platform/test_managed_probe.py::test_probe_stops_worker_after_readiness_timeout"
+    - "platform/tests/rag_eval_platform/test_answer_disclosure.py::test_approval_rechecks_an_existing_candidate_against_current_policy[clean]"
+    - "platform/tests/rag_eval_platform/test_answer_disclosure.py::test_approval_rechecks_an_existing_candidate_against_current_policy[leak]"
+    - "platform/tests/rag_eval_platform/test_answer_disclosure.py::test_approval_rejects_divergent_formal_payload[case]"
+    - "platform/tests/rag_eval_platform/test_answer_disclosure.py::test_approval_rejects_divergent_formal_payload[gold]"
+    - "platform/tests/rag_eval_platform/test_answer_disclosure.py::test_leakage_gates_follow_the_key_and_aliases_on_each_revision[True-\\uff10.\\uff10\\uff11\\uff17  BiLLiON   USD]"
+    - "platform/tests/rag_eval_platform/test_answer_disclosure.py::test_text_alias_is_rechecked_on_edit[\\u6b63\\u786e\\u7b54\\u6848\\uff1a\\u301042\\u3011\\u3002-42]"
+    - "platform/tests/rag_eval_platform/test_claim_context.py::test_segment_and_total_must_match_in_both_positions[operating expenses of Segment A-Segment A-Segment B]"
+    - "platform/tests/rag_eval_platform/test_claim_context.py::test_question_courtesy_does_not_modify_the_financial_metric[]"
+    - "platform/tests/rag_eval_platform/test_claim_context.py::test_pure_citations_leave_answers_refusals_and_denominators_unchanged[]"
+    - "platform/tests/rag_eval_platform/test_claim_context.py::test_on_topic_and_complete_refusals_only[The paper is silent on the manufacturer.-correct]"
+    - "platform/tests/rag_eval_platform/test_claim_context.py::test_a_bracketed_identifier_can_be_the_entire_answer[[1]-correct]"
+    - "platform/tests/rag_eval_platform/test_claim_context.py::test_cited_and_negated_labels_are_not_positive_assertions[The answer is not Unanswerable. [1]]"
+    - "platform/tests/rag_eval_platform/test_claim_context.py::test_mixed_script_scope_does_not_require_spaces_around_de[-Segment A]"
+    - "platform/tests/rag_eval_platform/test_claim_context.py::test_incomplete_metric_scope_cannot_receive_full_credit[marketing and sales operating expenses-sales operating expenses]"
+    - "platform/tests/rag_eval_platform/test_claim_context.py::test_movement_is_not_the_end_of_the_metric_scope[for Retail-Total-needs_review]"
+    - "platform/tests/rag_eval_platform/test_claim_context.py::test_rate_of_a_metric_is_not_the_underlying_metric[\\u8425\\u6536\\u7387]"
+    - "platform/tests/rag_eval_platform/test_claim_context.py::test_explicit_refusals_about_an_answerable_target_remain_in_denominator[The article says nothing about the testing location.]"
+    - "platform/tests/rag_eval_platform/test_contact_identity.py::test_removing_a_quoted_appendix_cannot_reseal_the_exposed_paper[finance]"
+    - "platform/tests/rag_eval_platform/test_contact_identity.py::test_contact_follows_independent_identity_after_review_and_restart[source-id]"
+    - "platform/tests/rag_eval_platform/test_contact_identity.py::test_near_duplicate_contact_survives_an_edited_or_removed_quotation[edited-reflow-tatqa]"
+    - "platform/tests/rag_eval_platform/test_contact_identity.py::test_document_overlap_keeps_its_identity_even_without_a_clear_line_cut"
+    - "platform/tests/rag_eval_platform/test_contact_identity.py::test_shared_phrase_preserves_the_independent_abstract_across_quote_edits[A short study of sediment quality surveyed new wetlands near the docks.-True]"
+    - "platform/tests/rag_eval_platform/test_contact_identity.py::test_later_quotation_report_retains_a_new_alias_of_the_exposed_source[dev-qasper]"
+    - "platform/tests/rag_eval_platform/test_contact_identity.py::test_replaying_a_pending_batch_keeps_the_original_review_set[1]"
+    - "platform/tests/rag_eval_platform/test_contact_identity.py::test_contact_with_the_source_and_a_second_original_is_atomic[abstract]"
+    - "platform/tests/rag_eval_platform/test_contact_identity.py::test_dismissed_alias_does_not_reappear_under_a_projected_digest"
+    - "platform/tests/rag_eval_platform/test_formula_groups.py::test_script_binding_is_checked_in_both_directions_after_release[False-x_{12}-x_12-x _ { 1 2 }]"
+    - "platform/tests/rag_eval_platform/test_formula_groups.py::test_single_token_braces_and_spacing_are_presentation_only[1-_]"
+    - "platform/tests/rag_eval_platform/test_formula_groups.py::test_explicit_scalar_products_keep_their_script_groups[x_{12}\\xd7y]"
+    - "platform/tests/rag_eval_platform/test_generation_receipts.py::test_generation_evidence_after_restart[compact]"
+    - "platform/tests/rag_eval_platform/test_generation_receipts.py::test_additional_index_generation_after_restart[AB-observation0-None]"
+    - "platform/tests/rag_eval_platform/test_generation_receipts.py::test_invalid_frozen_generation_never_pins_a_worker[override0]"
+    - "platform/tests/rag_eval_platform/test_generation_receipts.py::test_malformed_generation_is_not_a_matching_receipt[override0]"
+    - "platform/tests/rag_eval_platform/test_generation_receipts.py::test_optional_index_generation_must_agree_with_preparation"
+    - "platform/tests/rag_eval_platform/test_generation_receipts.py::test_absent_generation_digest_is_missing_even_with_matching_other_controls"
+    - "platform/tests/rag_eval_platform/test_generation_receipts.py::test_conflicting_query_cannot_override_prepared_sampling[option0]"
+    - "platform/tests/rag_eval_platform/test_public_batch.py::test_formal_error_does_not_publish_a_prefix_or_touch_prior_imports[False-1]"
+    - "platform/tests/rag_eval_platform/test_public_batch.py::test_rejected_preview_digest_leaves_no_private_artifacts"
+    - "platform/tests/rag_eval_platform/test_public_batch.py::test_concurrent_reimports_share_one_complete_receipt"
+    - "platform/tests/rag_eval_platform/test_public_batch.py::test_failed_install_preserves_existing_versions_and_no_unreceipted_entries"
+    - "platform/tests/rag_eval_platform/test_public_batch.py::test_reimport_never_republishes_a_removed_version"
+    - "platform/tests/rag_eval_platform/test_review_progress.py::test_polling_uses_neither_a_case_scan_nor_a_decision_as_a_score"
+    - "platform/tests/rag_eval_platform/test_review_progress.py::test_two_decisions_with_identical_directory_timestamps_are_distinguishable"
+    - "platform/tests/rag_eval_platform/test_review_transport.py::test_nonlocal_ollama_is_never_a_local_review_binding[/api/v1/runs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/semantic-reviews/answer-correctness-/semantic-review-semantic_review_coordinator]"
+    - "platform/tests/rag_eval_platform/test_review_transport.py::test_queued_review_rechecks_the_actual_endpoint[/api/v1/runs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/semantic-reviews/answer-support-/semantic-answer-support-review-semantic_support_review_coordinator]"
+    - "platform/tests/rag_eval_platform/test_review_transport.py::test_remote_single_case_requires_an_explicit_boolean[/api/v1/runs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/semantic-reviews/answer-correctness-/semantic-review-semantic_review_coordinator]"
+    - "platform/tests/rag_eval_platform/test_semantic_batches.py::test_invalid_proposal_is_terminal_and_preserves_human_review[bad6-reason-/api/v1/runs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/semantic-reviews/answer-correctness-correctness-/review-correct]"
+    - "platform/tests/rag_eval_platform/test_semantic_batches.py::test_early_request_does_not_block_automatic_post_run_review"
+    - "platform/tests/rag_eval_platform/test_semantic_batches.py::test_only_explicit_retry_requeues_a_failed_proposal[/api/v1/runs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/semantic-reviews/answer-correctness]"
+    - "platform/tests/rag_eval_platform/test_semantic_batches.py::test_partial_failure_retries_only_the_unresolved_case"
+    - "platform/tests/rag_eval_platform/test_semantic_batches.py::test_shared_services_deduplicate_and_cancel_inflight_review[False]"
+    - "platform/tests/rag_eval_platform/test_semantic_batches.py::test_owner_exit_and_recovery_are_visible_across_processes[never-False]"
+    - "platform/tests/rag_eval_platform/test_semantic_batches.py::test_restart_continues_unstarted_work_but_ambiguous_call_needs_opt_in"
+    - "platform/tests/rag_eval_platform/test_semantic_batches.py::test_worker_finishing_mid_read_cannot_pair_old_verdict_with_terminal_status[True]"
+    - "platform/tests/rag_eval_platform/test_semantic_batches.py::test_concurrent_retries_claim_once_while_a_human_can_still_adjudicate"
+    - "platform/tests/rag_eval_platform/test_semantic_batches.py::test_simultaneous_fast_failures_need_a_fresh_persisted_retry_id[/api/v1/runs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/semantic-reviews/answer-correctness-correctness-semantic_review_coordinator]"
+    - "platform/tests/rag_eval_platform/test_semantic_batches.py::test_delayed_cancel_cannot_cancel_a_newer_batch[/api/v1/runs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/semantic-reviews/answer-support-answer_support-semantic_support_review_coordinator]"
+    - "platform/tests/rag_eval_platform/test_semantic_batches.py::test_unavailable_binding_does_not_erase_the_explicit_retry_requirement"
+    - "platform/tests/rag_eval_platform/test_source_dimensions.py::test_conflicting_exception_cannot_supply_a_published_amount[USD thousands-corner]"
+    - "platform/tests/rag_eval_platform/test_source_dimensions.py::test_each_operand_uses_its_own_row_exception[True-USD millions except for operating expenses in thousands]"
+    - "platform/tests/rag_eval_platform/test_source_dimensions.py::test_one_column_exception_does_not_change_other_operands[False]"
+    - "platform/tests/rag_eval_platform/test_source_dimensions.py::test_scaled_count_does_not_supply_a_unit_cardinality[True-1/0-Customer count (millions)]"
+    - "platform/tests/rag_eval_platform/test_source_dimensions.py::test_counting_rows_does_not_count_millions_of_customers"
+    - "platform/tests/rag_eval_platform/test_source_dimensions.py::test_a_count_explicitly_exempt_from_scaling_still_uses_objects"
+    - "platform/tests/rag_eval_platform/test_source_dimensions.py::test_scale_in_title_can_be_followed_by_the_counted_subject[Millions of customers]"
+    - "platform/tests/rag_eval_platform/test_source_dimensions.py::test_count_unit_metadata_can_name_a_class_or_an_exempt_metric[Class B customers]"
+    - "platform/tests/rag_eval_platform/test_support_eligibility.py::test_no_effective_support_without_auditable_final_context[unobserved-context_unobserved]"
+    - "platform/tests/rag_eval_platform/test_support_eligibility.py::test_complete_recorded_body_enables_both_support_paths[supported-1.0]"
+    - "platform/tests/rag_eval_platform/test_support_eligibility.py::test_no_effective_support_without_auditable_final_context[empty-context_empty]"
+    - "platform/tests/rag_eval_platform/test_support_eligibility.py::test_no_effective_support_without_auditable_final_context[hash_only-context_content_missing]"
+    - "platform/tests/rag_eval_platform/test_support_eligibility.py::test_no_effective_support_without_auditable_final_context[partial-context_incomplete]"
+    - "platform/tests/rag_eval_platform/test_answer_claims.py::test_refusal_is_scoped_to_the_missing_fact[The paper never states the manufacturer.-correct]"
+    - "platform/tests/rag_eval_platform/test_answer_claims.py::test_numeric_citations_cannot_hide_competing_claims[(Source: Table 1). Correction: 17 million EUR.]"
+    - "platform/tests/rag_eval_platform/test_answer_claims.py::test_numeric_citations_cannot_supply_a_missing_or_wrong_answer"
+    - "platform/tests/rag_eval_platform/test_exposure_paths.py::test_cross_family_exposure_survives_each_review_step[four-link-one-two]"
+    - "platform/tests/rag_eval_platform/test_exposure_paths.py::test_false_links_release_the_prior_suite_but_not_the_exposure[bridge]"
+    - "platform/tests/rag_eval_platform/test_exposure_paths.py::test_registered_source_reports_a_second_family[dev-renamed-pending-two]"
+    - "platform/tests/rag_eval_platform/test_exposure_paths.py::test_registered_source_keeps_its_uncontested_alias[confirmed]"
+    - "platform/tests/rag_eval_platform/test_family_isolation.py::test_dismissing_contact_with_one_sealed_family_keeps_the_exposed_document[frozen-alias]"
+    - "platform/tests/rag_eval_platform/test_family_isolation.py::test_separate_link_observed_while_contact_is_pending_needs_its_own_review"
+    - "platform/tests/rag_eval_platform/test_registry_restore.py::test_matched_registry_pair_must_cover_existing_plan_batches[older]"
+    - "platform/tests/rag_eval_platform/test_registry_restore.py::test_matched_registry_pair_must_cover_published_development[older]"
+    - "platform/tests/rag_eval_platform/test_answer_claims.py::test_refusal_is_scoped_to_the_missing_fact[The paper makes no mention of the manufacturer.-correct]"
+    - "platform/tests/rag_eval_platform/test_answer_claims.py::test_citations_negation_and_competing_claims_require_review[Reedbank Basin (Source: Table 1). Correction: Canada.]"
+    - "platform/tests/rag_eval_platform/test_answer_claims.py::test_scalar_equations_survive_authoring_and_publication[\\u77e9\\u5f62\\u9762\\u79ef-A=3\\xd74-equivalents0]"
+    - "platform/tests/rag_eval_platform/test_financial_release_claims.py::test_rounded_confirmation_cannot_change_the_currency[0.014 billion Swiss francs-False]"
+    - "platform/tests/rag_eval_platform/test_financial_release_claims.py::test_scope_qualifiers_are_part_of_the_requested_metric[adjusted operating expenses-operating expenses]"
+    - "platform/tests/rag_eval_platform/test_family_isolation.py::test_reported_bridge_keeps_its_own_exposure_without_its_aliases[initial-confirmed]"
+    - "platform/tests/rag_eval_platform/test_review_eligibility.py::test_ineligible_responses_never_acquire_an_effective_review[zero-width]"
+    - "platform/tests/rag_eval_platform/test_strict_execution.py::test_query_contrast_keeps_actual_adapter_controls_after_restart[mode-both]"
+    - "platform/tests/rag_eval_platform/test_strict_execution.py::test_query_contrast_keeps_actual_adapter_controls_after_restart[generation-missing]"
+    - "platform/tests/rag_eval_platform/test_policy_value_types.py::test_lightrag_sampling_must_reach_the_query_model[openai-False-False]"
+    - "platform/tests/rag_eval_platform/test_policy_value_types.py::test_lightrag_sampling_must_reach_the_query_model[openai-True-True]"
+    - "platform/tests/rag_eval_platform/test_policy_value_types.py::test_lightrag_treatment_requires_a_changed_native_setting[case]"
+    - "platform/tests/rag_eval_platform/test_policy_value_types.py::test_lightrag_treatment_requires_a_changed_native_setting[profile]"
+    - "platform/tests/rag_eval_platform/test_answer_claims.py::test_targeted_refusals_and_positive_set_control"
+    - "platform/tests/rag_eval_platform/test_answer_claims.py::test_reopening_a_v17_citation_false_positive_preserves_the_original_judgment"
+    - "platform/tests/rag_eval_platform/test_answer_claims.py::test_plain_affirmative_answers_with_optional_sources[The correct answer is Reedbank Basin.]"
+    - "platform/tests/rag_eval_platform/test_answer_claims.py::test_vector_operator_survives_authoring_and_publication[cross-\\\\vec{r}\\\\times\\\\vec{F}-\\\\vec{r}\\\\cdot\\\\vec{F}]"
+    - "platform/tests/rag_eval_platform/test_answer_claims.py::test_citations_negation_and_competing_claims_require_review[The answer is Canada.\\nSource: Reedbank Basin.]"
+    - "platform/tests/rag_eval_platform/test_financial_release_claims.py::test_operating_scope_survives_publication_and_scoring[operating expenses]"
+    - "platform/tests/rag_eval_platform/test_financial_release_claims.py::test_yuan_scale_is_bound_once_across_heading_cell_and_annotation"
+    - "platform/tests/rag_eval_platform/test_financial_release_claims.py::test_amount_question_recognizes_units_without_a_fixed_sentence_ending[14 rupees-What were cash reserves in millions of USD?]"
+    - "platform/tests/rag_eval_platform/test_financial_release_claims.py::test_count_aliases_require_a_complete_noun_phrase[1-employees-does Evergrove employ-labels0]"
+    - "platform/tests/rag_eval_platform/test_financial_release_claims.py::test_shared_currency_symbol_uses_the_entire_frozen_gold_group[million \\xa5-17 million CNY-aliases0-CNY]"
+    - "platform/tests/rag_eval_platform/test_family_isolation.py::test_rejected_reports_still_record_independent_development_exposure[already-disputed]"
+    - "platform/tests/rag_eval_platform/test_family_isolation.py::test_only_connecting_witnesses_are_disputed[2-True]"
+    - "platform/tests/rag_eval_platform/test_family_isolation.py::test_custody_history_and_checkpoint_must_be_restored_together"
+    - "platform/tests/rag_eval_platform/test_managed_inference.py::test_resample_protocol_ceiling_matches_published_contract"
+    - "platform/tests/rag_eval_platform/test_review_concurrency.py::test_late_model_proposal_conflicts_without_overwriting_human"
+    - "platform/tests/rag_eval_platform/test_review_concurrency.py::test_separate_processes_append_distinct_revisions"
+    - "platform/tests/rag_eval_platform/test_review_concurrency.py::test_next_writer_recovers_after_process_exit[False]"
+    - "platform/tests/rag_eval_platform/test_review_concurrency.py::test_next_writer_recovers_after_process_exit[True]"
+    - "platform/tests/rag_eval_platform/test_review_concurrency.py::test_failed_publication_releases_ledger_and_preserves_revision"
+    - "platform/tests/rag_eval_platform/test_review_concurrency.py::test_concurrent_review_receipts_survive_restart[/review-answer_correctness-correctness-verdicts0-8]"
+    - "platform/tests/rag_eval_platform/test_review_eligibility.py::test_complete_pending_answer_is_reviewable_and_prior_freeze_is_immutable"
+    - "platform/tests/rag_eval_platform/test_review_eligibility.py::test_ineligible_responses_never_acquire_an_effective_review[timeout]"
+    - "platform/tests/rag_eval_platform/test_strict_execution.py::test_query_issue_survives_publication_without_erasing_measured_result[conflict]"
+    - "platform/tests/rag_eval_platform/test_strict_execution.py::test_query_contrast_keeps_actual_adapter_controls_after_restart[context-both]"
+    - "platform/tests/rag_eval_platform/test_strict_execution.py::test_only_version_can_change_across_managed_hybrid_builds[same-controls]"
+    - "platform/tests/rag_eval_platform/test_strict_execution.py::test_only_version_can_change_across_managed_hybrid_builds[bm25-candidate]"
+    - "platform/tests/rag_eval_platform/test_strict_execution.py::test_only_version_can_change_across_managed_hybrid_builds[bm25-both]"
+    - "platform/tests/rag_eval_platform/test_strict_execution.py::test_only_version_can_change_across_managed_hybrid_builds[tokenizer-both]"
+    - "platform/tests/rag_eval_platform/test_strict_execution.py::test_only_version_can_change_across_managed_hybrid_builds[chunk-size]"
+    - "platform/tests/rag_eval_platform/test_strict_execution.py::test_only_version_can_change_across_managed_hybrid_builds[rrf-both]"
+    - "platform/tests/rag_eval_platform/test_strict_execution.py::test_only_version_can_change_across_managed_hybrid_builds[rerank-model]"
+    - "platform/tests/rag_eval_platform/test_strict_execution.py::test_only_version_can_change_across_managed_hybrid_builds[generation-both]"
+    - "platform/tests/rag_eval_platform/test_review_eligibility.py::test_model_review_requires_eligible_gold_or_observed_context[42 ms or 20 ms]"
+    - platform/tests/rag_eval_platform/test_answer_scope.py::test_release_to_initial_artifact_judgment[expense-increase-Operating expenses rose by 17 million USD.-pass]
+    - platform/tests/rag_eval_platform/test_answer_scope.py::test_release_to_initial_artifact_judgment[expense-increase-Operating expenses fell by 17 million USD.-fail]
+    - platform/tests/rag_eval_platform/test_answer_scope.py::test_release_to_initial_artifact_judgment[expense-increase-Revenue increased by 17 million USD.-fail]
+    - platform/tests/rag_eval_platform/test_answer_scope.py::test_release_to_initial_artifact_judgment[decline-Operating expenses decreased by $17 million.-pass]
+    - platform/tests/rag_eval_platform/test_answer_scope.py::test_release_to_initial_artifact_judgment[manufacturer-The paper does not identify the manufacturer.-pass]
+    - platform/tests/rag_eval_platform/test_answer_scope.py::test_release_to_initial_artifact_judgment[manufacturer-Acme Corporation manufactured the river gauges. The purchase date is not mentioned.-needs_review]
+    - platform/tests/rag_eval_platform/test_answer_scope.py::test_refusing_an_answerable_question_does_not_earn_credit
+    - platform/tests/rag_eval_platform/test_answer_scope.py::test_release_to_report_keeps_refusals_out_of_the_primary_endpoint[The paper does not identify the manufacturer.-options0-1]
+    - platform/tests/rag_eval_platform/test_answer_scope.py::test_release_to_report_keeps_refusals_out_of_the_primary_endpoint[Acme made the gauges. The purchase date is not mentioned.-options2-0]
+    - platform/tests/rag_eval_platform/test_answer_scope.py::test_release_to_report_keeps_refusals_out_of_the_primary_endpoint[None-options3-0]
+    - platform/tests/rag_eval_platform/test_answer_scope.py::test_binding_cannot_diverge_from_the_frozen_question
+    - platform/tests/rag_eval_platform/test_answer_scope.py::test_reopening_an_artifact_preserves_a_pre_v17_misclassification
+    - platform/tests/rag_eval_platform/test_batch_membership.py::test_batch_requires_distinct_known_manifests_and_a_bound_plan
+    - platform/tests/rag_eval_platform/test_batch_membership.py::test_every_chunk_rechecks_the_complete_study_across_domains
+    - platform/tests/rag_eval_platform/test_batch_membership.py::test_new_pending_link_invalidates_live_and_future_batch_memberships
+    - platform/tests/rag_eval_platform/test_batch_membership.py::test_one_history_one_matrix_two_worker_probes_and_every_pin
+    - platform/tests/rag_eval_platform/test_batch_membership.py::test_resolve_batch_requires_scoped_signature_and_complete_response
+    - platform/tests/rag_eval_platform/test_comparison_eligibility.py::test_late_family_review_changes_strict_eligibility_but_preserves_runs[confirmed]
+    - platform/tests/rag_eval_platform/test_comparison_eligibility.py::test_late_family_review_changes_strict_eligibility_but_preserves_runs[false_link]
+    - platform/tests/rag_eval_platform/test_excluded_family_links.py::test_damaged_source_does_not_recover_links_from_questions_or_gold[qasper]
+    - platform/tests/rag_eval_platform/test_excluded_family_links.py::test_damaged_source_does_not_recover_links_from_questions_or_gold[tatqa]
+    - platform/tests/rag_eval_platform/test_excluded_family_links.py::test_damaged_source_preserves_independent_overlap_evidence[abstract]
+    - platform/tests/rag_eval_platform/test_excluded_family_links.py::test_damaged_source_preserves_independent_overlap_evidence[columnar]
+    - platform/tests/rag_eval_platform/test_excluded_family_links.py::test_damaged_source_preserves_independent_overlap_evidence[paragraph]
+    - platform/tests/rag_eval_platform/test_excluded_family_links.py::test_damaged_source_preserves_independent_overlap_evidence[tatqa-text]
+    - platform/tests/rag_eval_platform/test_excluded_family_links.py::test_damaged_source_preserves_independent_overlap_evidence[tatqa-uid]
+    - platform/tests/rag_eval_platform/test_excluded_family_links.py::test_empty_import_retains_recoverable_links_across_sessions[damaged-title]
+    - platform/tests/rag_eval_platform/test_excluded_family_links.py::test_independent_rejection_does_not_erase_an_excluded_alias[other-conflict]
+    - platform/tests/rag_eval_platform/test_family_conflicts.py::test_managed_revalidation_and_new_plans_fail_closed_until_review
+    - platform/tests/rag_eval_platform/test_family_conflicts.py::test_concurrent_duplicate_incidents_and_conflicting_reviews_are_serialized
+    - platform/tests/rag_eval_platform/test_financial_projection.py::test_total_revenue_cannot_support_a_per_share_growth_question
+    - platform/tests/rag_eval_platform/test_financial_projection.py::test_verified_point_difference_round_trips_and_scores[basis points-(97 - 80) * 100-1700]
+    - platform/tests/rag_eval_platform/test_financial_semantics.py::test_scorer_digest_includes_currency_question_and_abstention_rules
+    - platform/tests/rag_eval_platform/test_financial_semantics.py::test_named_dollar_units_keep_their_currency_from_evidence_to_score
+    - platform/tests/rag_eval_platform/test_financial_projection.py::test_a_grouped_operand_is_not_a_scale_declaration
+    - platform/tests/rag_eval_platform/test_financial_projection.py::test_named_dollars_match_only_their_own_currency[CAD-Canadian dollars-USD-US dollars]
+    - platform/tests/rag_eval_platform/test_financial_projection.py::test_qualified_local_declaration_applies_to_the_operand[97 (in Canadian dollars)]
+    - platform/tests/rag_eval_platform/test_managed_reports.py::test_freeze_capacity_applies_to_new_batches_only
+    - platform/tests/rag_eval_platform/test_managed_reports.py::test_refusal_only_documents_are_outside_the_planned_endpoint[8]
+    - platform/tests/rag_eval_platform/test_managed_reports.py::test_inapplicable_domain_has_no_primary_denominator
+    - platform/tests/rag_eval_platform/test_managed_reports.py::test_mixed_questions_and_real_missing_verdict_remain_in_their_denominators
+    - platform/tests/rag_eval_platform/test_managed_reports.py::test_evidence_observability_does_not_predict_a_hit[0-missing-0]
+    - platform/tests/rag_eval_platform/test_managed_reports.py::test_unavailable_output_cannot_become_a_correct_refusal[failed-complete]
+    - platform/tests/rag_eval_platform/test_observed_policy.py::test_observed_default_cannot_replace_a_missing_preregistered_policy
+    - platform/tests/rag_eval_platform/test_observed_policy.py::test_confirmed_budgets_cannot_mask_a_different_executed_policy
+    - platform/tests/rag_eval_platform/test_observed_policy.py::test_managed_pair_rejects_conflicting_receipt_with_valid_digests[context_policy]
+    - platform/tests/rag_eval_platform/test_policy_value_types.py::test_plan_rechecks_typed_query_options_after_rebinding_experiment_digest
+    - platform/tests/rag_eval_platform/test_policy_value_types.py::test_prepare_cannot_erase_earlier_type_drift[nested-flag]
+    - platform/tests/rag_eval_platform/test_policy_value_types.py::test_hybrid_binding_must_change_the_reranking_algorithm[same-remote-protocol]
+    - platform/tests/rag_eval_platform/test_policy_value_types.py::test_query_options_are_compared_after_worker_defaults[explicit-default-prompt]
+    - platform/tests/rag_eval_platform/test_policy_value_types.py::test_whole_query_cannot_replace_a_specific_treatment[deterministic]
+    - platform/tests/rag_eval_platform/test_policy_value_types.py::test_lightrag_query_uses_only_sent_prompt_and_prepare_sampling[null-prompt]
+    - platform/tests/rag_eval_platform/test_question_batch_integrity.py::test_reviewed_bad_questions_quarantine_both_existing_suites_atomically[qasper-None-invalid_question_list]
+    - platform/tests/rag_eval_platform/test_question_batch_integrity.py::test_reviewed_bad_questions_quarantine_both_existing_suites_atomically[tatqa-None-invalid_question_list]
+    - platform/tests/rag_eval_platform/test_question_batch_integrity.py::test_replay_rejects_rehashed_downgrade_to_empty_questions
+    - platform/tests/rag_eval_platform/test_question_batch_integrity.py::test_nested_annotation_cannot_be_stringified_as_report_metadata
+    - platform/tests/rag_eval_platform/test_cli_system_registration.py::test_register_system_requires_product_profile_for_bundled_adapter[product-off-factory]
+    - platform/tests/rag_eval_platform/test_cli_system_registration.py::test_saved_registration_cannot_bypass_product_profile[product-on-system-id]
+    - platform/tests/rag_eval_platform/test_cli_system_registration.py::test_saved_registration_cannot_bypass_product_profile[product-off-package-root]
+    - platform/tests/rag_eval_platform/test_cli_system_registration.py::test_custom_and_fake_systems_still_resolve_without_product_profiles[product-on]
+    - platform/tests/rag_eval_platform/test_native_formal_cutover.py::test_immutable_plan_requires_the_exact_admitted_profile
+    - platform/tests/rag_eval_platform/test_system_routing_and_readiness.py::test_mix_preflight_verifies_installed_source_and_capabilities[stage_trace_modes]
+    - platform/tests/rag_eval_platform/test_system_routing_and_readiness.py::test_lightrag_queue_rechecks_changed_target_requirements_only[query-budget-too-small]
+    - platform/tests/rag_eval_platform/test_system_routing_and_readiness.py::test_advanced_lightrag_experiment_cannot_bypass_naive_readiness[profile-forbids-mix-create]
+    - platform/tests/rag_eval_platform/test_system_routing_and_readiness.py::test_advanced_lightrag_checks_mix_on_create_and_again_at_queue[support-lost]
+    - platform/tests/rag_eval_platform/test_system_routing_and_readiness.py::test_advanced_lightrag_service_url_must_match_tested_connection[direct_service]
+    - platform/tests/rag_eval_platform/test_suite_history.py::test_cli_reopens_and_reimports_a_bridge_without_losing_its_aliases
+    - platform/tests/rag_eval_platform/test_suite_history.py::test_independent_registrations_conflicting_via_a_bridge_block_both_ends
+    - platform/tests/rag_eval_platform/test_suite_history.py::test_material_kind_is_pinned_and_cannot_change_between_batches
+    - platform/tests/rag_eval_platform/test_public_release.py::test_standalone_development_copy_refuses_a_retired_projection
+    - platform/tests/rag_eval_platform/test_financial_semantics.py::test_a_bound_or_rate_cannot_be_scored_as_an_exact_total[Above 17 million USD]
+    - platform/tests/rag_eval_platform/test_financial_semantics.py::test_a_bound_or_rate_cannot_be_scored_as_an_exact_total[17 million USD a share]
+    - platform/tests/rag_eval_platform/test_financial_semantics.py::test_conflicting_dimension_has_a_source_location_and_no_gold[1-2-2-97%]
+    - platform/tests/rag_eval_platform/test_financial_semantics.py::test_conflicting_dimension_has_a_source_location_and_no_gold[2-3-1-$14]
+    - platform/tests/rag_eval_platform/test_financial_semantics.py::test_compatible_currency_operands_support_totals_and_growth_rates
+    - platform/tests/rag_eval_platform/test_amount_witnesses.py::test_local_unit_markers_cannot_be_dropped_by_punctuation[1-2-2-97 (USD/share)-denominator]
+    - platform/tests/rag_eval_platform/test_amount_witnesses.py::test_local_unit_markers_cannot_be_dropped_by_punctuation[2-3-1-C$14-currency]
+    - platform/tests/rag_eval_platform/test_amount_witnesses.py::test_growth_checks_explicit_cell_units_against_the_table_header[150 billion]
+    - platform/tests/rag_eval_platform/test_amount_witnesses.py::test_hyphen_and_wrappers_preserve_matching_currency_and_scale[97-million]
+    - platform/tests/rag_eval_platform/test_amount_witnesses.py::test_amount_uses_only_its_row_column_and_common_headers[1-location1-FY2024 (%)-cell1-percent_as_amount-True]
+    - platform/tests/rag_eval_platform/test_amount_witnesses.py::test_multi_row_header_constrains_the_referenced_column
+    - platform/tests/rag_eval_platform/test_amount_witnesses.py::test_cash_quote_ignores_unrelated_rows_and_columns[False]
+    - platform/tests/rag_eval_platform/test_comparison.py::test_policy_cannot_hide_undeclared_frozen_request_drift[omit]
+    - platform/tests/rag_eval_platform/test_comparison.py::test_strict_policy_requires_complete_fields_and_a_real_contrast[effective-drift]
+    - platform/tests/rag_eval_platform/test_comparison.py::test_strict_policy_allows_normalized_and_effective_only_fields[context_policy]
+    - platform/tests/rag_eval_platform/test_financial_semantics.py::test_invalid_counts_do_not_enter_a_release[changes0]
+    - platform/tests/rag_eval_platform/test_financial_semantics.py::test_count_uses_the_question_as_context_for_natural_and_bare_answers
+    - platform/tests/rag_eval_platform/test_managed_planning.py::test_admission_rejects_truncated_or_changed_batch
+    - platform/tests/rag_eval_platform/test_managed_planning.py::test_development_admission_rechecks_pinned_import_bytes
+    - platform/tests/rag_eval_platform/test_managed_planning.py::test_sealed_seed_and_scorer_publish_independent_batches_under_one_manifest
+    - platform/tests/rag_eval_platform/test_managed_inference.py::test_baseline_roundoff_cannot_manufacture_document_variance
+    - platform/tests/rag_eval_platform/test_managed_reports.py::test_frozen_document_gains_are_exact_across_baselines_and_denominators
+    - platform/tests/rag_eval_platform/test_managed_reports.py::test_local_missingness_keeps_the_other_domain_and_its_holm_position
+    - platform/tests/rag_eval_platform/test_managed_reports.py::test_global_execution_failures_block_both_domains
+    - platform/tests/rag_eval_platform/test_managed_reports.py::test_references_never_change_the_frozen_primary_family[plan0]
+    - platform/tests/rag_eval_platform/test_managed_inference.py::test_unseen_tail_retains_legacy_estimates_but_cannot_establish_gain
+    - platform/tests/rag_eval_platform/test_managed_inference.py::test_synthetic_calibration_separates_historical_and_guarded_decisions
+    - platform/tests/rag_eval_platform/test_comparison.py::test_frozen_spec_must_agree_with_individually_verified_locks[model_lock_digest]
+    - platform/tests/rag_eval_platform/test_comparison.py::test_strict_selection_requires_one_unique_run_per_experiment[same-run]
+    - platform/tests/rag_eval_platform/test_index_snapshots.py::test_http_and_cli_strict_comparisons_resolve_original_experiments
+    - platform/tests/rag_eval_platform/test_quick_demo.py::test_quick_demo_scorer_upgrade_keeps_the_original_runs
+    - platform/tests/rag_eval_platform/test_managed_planning.py::test_dev_plans_preserve_frozen_batches_across_scorer_upgrades
+    - platform/tests/rag_eval_platform/test_managed_planning.py::test_unversioned_scorer_batch_is_read_only
+    - platform/tests/rag_eval_platform/test_public_import.py::test_tatqa_rounded_paragraph_does_not_override_exact_table_scale
+    - platform/tests/rag_eval_platform/test_public_import.py::test_tatqa_rounded_corroboration_still_checks_currency
+    - platform/tests/rag_eval_platform/test_public_import.py::test_tatqa_exact_amount_in_a_paragraph_checks_its_local_scale
+    - platform/tests/rag_eval_platform/test_public_dev_preview.py::test_private_review_links_do_not_assign_report_ids
+    - platform/tests/rag_eval_platform/test_public_dev_preview.py::test_partial_and_non_unique_matches_cannot_produce_suggestions
+    - platform/tests/rag_eval_platform/test_managed_attribution.py::test_same_observed_upstream_can_localize_context_loss_only_with_proof
+    - platform/tests/rag_eval_platform/test_managed_attribution.py::test_noncritical_rank_change_candidate_change_and_missing_rank_restrict_attribution
+    - platform/tests/rag_eval_platform/test_managed_inference.py::test_document_draws_are_reproducible_and_reversing_a_domain_limits_the_claim
+    - platform/tests/rag_eval_platform/test_managed_inference.py::test_holm_step_down_and_degraded_eligibility
+    - platform/tests/rag_eval_platform/test_managed_reports.py::test_registered_two_document_example_weights_documents_and_not_repetitions
+    - platform/tests/rag_eval_platform/test_managed_qualification.py::test_reference_routes_are_pinned_and_fail_closed[C]
+    - platform/tests/rag_eval_platform/test_managed_qualification.py::test_reference_routes_are_pinned_and_fail_closed[D]
+    - platform/tests/rag_eval_platform/test_managed_planning.py::test_controlled_cli_binds_complete_sealed_matrix_and_keeps_public_catalog_clean
+    - platform/tests/rag_eval_platform/test_managed_planning.py::test_plan_batch_rolls_back_and_rejects_member_or_installation_drift
+    - platform/tests/rag_eval_platform/test_managed_planning.py::test_managed_dev_cli_binds_owner_and_never_promotes_development
+    - platform/tests/rag_eval_platform/test_managed_planning.py::test_pinned_vector_size_survives_deployment_planning_and_admission
+    - platform/tests/rag_eval_platform/test_managed_qualification.py::test_hybrid_gateway_rejects_embedding_resize_and_observed_drift
+    - platform/tests/rag_eval_platform/test_managed_qualification.py::test_frozen_protocol_cannot_be_relaxed_or_reassigned
+    - platform/tests/rag_eval_platform/test_native_formal_cutover.py::test_named_connections_survive_restart_and_bind_historical_experiments
+    - platform/tests/rag_eval_platform/test_system_routing_and_readiness.py::test_mix_preflight_verifies_installed_source_and_capabilities[protected_text_modes]
+    - platform/tests/rag_eval_platform/test_suites.py::test_broken_source_cannot_hide_a_family_link_or_leave_pool_state
+    - platform/tests/rag_eval_platform/test_public_import.py::test_exact_arithmetic_supports_grouping_and_compatible_symbols
+    - platform/tests/rag_eval_platform/test_numeric_judgments.py::test_answer_scorer_is_frozen_and_legacy_judgments_are_readable
+    - platform/tests/rag_eval_platform/test_managed_qualification.py::test_native_config_cannot_override_approved_routes
+    - platform/tests/rag_eval_platform/test_managed_qualification.py::test_native_launch_uses_only_operator_pins_and_command_bindings
+    - platform/tests/rag_eval_platform/test_contracts.py::test_all_public_contracts_emit_json_schema
+    - platform/tests/rag_eval_platform/test_contracts.py::test_zero_ingestion_receipts_bind_the_declared_policy[closed_book_no_retrieval]
+    - platform/tests/rag_eval_platform/test_adapter_manifests.py::test_generation_only_worker_cannot_receive_retrieval_credentials
+    - platform/tests/rag_eval_platform/test_adapter_manifests.py::test_profile_capability_change_invalidates_the_plan_identity
+    - platform/tests/rag_eval_platform/test_adapter_manifests.py::test_profile_digest_includes_all_resolved_capabilities
+    - platform/tests/rag_eval_platform/test_resolved_run_plan_v2.py::test_admission_checks_text_reservation_against_query_override
+    - platform/tests/rag_eval_platform/test_index_snapshots.py::test_query_only_changes_do_not_move_snapshot_lookup_key
+    - platform/tests/rag_eval_platform/test_index_snapshots.py::test_registered_workers_mount_one_nondeterministic_graph_and_query_independently
+    - platform/tests/rag_eval_platform/test_index_snapshots.py::test_interrupted_same_round_uses_isolated_mount_and_verified_case_checkpoint[verified]
+    - platform/tests/rag_eval_platform/test_index_snapshots.py::test_interrupted_same_round_uses_isolated_mount_and_verified_case_checkpoint[pending]
+    - platform/tests/rag_eval_platform/test_index_snapshots.py::test_worker_and_controller_reject_changed_bindings_before_query
+    - platform/tests/rag_eval_platform/test_index_snapshots.py::test_mounted_identity_drift_blocks_queries_and_strict_comparison
+    - platform/tests/rag_eval_platform/test_webui_api_contract.py::test_webui_discovers_baselines_without_adapter_specific_branches
+    - platform/tests/rag_eval_platform/test_curation_cli.py::test_partition_cli_keeps_holdout_out_of_development_catalog
+    - platform/tests/rag_eval_platform/test_public_import.py::test_qasper_excludes_conflicts_missing_gold_and_inexact_evidence
+    - platform/tests/rag_eval_platform/test_public_import.py::test_tatqa_excludes_losses_without_dropping_clean_siblings
+    - platform/tests/rag_eval_platform/test_public_release.py::test_projection_profile_cannot_approve_an_authoring_dataset
+    - platform/tests/rag_eval_platform/test_quick_demo.py::test_clean_demo_rebuild_reproduces_native_releases_and_manifests
+    - platform/tests/rag_eval_platform/test_quick_demo.py::test_quick_demo_runs_and_verifies_ten_dev_cases
+    - platform/tests/rag_eval_platform/test_quick_demo.py::test_quick_demo_cannot_run_a_previously_sealed_family
+    - platform/tests/rag_eval_platform/test_suites.py::test_family_overlap_aborts_entire_batch[same-report]
+    - platform/tests/rag_eval_platform/test_suites.py::test_excluded_source_still_links_its_family_aliases
+    - platform/tests/rag_eval_platform/test_suites.py::test_partition_respects_development_history_and_counts_losses
+    - platform/tests/rag_eval_platform/test_suites.py::test_sealed_family_cannot_reset_pool_by_rename_split_or_revision
+    - platform/tests/rag_eval_platform/test_managed_home.py::test_controlled_home_requires_explicit_mode_and_key_on_restart
+    - platform/tests/rag_eval_platform/test_managed_home.py::test_managed_cli_does_not_grant_product_commands_even_with_key
+    - platform/tests/rag_eval_platform/test_managed_curation.py::test_sealed_catalog_requires_grant_and_live_admission_before_exposure
+    - platform/tests/rag_eval_platform/test_managed_execution.py::test_suite_resolution_is_pinned_scoped_and_metadata_only
+    - platform/tests/rag_eval_platform/test_managed_qualification.py::test_routes_index_and_analysis_are_preregistered
+    - platform/tests/rag_eval_platform/test_managed_qualification.py::test_strict_pair_uses_measured_comparison_and_checked_analysis
+    - platform/tests/rag_eval_platform/test_managed_reports.py::test_read_requires_distinct_scope_and_successful_one_time_authorization
+    - platform/tests/rag_eval_platform/test_managed_reports.py::test_frozen_versions_are_immutable_and_revalidate_the_whole_batch
+    - platform/tests/rag_eval_platform/test_adapter_manifests.py::test_only_declared_profiles_supply_images_and_capabilities
+    - platform/tests/rag_eval_platform/test_adapter_manifests.py::test_profile_and_mode_gate_credential_forwarding
+    - platform/tests/rag_eval_platform/test_adapter_observation_tck.py::test_shared_tck_accepts_verified_derivation_and_truncated_prefix
+    - platform/tests/rag_eval_platform/test_adapter_observation_tck.py::test_shared_tck_accepts_observed_partial_stages_with_rank_gaps
+    - platform/tests/rag_eval_platform/test_adapter_observation_tck.py::test_shared_tck_accepts_unobserved_stages_and_unobservable_transitions
+    - platform/tests/rag_eval_platform/test_adapter_observation_tck.py::test_shared_tck_accepts_derived_output_without_claiming_coverage
+    - platform/tests/rag_eval_platform/test_adapter_observation_tck.py::test_shared_tck_rejects_missing_transformation_receipt
+    - platform/tests/rag_eval_platform/test_adapter_observation_tck.py::test_shared_tck_rejects_false_output_coverage_proof
+    - platform/tests/rag_eval_platform/test_contracts.py::test_checked_in_research_examples_match_current_contracts
+    - platform/tests/rag_eval_platform/test_contracts.py::test_ingestion_receipt_cannot_mislabel_external_index_as_managed_ingestion
+    - platform/tests/rag_eval_platform/test_wire_v2_contract.py::test_runtime_catalog_provenance_and_reverse_map_round_trip
+    - platform/tests/rag_eval_platform/test_unified_evaluation_v2.py::test_logical_table_cell_is_one_atom_proved_by_multiple_physical_cells
+    - platform/tests/rag_eval_platform/test_unified_evaluation_v2.py::test_failure_attribution_is_proof_gated_through_generation
+    - platform/tests/rag_eval_platform/test_artifact_presentation_v2.py::test_artifact_v2_api_reads_only_persisted_views
+    - platform/tests/rag_eval_platform/test_run_record_v2.py::test_native_executor_persists_no_legacy_evaluation_authority
     - platform/tests/rag_eval_platform/test_supervisor.py::test_supervisor_can_start_stop_and_start_again
     - platform/tests/rag_eval_platform/test_webui_api_contract.py::test_critical_webui_operations_match_platform_openapi
-    - platform/tests/rag_eval_platform/test_jobs_and_api.py::test_api_keeps_system_registration_local_and_legacy_out
+    - platform/tests/rag_eval_platform/test_jobs_and_api.py::test_api_keeps_system_registration_local_and_retired_routes_out
     - platform/tests/rag_eval_platform/test_authoring.py::test_authoring_api_publishes_and_removes_formal_catalog_version_without_erasing_history
-    - platform/tests/rag_eval_platform/test_formal_release_lineage.py::test_lossless_release_materializes_a_release_pinned_runtime_bundle
-    - platform/tests/rag_eval_platform/test_product_layer.py::test_wizard_draft_compiles_to_existing_experiment_and_job_store
+    - platform/tests/rag_eval_platform/test_formal_release_lineage.py::test_release_resolves_a_pinned_native_benchmark_without_a_runtime_bundle
+    - platform/tests/rag_eval_platform/test_native_benchmark_release.py::test_native_benchmark_resolves_stably_without_editable_ledger
+    - platform/tests/rag_eval_platform/test_native_benchmark_release.py::test_native_benchmark_preserves_exact_case_answer_and_mses_without_projection
+    - platform/tests/rag_eval_platform/test_native_benchmark_release.py::test_native_benchmark_preserves_every_abstention_scope_as_an_and_clause
+    - platform/tests/rag_eval_platform/test_native_benchmark_release.py::test_native_benchmark_digest_covers_source_case_and_gold_content
+    - platform/tests/rag_eval_platform/test_product_layer.py::test_wizard_draft_uses_a_lossless_formal_release_without_an_authoring_workspace
+    - platform/tests/rag_eval_platform/test_authoring_quality_gate.py::test_terminal_target_correction_creates_pending_successor_and_keeps_audit
+    - platform/tests/rag_eval_platform/test_authoring_quality_gate.py::test_advanced_batch_admission_is_atomic_and_human_verified
+    - platform/tests/rag_eval_platform/test_system_routing_and_readiness.py::test_direct_lightrag_connection_is_query_only_and_strips_model_claims
+    - platform/tests/rag_eval_platform/test_system_routing_and_readiness.py::test_direct_system_api_exposes_boundary_and_rejects_platform_models
+    - platform/tests/rag_eval_platform/test_native_formal_cutover.py::test_formal_release_preview_and_staging_use_only_the_original_docx
+    - platform/tests/rag_eval_platform/test_native_formal_cutover.py::test_public_experiment_rejects_presegmented_configuration_without_persisting
+    - platform/tests/rag_eval_platform/test_native_formal_cutover.py::test_invalid_release_state_cannot_create_a_job[missing_payload]
+    - platform/tests/rag_eval_platform/test_native_formal_cutover.py::test_invalid_release_state_cannot_create_a_job[payload_digest_mismatch]
+    - platform/tests/rag_eval_platform/test_native_formal_cutover.py::test_invalid_release_state_cannot_create_a_job[removed]
+    - platform/tests/rag_eval_platform/test_native_formal_cutover.py::test_invalid_release_state_cannot_create_a_job[validation_error]
+    - platform/tests/rag_eval_platform/test_run_artifact_v2.py::test_artifact_v2_preserves_all_abstention_scopes_and_partial_union
+    - platform/tests/rag_eval_platform/test_comparison.py::test_artifact_v2_runs_compare_without_any_legacy_route_projection
+    - platform/tests/rag_eval_platform/test_documentation_authority.py::test_long_term_documentation_has_one_native_v2_authority
+    - platform/tests/rag_eval_platform/test_documentation_authority.py::test_maintained_documentation_links_are_portable_and_resolve
+    - platform/tests/rag_eval_platform/test_native_v2_contract_cutover.py::test_local_launcher_does_not_enable_retired_run_or_host_profiles
+    - platform/tests/rag_eval_platform/test_native_v2_contract_cutover.py::test_one_off_audit_recipes_are_not_supported_operator_scripts
+    - platform/tests/rag_eval_platform/test_native_v2_contract_cutover.py::test_webui_authoring_catalog_has_no_retired_presegmented_actions
+    - platform/tests/rag_eval_platform/test_worker_process.py::test_worker_start_closes_log_when_popen_fails
+    - platform/tests/rag_eval_platform/test_worker_process.py::test_worker_start_terminates_process_when_client_construction_fails
+    - platform/tests/rag_eval_platform/test_worker_process.py::test_worker_start_cleans_process_client_and_log_when_readiness_fails
   required_passed_node_ids_ci:
+    - platform/tests/rag_eval_platform/test_baseline_lifecycle.py::test_offline_baselines_on_quick_demo[hybrid-rag]
+    - platform/tests/rag_eval_platform/test_baseline_lifecycle.py::test_offline_baselines_on_quick_demo[closed-book]
+    - platform/tests/rag_eval_platform/test_baseline_lifecycle.py::test_hybrid_merged_cell_requires_both_physical_rows
+    - platform/tests/rag_eval_platform/test_baseline_lifecycle.py::test_hybrid_observation_gaps_retain_uncertainty[unmapped]
+    - platform/tests/rag_eval_platform/test_baseline_lifecycle.py::test_hybrid_observation_gaps_retain_uncertainty[prefix]
+    - platform/tests/rag_eval_platform/test_baseline_lifecycle.py::test_hybrid_version_change_between_health_and_prepare_blocks_queries
+    - platform/tests/rag_eval_platform/test_baseline_lifecycle.py::test_same_generator_with_and_without_document_context
     - platform/tests/rag_eval_platform/test_worker_process.py::test_fake_adapter_runs_over_real_loopback_process
     - platform/tests/rag_eval_platform/test_worker_process.py::test_process_group_cancellation_ends_parser_descendants
+    - platform/tests/rag_eval_platform/test_adapter_manifests.py::test_demo_manifest_runs_through_product_api_without_model_or_engine
     - platform/tests/rag_eval_platform/test_executor_integration.py::test_standalone_fake_adapter_run_is_reproducible_and_source_only
+    - platform/tests/rag_eval_platform/test_executor_integration.py::test_query_protocol_error_is_persisted_as_unavailable_artifact_case
   allowed_local_skipped_node_ids:
+    - platform/tests/rag_eval_platform/test_baseline_lifecycle.py::test_offline_baselines_on_quick_demo[hybrid-rag]
+    - platform/tests/rag_eval_platform/test_baseline_lifecycle.py::test_offline_baselines_on_quick_demo[closed-book]
+    - platform/tests/rag_eval_platform/test_baseline_lifecycle.py::test_hybrid_merged_cell_requires_both_physical_rows
+    - platform/tests/rag_eval_platform/test_baseline_lifecycle.py::test_hybrid_observation_gaps_retain_uncertainty[unmapped]
+    - platform/tests/rag_eval_platform/test_baseline_lifecycle.py::test_hybrid_observation_gaps_retain_uncertainty[prefix]
+    - platform/tests/rag_eval_platform/test_baseline_lifecycle.py::test_hybrid_version_change_between_health_and_prepare_blocks_queries
+    - platform/tests/rag_eval_platform/test_baseline_lifecycle.py::test_same_generator_with_and_without_document_context
     - platform/tests/rag_eval_platform/test_worker_process.py::test_fake_adapter_runs_over_real_loopback_process
     - platform/tests/rag_eval_platform/test_worker_process.py::test_process_group_cancellation_ends_parser_descendants
+    - platform/tests/rag_eval_platform/test_adapter_manifests.py::test_demo_manifest_runs_through_product_api_without_model_or_engine
     - platform/tests/rag_eval_platform/test_executor_integration.py::test_standalone_fake_adapter_run_is_reproducible_and_source_only
+    - platform/tests/rag_eval_platform/test_executor_integration.py::test_query_protocol_error_is_persisted_as_unavailable_artifact_case
 
 platform_ruff:
   tool: "ruff 0.16.1"
   command_before: "ruff check . --output-format=json"
   command_after: "cd platform && ruff check . --output-format=json"
-  expected_before_diagnostics: 291
-  expected_before_fixable: 182
+  expected_before_diagnostics: 144
+  expected_before_fixable: 87
   raw_baseline: ci/baselines/platform-ruff-before.json
-  raw_baseline_sha256: 5c572ab9e0bc8414fcbbf993b739e505a4556a9c8de6d2dd5a2933ec098ec4c0
+  raw_baseline_sha256: 4246f2244bb89db4aa345d789aa1f6687cfde7cd4458c4f11f2e35a21f8b8b57
   policy: no_new_normalized_diagnostics
-
-lightrag_collection:
-  python: "3.11.15"
-  command: "python -m pytest --collect-only -q -p no:cacheprovider"
-  collected_before: 5508
-  expected_environment_blocked_files:
-    - tests/kg/memgraph_impl/test_memgraph_graph_read_contract.py
-    - tests/kg/memgraph_impl/test_memgraph_kg_tie_break.py
-    - tests/kg/memgraph_impl/test_memgraph_storage.py
-    - tests/kg/milvus_impl/test_milvus_deferred_embedding.py
-    - tests/kg/milvus_impl/test_milvus_escape_filter.py
-    - tests/kg/milvus_impl/test_milvus_index_config.py
-    - tests/kg/milvus_impl/test_milvus_index_creation.py
-    - tests/kg/milvus_impl/test_milvus_kwargs_bridge.py
-    - tests/kg/milvus_impl/test_milvus_migration_memory.py
-    - tests/kg/milvus_impl/test_milvus_migration_retry.py
-    - tests/kg/neo4j_impl/test_neo4j_graph_read_contract.py
-    - tests/kg/neo4j_impl/test_neo4j_kg_tie_break.py
-    - tests/kg/neo4j_impl/test_neo4j_robust_fallback_truncation.py
-    - tests/kg/neo4j_impl/test_search_labels_sanitize.py
-    - tests/kg/neo4j_impl/test_workspace_label_injection.py
-    - tests/kg/opensearch_impl/test_opensearch_strict_reads.py
-    - tests/kg/opensearch_impl/test_os_scheduling_pages.py
-    - tests/kg/redis_impl/test_redis_doc_status_lookup.py
-    - tests/kg/redis_impl/test_redis_eviction_guard.py
-    - tests/kg/redis_impl/test_redis_finalize.py
-    - tests/kg/redis_impl/test_redis_scheduling_pages.py
-    - tests/kg/test_doc_status_strict_parse_branches.py
-    - tests/llm/anthropic_impl/test_anthropic_client_cleanup.py
-    - tests/llm/bedrock_impl/test_bedrock_llm.py
-    - tests/llm/test_dimension_mismatch.py
-    - tests/llm/test_no_model_suffix_safety.py
-  raw_baseline: ci/baselines/lightrag-collection-before.xml
-  raw_baseline_sha256: 18670799edc18a995ee389a197d1ec6b57fe424283aeae072a05870796e51c24
-  classification: ENV_BLOCKED
-  policy: no_new_collection_error_file

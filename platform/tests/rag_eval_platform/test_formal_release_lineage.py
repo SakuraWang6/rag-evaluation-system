@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-import json
 import shutil
-from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -20,20 +18,14 @@ from rag_eval.authoring.ledger import (
 )
 from rag_eval.authoring.models import AnswerEvidenceCandidate, CandidateEvidence, DiscoveryMethod
 from rag_eval.authoring.service import AuthoringService
-from rag_eval.contracts.adapter import AdapterCapabilities
-from rag_eval.contracts.run import RunManifest, RunStatus
-from rag_eval.datasets.bundle import DatasetBundleStore, load_bundle
 from rag_eval.datasets.formal import (
-    BundleProjectionStatus,
     FormalDatasetError,
     FormalDatasetReleaseService,
-    HistoricalRunReleaseStatus,
     ReleaseSchemaVersions,
     RuleResult,
     RuleSeverity,
 )
-from rag_eval.datasets.registry import FROZEN_20_CASE_BUNDLE_ID
-from tests.rag_eval_platform.test_authoring import mini_docx
+from tests.rag_eval_platform.test_authoring import mini_docx, verified_quality_decision
 
 
 def _workflow(tmp_path: Path, *, question: str = "延迟指标对应的数值是多少？"):
@@ -44,20 +36,22 @@ def _workflow(tmp_path: Path, *, question: str = "延迟指标对应的数值是
     target = next(
         item
         for item in authoring.workflow.discover_targets(dataset, provider=DiscoveryMethod.RULE)
-        if item.capability == "table_lookup" and not item.flags
+        if item.capability == "table_lookup" and item.generation_eligible
     )
     candidate = authoring.workflow.create_question(
         authoring.get(dataset.authoring_dataset_id),
+        editor="authoring-author",
         target_id=target.target_id,
         question=question,
     )
     resolved = authoring.workflow.resolve_answer_evidence(
         authoring.get(dataset.authoring_dataset_id),
+        editor="authoring-author",
         candidate_id=candidate.candidate_id,
         resolution=AnswerEvidenceCandidate(
             answer_kind="text",
             canonical_answer="42 ms",
-            evidence=[CandidateEvidence(source_object_id=target.source_object_ids[0])],
+            evidence=[CandidateEvidence(source_object_id=target.primary_object_ids[0])],
         ),
     )
     formal = FormalDatasetReleaseService(
@@ -66,19 +60,21 @@ def _workflow(tmp_path: Path, *, question: str = "延迟指标对应的数值是
     return authoring, dataset, candidate, resolved, formal, target
 
 
-def test_release_reader_accepts_previously_shipped_canonical_schema_v11() -> None:
-    versions = ReleaseSchemaVersions.model_validate(
-        {
-            "canonical_schema_version": "1.1",
-            "ledger_schema_version": "authoring-ledger/1.0",
-            "validator_version": "formal-dataset-validator/1.0",
-            "release_schema_version": "formal-dataset-release/1.0",
-        }
-    )
-    assert versions.canonical_schema_version == "1.1"
+def test_release_reader_rejects_retired_ledger_and_validator_contracts() -> None:
+    with pytest.raises(ValidationError):
+        ReleaseSchemaVersions.model_validate(
+            {
+                "canonical_schema_version": "1.1",
+                "ledger_schema_version": "authoring-ledger/1.0",
+                "validator_version": "formal-dataset-validator/1.0",
+                "release_schema_version": "formal-dataset-release/2.0",
+            }
+        )
 
 
-def test_lossless_release_materializes_a_release_pinned_runtime_bundle(tmp_path: Path) -> None:
+def test_release_resolves_a_pinned_native_benchmark_without_a_runtime_bundle(
+    tmp_path: Path,
+) -> None:
     authoring, dataset, candidate, _resolved, formal, _target = _workflow(tmp_path)
     _approve(authoring, dataset, candidate)
     release = formal.freeze(
@@ -88,34 +84,16 @@ def test_lossless_release_materializes_a_release_pinned_runtime_bundle(tmp_path:
         actor="fixture-release-manager",
     )
 
-    bundle = formal.materialize_runtime_bundle(
-        release.release_id, DatasetBundleStore(tmp_path / "runtime-bundles")
-    )
+    benchmark = formal.resolve_native_benchmark(release.release_id)
 
-    assert bundle.questions[0].case_id == release.cases[0].case_id
-    assert bundle.manifest.metadata["formal_runtime_projection"]["release_id"] == release.release_id
-    assert bundle.manifest.metadata["formal_runtime_projection"]["release_digest"] == release.release_digest
-
-
-def test_formal_release_publishes_a_release_pinned_benchmark_contract(tmp_path: Path) -> None:
-    authoring, dataset, candidate, _resolved, formal, _target = _workflow(tmp_path)
-    _approve(authoring, dataset, candidate)
-    release = formal.freeze(
-        dataset.authoring_dataset_id,
-        release_version="benchmark-contract-1.0.0",
-        case_ids=(_case_id(formal, candidate),),
-        actor="fixture-release-manager",
-    )
-
-    contract = formal.publish_benchmark_contract(
-        release.release_id, DatasetBundleStore(tmp_path / "runtime-bundles")
-    )
-    loaded = formal.get_benchmark_contract(release.release_id)
-
-    assert contract.manifest.contract_digest == loaded.manifest.contract_digest
-    assert loaded.manifest.source_release_id == release.release_id
-    assert loaded.manifest.source_release_digest == release.release_digest
-    assert len(loaded.segments) >= 1
+    assert benchmark.cases[0].case_id == release.cases[0].case_id
+    assert benchmark.release_id == release.release_id
+    assert benchmark.release_digest == release.release_digest
+    assert benchmark.source_identity.source_sha256 == release.document.source_digest
+    assert benchmark.original_docx_path.read_bytes() == formal.releases.source_snapshot(
+        release.release_id
+    ).read_bytes()
+    assert all(item.canonical_object_id for item in benchmark.cases[0].gold.evidence)
 
 
 def _approve(authoring: AuthoringService, dataset, candidate) -> None:
@@ -124,6 +102,9 @@ def _approve(authoring: AuthoringService, dataset, candidate) -> None:
         candidate_id=candidate.candidate_id,
         decision="accept",
         reviewer="fixture-reviewer",
+        quality_decision=verified_quality_decision(
+            authoring, dataset, candidate.candidate_id
+        ),
     )
 
 
@@ -168,7 +149,9 @@ def test_validator_generates_deterministic_error_report_and_blocks_freeze(tmp_pa
     assert formal.releases.list() == []
 
 
-def test_warning_is_not_an_error_and_lossy_projection_cannot_claim_bundle_v2(tmp_path: Path) -> None:
+def test_rich_gold_is_preserved_without_a_lossy_runtime_projection(
+    tmp_path: Path,
+) -> None:
     authoring, dataset, candidate, _, formal, target = _workflow(tmp_path)
     _approve(authoring, dataset, candidate)
     case_id = _case_id(formal, candidate)
@@ -224,15 +207,29 @@ def test_warning_is_not_an_error_and_lossy_projection_cannot_claim_bundle_v2(tmp
         approver="fixture-reviewer",
         reason="approve rich Gold",
     )
+    quality_assessment = authoring.workflow.record_human_quality_assessment(
+        authoring.get(dataset.authoring_dataset_id),
+        candidate_id=candidate.candidate_id,
+        reviewer="fixture-reviewer",
+        decision=verified_quality_decision(
+            authoring, dataset, candidate.candidate_id
+        ),
+    )
+    formal.ledger.record_review(
+        dataset.authoring_dataset_id,
+        target_kind=TargetKind.GOLD,
+        reviewed_revision_id=approved.gold_revision_id,
+        reviewer="fixture-reviewer",
+        decision=ReviewDecision.APPROVE,
+        quality_decision=quality_assessment,
+    )
     report = formal.validate(
         dataset.authoring_dataset_id,
         case_revision_ids=(case.case_revision_id,),
         gold_revision_ids=(approved.gold_revision_id,),
     )
-    warning = next(item for item in report.findings if item.rule_id == "bundle_v2.projection_lossiness")
-    assert warning.severity == RuleSeverity.WARN and warning.result == RuleResult.FAIL
     assert not report.has_errors
-    with pytest.raises(FormalDatasetError, match="lossy/non-runnable"):
+    with pytest.raises(TypeError, match="bundle_id"):
         formal.freeze(
             dataset.authoring_dataset_id,
             release_version="1.0.0",
@@ -246,8 +243,14 @@ def test_warning_is_not_an_error_and_lossy_projection_cannot_claim_bundle_v2(tmp
         case_ids=(case_id,),
         actor="release-manager",
     )
-    assert release.bundle_projection.status == BundleProjectionStatus.LOSSY_NON_RUNNABLE
-    assert release.bundle_projection.bundle_id is None
+    benchmark = formal.resolve_native_benchmark(release.release_id)
+    gold = benchmark.cases[0].gold
+    assert len(gold.mses_paths) == 2
+    assert gold.mses_paths[0].clauses[0].alternatives == (
+        "required-a",
+        "required-b",
+    )
+    assert any(item.role.value == "supporting" for item in gold.evidence)
 
 
 def test_immutable_release_parent_successor_lineage_and_deterministic_rebuild(tmp_path: Path) -> None:
@@ -293,12 +296,36 @@ def test_immutable_release_parent_successor_lineage_and_deterministic_rebuild(tm
         actor="correcting-author",
         reason="review successor",
     )
-    formal.ledger.approve(
+    successor = formal.ledger.approve(
         dataset,
         target_kind=TargetKind.GOLD,
         revision_id=successor.gold_revision_id,
         approver="successor-reviewer",
         reason="approve successor",
+    )
+    with pytest.raises(FormalDatasetError, match="formal validation failed"):
+        formal.freeze(
+            dataset.authoring_dataset_id,
+            release_version="1.1.0-before-exact-quality-pass",
+            case_ids=(case_id,),
+            actor="release-manager",
+            parent_release_id=first.release_id,
+        )
+    successor_quality = authoring.workflow.record_human_quality_assessment(
+        authoring.get(dataset.authoring_dataset_id),
+        candidate_id=candidate.candidate_id,
+        reviewer="successor-reviewer",
+        decision=verified_quality_decision(
+            authoring, dataset, candidate.candidate_id
+        ),
+    )
+    formal.ledger.record_review(
+        dataset.authoring_dataset_id,
+        target_kind=TargetKind.GOLD,
+        reviewed_revision_id=successor.gold_revision_id,
+        reviewer="successor-reviewer",
+        decision=ReviewDecision.APPROVE,
+        quality_decision=successor_quality,
     )
     second = formal.freeze(
         dataset.authoring_dataset_id,
@@ -381,50 +408,3 @@ def test_removing_published_release_hides_catalog_entry_without_mutating_history
     assert formal.releases.list() == []
     assert formal.releases.get(release.release_id) == release
     assert formal.rebuild(release.release_id).reproducible
-
-
-def test_bundle_v2_compatibility_and_historical_run_release_resolution(tmp_path: Path) -> None:
-    authoring, dataset, candidate, _, formal, _ = _workflow(tmp_path)
-    _approve(authoring, dataset, candidate)
-    exported = authoring.workflow.export(
-        authoring.get(dataset.authoring_dataset_id), name="formal-release", version="1.0.0"
-    )
-    bundle = load_bundle(
-        authoring.store.workspace(dataset.authoring_dataset_id) / exported.views["canonical-text"]
-    )
-    case_id = _case_id(formal, candidate)
-    release = formal.freeze(
-        dataset.authoring_dataset_id,
-        release_version="1.0.0",
-        case_ids=(case_id,),
-        actor="release-manager",
-        bundle_id=bundle.bundle_id,
-    )
-    assert release.bundle_projection.status == BundleProjectionStatus.LOSSLESS_RUNNABLE
-    run = RunManifest(
-        run_id="run-pinned",
-        experiment_id="experiment-pinned",
-        status=RunStatus.COMPLETED,
-        bundle_id=bundle.bundle_id,
-        dataset_release_id=release.release_id,
-        case_selection_id="selected",
-        platform_version="test",
-        adapter_id="test",
-        adapter_version="test",
-        system_id="test",
-        system_version="test",
-        declared_config={},
-        effective_config={},
-        scorer_id="test",
-        scorer_version="test",
-        scorer_digest="test",
-        declared_capabilities=AdapterCapabilities(),
-        observed_capabilities=AdapterCapabilities(),
-        seed=0,
-        repetitions=1,
-        started_at=datetime.now(UTC),
-    )
-    assert formal.resolve_historical_run(run).status == HistoricalRunReleaseStatus.EXACT
-    assert formal.resolve_historical_run(run.model_copy(update={"dataset_release_id": None})).status == HistoricalRunReleaseStatus.LEGACY_UNPINNED
-    registry = Path(__file__).resolve().parents[2] / "registries" / "reference-datasets" / f"{FROZEN_20_CASE_BUNDLE_ID}.json"
-    assert json.loads(registry.read_text(encoding="utf-8"))["bundle_id"] == FROZEN_20_CASE_BUNDLE_ID

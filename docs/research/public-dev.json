@@ -1,0 +1,82 @@
+{
+  "pins": {
+    "qasper-dev-v0.3.json": "2ae7ee62a65b1c4225791c70de80c2aad4e8998cf1fd4f09a53103db4f21af93",
+    "qasper-train-dev-v0.3.tgz": "a28fdf966db827bcee3d873107d6b6669864fb7ca8fbf73a192f5e39191bdb5a",
+    "tatdqa_dataset_dev.json": "07395642f317754ed22bd8330525af7c1e15b7189efdf046cd0a257fc3178fcb",
+    "tatqa_dataset_dev.json": "8da095a819af6db3c14877c6df2d4d29960e41d1a63dd1fa853507bd2a616af5"
+  },
+  "qasper": {
+    "converter": "public-docx-projection/6",
+    "coverage": {
+      "logical_cell": 0,
+      "negative_scope": 53,
+      "paragraph": 320,
+      "table": 0
+    },
+    "exclusions": {
+      "ambiguous_evidence": 4,
+      "answer_leakage": 4,
+      "conflicting_annotations": 581,
+      "missing_evidence": 28,
+      "unmappable_evidence": 68
+    },
+    "import_digest": "d9f5219a9cc204dea0222e84feae0af1e7c9572b1bc0947677b150bcc6a6a23a",
+    "inputs": 281,
+    "projected_questions": 320,
+    "questions": 1005,
+    "review_flags": {},
+    "verified_projections": 184
+  },
+  "scope": "dev_preview_only",
+  "tatqa": {
+    "converter": "public-docx-projection/6",
+    "coverage": {
+      "logical_cell": 0,
+      "negative_scope": 0,
+      "paragraph": 350,
+      "table": 157
+    },
+    "exclusions": {
+      "ambiguous_gold": 231,
+      "answer_leakage": 5,
+      "conflicting_annotations": 20,
+      "conflicting_evidence": 5,
+      "dimension_conflict_accounting_sign": 10,
+      "dimension_conflict_amount_as_percent": 1,
+      "dimension_conflict_count_scale": 2,
+      "dimension_conflict_currency": 28,
+      "dimension_conflict_denominator": 5,
+      "dimension_conflict_incompatible_operands": 9,
+      "dimension_conflict_percent_scale": 179,
+      "duplicate_question": 4,
+      "missing_gold": 1,
+      "missing_scale": 20,
+      "missing_unit": 679,
+      "unmappable_evidence": 19,
+      "unverifiable_derivation": 39
+    },
+    "import_digest": "c6ae52d9c4b89ccd794520656596d8ea38546f118d50109a9732e1fc399d490d",
+    "inputs": 278,
+    "projected_questions": 411,
+    "questions": 1668,
+    "review_flags": {
+      "unknown_document_family": 278,
+      "unverifiable_derivation": 39
+    },
+    "verified_projections": 211
+  },
+  "tatqa_source_candidates": {
+    "candidate_files": 118,
+    "confirmed_by_custodian": 0,
+    "files_with_multiple_contexts": 75,
+    "link_digest": "87401d8740ccfd5def229b5a0a5119ac9c682dc5ae1c64adef3b7087228a07c9",
+    "reference_contexts": 274,
+    "unique_full_matches": 269,
+    "unresolved": 9
+  },
+  "versions": {
+    "qasper": "v0.3",
+    "tatdqa": "bc46208b22f0bfe47152c98fd0938d238ce868c2",
+    "tatqa": "870accc41953dcde885aabeb963d94aabdc0fbc3"
+  }
+}

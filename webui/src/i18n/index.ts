@@ -18,7 +18,8 @@ export function resolveLocale(savedLocale?: string | null, browserLocales: reado
 }
 
 export function translate(locale: Locale, key: MessageKey, values: MessageValues = {}): string {
-  return messages[locale][key].replace(/{{(\w+)}}/g, (_, token: string) => String(values[token] ?? `{{${token}}}`))
+  const template = messages[locale][key] ?? messages['en-US'][key] ?? String(key)
+  return template.replace(/{{(\w+)}}/g, (_, token: string) => String(values[token] ?? `{{${token}}}`))
 }
 
 export function localizeEnumKey(value: string): MessageKey | null {

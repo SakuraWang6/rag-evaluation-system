@@ -1,50 +1,160 @@
-# RAG Evaluation Web UI
+# RAG 评测 WebUI
 
-Standalone React UI for `rag_eval_platform`. It reads only schema-v2 runs
-produced by `rag_eval_platform`; legacy LightRAG evaluation directories are
-never discovered or compared.
+WebUI 用 React、TypeScript 和 Vite 实现。用户可以在这里从 DOCX 制作基准、连接 RAG 系统、发起评测，并查看每个问题的回答、检索阶段和原文证据。
+
+## 托管审查台
+
+在本目录运行 `npm ci`、`npm test` 和 `npm run build:managed`。只将生成的 `dist-managed/` 作为托管静态站点。开发构建 `npm run dev:managed` 也需要部署方提供同源反向代理。托管入口与下方本地制题入口独立，浏览器不读取平台目录，不持有代理密钥或引擎令牌。
+
+将同源 `/api/v1/` 的[托管路由](../contracts/webui-critical-api.json)转发给启用治理的 [Java 控制面](../control-plane/README.md)。代理须根据已验证的会话注入唯一身份、当前角色和代理凭据，移除客户端同名头，限制跨站请求和可转发路径。保留 `Cache-Control: no-store`，关闭 SSE 缓冲。生产环境不向浏览器开放引擎、管理端口或内部接口。会话接口只返回主体和当前角色，页面不提供角色切换。
+
+代理须原样转发披露列表的 `If-Disclosure-Recipient` 条件头，禁止记录或按会话重写，详见[控制面披露边界](../control-plane/README.md#披露边界和正式资格)。
+
+| 当前身份 | 操作范围 |
+| --- | --- |
+| 研究者 | 切换开发任务和封存研究，查看本人研究的执行计划与汇总进度。收到共享报告时，页面只读取独立披露授权和获准内容，不请求对方的计划预览、进度快照或事件流 |
+| 审批者 | 核对不可变登记、组配置、例外和额度。执行授权与按收件人和摘要披露分别审批。可查看审计记录并撤销披露。登记人或披露收件人不能给自己审批 |
+| 保管员 | 使用登记编号和摘要冻结报告。此操作只返回版本信息 |
+
+### 核对执行计划与审批
+
+1. 研究者通过[控制面选择批次](../control-plane/README.md#发布和选择计划批次)并创建研究。创建请求须指定 `protocol_version`。只要有一个套件存在多个批次，`plan_batches` 就须覆盖全部入选套件。本人研究在可订阅且待登记、等待执行审批或获准手动启动时默认展开“查看冻结的执行计划”。核对 `GET /api/v1/studies/{id}/preview` 返回的 `preview_digest` 后，再通过控制面登记。
+2. 独立审批者从登记列表打开 `GET /api/v1/registrations/{id}` 对应的记录。确认 `registration_digest` 与研究预览一致。两页共用[逐组执行参数表](src/managed/ExecutionComparison.tsx)，按组核对角色、系统与适配器版本、实际生成与嵌入模型、评分器、共同约束和允许变化。展开检索与执行参数、配置与模型摘要，可进一步核对预算、部署和模型锁定值。第 `r` 轮使用执行种子加 `r − 1`，轮次从 1 开始。重采样种子只用于统计推断。
+3. 对照“原始设计”和“当前资格”。追加例外从申请时即按探索性研究处理，冻结的设计保持原值。每个套件分别显示家族贡献和剩余额度。额度是读取时的余额，可能在实际批准前变化。
+4. 按领域核对[主指标样本量](../control-plane/README.md#预览与审批的材料核验)。总家族数 `family_count` 应等于至少有一道可答题的家族数 `primary_family_count` 加上仅含拒答题的家族数 `refusal_only_family_count`。同域多个套件只合计主指标适用家族数，与该域的 `minimum_documents` 比较一次。正式留出研究不足时不能批准，合成演练仍可进行。各域另行登记最低增益和证据可观测率下限 `minimum_evidence_observation_rate`。
+5. 选择执行决定，填写理由，批准时另填到期时间并确认。缺失观测标为“未记录”。缺少资格、协议、批次或来源证明，使用旧检验，或配置摘要冲突时，待审登记仍可驳回，无法批准。审批页不展示内部计划、成员明细、题目或 Gold。批准后由研究者通过控制面另行启动，执行授权不授予报告访问权。
+
+已批准的历史登记仍可读取审批事实。若当前计划不满足启动条件，面板显示“已批准，当前无法启动”和 `start_conflict` 对应原因，隐藏启动期限。请查看预览中的冲突，按当前协议重新登记。只有 `can_start=true` 且授权仍有效时才显示手动启动提示。
+
+### 等待批量核验
+
+[工作台](src/managed/client.ts)对批准执行、冻结报告、读取报告和查看单个案例最多等待 125 分钟。批准时服务器会复验整批登记材料，单个案例也需要复验整批报告。请为这四条路由配置相应的代理时限。驳回、批准披露和撤销披露仍限 90 秒，普通读取仍限 12 秒。等待时间不延长授权有效期。
+
+- 批准或冻结期间，表单会锁定已提交的内容。点击“停止等待”或离开页面会中断浏览器等待，服务器仍可能批准执行或完成冻结。工作台不会自动重发写请求。
+- 如果批准请求超时、已停止等待或未收到可确认的响应，点击“刷新审批决定”核对原登记和审计记录。仍显示待审时，原请求可能尚未结束。重试冻结前请先核对已有报告版本。
+- [报告容量与复核](../control-plane/README.md#报告容量与复核)说明了单批上限。超限或标识不合格时，按提示核对登记规模或标识。引擎响应过大时，工作台不会展示截断结果。
+
+### 跟踪汇总进度
+
+[进度客户端](src/managed/progress.ts)先读取 `GET /api/v1/studies/{id}` 的[汇总快照](../contracts/managed-progress-v1.json)。启动前，研究所有者根据 `approval_status` 和 `can_start` 核对审批与启动资格，根据 `start_before` 或 `start_conflict` 查看最早到期时间或计划冲突。页面不披露审批人、理由或授权编号。任务开始后用签名游标订阅 SSE，断线后重读快照并核对订阅权限。
+
+| 看到的状态 | 页面行为 |
+| --- | --- |
+| 待登记、等待执行审批 | 可订阅时每 4 秒重新核对一次汇总。尚未创建任务，页面不会开启事件流 |
+| 已批准，待手动启动 | 只有整批可启动且期限未到才显示此提示。研究者须通过控制面启动，启动时再次核验计划及授权。页面每 4 秒或到期时复查，以较早者为准 |
+| 执行申请已驳回 | 本次登记结束，停止轮询。修改计划须另建研究 |
+| 执行授权已撤销、已过期、暂时无法启动 | 隐藏可启动提示。无法确认整批权限时不能启动 |
+| 已停止，待核查 | 初次加载或 SSE 终止事件返回 `STOPPED_PENDING_REVIEW`，且 `subscription_allowed=true` 时，关闭事件流，每次读取结束 4 秒后再取一次汇总。回执或发布产物核查结束后，同一面板显示 `STOPPED` 和最终完成数，停止刷新。核查不重发模型请求、不恢复任务，也不返还额度 |
+| 只读快照 | 执行授权撤销或到期后，若仍可读取汇总且 `subscription_allowed=false`，停止进度订阅、重连和定时刷新。可点击“刷新进度”。单独获批的报告仍按披露授权读取 |
+| 无权访问 | 进度读取返回 401、403、404 或研究快照缺少有效的布尔订阅标记时，清除当前进度和执行计划视图。切换研究或退出时取消在途读取、事件流和定时器 |
+| 已完成 | 仍可订阅时，每 8 秒检查是否获得报告披露。选择获批版本后读取相应报告。页面每 4 秒[复核披露授权和收件人](src/managed/access.ts)，失效、到期或无法确认时清空报告和案例 |
+
+报告或案例读取失败会关闭详情。网络故障、超时、408、429 或 5xx 会立即隐藏受限内容，页面在 4、8、16、32 秒后重验，后续间隔最多 32 秒。恢复时只显示仍有效的授权，需手动重新打开报告。单个报告或案例返回 403、404 时，本次监听排除该授权，若有其他授权则重新核验，即使报告摘要相同也按授权 ID 分开处理。收件人变化、权威空列表或监听结束后，迟到的响应不能重新打开原内容。
+
+只保留语言偏好，不持久化研究或题目数据。服务端对每次报告和题目读取即时复核，已经看到的文字无法通过撤权追回。
+
+### 阅读分域报告
+
+[报告](src/managed/ReportView.tsx)使用服务端给出的分母、文档等权通过率和配对差值（pp 表示百分点），将执行资格、统计结论和归因范围分别显示。质量图只展示已确认可比且计量完整的主对照组。阅读 `managed-report/4` 时，先核对以下四项。
+
+| 指标 | 分母与判读 |
+| --- | --- |
+| 主指标文档 | 总数含主指标适用文档和仅拒答文档。只有可答题次进入计划配对数，含重复轮次。仅拒答文档保留拒答统计，增益不适用。可答题任一侧缺判则计入缺失配对。推断还需核对完整配对文档数 |
+| 证据可观测率 | 可判定上下文证据的题次 ÷ 全部可答题次。两主组须各自达到登记下限。执行失败、无上下文轨迹、定位不确定按原因单列 |
+| 完整命中率 | 完整命中题次 ÷ 可观测题次。可观测题次也包括部分命中和证据全缺。即使每题都明确全缺，可观测率仍为 100%，完整命中率为 0%。没有可观测题次时，完整命中率显示“不适用” |
+| 回答支持率 | 支持题次 ÷ 已明确判定支持或不支持的题次。另列全部题次中的可复核数和不可复核原因。详见[支持度规则与审计](../docs/design/02-evaluation.md#回答支持度的裁决依据) |
+
+证据命中率不参与推断资格判定。以上统计不足以单独归因于上下文策略。第 2 版冻结报告中的 `evidence_coverage` 只按证据可观测率显示。历史报告缺失的命中数、文档分类、计量与阶段均不补算。
+
+逐文档结果与[获批案例](src/managed/Cases.tsx)每页最多 16 条，可直接输入页码。长列表支持在当前领域的完整索引中搜索，文档按成员或运行 ID，案例按题目或运行 ID。分页和筛选只改变显示范围，不改变统计分母。获批案例可展开原始 DOCX 索引与有限片段。页面不提供 Gold、原件或导出。
+
+新登记使用 `document-bootstrap/2` 与 `hoeffding_guarded_bootstrap_greater`。同时区间结合整文档重采样与 Hoeffding 界，单侧检验按登记的全部领域做 Holm 校正。核对分域限制原因、实用增益门槛、同时区间、原始和校正 p 值。两个领域都达标才支持双域改善。历史 `document-bootstrap/1` 报告保留冻结数值与原判，并提示旧检验未经校准，不能用作当前确认性结论。方法、检验和区间不一致时隐藏推断结论。详见[方法与合成校准记录](../docs/research/HOLDOUT.md)。
+
+## 启动本地工作台
+
+首次运行建议按[平台快速开始](../platform/docs/QUICK_START.md)准备 Python 环境，再在本目录安装前端依赖。CI 使用 Node.js 24.12.0。
 
 ```bash
 npm ci
-npm run dev -- --host 127.0.0.1 --port 4178
+../platform/scripts/start-local.sh
 ```
 
-The API root defaults to `http://127.0.0.1:8765/api/v1` and can be changed at
-build time with `VITE_RAG_EVAL_API`. LightRAG's WebUI links here through
-`VITE_RAG_EVAL_UI_URL` but does not embed this application.
+启动脚本会同时运行 API 和 WebUI。打开 [本地 WebUI](http://127.0.0.1:4178)，可通过 [API 健康检查](http://127.0.0.1:8765/api/v1/health)确认后端可用。需要换端口时，启动前设置 `RAG_EVAL_API_PORT` 和 `RAG_EVAL_WEBUI_PORT`。
 
-The interface deliberately distinguishes `unavailable`, `not_applicable`,
-`error`, observed-empty output, and an observed numeric zero. Retrieval metrics
-always name their stage. V1 exposes deterministic groundedness and unsupported
-answer rate; it does not expose a hallucination-rate label.
+已有后端时，只启动前端即可。
 
-## Current product workflow
-
-The single current mainline is:
-
-```text
-Private DOCX → Platform Authoring → reviewer-approved Dataset Bundle
-             → RAG Evaluation
+```bash
+npm run dev -- --host 127.0.0.1 --port 4178 --strictPort
 ```
 
-Use **Create from document** to upload the private DOCX, inspect analysis and
-canonical evidence, review candidates, and export/register the approved
-canonical-text Bundle. The WebUI displays the workflow; the Platform remains
-the owner of Authoring state, Gold, metrics, and run semantics. Native-DOCX is
-diagnostic only. The historical UI audit documents are retained under
-`docs/archive/reports/`.
+默认 API 地址为 `http://127.0.0.1:8765/api/v1`。如需连接其他地址，在启动 Vite 或构建前设置 `VITE_RAG_EVAL_API`，保留末尾的 `/api/v1`。浏览器能读取 Vite 暴露的变量，请勿把凭据写入这些变量。
 
-With Product Layer enabled (the default), use **Overview → New Evaluation**:
+## 连接被测系统
 
-1. Create a dataset from a document and complete the private DOCX
-   Authoring/review flow, then export/register the canonical-text Bundle. The
-   dataset page also supports importing an already sealed Bundle ZIP and
-   creating a small dataset from pasted TXT/Markdown.
-2. Add a standard LightRAG or RAG-Anything system and test its Worker handshake.
-3. Select Dataset, System, Model, Embedding, and Query Mode.
-4. Review the fully expanded canonical ExperimentSpec, then queue the run.
+首次启动时“已配置系统”可以为空。界面从 `GET /api/v1/product/profiles` 读取已注册的适配器和版本，从 `GET /api/v1/product/systems` 读取已保存的连接。前端只访问评测平台 API。新增被测系统可按[适配器说明](../adapters/README.md)注册，前端会显示其声明的查询模式、连接方式、凭据用途和模型要求。
 
-Basic mode does not expose adapter factories, Python paths, environment files,
-or Worker lifecycle. Advanced retains ExperimentSpec and legacy/custom-adapter
-workflows. All visible product text is supplied by the shared zh-CN/en-US i18n
-layer.
+如需在没有模型服务的环境中体验连接流程，可在本目录启动前设置以下变量。示例目录只包含[合成 Worker 配置](../platform/examples/adapters/fake.json)。运行环境应只加载可信的适配器配置。
+
+```bash
+export RAG_EVAL_ADAPTER_MANIFEST_DIR="$(cd ../platform/examples/adapters && pwd)"
+../platform/scripts/start-local.sh
+```
+
+进入“系统”，选择 **Demo · Synthetic Worker**，点击“保存系统”，再点击“测试已保存连接”。草稿测试不会更新已保存的就绪状态。同一系统可以在“连接配置”里新建独立连接，例如 `trial-A` 与 `trial-B`。每份连接分别保存和测试，发起评测和恢复草稿时使用对应的 `connection_id`。既有默认连接仍按系统标识查找。该 Worker 可检查评测链路，无需选择模型。使用模型自动制题仍需单独配置制题服务。
+
+| 适配器声明或连接方式 | 运行时选项 |
+| --- | --- |
+| `independent` | 分别选择已检测到的生成模型和嵌入模型 |
+| `shared_ollama` | 选择同时提供两种模型的 Ollama 服务，嵌入模型列表随生成模型的服务变化 |
+| `worker_managed` | Worker 自行管理运行环境，表单省略模型选择 |
+| 直连已有服务 | 由适配器桥接用户填写的 URL。答案判分需要明确的完整性标记。服务端模型和索引身份未经平台验证 |
+
+## 从文档到评测结果
+
+1. 在数据集页面上传 DOCX，检查解析结果、制题目标和候选题。审核答案、证据与替代证据，发布不可变的基准版本。
+2. 保存被测系统连接并测试。升级适配器配置版本后，重新测试已保存的连接。
+3. 在新建评测页面选择已发布版本和系统，确认配置后运行。
+4. 在运行详情中核对“被测系统版本”。这里显示运行时实际报告的版本，包括可用的完整 Git 提交标识。未验证的版本会保留原始标记。
+5. 在运行详情和案例中查看指标、证据流与审核记录。存在可验证的原文映射时，可从证据跳到对应段落或表格单元格。
+
+评测使用 RAG 自身的解析、切分和索引流程。结果界面读取平台提供的 [Artifact 2.0 视图](../docs/architecture/ARTIFACT_V2_PRESENTATION.md)。`observed` 且数值为 0 表示已确认的零分，`unavailable` 表示当前观测不足以确定数值。评分、证据溯源和比较资格均由平台确定，后续审核记录独立保存。
+
+### 断连与重试
+
+- 临时断连会暂停提交，请保留当前页。恢复后核对输入。服务端明确关闭工作台时，受限入口停止工作。
+- 重新打开已缓存文档时，目标和候选题分别刷新。审核人、问题、答案、证据或评估绑定改变时重新核验。若质评被取消，可在原候选处重新载入检查。发布时核对旧题的修订链、后继题和已选数量。
+- 预览后被另一页更新的草稿，需要重新载入并核对。含子集或自定义指标的复杂配置可以只读恢复。已提交任务的重试会显示原状态。需要再跑一次时新建草稿。
+- 运行记录中，任务和运行各自翻页。活动任务会自动刷新。已载入的记录可以从详情页改名，原件保持不变。
+
+## 代码导航
+
+| 要修改的功能 | 入口 |
+| --- | --- |
+| 路由、导航保护和全局状态 | [App.tsx](src/App.tsx)、[navigationGuard.ts](src/navigationGuard.ts) |
+| DOCX 制题、后台任务、目标准入和审核表单 | [authoring/](src/authoring/) |
+| 运行详情、案例、指标和对比 | [artifacts/](src/artifacts/) |
+| 制题与结果共用的原文定位、分页、下载和预览 | [documents/](src/documents/) |
+| 被测系统、适配器能力、凭据和就绪检查 | [systems/](src/systems/) |
+| 模型配置、评测向导和草稿恢复 | [ProductPages.tsx](src/components/ProductPages.tsx)、[productFlow.ts](src/productFlow.ts) |
+| 页面框架、控件和错误提示 | [AppShell.tsx](src/components/AppShell.tsx)、[primitives.tsx](src/components/primitives.tsx)、[feedback.tsx](src/components/feedback.tsx) |
+| API 请求与类型 | [api.ts](src/api.ts)、[types.ts](src/types.ts)、[前后端共享契约](../contracts/webui-critical-api.json) |
+| 中文和英文文案 | [i18n/](src/i18n/) |
+
+## 验证
+
+在本目录执行以下命令。测试与对应模块放在一起，可用 `npm test -- src/systems src/productFlow.test.ts` 单独检查适配器能力、凭据和草稿恢复。
+
+```bash
+npm test -- src/managed/ src/i18n/i18n.test.ts
+npm test
+npm run build:managed
+npm run build
+```
+
+`npm test` 运行 Vitest。两个构建均先检查 TypeScript，分别输出到 `dist-managed/` 和 `dist/`。改动 API 时，还应检查[平台的契约测试](../platform/tests/rag_eval_platform/test_webui_api_contract.py)。
+
+**托管验收使用合成数据。** [进度测试](src/managed/progress.test.ts)覆盖回执与发布核查、撤销后停止重连、断网、切换研究和权限丢失。[登记测试](src/managed/comparison.test.tsx)覆盖组绑定互换、域内多套件汇总、资格变化、拒绝旧协议与敏感字段过滤。[接口测试](src/managed/client.test.ts)检查共享研究不请求预览。
+
+本轮使用内置浏览器和合成响应检查了可启动、已批准但计划冲突两种状态。中英文提示一致，390 像素视口中进度与预览的冲突代码均完整可见。两份同摘要授权中第一份报告返回 403，随后列表返回一次 503。页面先清空详情，恢复后仅列出第二份授权，手动打开后能查看合成报告。此项走查不覆盖部署代理或真实登录服务。
+
+此前走查中，初次进入待核查状态和运行中收到 SSE 终止事件两条路径均在原面板从 `0/10` 更新至 `1/10`。研究者与审批者看到相同的四组参数和计划摘要。视口宽度为 390 像素时，宽表可在表格区域横向滚动，整页没有横向溢出。走查未使用真实留出数据。

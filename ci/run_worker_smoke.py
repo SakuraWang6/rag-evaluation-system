@@ -8,14 +8,15 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import secrets
 import subprocess
 import sys
 import time
+import tomllib
 import urllib.error
-import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -27,7 +28,7 @@ import yaml
 FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 SAFE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
-PROTOCOL_VERSION = "1.0"
+PROTOCOL_VERSION = "2.0"
 CONTAINER_PORT = 8765
 
 
@@ -54,6 +55,17 @@ class WorkerSpec:
     adapter_id: str
     system_id: str
     system_version: str
+
+    @property
+    def locked_image(self) -> str | None:
+        return None
+
+    def accepts_version(self, value: object) -> bool:
+        return value == self.system_version
+
+
+@dataclass(frozen=True)
+class PublishedWorker(WorkerSpec):
     source_repository: str
     source_tag: str
     source_revision: str
@@ -67,8 +79,45 @@ class WorkerSpec:
     def locked_image(self) -> str:
         return f"{self.image_repository}@{self.image_digest}"
 
+    def accepts_version(self, value: object) -> bool:
+        # Historical base images predate PEP 610 provenance reporting.
+        return (
+            super().accepts_version(value)
+            or value == f"{self.system_version}+git.{self.source_revision}"
+        )
+
+
+def _project_worker(worker: str) -> WorkerSpec:
+    root = Path(__file__).resolve().parents[1]
+    adapter = root / "adapters" / worker
+    manifests = root / "platform/src/rag_eval/adapters/manifests"
+    try:
+        manifest = json.loads((manifests / f"{worker}.json").read_text())
+        version = tomllib.loads((adapter / "pyproject.toml").read_text())["project"][
+            "version"
+        ]
+        if worker == "hybrid-rag":
+            # Verify the package's +src identity against this checkout, outside Docker.
+            package = adapter / "src/rag_eval_hybrid_rag_adapter"
+            digest = hashlib.sha256()
+            for source in sorted(package.rglob("*.py")):
+                digest.update(source.relative_to(package).as_posix().encode() + b"\0")
+                digest.update(hashlib.sha256(source.read_bytes()).digest())
+            version = f"{version}+src.{digest.hexdigest()}"
+        return WorkerSpec(
+            worker,
+            manifest["adapter_factory"],
+            manifest["adapter_id"],
+            manifest["system_id"],
+            version,
+        )
+    except (OSError, KeyError, ValueError) as error:
+        raise SmokeError(f"Cannot read {worker} build metadata: {error}") from error
+
 
 def load_worker_spec(lock_path: Path, worker: str) -> WorkerSpec:
+    if worker in {"hybrid-rag", "closed-book"}:
+        return _project_worker(worker)
     try:
         loaded = yaml.safe_load(lock_path.read_text(encoding="utf-8"))
     except (OSError, yaml.YAMLError) as exc:
@@ -110,7 +159,7 @@ def load_worker_spec(lock_path: Path, worker: str) -> WorkerSpec:
         or timeout <= 0
     ):
         raise SmokeError("prepare.timeout_seconds must be positive")
-    return WorkerSpec(
+    return PublishedWorker(
         name=worker,
         adapter_factory=_text(value.get("adapter_factory"), "adapter_factory"),
         adapter_id=_text(identity.get("adapter_id"), "expected_identity.adapter_id"),
@@ -159,6 +208,7 @@ def docker_run_arguments(
 ) -> list[str]:
     return [
         "run",
+        "--pull=never",  # The selected pull policy has already been applied.
         "--detach",
         "--rm",
         "--name",
@@ -287,16 +337,33 @@ class WorkerHttpClient:
             raise SmokeError(f"non-JSON response from {path}") from exc
         return _mapping(parsed, f"response from {path}")
 
-    def wait_for_handshake(self, timeout: float) -> Mapping[str, Any]:
+    def health(self, timeout: float = 5.0) -> Mapping[str, Any]:
+        health = self._request("GET", "/health", timeout=timeout)
+        if health.get("protocol_version") != PROTOCOL_VERSION:
+            raise SmokeError("/health returned an incompatible protocol version")
+        return health
+
+    def wait_until_ready(self, timeout: float) -> Mapping[str, Any]:
         deadline = time.monotonic() + timeout
-        last_error: Exception | None = None
-        while time.monotonic() < deadline:
+        last_error = "no /health response"
+        while (remaining := deadline - time.monotonic()) > 0:
             try:
-                return self._request("GET", "/handshake", timeout=2.0)
+                # LightRAG can spend 10s importing its capabilities on every
+                # /health request. Allow that probe to finish before retrying.
+                health = self.health(timeout=min(12.0, remaining))
             except SmokeError as exc:
-                last_error = exc
-                time.sleep(0.1)
-        raise SmokeError(f"handshake timed out after {timeout:g}s: {last_error}")
+                last_error = str(exc)
+            else:
+                if health.get("ready") is True:
+                    if time.monotonic() < deadline:
+                        return health
+                    last_error = "/health reported readiness after the deadline"
+                    break
+                last_error = f"Worker is not ready: {health.get('status')!r}"
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(0.1, remaining))
+        raise SmokeError(f"readiness timed out after {timeout:g}s: {last_error}")
 
     def _wire_request(
         self,
@@ -327,63 +394,51 @@ class WorkerHttpClient:
             raise SmokeError(f"{path} returned Worker error: {envelope.get('error')!r}")
         return _mapping(envelope.get("payload"), f"{path} payload")
 
-    def prepare(self, config: Mapping[str, Any], timeout: float) -> Mapping[str, Any]:
-        return self._wire_request(
-            "/prepare",
-            {
-                "context": {
-                    "run_id": self.run_id,
-                    "work_dir": "/run/rag-eval-work",
-                    "source_dir": "/run/rag-eval-source",
-                    "platform_version": "0.1.0",
-                    "seed": 0,
-                    "repetition": 1,
-                },
-                "config": dict(config),
-            },
-            timeout,
-        )
-
-    def health(self, timeout: float = 5.0) -> Mapping[str, Any]:
-        request_id = secrets.token_hex(16)
-        query = urllib.parse.urlencode(
-            {
-                "protocol_version": PROTOCOL_VERSION,
-                "request_id": request_id,
-                "run_id": self.run_id,
-            }
-        )
-        envelope = self._request("GET", f"/health?{query}", timeout=timeout)
-        if envelope.get("protocol_version") != PROTOCOL_VERSION:
-            raise SmokeError("/health returned an incompatible protocol version")
-        if (
-            envelope.get("request_id") != request_id
-            or envelope.get("run_id") != self.run_id
+    def assert_retired_routes_absent(self, timeout: float = 5.0) -> None:
+        for method, path in (
+            ("GET", "/handshake"),
+            ("POST", "/ingest"),
+            ("POST", "/reset"),
         ):
-            raise SmokeError("/health returned mismatched request identity")
-        if envelope.get("status") != "ok":
-            raise SmokeError(
-                f"/health returned Worker error: {envelope.get('error')!r}"
+            request = urllib.request.Request(
+                f"{self.base_url}{path}",
+                data=(b"{}" if method == "POST" else None),
+                headers={
+                    "Authorization": f"Bearer {self.token}",
+                    "Content-Type": "application/json",
+                },
+                method=method,
             )
-        return _mapping(envelope.get("payload"), "/health payload")
+            try:
+                urllib.request.urlopen(request, timeout=timeout)
+            except urllib.error.HTTPError as exc:
+                if exc.code == 404:
+                    continue
+                raise SmokeError(
+                    f"retired route {path} returned HTTP {exc.code}"
+                ) from exc
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                raise SmokeError(
+                    f"retired route check for {path} failed: {exc}"
+                ) from exc
+            raise SmokeError(f"retired Worker route is still reachable: {path}")
 
     def close(self, timeout: float = 10.0) -> Mapping[str, Any]:
         return self._wire_request("/close", {}, timeout)
 
 
 class LifecycleClient(Protocol):
-    def wait_for_handshake(self, timeout: float) -> Mapping[str, Any]: ...
-
-    def prepare(
-        self, config: Mapping[str, Any], timeout: float
-    ) -> Mapping[str, Any]: ...
+    def wait_until_ready(self, timeout: float) -> Mapping[str, Any]: ...
 
     def health(self, timeout: float = 5.0) -> Mapping[str, Any]: ...
+
+    def assert_retired_routes_absent(self, timeout: float = 5.0) -> None: ...
 
     def close(self, timeout: float = 10.0) -> Mapping[str, Any]: ...
 
 
-def _validate_handshake(spec: WorkerSpec, handshake: Mapping[str, Any]) -> None:
+def _validate_health(spec: WorkerSpec, health: Mapping[str, Any]) -> None:
+    identity = _mapping(health.get("identity"), "health identity")
     expected = {
         "protocol_version": PROTOCOL_VERSION,
         "adapter_id": spec.adapter_id,
@@ -391,11 +446,17 @@ def _validate_handshake(spec: WorkerSpec, handshake: Mapping[str, Any]) -> None:
         "system_version": spec.system_version,
     }
     for field, wanted in expected.items():
-        if handshake.get(field) != wanted:
+        actual = (
+            health.get(field) if field == "protocol_version" else identity.get(field)
+        )
+        if field == "system_version" and spec.accepts_version(actual):
+            continue
+        if actual != wanted:
             raise SmokeError(
-                f"handshake {field} mismatch: expected {wanted!r}, found {handshake.get(field)!r}"
+                f"health {field} mismatch: expected {wanted!r}, found {actual!r}"
             )
-    _mapping(handshake.get("capabilities"), "handshake capabilities")
+    if health.get("ready") is not True:
+        raise SmokeError(f"Worker health is not ready: {health!r}")
 
 
 def run_smoke(
@@ -419,33 +480,18 @@ def run_smoke(
         port = docker.published_port(container_id)
         client = client_factory(f"http://127.0.0.1:{port}", token, run_id)
 
-        stage = "handshake"
-        handshake = client.wait_for_handshake(startup_timeout)
-        _validate_handshake(spec, handshake)
-
-        stage = "prepare"
-        prepared = client.prepare(spec.prepare_config, spec.prepare_timeout_seconds)
-        prepared_capabilities = _mapping(
-            prepared.get("capabilities"), "prepared capabilities"
-        )
-        if prepared_capabilities != handshake.get("capabilities"):
-            raise SmokeError("prepare capabilities differ from handshake capabilities")
-        if prepared.get("system_version") != spec.system_version:
-            raise SmokeError(
-                "prepared system_version differs from the immutable runtime lock"
-            )
-
         stage = "health"
-        health = client.health()
-        if health.get("ready") is not True:
-            raise SmokeError(f"Worker is not ready after prepare: {health!r}")
-        details = _mapping(health.get("details", {}), "health details")
-        if details.get("prepared") is not True:
-            raise SmokeError(
-                f"Worker health does not report prepared state: {health!r}"
-            )
+        health = client.wait_until_ready(startup_timeout)
+        _validate_health(spec, health)
         if health.get("status") in {None, "closed", "failed"}:
             raise SmokeError(f"Worker health status is not usable: {health!r}")
+
+        # Native prepare necessarily parses and indexes the DOCX and therefore
+        # is covered by the Adapter TCK with model-free fakes.  This real-image
+        # smoke remains model-free: it verifies boot, fixed V2 identity, and
+        # that retired Wire 1 routes are absent.
+        stage = "retired-routes"
+        client.assert_retired_routes_absent()
 
         stage = "close"
         closed = client.close()
@@ -454,10 +500,10 @@ def run_smoke(
         return {
             "worker": spec.name,
             "image": image,
-            "protocol_version": handshake["protocol_version"],
-            "adapter_id": handshake["adapter_id"],
-            "system_id": handshake["system_id"],
-            "system_version": handshake["system_version"],
+            "protocol_version": health["protocol_version"],
+            "adapter_id": health["identity"]["adapter_id"],
+            "system_id": health["identity"]["system_id"],
+            "system_version": health["identity"]["system_version"],
             "health_status": health["status"],
             "result": "PASS",
         }
@@ -475,7 +521,7 @@ def run_smoke(
 
 def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--worker", required=True, choices=("lightrag", "rag-anything"))
+    parser.add_argument("--worker", required=True, help="Published or local Worker key")
     parser.add_argument(
         "--lock",
         type=Path,
@@ -506,10 +552,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.startup_timeout <= 0:
             raise SmokeError("--startup-timeout must be positive")
         spec = load_worker_spec(args.lock.resolve(), args.worker)
+        image = (
+            spec.locked_image
+            if args.print_locked_image
+            else args.image or spec.locked_image
+        )
+        if image is None:
+            raise SmokeError(
+                f"{spec.name} is built locally. Supply --image and omit --print-locked-image"
+            )
         if args.print_locked_image:
-            print(spec.locked_image)
+            print(image)
             return 0
-        image = args.image or spec.locked_image
         docker = DockerCli(args.docker)
         if args.pull == "always":
             should_pull = True

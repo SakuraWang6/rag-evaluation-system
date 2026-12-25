@@ -6,6 +6,8 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from rag_eval.storage.home_access import check_store_link
+
 
 @dataclass(frozen=True, slots=True)
 class PlatformPaths:
@@ -17,17 +19,12 @@ class PlatformPaths:
         return cls(Path(configured).expanduser() if configured else Path.home() / ".rag_eval_platform")
 
     @property
-    def datasets(self) -> Path:
-        return self.home / "datasets"
-
-    @property
-    def dataset_registry(self) -> Path:
-        """External immutable Dataset classification records, never Bundle files."""
-        return self.home / "dataset-registry"
-
-    @property
     def runs(self) -> Path:
         return self.home / "runs"
+
+    @property
+    def index_snapshots(self) -> Path:
+        return self.home / "prepared-index-snapshots"
 
     @property
     def jobs(self) -> Path:
@@ -36,6 +33,10 @@ class PlatformPaths:
     @property
     def experiments(self) -> Path:
         return self.home / "experiments"
+
+    @property
+    def resolved_run_plans(self) -> Path:
+        return self.home / "resolved-run-plans"
 
     @property
     def systems(self) -> Path:
@@ -47,12 +48,14 @@ class PlatformPaths:
         return self.home / "product"
 
     @property
-    def dataset_drafts(self) -> Path:
-        return self.product / "dataset-drafts"
-
-    @property
     def evaluation_drafts(self) -> Path:
         return self.product / "evaluation-drafts"
+
+    @property
+    def evaluation_submissions(self) -> Path:
+        """Immutable draft-to-Experiment/Job idempotency records."""
+
+        return self.product / "evaluation-submissions"
 
     @property
     def system_connections(self) -> Path:
@@ -76,11 +79,6 @@ class PlatformPaths:
     def dataset_bundles_v3(self) -> Path:
         """Private, content-addressed Bundle 3.0 evaluation packages."""
         return self.product / "dataset-bundles-v3"
-
-    @property
-    def dataset_bundles_v3_runtime(self) -> Path:
-        """Public runtime-only exports; this tree never contains Gold data."""
-        return self.product / "dataset-bundles-v3-runtime"
 
     @property
     def benchmark_portfolios(self) -> Path:
@@ -113,46 +111,36 @@ class PlatformPaths:
         return self.product / "run-presentations"
 
     @property
-    def historical_rescores(self) -> Path:
-        """Read-only projections derived from immutable historical Runs.
-
-        These files live outside ``runs/`` so publishing a repaired
-        provenance/re-score can never overwrite the original research record.
-        """
-        return self.product / "historical-rescores"
-
-    @property
     def dev_secrets(self) -> Path:
         return self.product / "dev-secrets.enc"
 
     def initialize(self, *, product_enabled: bool = True) -> None:
         paths = [
-            self.datasets,
-            self.dataset_registry,
             self.runs,
             self.jobs,
             self.experiments,
+            self.resolved_run_plans,
             self.systems,
         ]
         if product_enabled:
             paths.extend(
                 (
-                    self.dataset_drafts,
                     self.evaluation_drafts,
+                    self.evaluation_submissions,
                     self.system_connections,
                     self.product_uploads,
                     self.authoring_datasets,
                     self.formal_dataset_releases,
                     self.dataset_bundles_v3,
-                    self.dataset_bundles_v3_runtime,
                     self.benchmark_portfolios,
                     self.benchmark_admission,
                     self.llm_configuration,
                     self.case_reviews,
                     self.answer_support_reviews,
                     self.run_presentations,
-                    self.historical_rescores,
                 )
             )
+        for path in (*paths, self.product, self.product / "authoring", self.index_snapshots):
+            check_store_link(path)
         for path in paths:
             path.mkdir(parents=True, exist_ok=True)

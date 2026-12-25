@@ -1,0 +1,86 @@
+[
+  {
+    "report_id": "synthetic-evergrove-fy2024",
+    "table": {
+      "uid": "evergrove-performance",
+      "table": [
+        ["Evergrove (USD millions)", "FY2023", "FY2024"],
+        ["Revenue", "120", "150"],
+        ["Operating expenses", "80", "97"],
+        ["Cash reserves", "14", "18"]
+      ]
+    },
+    "paragraphs": [
+      {
+        "uid": "evergrove-growth",
+        "order": 1,
+        "text": "Evergrove attributed the increase in revenue to new wholesale contracts."
+      },
+      {
+        "uid": "evergrove-grant",
+        "order": 2,
+        "text": "A grant of USD 3 million is included in cash reserves at the end of FY2024."
+      }
+    ],
+    "questions": [
+      {
+        "uid": "growth-rate",
+        "question": "By what percentage did revenue grow from FY2023 to FY2024?",
+        "answer_type": "arithmetic",
+        "answer": 25,
+        "unit": "%",
+        "scale": "percent",
+        "derivation": "(150 - 120) / 120 * 100",
+        "answer_from": "table",
+        "table_cells": [[1, 1], [1, 2]],
+        "rel_paragraphs": []
+      },
+      {
+        "uid": "expense-increase",
+        "question": "How much did operating expenses rise between the two fiscal years in millions of USD?",
+        "answer_type": "arithmetic",
+        "answer": 17,
+        "unit": "USD",
+        "scale": "million",
+        "derivation": "97 - 80",
+        "answer_from": "table",
+        "table_cells": [[2, 1], [2, 2]],
+        "rel_paragraphs": []
+      },
+      {
+        "uid": "reserves",
+        "question": "What were cash reserves for FY2023 in millions of USD?",
+        "answer_type": "span",
+        "answer": ["14"],
+        "unit": "USD",
+        "scale": "million",
+        "derivation": "",
+        "answer_from": "table",
+        "table_cells": [[3, 1]],
+        "rel_paragraphs": []
+      },
+      {
+        "uid": "revenue-driver",
+        "question": "What drove revenue growth according to Evergrove?",
+        "answer_type": "span",
+        "answer": ["new wholesale contracts"],
+        "scale": "",
+        "derivation": "",
+        "answer_from": "text",
+        "rel_paragraphs": [1]
+      },
+      {
+        "uid": "reserves-ex-grant",
+        "question": "Excluding the grant, how much cash did Evergrove hold at the end of FY2024 in millions of USD?",
+        "answer_type": "arithmetic",
+        "answer": 15,
+        "unit": "USD",
+        "scale": "million",
+        "derivation": "18 - 3",
+        "answer_from": "table-text",
+        "table_cells": [[3, 2]],
+        "rel_paragraphs": [2]
+      }
+    ]
+  }
+]

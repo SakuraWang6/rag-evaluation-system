@@ -17,8 +17,10 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
+from urllib.parse import urlsplit, urlunsplit
 
-from rag_eval.contracts.adapter import PrepareContext
+from rag_eval.adapters.profiles import SystemProfileRegistry
+from rag_eval.contracts.native import ResolvedAdapterConfigV2
 from rag_eval.storage.atomic import atomic_write_json
 from rag_eval.worker.client import WorkerClient
 from rag_eval.worker.process import WorkerCommand, WorkerProcess, reserve_loopback_port
@@ -39,7 +41,10 @@ class WorkerHandle(Protocol):
     handle_id: str | None
     launch_metadata: dict[str, object]
 
-    def prepare_context(self, context: PrepareContext) -> PrepareContext: ...
+    def resolve_adapter_config(
+        self, config: ResolvedAdapterConfigV2
+    ) -> ResolvedAdapterConfigV2: ...
+
     def stop(self) -> None: ...
     def cancel(self) -> bool: ...
 
@@ -64,8 +69,10 @@ class LocalWorkerHandle:
         if self.launch_metadata is None:
             self.launch_metadata = {"provider": "local", "resolver_strategy": "loopback_process"}
 
-    def prepare_context(self, context: PrepareContext) -> PrepareContext:
-        return context
+    def resolve_adapter_config(
+        self, config: ResolvedAdapterConfigV2
+    ) -> ResolvedAdapterConfigV2:
+        return config
 
     def stop(self) -> None:
         self.process.stop()
@@ -94,8 +101,14 @@ class LocalProcessProvider:
         return False
 
 
-def runtime_endpoint(logical_ref: str, provider_name: str) -> tuple[str, dict[str, object]]:
+def runtime_endpoint(logical_ref: str, provider_name: str) -> tuple[str | None, dict[str, object]]:
     """Resolve only at launch; ExperimentSpec retains no physical endpoint."""
+    if logical_ref == "worker.managed":
+        return None, {
+            "logical_endpoint_ref": logical_ref,
+            "resolver_strategy": "worker-managed",
+            "effective_endpoint_identity_digest": "sha256:" + hashlib.sha256(logical_ref.encode()).hexdigest(),
+        }
     if logical_ref == "ollama.local":
         endpoint = "http://host.docker.internal:11434" if provider_name == "docker" else "http://127.0.0.1:11434"
         strategy = "docker-host-bridge" if provider_name == "docker" else "local-loopback"
@@ -112,6 +125,38 @@ def runtime_endpoint(logical_ref: str, provider_name: str) -> tuple[str, dict[st
     }
 
 
+def runtime_service_endpoint(endpoint: str, provider_name: str) -> str:
+    """Translate a configured service URL into the selected Worker network.
+
+    Product LLM providers are configured from the host UI.  A loopback URL is
+    still correct for a local Worker, but from an isolated Docker Worker it
+    must address the host bridge.  No request is performed here.
+    """
+
+    if provider_name != "docker":
+        return endpoint
+    parsed = urlsplit(endpoint)
+    host = parsed.hostname.casefold().rstrip(".") if parsed.hostname else ""
+    if host not in {"127.0.0.1", "localhost", "::1"}:
+        return endpoint
+    port = f":{parsed.port}" if parsed.port is not None else ""
+    userinfo = ""
+    if parsed.username is not None:
+        userinfo = parsed.username
+        if parsed.password is not None:
+            userinfo += f":{parsed.password}"
+        userinfo += "@"
+    return urlunsplit(
+        (
+            parsed.scheme,
+            f"{userinfo}host.docker.internal{port}",
+            parsed.path,
+            parsed.query,
+            parsed.fragment,
+        )
+    )
+
+
 @dataclass(slots=True)
 class DockerWorkerHandle:
     container_id: str
@@ -126,8 +171,10 @@ class DockerWorkerHandle:
     def handle_id(self) -> str:
         return self.container_id
 
-    def prepare_context(self, context: PrepareContext) -> PrepareContext:
-        return context.model_copy(
+    def resolve_adapter_config(
+        self, config: ResolvedAdapterConfigV2
+    ) -> ResolvedAdapterConfigV2:
+        return config.model_copy(
             update={
                 "source_dir": "/rag-eval/source",
                 "work_dir": "/rag-eval/work",
@@ -161,10 +208,9 @@ class DockerProvider:
     name = "docker"
 
     def __init__(self, *, image_by_adapter: dict[str, str] | None = None) -> None:
-        self.image_by_adapter = image_by_adapter or {
-            "lightrag": "rag-eval-adapter-lightrag:0.1.0",
-            "rag-anything": "rag-eval-adapter-rag-anything:0.1.0",
-        }
+        self.image_by_adapter = (
+            SystemProfileRegistry().docker_images if image_by_adapter is None else image_by_adapter
+        )
 
     def start(self, request: ExecutionRequest) -> DockerWorkerHandle:
         if shutil.which("docker") is None:
@@ -220,7 +266,7 @@ class DockerProvider:
             container_id = _docker(argv).strip()
         except RuntimeError as exc:
             # A worker launch can fail after Docker has created the named
-            # container (for example, during an interrupted handshake).  The
+            # container (for example, during an interrupted readiness check). The
             # next attempt must not blindly delete an arbitrary user
             # container that happens to share the generated name.  Inspect the
             # managed labels first and remove only the exact stale Platform
@@ -238,7 +284,7 @@ class DockerProvider:
             timeout=request.command.request_timeout_seconds,
         )
         try:
-            client.wait_for_handshake()
+            client.wait_until_ready()
             inspect = json.loads(_docker(["inspect", container_id, "--format", "{{json .State}}"])).get("Pid")
             return DockerWorkerHandle(
                 container_id=container_id,
@@ -269,10 +315,10 @@ class DockerProvider:
 
 
 class ExecutionProviderRegistry:
-    def __init__(self) -> None:
+    def __init__(self, *, profiles: SystemProfileRegistry | None = None) -> None:
         self._providers: dict[str, ExecutionProvider] = {
             "local": LocalProcessProvider(),
-            "docker": DockerProvider(),
+            "docker": DockerProvider(image_by_adapter=profiles.docker_images if profiles else None),
         }
 
     def get(self, name: str) -> ExecutionProvider:

@@ -1,0 +1,41 @@
+spring:
+  config:
+    import: configtree:/run/gate/
+  datasource:
+    url: jdbc:postgresql://postgres:5432/rag_eval
+  data:
+    redis:
+      host: redis
+
+server:
+  address: 127.0.0.1
+  port: 8080
+jobs:
+  governance-enabled: true
+  dispatch-enabled: true
+  poll-ms: 250
+  lease-seconds: 30
+
+gateway:
+  providers:
+    mock:
+      base-url: http://127.0.0.1:9099/v1
+      api-key: synthetic-only
+  models:
+    - provider: mock
+      model: test-chat
+      revision: r1
+      routes: [/v1/chat/completions]
+      rps: 100
+      tpm: 600000
+      concurrency: 8
+      minimum-tokens: 32
+    - provider: mock
+      model: test-embed
+      revision: r1
+      routes: [/v1/embeddings]
+      dimensions: 1536
+      rps: 100
+      tpm: 600000
+      concurrency: 8
+      minimum-tokens: 32

@@ -3,9 +3,17 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from fastapi.testclient import TestClient
 
 from rag_eval.api import create_app
+from rag_eval.llm import (
+    LLMConfigurationService,
+    LLMHealthStatus,
+    LLMProviderConfig,
+    LLMProviderKind,
+    LLMStage,
+)
 from rag_eval.service import PlatformService
 from rag_eval.storage.layout import PlatformPaths
 
@@ -44,6 +52,7 @@ def test_llm_configuration_is_revisioned_and_unknown_bindings_fail_closed(tmp_pa
     _service, client = _client(tmp_path)
     current = client.get("/api/v1/product/llm/config").json()
     payload = {
+        "base_revision_id": current["revision_id"],
         "providers": [
             {
                 "provider_id": "ollama-local",
@@ -67,7 +76,14 @@ def test_llm_configuration_is_revisioned_and_unknown_bindings_fail_closed(tmp_pa
     assert revisions.status_code == 200
     assert [item["config_version"] for item in revisions.json()] == [2, 1]
 
-    invalid = {**payload, "bindings": [{**current["bindings"][0], "provider_id": "missing"}] + current["bindings"][1:]}
+    invalid = {
+        **payload,
+        "base_revision_id": saved.json()["revision_id"],
+        "bindings": [
+            {**current["bindings"][0], "provider_id": "missing"}
+        ]
+        + current["bindings"][1:],
+    }
     rejected = client.put("/api/v1/product/llm/config", json=invalid)
     assert rejected.status_code == 400
 
@@ -93,6 +109,7 @@ def test_llm_remote_key_is_stored_by_reference_only(tmp_path: Path) -> None:
     service.secrets = FakeSecrets()  # type: ignore[assignment]
     current = client.get("/api/v1/product/llm/config").json()
     body = {
+        "base_revision_id": current["revision_id"],
         "providers": [
             {key: value for key, value in current["providers"][0].items() if key in {"provider_id", "display_name", "kind", "endpoint", "model", "embedding_model", "enabled"}},
             {
@@ -115,6 +132,91 @@ def test_llm_remote_key_is_stored_by_reference_only(tmp_path: Path) -> None:
     assert "top-secret" not in client.get("/api/v1/product/llm/config/revisions").text
 
 
+def test_stale_full_table_save_conflicts_before_touching_secrets(
+    tmp_path: Path,
+) -> None:
+    service, client = _client(tmp_path)
+
+    class RecordingSecrets:
+        def __init__(self) -> None:
+            self.values: dict[str, str] = {}
+            self.set_values: list[str] = []
+            self.deleted: list[str] = []
+
+        def set(self, value: str) -> str:
+            self.set_values.append(value)
+            ref = f"secret://local/{len(self.set_values)}"
+            self.values[ref] = value
+            return ref
+
+        def get(self, reference: str) -> str:
+            return self.values[reference]
+
+        def delete(self, reference: str) -> None:
+            self.deleted.append(reference)
+            self.values.pop(reference, None)
+
+    secrets = RecordingSecrets()
+    service.secrets = secrets  # type: ignore[assignment]
+    base = client.get("/api/v1/product/llm/config").json()
+    local = {
+        key: value
+        for key, value in base["providers"][0].items()
+        if key
+        in {
+            "provider_id",
+            "display_name",
+            "kind",
+            "endpoint",
+            "model",
+            "embedding_model",
+            "enabled",
+        }
+    }
+    remote = {
+        "provider_id": "remote-new",
+        "display_name": "New remote",
+        "kind": "openai_compatible",
+        "endpoint": "https://new.example.test/v1",
+        "model": "chat-new",
+        "embedding_model": None,
+        "enabled": True,
+    }
+    newer = client.put(
+        "/api/v1/product/llm/config",
+        json={
+            "base_revision_id": base["revision_id"],
+            "providers": [local, remote],
+            "bindings": base["bindings"],
+            "secrets": {"remote-new": "new-secret"},
+        },
+    )
+    assert newer.status_code == 200
+    assert secrets.set_values == ["new-secret"]
+    secret_state = dict(secrets.values)
+
+    stale = client.put(
+        "/api/v1/product/llm/config",
+        json={
+            "base_revision_id": base["revision_id"],
+            "providers": [local],
+            "bindings": base["bindings"],
+            "secrets": {"ollama-local": "must-not-be-allocated"},
+        },
+    )
+
+    assert stale.status_code == 409
+    assert "reload before saving" in stale.text
+    assert secrets.set_values == ["new-secret"]
+    assert secrets.deleted == []
+    assert secrets.values == secret_state
+    current = client.get("/api/v1/product/llm/config").json()
+    assert {item["provider_id"] for item in current["providers"]} == {
+        "ollama-local",
+        "remote-new",
+    }
+
+
 def test_llm_external_provider_requires_an_api_key(tmp_path: Path) -> None:
     _service, client = _client(tmp_path)
     current = client.get("/api/v1/product/llm/config").json()
@@ -126,6 +228,7 @@ def test_llm_external_provider_requires_an_api_key(tmp_path: Path) -> None:
     response = client.put(
         "/api/v1/product/llm/config",
         json={
+            "base_revision_id": current["revision_id"],
             "providers": [
                 existing,
                 {
@@ -233,7 +336,11 @@ def test_llm_provider_can_be_added_before_catalogue_detection_but_not_bound_with
     }
     allowed = client.put(
         "/api/v1/product/llm/config",
-        json={"providers": [existing, provider], "bindings": current["bindings"]},
+        json={
+            "base_revision_id": current["revision_id"],
+            "providers": [existing, provider],
+            "bindings": current["bindings"],
+        },
     )
     assert allowed.status_code == 200
 
@@ -241,7 +348,11 @@ def test_llm_provider_can_be_added_before_catalogue_detection_but_not_bound_with
     invalid_bindings[0].update({"provider_id": "new-ollama", "model": None})
     rejected = client.put(
         "/api/v1/product/llm/config",
-        json={"providers": [existing, provider], "bindings": invalid_bindings},
+        json={
+            "base_revision_id": allowed.json()["revision_id"],
+            "providers": [existing, provider],
+            "bindings": invalid_bindings,
+        },
     )
     assert rejected.status_code == 400
     assert "requires a selected model" in rejected.text
@@ -258,3 +369,127 @@ def test_llm_provider_health_failures_return_a_typed_status_instead_of_http_500(
     assert response.status_code == 200
     assert response.json()["health_status"] == "unreachable"
     assert response.json()["health_message"] == "transport unavailable"
+
+
+def test_openai_models_are_not_assumed_to_support_embeddings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    llm = LLMConfigurationService(tmp_path / "llm")
+    current = llm.current()
+    remote = LLMProviderConfig(
+        provider_id="remote-models",
+        display_name="Untyped remote catalogue",
+        kind=LLMProviderKind.OPENAI_COMPATIBLE,
+        endpoint="https://models.example.test/v1",
+        model="chat-only",
+        api_key_ref="secret://local/remote",
+    )
+    llm.save(
+        [*current.providers, remote],
+        current.bindings,
+        actor="test",
+        reason="add untyped remote catalogue",
+    )
+
+    monkeypatch.setattr(
+        "rag_eval.llm.httpx.get",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            raise_for_status=lambda: None,
+            json=lambda: {
+                "data": [
+                    {"id": "chat-only"},
+                    {"id": "unknown-modality"},
+                ]
+            },
+        ),
+    )
+
+    def unexpected_probe(*_args, **_kwargs):
+        raise AssertionError("no embedding candidate was explicitly configured")
+
+    monkeypatch.setattr("rag_eval.llm.httpx.post", unexpected_probe)
+    checked = llm.check_provider(
+        remote.provider_id,
+        secret_store=SimpleNamespace(get=lambda _reference: "key"),
+    )
+
+    assert checked.health_status == LLMHealthStatus.HEALTHY
+    assert checked.available_chat_models == ["chat-only", "unknown-modality"]
+    assert checked.available_embedding_models == []
+
+
+def test_openai_explicit_embedding_model_requires_a_bounded_capability_probe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    llm = LLMConfigurationService(tmp_path / "llm")
+    current = llm.current()
+    remote = LLMProviderConfig(
+        provider_id="remote-embedding",
+        display_name="Remote embedding",
+        kind=LLMProviderKind.OPENAI_COMPATIBLE,
+        endpoint="https://models.example.test/v1/chat/completions",
+        model="chat-only",
+        embedding_model="embed-explicit",
+        api_key_ref="secret://local/remote",
+    )
+    bindings = [
+        binding.model_copy(
+            update={
+                "provider_id": remote.provider_id,
+                "model": "embed-explicit",
+            }
+        )
+        if binding.stage == LLMStage.RUNTIME_EMBEDDING
+        else binding
+        for binding in current.bindings
+    ]
+    llm.save(
+        [*current.providers, remote],
+        bindings,
+        actor="test",
+        reason="bind explicit remote embedding",
+    )
+    monkeypatch.setattr(
+        "rag_eval.llm.httpx.get",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            raise_for_status=lambda: None,
+            json=lambda: {
+                "data": [
+                    {"id": "chat-only"},
+                    {"id": "embed-explicit"},
+                    {"id": "another-chat-model"},
+                ]
+            },
+        ),
+    )
+    probes: list[tuple[str, dict[str, object], float]] = []
+
+    def probe(url: str, **kwargs):
+        probes.append((url, kwargs["json"], kwargs["timeout"]))
+        return SimpleNamespace(
+            raise_for_status=lambda: None,
+            json=lambda: {"data": [{"embedding": [0.1, 0.2]}]},
+        )
+
+    monkeypatch.setattr("rag_eval.llm.httpx.post", probe)
+    checked = llm.check_provider(
+        remote.provider_id,
+        secret_store=SimpleNamespace(get=lambda _reference: "key"),
+    )
+
+    assert checked.health_status == LLMHealthStatus.HEALTHY
+    assert checked.available_embedding_models == ["embed-explicit"]
+    assert checked.available_chat_models == [
+        "another-chat-model",
+        "chat-only",
+        "embed-explicit",
+    ]
+    assert probes == [
+        (
+            "https://models.example.test/v1/embeddings",
+            {"model": "embed-explicit", "input": "capability probe"},
+            pytest.approx(2.0, abs=0.01),
+        )
+    ]

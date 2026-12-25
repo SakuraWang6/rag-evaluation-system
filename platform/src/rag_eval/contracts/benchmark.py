@@ -1,324 +1,450 @@
-"""Immutable segment-native RAG benchmark contracts.
+"""Platform-owned Native v2 Benchmark contracts.
 
-This contract is deliberately separate from Dataset Bundle 2.0 and Bundle 3.0.
-Those formats remain readable historical artifacts, while a
-``rag-benchmark-contract/1`` package is the primary retrieval-scoring input for
-new cross-system benchmark runs.
+These models preserve the immutable Case and Gold semantics published by a
+Benchmark Release.  They deliberately contain no Adapter, retrieval, or
+runtime-chunk concepts.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
+from decimal import Decimal
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from rag_eval.contracts.adapter import SegmentTraceStatus
-from rag_eval.contracts.dataset import GoldAnswer, GoldAnswerKind
+from rag_eval.contracts.canonical import (
+    CanonicalDocument,
+    CanonicalObjectType,
+    RepresentationStatus,
+    SourceSpan,
+)
+from rag_eval.contracts.native import DOCX_MEDIA_TYPE
 
-
-BENCHMARK_CONTRACT_SCHEMA_VERSION = "rag-benchmark-contract/1"
-BENCHMARK_SEGMENTATION_POLICY_VERSION = "benchmark-segmentation/1"
-MAX_ENVELOPED_SEGMENT_CHARACTERS = 600
-
-
-class BenchmarkContractError(ValueError):
-    """A segment-native benchmark package is invalid or cannot be published."""
+NATIVE_BENCHMARK_SCHEMA_VERSION = "2.0"
 
 
 class BenchmarkContractModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
-def benchmark_json(value: object) -> str:
-    """Return a stable JSON representation used by immutable IDs and digests."""
-
-    if isinstance(value, BaseModel):
-        value = value.model_dump(mode="json")
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-
-
-def benchmark_sha256(value: str | bytes) -> str:
-    payload = value.encode("utf-8") if isinstance(value, str) else value
-    return hashlib.sha256(payload).hexdigest()
+class BenchmarkAnswerKindV2(StrEnum):
+    TEXT = "text"
+    NUMERIC = "numeric"
+    FORMULA = "formula"
+    SET = "set"
+    ABSTAIN = "abstain"
 
 
-def segment_mapping_receipt(
-    benchmark_contract_digest: str,
-    native_chunk_id: str,
-    source_segment_ids: tuple[str, ...] | list[str],
-) -> str:
-    """Return the deterministic receipt required for a native chunk mapping."""
+class BenchmarkEvidenceRoleV2(StrEnum):
+    REQUIRED = "required"
+    SUPPORTING = "supporting"
+    CONFLICTING = "conflicting"
+    NEAR_MISS = "near_miss"
+    NEGATIVE_SCOPE = "negative_scope"
 
-    return benchmark_sha256(
-        "\0".join(
-            (
-                BENCHMARK_CONTRACT_SCHEMA_VERSION,
-                benchmark_contract_digest,
-                native_chunk_id,
-                *source_segment_ids,
-            )
-        )
+
+class BenchmarkAnswerV2(BenchmarkContractModel):
+    kind: BenchmarkAnswerKindV2
+    canonical: str | tuple[str, ...] | None = None
+    accepted_values: tuple[str, ...] = ()
+    locale: str | None = None
+    unit: str | None = None
+    tolerance: Decimal | None = Field(default=None, ge=0)
+    # Host-side scoring context. Historical judgments keep their original
+    # serialized Gold and digest when this field was absent.
+    scoring_question: str | None = Field(
+        default=None, min_length=1, exclude_if=lambda value: value is None
     )
 
-
-class BenchmarkSegmentationPolicy(BenchmarkContractModel):
-    """The data-set-level policy; it must never vary by Adapter."""
-
-    schema_version: Literal[BENCHMARK_SEGMENTATION_POLICY_VERSION] = (
-        BENCHMARK_SEGMENTATION_POLICY_VERSION
-    )
-    max_enveloped_characters: Literal[MAX_ENVELOPED_SEGMENT_CHARACTERS] = (
-        MAX_ENVELOPED_SEGMENT_CHARACTERS
-    )
-    unicode_normalization: Literal["unicode-nfc-v1"] = "unicode-nfc-v1"
-    renderer: Literal["rag-benchmark-segment-envelope/1"] = (
-        "rag-benchmark-segment-envelope/1"
-    )
-    split_strategy: Literal["structural-then-boundary/1"] = (
-        "structural-then-boundary/1"
-    )
-
-    @property
-    def digest(self) -> str:
-        return benchmark_sha256(benchmark_json(self))
+    @model_validator(mode="after")
+    def validate_answer(self) -> BenchmarkAnswerV2:
+        if self.kind == BenchmarkAnswerKindV2.ABSTAIN:
+            if self.canonical not in (None, "", ()):
+                raise ValueError("abstention cannot contain a canonical answer")
+        elif self.kind == BenchmarkAnswerKindV2.SET:
+            if not isinstance(self.canonical, tuple) or not self.canonical:
+                raise ValueError("set Gold requires a non-empty canonical tuple")
+            normalized_members = [item.strip() for item in self.canonical]
+            if (
+                any(not item for item in normalized_members)
+                or len(set(normalized_members)) != len(normalized_members)
+            ):
+                raise ValueError("set Gold canonical values must be non-empty and unique")
+        elif not isinstance(self.canonical, str) or not self.canonical.strip():
+            raise ValueError("text, numeric, and formula Gold require a scalar canonical answer")
+        if self.kind != BenchmarkAnswerKindV2.NUMERIC and self.tolerance is not None:
+            raise ValueError("tolerance is valid only for numeric answers")
+        return self
 
 
-class BenchmarkPresentationLocation(BenchmarkContractModel):
-    """A source location retained solely for presentation and human audit."""
-
-    coordinate_system: str = Field(min_length=1)
-    coordinates: dict[str, str | int | float | bool] = Field(default_factory=dict)
-
-
-class BenchmarkSegment(BenchmarkContractModel):
-    """One strict-comparison retrieval leaf.
-
-    ``parent_segment_id`` identifies the logical pre-split source segment. It
-    may be absent from ``segments.jsonl`` because parent nodes are lineage
-    records, not retrievable corpus leaves.
-    """
-
-    segment_id: str = Field(min_length=1)
-    parent_segment_id: str | None = None
+class BenchmarkSourceIdentityV2(BenchmarkContractModel):
     document_id: str = Field(min_length=1)
-    root_object_id: str = Field(min_length=1)
-    structure_type: str = Field(min_length=1)
-    source_object_ids: tuple[str, ...] = Field(min_length=1)
-    ordinal: int = Field(ge=0)
-    content: str = Field(min_length=1)
-    content_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-    lineage: dict[str, Any] = Field(default_factory=dict)
-    presentation_locations: tuple[BenchmarkPresentationLocation, ...] = ()
-
-    @model_validator(mode="after")
-    def validate_segment(self) -> "BenchmarkSegment":
-        if benchmark_sha256(self.content) != self.content_sha256:
-            raise ValueError("benchmark segment content digest does not match content")
-        if len(set(self.source_object_ids)) != len(self.source_object_ids):
-            raise ValueError("benchmark segment repeats a source object ID")
-        if self.parent_segment_id == self.segment_id:
-            raise ValueError("benchmark segment cannot be its own parent")
-        if len(render_benchmark_segment(self)) > MAX_ENVELOPED_SEGMENT_CHARACTERS:
-            raise ValueError(
-                "benchmark segment exceeds the immutable enveloped character limit"
-            )
-        return self
-
-
-def render_benchmark_segment(segment: BenchmarkSegment) -> str:
-    """Render the exact Adapter input envelope for one strict leaf segment."""
-
-    return f"[[RAG_BENCHMARK_SEGMENT id={segment.segment_id}]]\n{segment.content}"
-
-
-class BenchmarkQuestion(BenchmarkContractModel):
-    case_id: str = Field(min_length=1)
-    question: str = Field(min_length=1)
-    gold_id: str = Field(min_length=1)
-    tags: tuple[str, ...] = ()
-    metadata: dict[str, Any] = Field(default_factory=dict)
-
-
-class BenchmarkGold(BenchmarkContractModel):
-    """Gold answer and segment-native MSES evidence semantics.
-
-    ``evidence_paths`` follows OR(paths) -> AND(clauses) -> OR(segment IDs).
-    Every segment ID in a positive Gold path is a leaf retrieval unit.
-    """
-
-    gold_id: str = Field(min_length=1)
-    case_id: str = Field(min_length=1)
-    answer: GoldAnswer
-    evidence_paths: tuple[tuple[tuple[str, ...], ...], ...] = ()
-    source_evidence_segment_ids: dict[str, tuple[str, ...]] = Field(
-        default_factory=dict
+    source_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    media_type: Literal[
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    ] = DOCX_MEDIA_TYPE
+    coordinate_system_version: Literal["ooxml-structural-v1"] = (
+        "ooxml-structural-v1"
     )
+    canonical_schema_version: str = Field(min_length=1)
+    canonical_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    canonical_catalog_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    parser_identity: str = Field(min_length=1)
+    canonicalizer_identity: str = Field(min_length=1)
+    configuration_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class BenchmarkEvidenceV2(BenchmarkContractModel):
+    evidence_id: str = Field(pattern=r"^[A-Za-z0-9_-]+$")
+    document_id: str = Field(min_length=1)
+    canonical_object_id: str = Field(min_length=1)
+    role: BenchmarkEvidenceRoleV2
+    rationale: str | None = None
+    canonical_object_type: CanonicalObjectType
+    representation_status: Literal[RepresentationStatus.COMPLETE] = (
+        RepresentationStatus.COMPLETE
+    )
+    source_spans: tuple[SourceSpan, ...] = Field(min_length=1)
+    canonical_value: str = Field(min_length=1)
+    canonical_witness_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
 
     @model_validator(mode="after")
-    def validate_evidence_paths(self) -> "BenchmarkGold":
-        if self.answer.kind != GoldAnswerKind.ABSTAIN and not self.evidence_paths:
-            raise ValueError("answerable benchmark Gold requires evidence paths")
-        if self.answer.kind == GoldAnswerKind.ABSTAIN and self.evidence_paths:
-            raise ValueError("abstain benchmark Gold cannot claim positive evidence paths")
-        for path in self.evidence_paths:
-            if not path or any(not clause for clause in path):
-                raise ValueError("benchmark evidence paths require non-empty paths and clauses")
-            for clause in path:
-                if len(set(clause)) != len(clause):
-                    raise ValueError("benchmark evidence alternatives must be unique")
-        for evidence_id, segment_ids in self.source_evidence_segment_ids.items():
-            if not evidence_id or not segment_ids or len(set(segment_ids)) != len(segment_ids):
-                raise ValueError("source evidence mappings must contain unique leaf segment IDs")
+    def validate_witness(self) -> BenchmarkEvidenceV2:
+        expected = hashlib.sha256(self.canonical_value.encode("utf-8")).hexdigest()
+        if self.canonical_witness_sha256 != expected:
+            raise ValueError("canonical witness digest does not match evidence content")
         return self
 
 
-class SegmentEvaluationOutcome(StrEnum):
-    COMPLETE = "complete"
-    RETRIEVAL_MISSING = "retrieval_missing"
-    PARTIAL_COVERAGE = "partial_coverage"
-    UNSUPPORTED_STAGE = "unsupported_stage"
-    RUNTIME_ERROR = "runtime_error"
-    MAPPING_CORRUPTED = "mapping_corrupted"
-    NOT_APPLICABLE = "not_applicable"
-
-
-class SegmentClauseMatrix(BenchmarkContractModel):
-    path_index: int = Field(ge=0)
-    clause_index: int = Field(ge=0)
+class BenchmarkMsesClauseV2(BenchmarkContractModel):
+    clause_id: str = Field(pattern=r"^[A-Za-z0-9_-]+$")
     alternatives: tuple[str, ...] = Field(min_length=1)
-    matched_segment_ids: tuple[str, ...] = ()
-    earliest_rank: int | None = Field(default=None, ge=1)
-
-
-class SegmentEvaluationStage(BenchmarkContractModel):
-    stage: Literal["raw", "ranked", "context"]
-    status: SegmentTraceStatus
-    outcome: SegmentEvaluationOutcome
-    strict_rankable: bool
-    clause_matrix: tuple[SegmentClauseMatrix, ...] = ()
-    complete_path_indices: tuple[int, ...] = ()
-    reason: str | None = None
-
-
-class SegmentEvaluationTrace(BenchmarkContractModel):
-    benchmark_contract_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
-    raw: SegmentEvaluationStage
-    ranked: SegmentEvaluationStage
-    context: SegmentEvaluationStage
 
     @model_validator(mode="after")
-    def validate_stages(self) -> "SegmentEvaluationTrace":
-        expected = {"raw": self.raw, "ranked": self.ranked, "context": self.context}
-        if any(stage.stage != name for name, stage in expected.items()):
-            raise ValueError("segment evaluation trace stage names must agree")
+    def validate_alternatives(self) -> BenchmarkMsesClauseV2:
+        if len(self.alternatives) != len(set(self.alternatives)):
+            raise ValueError("MSES alternatives must be unique")
         return self
 
 
-class BenchmarkManifest(BenchmarkContractModel):
-    schema_version: Literal[BENCHMARK_CONTRACT_SCHEMA_VERSION] = (
-        BENCHMARK_CONTRACT_SCHEMA_VERSION
-    )
-    dataset_id: str = Field(min_length=1)
-    name: str = Field(min_length=1)
-    version: str = Field(min_length=1)
-    source_release_id: str | None = None
-    source_release_digest: str | None = Field(
-        default=None, pattern=r"^[0-9a-f]{64}$"
-    )
-    corpus_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
-    segmentation_policy: BenchmarkSegmentationPolicy = Field(
-        default_factory=BenchmarkSegmentationPolicy
-    )
-    file_checksums: dict[str, str] = Field(default_factory=dict)
-    segment_count: int = Field(ge=1)
-    case_count: int = Field(ge=1)
-    contract_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+class BenchmarkMsesPathV2(BenchmarkContractModel):
+    path_id: str = Field(pattern=r"^[A-Za-z0-9_-]+$")
+    clauses: tuple[BenchmarkMsesClauseV2, ...] = Field(min_length=1)
 
     @model_validator(mode="after")
-    def validate_manifest(self) -> "BenchmarkManifest":
-        if set(self.file_checksums) != {"segments.jsonl", "questions.jsonl", "gold.jsonl"}:
-            raise ValueError("benchmark manifest must checksum every contract JSONL file")
+    def validate_clauses(self) -> BenchmarkMsesPathV2:
+        clause_ids = [item.clause_id for item in self.clauses]
+        if len(clause_ids) != len(set(clause_ids)):
+            raise ValueError("MSES clause IDs must be unique within a path")
+        return self
+
+
+class BenchmarkEvidenceDependencyV2(BenchmarkContractModel):
+    dependency_id: str = Field(pattern=r"^[A-Za-z0-9_-]+$")
+    depends_on: tuple[str, ...] = ()
+    description: str = Field(min_length=1)
+
+
+class BenchmarkGoldV2(BenchmarkContractModel):
+    gold_id: str = Field(pattern=r"^[A-Za-z0-9_-]+$")
+    gold_revision_id: str = Field(pattern=r"^[A-Za-z0-9_-]+$")
+    case_id: str = Field(pattern=r"^[A-Za-z0-9_-]+$")
+    case_revision_id: str = Field(pattern=r"^[A-Za-z0-9_-]+$")
+    source_identity: BenchmarkSourceIdentityV2
+    answer: BenchmarkAnswerV2
+    evidence: tuple[BenchmarkEvidenceV2, ...] = ()
+    mses_paths: tuple[BenchmarkMsesPathV2, ...] = ()
+    dependencies: tuple[BenchmarkEvidenceDependencyV2, ...] = ()
+    negative_scope_object_ids: tuple[str, ...] = ()
+    negative_rationale: str | None = None
+
+    @model_validator(mode="after")
+    def validate_gold_semantics(self) -> BenchmarkGoldV2:
+        evidence_ids = [item.evidence_id for item in self.evidence]
+        if len(evidence_ids) != len(set(evidence_ids)):
+            raise ValueError("Gold evidence IDs must be unique")
         if any(
-            not isinstance(value, str)
-            or len(value) != 64
-            or any(char not in "0123456789abcdef" for char in value)
-            for value in self.file_checksums.values()
+            item.document_id != self.source_identity.document_id
+            for item in self.evidence
         ):
-            raise ValueError("benchmark manifest contains an invalid file checksum")
-        if self.contract_digest != benchmark_sha256(benchmark_json(self.digest_payload())):
-            raise ValueError("benchmark manifest digest does not match content")
+            raise ValueError("Gold evidence must use the pinned source document")
+
+        evidence_by_id = {item.evidence_id: item for item in self.evidence}
+        path_ids = [item.path_id for item in self.mses_paths]
+        if len(path_ids) != len(set(path_ids)):
+            raise ValueError("MSES path IDs must be unique")
+        for path in self.mses_paths:
+            for clause in path.clauses:
+                for evidence_id in clause.alternatives:
+                    evidence = evidence_by_id.get(evidence_id)
+                    if evidence is None:
+                        raise ValueError("MSES cites unknown evidence")
+                    if evidence.role != BenchmarkEvidenceRoleV2.REQUIRED:
+                        raise ValueError("MSES can contain required evidence only")
+
+        dependency_ids = {item.dependency_id for item in self.dependencies}
+        for dependency in self.dependencies:
+            if dependency.dependency_id in dependency.depends_on:
+                raise ValueError("an evidence dependency cannot depend on itself")
+            if set(dependency.depends_on).difference(dependency_ids):
+                raise ValueError("evidence dependency cites an unknown dependency")
+
+        if self.answer.kind == BenchmarkAnswerKindV2.ABSTAIN:
+            if self.mses_paths:
+                raise ValueError("abstention Gold cannot contain answer MSES paths")
+            if not self.negative_scope_object_ids or not (
+                self.negative_rationale or ""
+            ).strip():
+                raise ValueError("abstention Gold requires an explicit negative scope")
+            if len(self.negative_scope_object_ids) != len(
+                set(self.negative_scope_object_ids)
+            ):
+                raise ValueError("negative-scope object IDs must be unique")
+            covered = {
+                item.canonical_object_id
+                for item in self.evidence
+                if item.role == BenchmarkEvidenceRoleV2.NEGATIVE_SCOPE
+            }
+            missing = set(self.negative_scope_object_ids).difference(covered)
+            if missing:
+                raise ValueError(
+                    f"negative scope lacks typed evidence: {sorted(missing)}"
+                )
+        else:
+            if not self.mses_paths:
+                raise ValueError("answerable Gold requires at least one MSES path")
+            if self.negative_scope_object_ids or self.negative_rationale is not None:
+                raise ValueError("answerable Gold cannot claim an abstention scope")
         return self
 
-    def digest_payload(self) -> dict[str, object]:
-        return {
-            "schema_version": self.schema_version,
-            "dataset_id": self.dataset_id,
-            "name": self.name,
-            "version": self.version,
-            "source_release_id": self.source_release_id,
-            "source_release_digest": self.source_release_digest,
-            "corpus_digest": self.corpus_digest,
-            "segmentation_policy": self.segmentation_policy.model_dump(mode="json"),
-            "file_checksums": dict(sorted(self.file_checksums.items())),
-            "segment_count": self.segment_count,
-            "case_count": self.case_count,
-        }
+    def scoring_paths(self) -> tuple[BenchmarkMsesPathV2, ...]:
+        """Return exact answer MSES or the conjunctive abstention obligations."""
 
-    @classmethod
-    def build(
-        cls,
-        *,
-        dataset_id: str,
-        name: str,
-        version: str,
-        source_release_id: str | None,
-        source_release_digest: str | None,
-        corpus_digest: str,
-        segmentation_policy: BenchmarkSegmentationPolicy,
-        file_checksums: dict[str, str],
-        segment_count: int,
-        case_count: int,
-    ) -> "BenchmarkManifest":
-        payload = {
-            "schema_version": BENCHMARK_CONTRACT_SCHEMA_VERSION,
-            "dataset_id": dataset_id,
-            "name": name,
-            "version": version,
-            "source_release_id": source_release_id,
-            "source_release_digest": source_release_digest,
-            "corpus_digest": corpus_digest,
-            "segmentation_policy": segmentation_policy.model_dump(mode="json"),
-            "file_checksums": dict(sorted(file_checksums.items())),
-            "segment_count": segment_count,
-            "case_count": case_count,
-        }
-        return cls(
-            **payload,
-            contract_digest=benchmark_sha256(benchmark_json(payload)),
+        if self.answer.kind != BenchmarkAnswerKindV2.ABSTAIN:
+            return self.mses_paths
+        evidence_by_object: dict[str, list[str]] = {}
+        for item in self.evidence:
+            if item.role == BenchmarkEvidenceRoleV2.NEGATIVE_SCOPE:
+                evidence_by_object.setdefault(item.canonical_object_id, []).append(
+                    item.evidence_id
+                )
+        return (
+            BenchmarkMsesPathV2(
+                path_id=f"negative-scope-{self.gold_id}",
+                clauses=tuple(
+                    BenchmarkMsesClauseV2(
+                        clause_id=f"negative-scope-{index}",
+                        alternatives=tuple(sorted(evidence_by_object[object_id])),
+                    )
+                    for index, object_id in enumerate(
+                        self.negative_scope_object_ids, start=1
+                    )
+                ),
+            ),
         )
 
 
-@dataclass(frozen=True, slots=True)
-class BenchmarkDataset:
-    root: Path
-    manifest: BenchmarkManifest
-    segments: tuple[BenchmarkSegment, ...]
-    questions: tuple[BenchmarkQuestion, ...]
-    gold: tuple[BenchmarkGold, ...]
+class BenchmarkCaseV2(BenchmarkContractModel):
+    case_id: str = Field(pattern=r"^[A-Za-z0-9_-]+$")
+    case_revision_id: str = Field(pattern=r"^[A-Za-z0-9_-]+$")
+    target_id: str = Field(pattern=r"^[A-Za-z0-9_-]+$")
+    question: str = Field(min_length=1)
+    language: str = Field(min_length=1)
+    source_object_ids: tuple[str, ...] = Field(min_length=1)
+    gold: BenchmarkGoldV2
 
-    @property
-    def segments_by_id(self) -> dict[str, BenchmarkSegment]:
-        return {segment.segment_id: segment for segment in self.segments}
+    @model_validator(mode="after")
+    def validate_gold_binding(self) -> BenchmarkCaseV2:
+        if (
+            self.gold.case_id != self.case_id
+            or self.gold.case_revision_id != self.case_revision_id
+        ):
+            raise ValueError("Benchmark Case and Gold revision identities differ")
+        scoring_question = self.gold.answer.scoring_question
+        if scoring_question is not None and scoring_question != self.question:
+            raise ValueError("Gold scoring question differs from the frozen Case")
+        return self
 
-    @property
-    def gold_by_id(self) -> dict[str, BenchmarkGold]:
-        return {item.gold_id: item for item in self.gold}
 
-    @property
-    def gold_by_case_id(self) -> dict[str, BenchmarkGold]:
-        return {item.case_id: item for item in self.gold}
+class NativeBenchmarkReleaseV2(BenchmarkContractModel):
+    """Verified, host-local execution snapshot of one immutable Release."""
+
+    schema_version: Literal["2.0"] = NATIVE_BENCHMARK_SCHEMA_VERSION
+    release_id: str = Field(pattern=r"^[A-Za-z0-9_-]+$")
+    release_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    validation_report_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    payload_snapshot_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    dataset_id: str = Field(pattern=r"^[A-Za-z0-9_-]+$")
+    release_version: str = Field(min_length=1)
+    source_identity: BenchmarkSourceIdentityV2
+    original_docx_path: Path
+    canonical_snapshot: CanonicalDocument
+    cases: tuple[BenchmarkCaseV2, ...] = Field(min_length=1)
+    case_ids: tuple[str, ...] = Field(min_length=1)
+    case_selection_policy: Literal["all", "explicit"]
+    case_selection_seed: int
+    case_selection_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+    snapshot_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def validate_snapshot(self) -> NativeBenchmarkReleaseV2:
+        if tuple(sorted(set(self.case_ids))) != self.case_ids:
+            raise ValueError("selected case IDs must be unique and sorted")
+        if tuple(item.case_id for item in self.cases) != self.case_ids:
+            raise ValueError("Benchmark Cases must match selected case IDs in order")
+        if benchmark_case_selection_id(
+            self.case_ids,
+            policy=self.case_selection_policy,
+            seed=self.case_selection_seed,
+        ) != self.case_selection_id:
+            raise ValueError("case selection ID does not match its inputs")
+        manifest = self.canonical_snapshot.manifest
+        if (
+            manifest.document_id != self.source_identity.document_id
+            or manifest.source_sha256 != self.source_identity.source_sha256
+            or manifest.canonical_digest != self.source_identity.canonical_digest
+            or manifest.parser_identity != self.source_identity.parser_identity
+            or manifest.canonicalizer_identity
+            != self.source_identity.canonicalizer_identity
+            or manifest.configuration_digest
+            != self.source_identity.configuration_digest
+        ):
+            raise ValueError("Canonical snapshot differs from the pinned source identity")
+        if any(
+            item.gold.source_identity != self.source_identity for item in self.cases
+        ):
+            raise ValueError("Benchmark Gold source identities differ from the Release")
+        expected = native_benchmark_snapshot_digest(
+            release_id=self.release_id,
+            release_digest=self.release_digest,
+            validation_report_digest=self.validation_report_digest,
+            payload_snapshot_digest=self.payload_snapshot_digest,
+            dataset_id=self.dataset_id,
+            release_version=self.release_version,
+            source_identity=self.source_identity,
+            cases=self.cases,
+            case_selection_policy=self.case_selection_policy,
+            case_selection_seed=self.case_selection_seed,
+            case_selection_id=self.case_selection_id,
+        )
+        if self.snapshot_digest != expected:
+            raise ValueError("Native Benchmark snapshot digest does not match its content")
+        return self
+
+
+def benchmark_case_selection_id(
+    case_ids: tuple[str, ...] | list[str], *, policy: str, seed: int
+) -> str:
+    payload = json.dumps(
+        {"case_ids": sorted(case_ids), "policy": policy, "seed": seed},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def native_canonical_catalog_bytes(canonical: CanonicalDocument) -> bytes:
+    """Render the deterministic observation sidecar for one Canonical snapshot.
+
+    The sidecar is an adjacent coordinate/proof artifact supplied to an
+    Adapter.  It is never an ingestion corpus and contains no question or
+    Gold-selection information.
+    """
+
+    records: list[dict[str, object]] = []
+    for item in canonical.objects:
+        record = item.model_dump(mode="json")
+        # Preserve the full structural payload: physical/logical cell links,
+        # merge origins and spans are required to prove table coverage.  A
+        # few locator keys are also mirrored at the top level for adapters
+        # whose native provenance bridge consumes that compact shape.
+        attributes = record.get("attributes", {})
+        if isinstance(attributes, dict):
+            for key in (
+                "table_id",
+                "row",
+                "column",
+                "page",
+                "x0",
+                "y0",
+                "x1",
+                "y1",
+            ):
+                if key in attributes:
+                    record[key] = attributes[key]
+        value = record.get("canonical_value")
+        if isinstance(value, str):
+            record["canonical_value"] = " ".join(value.split())
+        records.append(record)
+    return b"".join(
+        (
+            json.dumps(
+                record,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            + "\n"
+        ).encode("utf-8")
+        for record in records
+    )
+
+
+def native_benchmark_snapshot_digest(
+    *,
+    release_id: str,
+    release_digest: str,
+    validation_report_digest: str,
+    payload_snapshot_digest: str,
+    dataset_id: str,
+    release_version: str,
+    source_identity: BenchmarkSourceIdentityV2,
+    cases: tuple[BenchmarkCaseV2, ...],
+    case_selection_policy: str,
+    case_selection_seed: int,
+    case_selection_id: str,
+) -> str:
+    value = {
+        "schema_version": NATIVE_BENCHMARK_SCHEMA_VERSION,
+        "release_id": release_id,
+        "release_digest": release_digest,
+        "validation_report_digest": validation_report_digest,
+        "payload_snapshot_digest": payload_snapshot_digest,
+        "dataset_id": dataset_id,
+        "release_version": release_version,
+        "source_identity": source_identity.model_dump(mode="json"),
+        "cases": [item.model_dump(mode="json") for item in cases],
+        "case_selection_policy": case_selection_policy,
+        "case_selection_seed": case_selection_seed,
+        "case_selection_id": case_selection_id,
+    }
+    return hashlib.sha256(
+        json.dumps(
+            value,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+__all__ = [
+    "BenchmarkAnswerKindV2",
+    "BenchmarkAnswerV2",
+    "BenchmarkCaseV2",
+    "BenchmarkEvidenceDependencyV2",
+    "BenchmarkEvidenceRoleV2",
+    "BenchmarkEvidenceV2",
+    "BenchmarkGoldV2",
+    "BenchmarkMsesClauseV2",
+    "BenchmarkMsesPathV2",
+    "BenchmarkSourceIdentityV2",
+    "NativeBenchmarkReleaseV2",
+    "benchmark_case_selection_id",
+    "native_benchmark_snapshot_digest",
+    "native_canonical_catalog_bytes",
+]

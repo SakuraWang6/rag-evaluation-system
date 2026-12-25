@@ -1,0 +1,5 @@
+# Immutable target used for native DOCX ingestion, mirrored in ci/worker-runtime-lock.yaml.
+raganything @ git+https://github.com/HKUDS/RAG-Anything.git@698e4f178883e68baf6e566d0473e90f5e50daf5
+lightrag-hku==1.4.16
+mineru==3.4.5
+ollama==0.6.2

@@ -1,93 +1,25 @@
 from __future__ import annotations
 
-import io
 import base64
 import sys
-import zipfile
 from pathlib import Path
-from urllib.parse import quote
 
 import pytest
 from fastapi.testclient import TestClient
 
 from rag_eval.api import create_app
-from rag_eval.datasets.drafts import DatasetDraft, DatasetDraftStore, DraftCase, DraftDocument
-from rag_eval.products import EvaluationDraft, SystemConnection, canonical_experiment
+from rag_eval.products import (
+    EvaluationDraft,
+    SystemConnection,
+    canonical_experiment,
+)
+from rag_eval.secrets import EncryptedDevFileSecretStore, safe_environment
 from rag_eval.service import PlatformService
 from rag_eval.storage.layout import PlatformPaths
 from rag_eval.systems import SystemRegistration
-from rag_eval.reproducibility import safe_environment
-from rag_eval.secrets import EncryptedDevFileSecretStore
-from tests.rag_eval_platform.test_bundle_store import write_bundle
-
-
-def test_dataset_draft_text_span_validates_and_seals(tmp_path: Path) -> None:
-    store = DatasetDraftStore(tmp_path / "drafts", tmp_path / "staging")
-    bundle_store = PlatformService(PlatformPaths(tmp_path / "platform"), product_enabled=False).datasets
-    content = "The capital of France is Paris."
-    draft = DatasetDraft(
-        name="manual",
-        version="1.0.0",
-        documents=[DraftDocument(document_id="doc-1", filename="source.md", content=content)],
-        cases=[
-            DraftCase(
-                case_id="case-1",
-                question="What is the capital of France?",
-                gold_answer="Paris",
-                document_id="doc-1",
-                span_start=25,
-                span_end=30,
-            )
-        ],
-    )
-    stored = store.save(draft)
-    store.validate(stored)
-    bundle = store.seal(stored, bundle_store)
-    evidence = bundle.gold_evidence_sets["evidence-set-case-1"].evidence[0]
-    assert evidence.locator.type == "text_span"
-    assert evidence.locator.start == 25
-    assert evidence.canonical_value == "Paris"
-
-
-def test_product_manual_dataset_creation_is_a_one_way_create_and_seal_flow(tmp_path: Path) -> None:
-    service = PlatformService(PlatformPaths(tmp_path / "platform"), product_enabled=True)
-    client = TestClient(create_app(service, start_supervisor=False))
-    payload = {
-        "name": "manual",
-        "version": "1.0.0",
-        "documents": [
-            {
-                "document_id": "document-1",
-                "filename": "source.md",
-                "content": "The capital of France is Paris.",
-            }
-        ],
-        "cases": [
-            {
-                "case_id": "case-1",
-                "question": "What is the capital of France?",
-                "gold_answer": "Paris",
-                "document_id": "document-1",
-                "span_start": 25,
-                "span_end": 30,
-            }
-        ],
-    }
-
-    created = client.post("/api/v1/product/dataset-drafts", json=payload)
-    assert created.status_code == 200
-    draft_id = created.json()["draft_id"]
-
-    # The product UI creates an immutable Bundle in one action.  It does not
-    # expose a second, unresumable draft-management surface.
-    assert client.get("/api/v1/product/dataset-drafts").status_code == 405
-    assert client.put(f"/api/v1/product/dataset-drafts/{draft_id}", json=payload).status_code == 404
-    assert client.post(f"/api/v1/product/dataset-drafts/{draft_id}/validate").status_code == 404
-
-    sealed = client.post(f"/api/v1/product/dataset-drafts/{draft_id}/seal")
-    assert sealed.status_code == 200
-    assert sealed.json()["sealed"] is True
-    assert len(client.get("/api/v1/datasets").json()) == 1
+from tests.rag_eval_platform.test_native_formal_cutover import (
+    _mark_connection_ready,
+)
 
 
 def test_versioned_profile_defaults_are_expanded_not_runtime_lookups(tmp_path: Path) -> None:
@@ -104,7 +36,7 @@ def test_versioned_profile_defaults_are_expanded_not_runtime_lookups(tmp_path: P
         )
     )
     draft = EvaluationDraft(
-        bundle_id="a" * 64,
+        dataset_release_id="release-1",
         system_id="lightrag",
         profile_id="lightrag",
         profile_version="1.0.1",
@@ -125,6 +57,87 @@ def test_versioned_profile_defaults_are_expanded_not_runtime_lookups(tmp_path: P
     }
 
 
+def test_concise_lightrag_profile_freezes_generation_policy_in_experiment(
+    tmp_path: Path,
+) -> None:
+    service = PlatformService(PlatformPaths(tmp_path / "platform"), product_enabled=True)
+    assert service.products is not None
+    legacy = service.products.profiles.get("lightrag", "1.0.1")
+    concise = service.products.profiles.get("lightrag", "1.0.2")
+    legacy_connection = SystemConnection(
+        system_id="lightrag",
+        display_name="LightRAG",
+        profile_id="lightrag",
+        profile_version="1.0.1",
+        python_executable=sys.executable,
+    )
+    concise_connection = legacy_connection.model_copy(
+        update={"profile_version": "1.0.2"}
+    )
+    base = {
+        "dataset_release_id": "release-1",
+        "system_id": "lightrag",
+        "profile_id": "lightrag",
+        "display_name": "same-visible-name",
+    }
+
+    legacy_spec = canonical_experiment(
+        EvaluationDraft(profile_version="1.0.1", **base),
+        legacy_connection,
+        legacy,
+        case_ids=["case-1"],
+    )
+    concise_spec = canonical_experiment(
+        EvaluationDraft(profile_version="1.0.2", **base),
+        concise_connection,
+        concise,
+        case_ids=["case-1"],
+    )
+
+    assert concise_spec.adapter_config["generation"] == {
+        "user_prompt": (
+            "When a short label, value, or phrase fully answers the question, output only "
+            "that answer. Otherwise answer directly in at most one or two concise sentences, "
+            "using only facts supported by the provided context. Do not restate the question "
+            "or add introductions, background, speculation, headings, bullet lists, a "
+            "references section, or unrelated details."
+        ),
+        "response_type": (
+            "A direct short answer: one value or phrase, or at most two concise sentences"
+        ),
+    }
+    assert concise_spec.experiment_id != legacy_spec.experiment_id
+
+
+def test_startup_preserves_saved_connections_and_respects_deletion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("RAG_EVAL_BOOTSTRAP_LOCAL_SYSTEM", "1")
+    paths = PlatformPaths(tmp_path / "platform")
+    initial = PlatformService(paths, product_enabled=True)
+    assert initial.products is not None
+    saved = initial.products.save_connection(
+        SystemConnection(
+            system_id="lightrag",
+            display_name="Existing connection",
+            profile_id="lightrag",
+            profile_version="1.0.1",
+            python_executable=sys.executable,
+            query_overrides={"generation_options": {"user_prompt": "custom"}},
+        )
+    )
+
+    monkeypatch.setenv("RAG_EVAL_LIGHTRAG_WORKER_PYTHON", "/other/venv/bin/python")
+    reopened = PlatformService(paths, product_enabled=True)
+    assert reopened.products is not None
+    assert reopened.products.connections.list() == [saved]
+
+    reopened.products.delete_connection(saved.system_id)
+    restarted = PlatformService(paths, product_enabled=True)
+    assert restarted.products is not None
+    assert restarted.products.connections.list() == []
+
+
 def test_legacy_profile_without_model_identity_fails_before_execution(tmp_path: Path) -> None:
     service = PlatformService(PlatformPaths(tmp_path / "platform"), product_enabled=True)
     assert service.products is not None
@@ -139,7 +152,7 @@ def test_legacy_profile_without_model_identity_fails_before_execution(tmp_path: 
         )
     )
     draft = EvaluationDraft(
-        bundle_id="a" * 64,
+        dataset_release_id="release-1",
         system_id="lightrag",
         profile_id="lightrag",
         profile_version="1.0.0",
@@ -163,7 +176,7 @@ def test_basic_and_advanced_compile_to_the_same_explicit_spec(tmp_path: Path) ->
         )
     )
     fields = dict(
-        bundle_id="a" * 64,
+        dataset_release_id="release-1",
         system_id="lightrag",
         profile_id="lightrag",
         profile_version="1.0.1",
@@ -192,7 +205,7 @@ def test_lightrag_query_timeout_override_is_frozen_in_the_experiment(tmp_path: P
 
     spec = canonical_experiment(
         EvaluationDraft(
-            bundle_id="a" * 64,
+            dataset_release_id="release-1",
             system_id="lightrag",
             profile_id="lightrag",
             profile_version="1.0.1",
@@ -227,7 +240,7 @@ def test_experiment_id_includes_the_effective_model_and_run_configuration(tmp_pa
         )
     )
     fields = dict(
-        bundle_id="a" * 64,
+        dataset_release_id="release-1",
         system_id="lightrag",
         profile_id="lightrag",
         profile_version="1.0.1",
@@ -257,6 +270,90 @@ def test_experiment_id_includes_the_effective_model_and_run_configuration(tmp_pa
     assert second.adapter_config["model"]["llm_model"] == "qwen3:8b"
 
 
+def test_experiment_id_includes_the_resolved_system_configuration(tmp_path: Path) -> None:
+    service = PlatformService(PlatformPaths(tmp_path / "platform"), product_enabled=True)
+    assert service.products is not None
+    profile = service.products.profiles.get("lightrag", "1.0.1")
+    connection = SystemConnection(
+        system_id="lightrag",
+        display_name="LightRAG",
+        profile_id="lightrag",
+        profile_version="1.0.1",
+        python_executable=sys.executable,
+    )
+    draft = EvaluationDraft(
+        dataset_release_id="release-1",
+        system_id="lightrag",
+        profile_id="lightrag",
+        profile_version="1.0.1",
+        adapter_overrides={
+            "model": {
+                "llm_model": "qwen3:4b-instruct",
+                "embedding_model": "bge-m3:latest",
+            }
+        },
+    )
+
+    first = canonical_experiment(
+        draft,
+        connection,
+        profile,
+        case_ids=["case-1"],
+        system_config_digest="sha256:first-runtime",
+    )
+    second = canonical_experiment(
+        draft,
+        connection,
+        profile,
+        case_ids=["case-1"],
+        system_config_digest="sha256:repaired-runtime",
+    )
+
+    assert first.experiment_id != second.experiment_id
+
+
+def test_experiment_id_includes_the_scorer_identity(tmp_path: Path) -> None:
+    service = PlatformService(PlatformPaths(tmp_path / "platform"), product_enabled=True)
+    assert service.products is not None
+    profile = service.products.profiles.get("lightrag", "1.0.1")
+    connection = SystemConnection(
+        system_id="lightrag",
+        display_name="LightRAG",
+        profile_id="lightrag",
+        profile_version="1.0.1",
+        python_executable=sys.executable,
+    )
+    draft = EvaluationDraft(
+        dataset_release_id="release-1",
+        system_id="lightrag",
+        profile_id="lightrag",
+        profile_version="1.0.1",
+        adapter_overrides={
+            "model": {
+                "llm_model": "qwen3:4b-instruct",
+                "embedding_model": "bge-m3:latest",
+            }
+        },
+    )
+
+    first = canonical_experiment(
+        draft,
+        connection,
+        profile,
+        case_ids=["case-1"],
+        scorer_digest="sha256:first-scorer",
+    )
+    second = canonical_experiment(
+        draft,
+        connection,
+        profile,
+        case_ids=["case-1"],
+        scorer_digest="sha256:repaired-scorer",
+    )
+
+    assert first.experiment_id != second.experiment_id
+
+
 def test_text_safe_rag_anything_profile_is_versioned_and_fully_expanded(tmp_path: Path) -> None:
     service = PlatformService(PlatformPaths(tmp_path / "platform"), product_enabled=True)
     assert service.products is not None
@@ -275,7 +372,7 @@ def test_text_safe_rag_anything_profile_is_versioned_and_fully_expanded(tmp_path
     )
     spec = canonical_experiment(
         EvaluationDraft(
-            bundle_id="a" * 64,
+            dataset_release_id="release-1",
             system_id="rag-anything",
             profile_id="rag-anything",
             profile_version="1.0.1",
@@ -312,13 +409,37 @@ def test_basic_system_uses_profile_runtime_configuration_without_exposing_a_path
     assert service.products.get_connection("lightrag").python_executable == "/managed/lightrag/python"
 
 
-def test_product_disabled_preserves_legacy_only_api(tmp_path: Path) -> None:
-    source = tmp_path / "bundle"
-    source.mkdir()
-    write_bundle(source)
+def test_local_worker_uses_installed_packages_even_with_a_legacy_source_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    checkout = tmp_path / "LightRAG"
+    (checkout / "lightrag").mkdir(parents=True)
+    monkeypatch.delenv("RAG_EVAL_LIGHTRAG_SOURCE", raising=False)
+    service = PlatformService(PlatformPaths(tmp_path / "platform"), product_enabled=True)
+    assert service.products is not None
+    connection = service.products.save_connection(
+        SystemConnection(
+            system_id="lightrag",
+            display_name="Isolated worker",
+            profile_id="lightrag",
+            profile_version="1.0.2",
+            python_executable="/worker/venv/bin/python",
+        )
+    )
+    resolver = service.system_resolver
+    before = resolver.plan_identity(connection.system_id, expected_adapter_id="lightrag")
+    monkeypatch.setenv("RAG_EVAL_LIGHTRAG_SOURCE", str(checkout))
+    resolved = resolver.resolve_candidate(connection)
+    after = resolver.plan_identity(connection.system_id, expected_adapter_id="lightrag")
+
+    assert before == after
+    assert resolved.command.python_executable == connection.python_executable
+    assert "PYTHONPATH" not in resolved.command.environment
+
+
+def test_product_disabled_does_not_restore_retired_dataset_routes(tmp_path: Path) -> None:
     service = PlatformService(PlatformPaths(tmp_path / "platform"), product_enabled=False)
     assert not service.paths.product.exists()
-    service.datasets.register(source)
     service.systems.register(
         SystemRegistration(
             system_id="fake-rag",
@@ -329,19 +450,13 @@ def test_product_disabled_preserves_legacy_only_api(tmp_path: Path) -> None:
     )
     client = TestClient(create_app(service, start_supervisor=False))
     assert client.get("/api/v1/product/profiles").status_code == 404
-    assert client.get("/api/v1/datasets").status_code == 200
+    assert client.get("/api/v1/datasets").status_code == 404
     assert client.get("/api/v1/systems").json()[0]["system_id"] == "fake-rag"
 
 
-def test_product_zip_upload_and_system_api_never_return_secret_values(tmp_path: Path) -> None:
-    source = tmp_path / "bundle"
-    source.mkdir()
-    write_bundle(source)
-    archive = io.BytesIO()
-    with zipfile.ZipFile(archive, "w") as value:
-        for path in source.rglob("*"):
-            if path.is_file():
-                value.writestr(path.relative_to(source).as_posix(), path.read_bytes())
+def test_retired_upload_route_is_absent_and_system_api_never_returns_secrets(
+    tmp_path: Path,
+) -> None:
     service = PlatformService(PlatformPaths(tmp_path / "platform"), product_enabled=True)
 
     class FakeSecrets:
@@ -361,15 +476,10 @@ def test_product_zip_upload_and_system_api_never_return_secret_values(tmp_path: 
     assert "defaults" not in profiles.text
     uploaded = client.post(
         "/api/v1/product/datasets/upload",
-        content=archive.getvalue(),
-        headers={"content-type": "application/zip", "x-rag-eval-filename": f"utf-8''{quote('数据集.zip', safe='')}"},
+        content=b"retired-bundle-format",
+        headers={"content-type": "application/zip"},
     )
-    assert uploaded.status_code == 200
-    # A browser should never be asked to provide a host-local filesystem path.
-    # The trusted CLI registration route remains available outside the Product
-    # API; importing an existing sealed Bundle through the product surface is
-    # therefore file-upload only.
-    assert client.post("/api/v1/product/datasets/local-path", json={"path": str(source)}).status_code == 404
+    assert uploaded.status_code == 404
     response = client.post(
         "/api/v1/product/systems",
         json={
@@ -380,11 +490,11 @@ def test_product_zip_upload_and_system_api_never_return_secret_values(tmp_path: 
                 "profile_version": "1.0.1",
                 "python_executable": sys.executable,
             },
-            "secrets": {"API_TOKEN": "super-secret"},
+            "secrets": {"QUERY_LLM_BINDING_API_KEY": "super-secret"},
         },
     )
     assert response.status_code == 200
-    assert response.json()["secret_keys"] == ["API_TOKEN"]
+    assert response.json()["secret_keys"] == ["QUERY_LLM_BINDING_API_KEY"]
     assert response.json()["connection_test_status"] == "not_tested"
     assert "super-secret" not in response.text
     assert "super-secret" not in client.get("/api/v1/product/systems").text
@@ -417,14 +527,17 @@ def test_product_secret_rotation_and_removal_keep_values_out_of_api(tmp_path: Pa
         "profile_version": "1.0.1",
         "python_executable": sys.executable,
     }
-    first = client.post("/api/v1/product/systems", json={"connection": connection, "secrets": {"API_TOKEN": "first-value"}})
+    first = client.post("/api/v1/product/systems", json={"connection": connection, "secrets": {"QUERY_LLM_BINDING_API_KEY": "first-value"}})
     assert first.status_code == 200
-    rotated = client.post("/api/v1/product/systems", json={"connection": connection, "secrets": {"API_TOKEN": "second-value"}})
+    rotated = client.post("/api/v1/product/systems", json={"connection": connection, "secrets": {"QUERY_LLM_BINDING_API_KEY": "second-value"}, "expected_updated_at": first.json()["updated_at"]})
     assert rotated.status_code == 200
-    assert rotated.json()["secret_keys"] == ["API_TOKEN"]
+    assert rotated.json()["secret_keys"] == ["QUERY_LLM_BINDING_API_KEY"]
     assert "first-value" not in rotated.text and "second-value" not in rotated.text
     assert secrets.removed == ["secret://local/ref-1"]
-    removed = client.delete("/api/v1/product/systems/lightrag/secrets/API_TOKEN")
+    removed = client.delete(
+        "/api/v1/product/systems/lightrag/secrets/QUERY_LLM_BINDING_API_KEY",
+        params={"expected_updated_at": rotated.json()["updated_at"]},
+    )
     assert removed.status_code == 200
     assert removed.json()["secret_keys"] == []
     assert secrets.removed == ["secret://local/ref-1", "secret://local/ref-2"]
@@ -441,7 +554,7 @@ def test_product_system_provider_is_single_record_and_can_be_deleted(tmp_path: P
         "python_executable": sys.executable,
     }
     local = client.post("/api/v1/product/systems", json={"connection": {**base, "execution_provider": "local"}})
-    docker = client.post("/api/v1/product/systems", json={"connection": {**base, "execution_provider": "docker"}})
+    docker = client.post("/api/v1/product/systems", json={"connection": {**base, "execution_provider": "docker"}, "expected_updated_at": local.json()["updated_at"]})
     assert local.status_code == 200
     assert docker.status_code == 200
     systems = client.get("/api/v1/product/systems")
@@ -449,11 +562,17 @@ def test_product_system_provider_is_single_record_and_can_be_deleted(tmp_path: P
     assert len(systems.json()) == 1
     assert systems.json()[0]["execution_provider"] == "docker"
 
-    removed = client.delete("/api/v1/product/systems/lightrag")
+    removed = client.delete(
+        "/api/v1/product/systems/lightrag",
+        params={"expected_updated_at": docker.json()["updated_at"]},
+    )
     assert removed.status_code == 200
     assert removed.json()["deleted"] is True
     assert client.get("/api/v1/product/systems").json() == []
-    assert client.delete("/api/v1/product/systems/lightrag").status_code == 404
+    assert client.delete(
+        "/api/v1/product/systems/lightrag",
+        params={"expected_updated_at": docker.json()["updated_at"]},
+    ).status_code == 404
 
 
 def test_runtime_endpoint_is_not_serialized_by_reproducibility_environment() -> None:
@@ -471,12 +590,10 @@ def test_explicit_development_secret_store_encrypts_without_serializing_value(tm
     store.delete(reference)
 
 
-def test_wizard_draft_compiles_to_existing_experiment_and_job_store(tmp_path: Path) -> None:
-    source = tmp_path / "bundle"
-    source.mkdir()
-    write_bundle(source)
+def test_wizard_rejects_a_legacy_bundle_as_a_new_evaluation_source(
+    tmp_path: Path,
+) -> None:
     service = PlatformService(PlatformPaths(tmp_path / "platform"), product_enabled=True)
-    bundle = service.datasets.register(source)
     client = TestClient(create_app(service, start_supervisor=False))
     connection = client.post(
         "/api/v1/product/systems",
@@ -495,7 +612,7 @@ def test_wizard_draft_compiles_to_existing_experiment_and_job_store(tmp_path: Pa
         "/api/v1/product/evaluation-drafts",
         json={
             "mode": "basic",
-            "bundle_id": bundle.bundle_id,
+            "bundle_id": "a" * 64,
             "system_id": "lightrag",
             "profile_id": "lightrag",
             "profile_version": "1.0.1",
@@ -509,15 +626,8 @@ def test_wizard_draft_compiles_to_existing_experiment_and_job_store(tmp_path: Pa
             "formal": False,
         },
     )
-    assert created.status_code == 200
-    draft_id = created.json()["draft_id"]
-    preview = client.get(f"/api/v1/product/evaluation-drafts/{draft_id}/preview")
-    assert preview.status_code == 200
-    assert preview.json()["query_config"]["retrieval_candidate_k"] == 20
-    finalized = client.post(f"/api/v1/product/evaluation-drafts/{draft_id}/finalize")
-    assert finalized.status_code == 200
-    assert finalized.json()["job"]["execution_provider"] == "local"
-    assert service.jobs.list()[0].experiment.experiment_id == finalized.json()["experiment"]["experiment_id"]
+    assert created.status_code == 422
+    assert service.jobs.list() == []
 
 
 def test_wizard_draft_uses_a_lossless_formal_release_without_an_authoring_workspace(tmp_path: Path) -> None:
@@ -540,8 +650,17 @@ def test_wizard_draft_uses_a_lossless_formal_release_without_an_authoring_worksp
         },
     )
     assert connection.status_code == 200
+    _mark_connection_ready(service, "lightrag")
 
+    # The global catalog is a navigation/status read.  It must not rebuild the
+    # document-scale Canonical graph on every poll; preview/finalize remains
+    # the authoritative full-resolution gate.
+    original_resolve = formal.resolve_native_benchmark
+    formal.resolve_native_benchmark = lambda *args, **kwargs: (_ for _ in ()).throw(
+        AssertionError("catalog performed a full Native benchmark resolution")
+    )
     catalog = client.get("/api/v1/product/formal-datasets")
+    formal.resolve_native_benchmark = original_resolve
     listed = next(item for item in catalog.json()["releases"] if item["release_id"] == release.release_id)
     assert listed["runnable"] is True
 
@@ -549,7 +668,6 @@ def test_wizard_draft_uses_a_lossless_formal_release_without_an_authoring_worksp
         "/api/v1/product/evaluation-drafts",
         json={
             "mode": "basic",
-            "bundle_id": None,
             "dataset_release_id": release.release_id,
             "system_id": "lightrag",
             "profile_id": "lightrag",
@@ -561,18 +679,23 @@ def test_wizard_draft_uses_a_lossless_formal_release_without_an_authoring_worksp
             "case_ids": None,
             "seed": 0,
             "repetitions": 1,
-            "formal": False,
         },
     )
     assert created.status_code == 200
     preview = client.get(f"/api/v1/product/evaluation-drafts/{created.json()['draft_id']}/preview")
     assert preview.status_code == 200
-    assert preview.json()["dataset_release_id"] == release.release_id
-    runtime_bundle = next(
-        item
-        for item in client.get("/api/v1/datasets").json()
-        if item["bundle_id"] == preview.json()["bundle_id"]
+    experiment = preview.json()["experiment"]
+    assert experiment["dataset_release_id"] == release.release_id
+    assert "evaluation_corpus" not in experiment["adapter_config"]
+    assert "bundle_id" not in experiment
+    assert client.get("/api/v1/datasets").status_code == 404
+    finalized = client.post(
+        f"/api/v1/product/evaluation-drafts/{created.json()['draft_id']}/finalize",
+        json={"preview_digest": preview.json()["preview_digest"]},
     )
-    # The compatibility Bundle 2.0 view inherits the formal release's
-    # product-facing label rather than exposing ``formal-<dataset-id>``.
-    assert runtime_bundle["name"] == "private"
+    assert finalized.status_code == 200
+    assert finalized.json()["job"]["execution_provider"] == "local"
+    assert (
+        service.jobs.list()[0].experiment.experiment_id
+        == finalized.json()["experiment"]["experiment_id"]
+    )

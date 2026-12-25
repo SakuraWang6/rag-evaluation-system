@@ -1,0 +1,47 @@
+# Layer only on a disposable, freshly named local demo.
+services:
+  mock:
+    configs:
+      - source: simulated_provider
+        target: /opt/demo/simulation.py
+    command: ["python", "simulation.py"]
+  control:
+    environment:
+      JOBS_MAX_ACTIVE: "4"
+  demo:
+    configs:
+      - source: workload
+        target: /opt/demo/workload.py
+    entrypoint: ["python", "workload.py"]
+    command: ["prepare"]
+
+  # The isolated probe loads the same compiled Java classes. It has no public listener.
+  probe:
+    build:
+      context: .
+      dockerfile: demo/Dockerfile
+      target: build-control
+    network_mode: service:webui
+    volumes:
+      - gate:/run/gate:ro
+    configs:
+      - source: gateway_probe
+        target: /probe/GatewayProbe.java
+      - source: probe_config
+        target: /probe/application.yaml
+    working_dir: /probe
+    command:
+      - sh
+      - -ec
+      - |
+        jar xf /build/control-plane/target/control-plane-*.jar
+        java -cp 'BOOT-INF/classes:BOOT-INF/lib/*' GatewayProbe.java
+configs:
+  simulated_provider:
+    file: ./benchmarks/simulation.py
+  workload:
+    file: ./benchmarks/workload.py
+  gateway_probe:
+    file: ./benchmarks/GatewayProbe.java
+  probe_config:
+    file: ./benchmarks/probe.yaml

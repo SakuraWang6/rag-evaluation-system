@@ -2,37 +2,64 @@ from __future__ import annotations
 
 import json
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from fastapi.testclient import TestClient
+import pytest
 
-from rag_eval.api import create_app
 from rag_eval.contracts.run import ExperimentSpec
-from rag_eval.datasets.bundle import case_selection_id
 from rag_eval.jobs import JobStatus, JobStore
-from rag_eval.service import PlatformService
-from rag_eval.storage.layout import PlatformPaths
+from rag_eval.runs.plans import ResolvedRunPlanReferenceV2, ResolvedRunPlanStore
+from rag_eval.runs.records import RunRecordStoreV2
 from rag_eval.systems import SystemRegistration
-from tests.rag_eval_platform.test_bundle_store import write_bundle
+from tests.rag_eval_platform.test_native_formal_cutover import (
+    _native_product_service,
+    _preview_native_experiment,
+)
 
 
-def experiment(bundle_id: str) -> ExperimentSpec:
+def experiment(release_id: str) -> ExperimentSpec:
     return ExperimentSpec(
         experiment_id="experiment-1",
-        bundle_id=bundle_id,
+        dataset_release_id=release_id,
         system_id="fake-rag",
         adapter_id="fake",
-        case_selection_id=case_selection_id(["case-1"], policy="all", seed=0),
+        case_selection_id="selection",
     )
 
 
-def test_job_state_machine_cancel_and_restart_recovery(tmp_path: Path) -> None:
-    store = JobStore(tmp_path / "jobs")
-    queued = store.create(experiment("bundle"))
+@pytest.mark.parametrize("options", [{}, {"run_records": None}], ids=["omitted", "null"])
+def test_job_store_requires_run_records_for_publication_recovery(
+    tmp_path: Path, options: dict
+) -> None:
+    with pytest.raises(TypeError, match="run_records"):
+        JobStore(tmp_path / "jobs", **options)
+
+
+@pytest.fixture
+def store(tmp_path: Path) -> JobStore:
+    plans = ResolvedRunPlanStore(tmp_path / "resolved-run-plans")
+    return JobStore(tmp_path / "jobs", RunRecordStoreV2(tmp_path / "runs", plans))
+
+
+def test_job_state_machine_cancel_and_restart_recovery(store: JobStore) -> None:
+    reference = ResolvedRunPlanReferenceV2(
+        path="resolved-run-plans/experiment-1.json",
+        digest="sha256:" + "a" * 64,
+    )
+    queued = store.create(
+        experiment("release"),
+        resolved_plan=reference,
+        execution_provider="local",
+    )
     assert store.request_cancel(queued.job_id).status == JobStatus.CANCELLED
 
     active = store.create(
-        experiment("bundle").model_copy(update={"experiment_id": "experiment-2"})
+        experiment("release").model_copy(update={"experiment_id": "experiment-2"}),
+        resolved_plan=reference.model_copy(
+            update={"path": "resolved-run-plans/experiment-2.json"}
+        ),
+        execution_provider="local",
     )
     claimed = store.claim_next()
     assert claimed is not None and claimed.job_id == active.job_id
@@ -42,12 +69,42 @@ def test_job_state_machine_cancel_and_restart_recovery(tmp_path: Path) -> None:
     assert "restarted" in (recovered[0].error or "")
 
 
-def test_api_keeps_system_registration_local_and_legacy_out(tmp_path: Path) -> None:
-    source = tmp_path / "bundle"
-    source.mkdir()
-    write_bundle(source)
-    service = PlatformService(PlatformPaths(tmp_path / "platform"))
-    bundle = service.datasets.register(source)
+def test_active_experiment_job_creation_is_atomic_and_retry_safe(
+    store: JobStore,
+) -> None:
+    spec = experiment("release")
+    reference = ResolvedRunPlanReferenceV2(
+        path="resolved-run-plans/experiment-1.json",
+        digest="sha256:" + "a" * 64,
+    )
+
+    def submit() -> str:
+        return store.create_or_get_active(
+            spec,
+            resolved_plan=reference,
+            execution_provider="local",
+        ).job_id
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        job_ids = list(pool.map(lambda _index: submit(), range(24)))
+
+    assert len(set(job_ids)) == 1
+    assert len(store.list()) == 1
+
+    store.request_cancel(job_ids[0])
+    rerun = store.create_or_get_active(
+        spec,
+        resolved_plan=reference,
+        execution_provider="local",
+    )
+    assert rerun.job_id != job_ids[0]
+    assert len(store.list()) == 2
+
+
+def test_api_keeps_system_registration_local_and_retired_routes_out(
+    tmp_path: Path,
+) -> None:
+    service, client, release_id = _native_product_service(tmp_path)
     service.systems.register(
         SystemRegistration(
             system_id="fake-rag",
@@ -57,8 +114,6 @@ def test_api_keeps_system_registration_local_and_legacy_out(tmp_path: Path) -> N
             environment={"SECRET_TOKEN": "must-not-be-returned"},
         )
     )
-    client = TestClient(create_app(service, start_supervisor=False))
-
     preflight = client.options(
         "/api/v1/health",
         headers={
@@ -75,16 +130,20 @@ def test_api_keeps_system_registration_local_and_legacy_out(tmp_path: Path) -> N
     assert "must-not-be-returned" not in str(systems)
     assert client.post("/api/v1/systems", json={}).status_code == 405
 
-    spec = experiment(bundle.bundle_id)
+    spec = _preview_native_experiment(client, release_id).model_copy(
+        update={
+            "experiment_id": "missing-release",
+            "dataset_release_id": release_id + "-missing",
+        }
+    )
     created = client.post(
         "/api/v1/experiments", json=spec.model_dump(mode="json")
     )
-    assert created.status_code == 200
-    queued = client.post("/api/v1/experiments/experiment-1/runs")
-    assert queued.status_code == 200
-    job_id = queued.json()["job_id"]
-    cancelled = client.post(f"/api/v1/jobs/{job_id}/cancel")
-    assert cancelled.json()["status"] == "cancelled"
+    assert created.status_code == 400
+    assert "Benchmark Release" in created.text
+    assert service.experiments.list() == []
+    assert service.jobs.list() == []
+    assert client.get("/api/v1/datasets").status_code == 404
 
     liveness_dir = service.paths.runs / "native-active" / "work" / "rep-0001"
     liveness_dir.mkdir(parents=True)
@@ -101,11 +160,9 @@ def test_api_keeps_system_registration_local_and_legacy_out(tmp_path: Path) -> N
         encoding="utf-8",
     )
     liveness = client.get("/api/v1/runs/native-active/liveness")
-    assert liveness.status_code == 200
-    assert liveness.json()["status"] == "parsing"
-    assert liveness.json()["repetitions"][0]["progress_seq"] == 2
+    assert liveness.status_code == 404
 
     legacy = service.paths.runs / "old-legacy"
     legacy.mkdir()
     (legacy / "run.json").write_text('{"schema":"legacy"}', encoding="utf-8")
-    assert client.get("/api/v1/runs").json() == []
+    assert client.get("/api/v1/runs").json() == {"items": [], "next_cursor": None}

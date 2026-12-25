@@ -2,16 +2,17 @@
 
 This module is the formal Authoring domain contract.  It deliberately stores
 only references to Canonical Data Model objects; it does not introduce a
-second representation of document structure.  The older ``QuestionCandidate``
-files remain a Bundle 2.0 compatibility projection, while this ledger owns
-revision history, review, adjudication, approval, and rich Gold semantics.
+second representation of document structure.  The ledger owns revision
+history, review, adjudication, approval, and rich Gold semantics.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import re
 import uuid
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
@@ -21,25 +22,33 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from rag_eval.authoring.models import (
     AnswerEvidenceCandidate,
+    ApprovedCase,
     AuthoringDataset,
-    CandidateState,
     DiscoveryMethod,
     QuestionCandidate,
 )
+from rag_eval.authoring.quality import CandidateQualityAssessment
 from rag_eval.authoring.storage import AuthoringWorkspaceStore
-from rag_eval.storage.atomic import atomic_write_json
-from rag_eval.storage.runs import safe_id
+from rag_eval.storage.ids import safe_id
 
-
-LEDGER_SCHEMA_VERSION = "authoring-ledger/1.0"
+LEDGER_SCHEMA_VERSION = "authoring-ledger/2.0"
 
 
 class LedgerError(ValueError):
     """A formal Authoring state or immutability constraint was violated."""
 
 
+class LedgerConflictError(LedgerError):
+    """An existing immutable selection cannot be rebound."""
+
+
 class LedgerModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class ApprovalReceipt(LedgerModel):
+    request_digest: str = Field(pattern=r"^[a-f0-9]{64}$")
+    member: ApprovedCase
 
 
 class LifecycleState(StrEnum):
@@ -301,6 +310,7 @@ class Review(LedgerModel):
     reviewer_role: Literal[ActorRole.REVIEWER] = ActorRole.REVIEWER
     decision: ReviewDecision
     checklist: dict[str, bool] = Field(default_factory=dict)
+    quality_decision: CandidateQualityAssessment | None = None
     comments: str = ""
     created_at: datetime
 
@@ -351,23 +361,14 @@ class Supersession(LedgerModel):
     created_at: datetime
 
 
-class BundleV2Projection(LedgerModel):
-    """An explicit, non-mutating assessment of the legacy Bundle v2 view."""
-
-    runnable: bool
-    lossy: bool
-    reasons: tuple[str, ...] = ()
-
-
 class AuthoringRelease(LedgerModel):
-    """Historical Authoring snapshot; this is not a Bundle v3 release contract."""
+    """Immutable Authoring selection used to publish a Benchmark Release."""
 
     schema_version: Literal[LEDGER_SCHEMA_VERSION] = LEDGER_SCHEMA_VERSION
     ledger_release_id: str = Field(pattern=r"^[A-Za-z0-9_-]+$")
     dataset_id: str = Field(pattern=r"^[A-Za-z0-9_-]+$")
     case_revision_ids: tuple[str, ...] = Field(min_length=1)
     gold_revision_ids: tuple[str, ...] = Field(min_length=1)
-    bundle_v2_projection: tuple[BundleV2Projection, ...]
     actor: str = Field(min_length=1)
     reason: str = Field(min_length=1)
     created_at: datetime
@@ -385,25 +386,56 @@ class LedgerEvent(LedgerModel):
     created_at: datetime
 
 
+class CurrentGold:
+    """Resolve the one live Gold per Case after applying supersession records."""
+
+    def __init__(self, revisions: Iterable[GoldRevision], supersessions: Iterable[Supersession]):
+        superseded = {
+            item.superseded_revision_id
+            for item in supersessions
+            if item.target_kind == TargetKind.GOLD
+        }
+        self._by_case: dict[str, list[GoldRevision]] = {}
+        for revision in revisions:
+            if revision.gold_revision_id not in superseded:
+                self._by_case.setdefault(revision.case_id, []).append(revision)
+
+    def for_case(self, case_id: str) -> GoldRevision:
+        candidates = self._by_case.get(case_id, [])
+        if len(candidates) != 1:
+            raise LedgerError("case must have exactly one current Gold revision")
+        return candidates[0]
+
+
 class AuthoringLedger:
     """Filesystem-backed append-only ledger for one Authoring workspace."""
 
-    def __init__(self, store: AuthoringWorkspaceStore) -> None:
+    def __init__(
+        self,
+        store: AuthoringWorkspaceStore,
+        *,
+        clock: Callable[[], datetime] = _now,
+        new_id: Callable[[], str] = lambda: uuid.uuid4().hex,
+    ) -> None:
+        # Replaying a reviewed, external annotation snapshot uses stable event
+        # identities. Interactive authoring always uses wall time and UUIDs.
         self.store = store
+        self._clock = clock
+        self._new_id = new_id
 
     def ensure_dataset(self, dataset: AuthoringDataset, *, actor: str = "authoring-system") -> None:
         root = self._root(dataset.authoring_dataset_id)
         dataset_path = root / "dataset.json"
-        if not dataset_path.exists():
+        if not self.store.exists(dataset_path):
             value = DatasetLedgerRecord(
                 dataset_id=dataset.authoring_dataset_id,
                 source_digest=dataset.source.sha256,
-                created_at=_now(),
+                created_at=self._clock(),
                 created_by=actor,
                 reason="initialize Authoring Ledger for private DOCX dataset",
             )
             self._append(dataset_path, value)
-            self._event("dataset_initialized", "dataset", dataset.authoring_dataset_id, actor, value.reason)
+            self._event(dataset.authoring_dataset_id, "dataset_initialized", "dataset", dataset.authoring_dataset_id, actor, value.reason)
         documents = self.document_history(dataset.authoring_dataset_id)
         current = documents[-1] if documents else None
         if current and current.source_digest == dataset.source.sha256 and current.canonical_contract_digest == dataset.canonical_contract_digest:
@@ -420,11 +452,11 @@ class AuthoringLedger:
             canonicalizer_identity=dataset.source.canonicalizer_identity,
             configuration_digest=dataset.source.configuration_digest,
             actor=actor,
-            created_at=_now(),
+            created_at=self._clock(),
             reason="record analyzed document revision and canonical contract digest",
         )
         self._append(self._document_path(dataset.authoring_dataset_id, revision), value)
-        self._event("document_revision_created", "document", dataset.authoring_dataset_id, actor, value.reason, value.document_revision_id)
+        self._event(dataset.authoring_dataset_id, "document_revision_created", "document", dataset.authoring_dataset_id, actor, value.reason, value.document_revision_id)
 
     def create_case(
         self,
@@ -444,11 +476,11 @@ class AuthoringLedger:
             lifecycle=LifecycleState.DRAFT,
             draft=draft,
             actor=actor,
-            created_at=_now(),
+            created_at=self._clock(),
             reason=reason,
         )
         self._append(self._case_path(dataset.authoring_dataset_id, draft.case_id, 1), result)
-        self._event("case_created", TargetKind.CASE, draft.case_id, actor, reason, result.case_revision_id)
+        self._event(dataset.authoring_dataset_id, "case_created", TargetKind.CASE, draft.case_id, actor, reason, result.case_revision_id)
         return result
 
     def revise_case(
@@ -495,11 +527,11 @@ class AuthoringLedger:
             payload=payload,
             origin=origin,
             actor=actor,
-            created_at=_now(),
+            created_at=self._clock(),
             reason=reason,
         )
         self._append(self._gold_path(dataset.authoring_dataset_id, gold_id, 1), result)
-        self._event("gold_created", TargetKind.GOLD, gold_id, actor, reason, result.gold_revision_id)
+        self._event(dataset.authoring_dataset_id, "gold_created", TargetKind.GOLD, gold_id, actor, reason, result.gold_revision_id)
         return result
 
     def revise_gold(
@@ -511,6 +543,7 @@ class AuthoringLedger:
         actor: str,
         reason: str,
         case_revision: CaseRevision | None = None,
+        proposal_origin: AuthoringOrigin | None = None,
     ) -> GoldRevision:
         current = self.current_gold(dataset.authoring_dataset_id, gold_id)
         if current.lifecycle in {LifecycleState.FROZEN, LifecycleState.INVALIDATED}:
@@ -519,7 +552,8 @@ class AuthoringLedger:
             dataset,
             current,
             payload=payload,
-            actor=actor,
+            actor=actor if payload != current.payload else current.actor,
+            proposal_origin=proposal_origin if payload != current.payload else None,
             reason=reason,
             case_revision=case_revision,
             lifecycle=LifecycleState.DRAFT,
@@ -540,25 +574,35 @@ class AuthoringLedger:
         reviewer: str,
         decision: ReviewDecision,
         checklist: dict[str, bool] | None = None,
+        quality_decision: CandidateQualityAssessment | None = None,
         comments: str = "",
     ) -> Review:
         target = self._revision_by_id(dataset_id, target_kind, reviewed_revision_id)
-        if target.lifecycle not in {LifecycleState.PROPOSED, LifecycleState.REVIEWED}:
+        exact_payload_confirmation = (
+            target.lifecycle == LifecycleState.APPROVED
+            and decision == ReviewDecision.APPROVE
+            and quality_decision is not None
+        )
+        if (
+            target.lifecycle not in {LifecycleState.PROPOSED, LifecycleState.REVIEWED}
+            and not exact_payload_confirmation
+        ):
             raise LedgerError("only proposed or reviewed revisions can be reviewed")
         if reviewer == target.actor:
             raise LedgerError("an author cannot review their own revision")
         result = Review(
-            review_id=f"review-{uuid.uuid4().hex}",
+            review_id=f"review-{self._new_id()}",
             target_kind=target_kind,
             reviewed_revision_id=reviewed_revision_id,
             reviewer_identity=reviewer,
             decision=decision,
             checklist=checklist or {},
+            quality_decision=quality_decision,
             comments=comments,
-            created_at=_now(),
+            created_at=self._clock(),
         )
         self._append(self._root(dataset_id) / "reviews" / f"{result.review_id}.json", result)
-        self._event("review_recorded", target_kind, self._entity_id(target), reviewer, decision.value, reviewed_revision_id)
+        self._event(dataset_id, "review_recorded", target_kind, self._entity_id(target), reviewer, decision.value, reviewed_revision_id)
         return result
 
     def mark_reviewed(
@@ -601,20 +645,20 @@ class AuthoringLedger:
         if approver == target.actor:
             raise LedgerError("an author cannot approve their own revision")
         approval = Approval(
-            approval_id=f"approval-{uuid.uuid4().hex}",
+            approval_id=f"approval-{self._new_id()}",
             target_kind=target_kind,
             approved_revision_id=revision_id,
             approver_identity=approver,
             approver_role=role,
             reason=reason,
-            created_at=_now(),
+            created_at=self._clock(),
         )
         self._append(self._root(dataset.authoring_dataset_id) / "approvals" / f"{approval.approval_id}.json", approval)
         if target_kind == TargetKind.CASE:
             result: CaseRevision | GoldRevision = self._append_case_revision(dataset, target, draft=target.draft, actor=target.actor, reason=reason, lifecycle=LifecycleState.APPROVED)
         else:
             result = self._append_gold_revision(dataset, target, payload=target.payload, actor=target.actor, reason=reason, lifecycle=LifecycleState.APPROVED)
-        self._event("approved", target_kind, self._entity_id(target), approver, reason, result.case_revision_id if isinstance(result, CaseRevision) else result.gold_revision_id)
+        self._event(dataset.authoring_dataset_id, "approved", target_kind, self._entity_id(target), approver, reason, result.case_revision_id if isinstance(result, CaseRevision) else result.gold_revision_id)
         return result
 
     def reject(
@@ -659,17 +703,17 @@ class AuthoringLedger:
         if adjudicator == target.actor or adjudicator in {item.reviewer_identity for item in cited}:
             raise LedgerError("adjudicator must be independent of author and reviewers")
         result = Adjudication(
-            adjudication_id=f"adjudication-{uuid.uuid4().hex}",
+            adjudication_id=f"adjudication-{self._new_id()}",
             target_kind=target_kind,
             target_revision_id=revision_id,
             review_ids=review_ids,
             adjudicator_identity=adjudicator,
             decision=decision,
             comments=comments,
-            created_at=_now(),
+            created_at=self._clock(),
         )
         self._append(self._root(dataset.authoring_dataset_id) / "adjudications" / f"{result.adjudication_id}.json", result)
-        self._event("adjudicated", target_kind, self._entity_id(target), adjudicator, comments, revision_id)
+        self._event(dataset.authoring_dataset_id, "adjudicated", target_kind, self._entity_id(target), adjudicator, comments, revision_id)
         return result
 
     def approve_adjudication(
@@ -710,16 +754,16 @@ class AuthoringLedger:
             result = self._append_gold_revision(dataset, target, payload=target.payload, actor=actor, reason=reason, lifecycle=LifecycleState.INVALIDATED)
             resulting_id = result.gold_revision_id
         invalidation = Invalidation(
-            invalidation_id=f"invalidation-{uuid.uuid4().hex}",
+            invalidation_id=f"invalidation-{self._new_id()}",
             target_kind=target_kind,
             invalidated_revision_id=revision_id,
             resulting_revision_id=resulting_id,
             actor=actor,
             reason=reason,
-            created_at=_now(),
+            created_at=self._clock(),
         )
         self._append(self._root(dataset.authoring_dataset_id) / "invalidations" / f"{invalidation.invalidation_id}.json", invalidation)
-        self._event("invalidated", target_kind, self._entity_id(target), actor, reason, resulting_id)
+        self._event(dataset.authoring_dataset_id, "invalidated", target_kind, self._entity_id(target), actor, reason, resulting_id)
         return result
 
     def supersede_gold(
@@ -739,16 +783,16 @@ class AuthoringLedger:
             raise LedgerError("only approved, frozen, or invalidated Gold can be superseded")
         successor = self.create_gold(dataset, gold_id=successor_gold_id, case_revision=case_revision, payload=payload, origin=origin, actor=actor, reason=reason)
         record = Supersession(
-            supersession_id=f"supersession-{uuid.uuid4().hex}",
+            supersession_id=f"supersession-{self._new_id()}",
             target_kind=TargetKind.GOLD,
             superseded_revision_id=current.gold_revision_id,
             successor_revision_id=successor.gold_revision_id,
             actor=actor,
             reason=reason,
-            created_at=_now(),
+            created_at=self._clock(),
         )
         self._append(self._root(dataset.authoring_dataset_id) / "supersessions" / f"{record.supersession_id}.json", record)
-        self._event("superseded", TargetKind.GOLD, gold_id, actor, reason, successor.gold_revision_id)
+        self._event(dataset.authoring_dataset_id, "superseded", TargetKind.GOLD, gold_id, actor, reason, successor.gold_revision_id)
         return successor
 
     def freeze_release(
@@ -764,16 +808,29 @@ class AuthoringLedger:
 
         root = self._root(dataset.authoring_dataset_id)
         path = root / "releases" / f"{safe_id(release_id)}.json"
-        if path.exists():
-            return AuthoringRelease.model_validate_json(path.read_text(encoding="utf-8"))
+        gold_index = self.current_gold_index(dataset.authoring_dataset_id)
+        if self.store.exists(path):
+            marker = self.store.load_model(path, AuthoringRelease)
+            current = [self.current_case(dataset.authoring_dataset_id, key) for key in sorted(case_ids)]
+            gold_pins = tuple(
+                gold_index.for_case(case.case_id).gold_revision_id
+                for case in current
+            )
+            if (
+                marker.actor != actor
+                or marker.reason != reason
+                or marker.case_revision_ids != tuple(case.case_revision_id for case in current)
+                or marker.gold_revision_ids != gold_pins
+            ):
+                raise LedgerConflictError("this freeze already pins different revisions or a different actor")
+            return marker
         frozen_cases: list[CaseRevision] = []
         frozen_gold: list[GoldRevision] = []
-        projections: list[BundleV2Projection] = []
         for case_id in sorted(case_ids):
             case = self.current_case(dataset.authoring_dataset_id, case_id)
             if case.lifecycle not in {LifecycleState.APPROVED, LifecycleState.FROZEN}:
                 raise LedgerError("only approved or already frozen cases can enter a frozen authoring release")
-            gold = self.current_gold_for_case(dataset.authoring_dataset_id, case_id)
+            gold = gold_index.for_case(case_id)
             if gold.lifecycle not in {LifecycleState.APPROVED, LifecycleState.FROZEN}:
                 raise LedgerError("only approved or already frozen Gold can enter a frozen authoring release")
             frozen_case = (
@@ -795,55 +852,34 @@ class AuthoringLedger:
             )
             frozen_cases.append(frozen_case)
             frozen_gold.append(frozen_gold_item)
-            projections.append(self.assess_bundle_v2(frozen_gold_item))
             if frozen_case is not case:
-                self._event("frozen", TargetKind.CASE, case_id, actor, reason, frozen_case_id)
+                self._event(dataset.authoring_dataset_id, "frozen", TargetKind.CASE, case_id, actor, reason, frozen_case_id)
             if frozen_gold_item is not gold:
-                self._event("frozen", TargetKind.GOLD, gold.gold_id, actor, reason, frozen_gold_item.gold_revision_id)
+                self._event(dataset.authoring_dataset_id, "frozen", TargetKind.GOLD, gold.gold_id, actor, reason, frozen_gold_item.gold_revision_id)
         result = AuthoringRelease(
             ledger_release_id=f"ledger-{safe_id(release_id)}",
             dataset_id=dataset.authoring_dataset_id,
             case_revision_ids=tuple(item.case_revision_id for item in frozen_cases),
             gold_revision_ids=tuple(item.gold_revision_id for item in frozen_gold),
-            bundle_v2_projection=tuple(projections),
             actor=actor,
             reason=reason,
-            created_at=_now(),
+            created_at=self._clock(),
         )
         self._append(path, result)
-        self._event("release_frozen", "release", result.ledger_release_id, actor, reason)
+        self._event(dataset.authoring_dataset_id, "release_frozen", "release", result.ledger_release_id, actor, reason)
         return result
-
-    @staticmethod
-    def assess_bundle_v2(gold: GoldRevision) -> BundleV2Projection:
-        """Describe exactly where legacy Bundle 2.0 loses formal Gold semantics."""
-
-        reasons: list[str] = []
-        if len(gold.payload.mses_paths) > 1:
-            reasons.append("alternative_mses_paths_are_not_representable")
-        if any(len(clause.alternatives) > 1 for path in gold.payload.mses_paths for clause in path.clauses):
-            reasons.append("or_alternatives_within_mses_clause_are_not_representable")
-        if gold.payload.dependencies:
-            reasons.append("multi_hop_dependencies_are_not_representable")
-        roles = {item.role for item in gold.payload.evidence}
-        if roles.intersection({EvidenceRole.SUPPORTING, EvidenceRole.CONFLICTING, EvidenceRole.NEAR_MISS}):
-            reasons.append("non_required_evidence_roles_are_not_representable")
-        if len(gold.payload.negative_scope_object_ids) > 1:
-            reasons.append("multi_object_negative_scope_is_not_representable")
-        runnable = not reasons
-        return BundleV2Projection(runnable=runnable, lossy=bool(reasons), reasons=tuple(sorted(reasons)))
 
     def case_history(self, dataset_id: str, case_id: str) -> list[CaseRevision]:
         root = self._root(dataset_id) / "cases" / safe_id(case_id)
-        return [CaseRevision.model_validate_json(path.read_text(encoding="utf-8")) for path in sorted(root.glob("*.json"))]
+        return list(self.store.models(root, CaseRevision))
 
     def gold_history(self, dataset_id: str, gold_id: str) -> list[GoldRevision]:
         root = self._root(dataset_id) / "gold" / safe_id(gold_id)
-        return [GoldRevision.model_validate_json(path.read_text(encoding="utf-8")) for path in sorted(root.glob("*.json"))]
+        return list(self.store.models(root, GoldRevision))
 
     def document_history(self, dataset_id: str) -> list[DocumentRevision]:
         root = self._root(dataset_id) / "documents"
-        return [DocumentRevision.model_validate_json(path.read_text(encoding="utf-8")) for path in sorted(root.glob("*.json"))]
+        return list(self.store.models(root, DocumentRevision))
 
     def get_document_revision(self, dataset_id: str, revision_id: str) -> DocumentRevision:
         for item in self.document_history(dataset_id):
@@ -863,23 +899,20 @@ class AuthoringLedger:
             raise LedgerError("unknown Gold")
         return history[-1]
 
-    def current_gold_for_case(self, dataset_id: str, case_id: str) -> GoldRevision:
-        candidates: list[GoldRevision] = []
+    def current_gold_index(self, dataset_id: str) -> CurrentGold:
         root = self._root(dataset_id) / "gold"
-        for entity in sorted(root.iterdir()):
-            if entity.is_dir():
-                current = self.gold_history(dataset_id, entity.name)[-1]
-                if current.case_id == case_id:
-                    candidates.append(current)
-        superseded = {
-            item.superseded_revision_id
-            for item in self.list_supersessions(dataset_id)
-            if item.target_kind == TargetKind.GOLD
-        }
-        candidates = [item for item in candidates if item.gold_revision_id not in superseded]
-        if len(candidates) != 1:
-            raise LedgerError("case must have exactly one current Gold revision")
-        return candidates[0]
+        # A first draft can stop after mkdir but before the commit journal.
+        # Only installed or staged revisions establish an entity. for_case
+        # still requires exactly one current Gold for every selected Case.
+        revisions = (
+            history[-1]
+            for entity in sorted(root.iterdir())
+            if entity.is_dir() and (history := self.gold_history(dataset_id, entity.name))
+        )
+        return CurrentGold(revisions, self.list_supersessions(dataset_id))
+
+    def current_gold_for_case(self, dataset_id: str, case_id: str) -> GoldRevision:
+        return self.current_gold_index(dataset_id).for_case(case_id)
 
     def get_case_revision(self, dataset_id: str, revision_id: str) -> CaseRevision:
         """Load one immutable Case revision by its formal revision ID."""
@@ -905,57 +938,44 @@ class AuthoringLedger:
         return AuthoringRelease.model_validate_json(path.read_text(encoding="utf-8"))
 
     def list_reviews(self, dataset_id: str) -> list[Review]:
-        return [Review.model_validate_json(path.read_text(encoding="utf-8")) for path in sorted((self._root(dataset_id) / "reviews").glob("*.json"))]
+        return list(self.store.models(self._root(dataset_id) / "reviews", Review))
 
     def reviews_for(self, dataset_id: str, revision_id: str) -> list[Review]:
         return [item for item in self.list_reviews(dataset_id) if item.reviewed_revision_id == revision_id]
 
     def list_adjudications(self, dataset_id: str) -> list[Adjudication]:
-        return [Adjudication.model_validate_json(path.read_text(encoding="utf-8")) for path in sorted((self._root(dataset_id) / "adjudications").glob("*.json"))]
+        return list(self.store.models(self._root(dataset_id) / "adjudications", Adjudication))
+
+    def record_member(self, dataset_id: str, member: ApprovedCase, digest: str) -> None:
+        self._append(
+            self.store.approved_path(dataset_id, member.case_id),
+            ApprovalReceipt(request_digest=digest, member=member),
+        )
+
+    def list_members(self, dataset_id: str) -> list[ApprovedCase]:
+        root = self.store.workspace(dataset_id) / "ledger" / "approved"
+        return [receipt.member for receipt in self.store.models(root, ApprovalReceipt)]
+
+    def matches_approval(
+        self, dataset_id: str, case_id: str, candidate: QuestionCandidate, digest: str
+    ) -> bool:
+        path = self.store.approved_path(dataset_id, case_id)
+        if not path.is_file():
+            return False
+        receipt = self.store.load_model(path, ApprovalReceipt)
+        return receipt.request_digest == digest and receipt.member.candidate == candidate
 
     def list_approvals(self, dataset_id: str) -> list[Approval]:
-        return [Approval.model_validate_json(path.read_text(encoding="utf-8")) for path in sorted((self._root(dataset_id) / "approvals").glob("*.json"))]
+        return list(self.store.models(self._root(dataset_id) / "approvals", Approval))
 
     def list_invalidations(self, dataset_id: str) -> list[Invalidation]:
-        return [Invalidation.model_validate_json(path.read_text(encoding="utf-8")) for path in sorted((self._root(dataset_id) / "invalidations").glob("*.json"))]
+        return list(self.store.models(self._root(dataset_id) / "invalidations", Invalidation))
 
     def list_supersessions(self, dataset_id: str) -> list[Supersession]:
-        return [Supersession.model_validate_json(path.read_text(encoding="utf-8")) for path in sorted((self._root(dataset_id) / "supersessions").glob("*.json"))]
+        return list(self.store.models(self._root(dataset_id) / "supersessions", Supersession))
 
     def list_events(self, dataset_id: str) -> list[LedgerEvent]:
-        return [LedgerEvent.model_validate_json(path.read_text(encoding="utf-8")) for path in sorted((self._root(dataset_id) / "events").glob("*.json"))]
-
-    def project_existing_candidate(self, dataset: AuthoringDataset, candidate: QuestionCandidate) -> tuple[CaseRevision, GoldRevision | None]:
-        """One-time, non-destructive projection of existing Authoring files into the ledger."""
-
-        self.ensure_dataset(dataset)
-        case_id = self.case_id_for_candidate(candidate.candidate_id)
-        existing = self.case_history(dataset.authoring_dataset_id, case_id)
-        if existing:
-            gold_id = self.gold_id_for_case(case_id)
-            return existing[-1], self.current_gold(dataset.authoring_dataset_id, gold_id) if self.gold_history(dataset.authoring_dataset_id, gold_id) else None
-        origin = self.origin_from_candidate(candidate).model_copy(
-            update={"source_document_ids": (dataset.document_id,) if dataset.document_id else ()}
-        )
-        draft = self.case_draft_from_candidate(dataset, candidate, case_id=case_id, origin=origin)
-        lifecycle = self._legacy_lifecycle(candidate.state)
-        case = self.create_case(dataset, draft=draft, actor="existing-authoring-projection", reason="project existing QuestionCandidate as compatibility view")
-        if lifecycle != LifecycleState.DRAFT:
-            case = self._append_case_revision(dataset, case, draft=draft, actor="existing-authoring-projection", reason="preserve existing candidate state", lifecycle=lifecycle)
-        gold: GoldRevision | None = None
-        if candidate.answer_evidence is not None:
-            gold = self.create_gold(
-                dataset,
-                gold_id=self.gold_id_for_case(case_id),
-                case_revision=case,
-                payload=self.gold_payload_from_candidate(candidate.answer_evidence),
-                origin=origin,
-                actor="existing-authoring-projection",
-                reason="project existing answer/evidence as independent Gold",
-            )
-            if lifecycle != LifecycleState.DRAFT:
-                gold = self._append_gold_revision(dataset, gold, payload=gold.payload, actor="existing-authoring-projection", reason="preserve existing candidate state", lifecycle=lifecycle)
-        return case, gold
+        return list(self.store.models(self._root(dataset_id) / "events", LedgerEvent))
 
     @staticmethod
     def case_id_for_candidate(candidate_id: str) -> str:
@@ -966,25 +986,22 @@ class AuthoringLedger:
         return f"gold-{case_id.removeprefix('case-')}"
 
     @staticmethod
-    def actor_from_candidate(candidate: QuestionCandidate) -> str:
-        actor = candidate.provider_metadata.get("actor")
-        return actor.strip() if isinstance(actor, str) and actor.strip() else "authoring-author"
-
-    @staticmethod
-    def origin_from_candidate(candidate: QuestionCandidate) -> AuthoringOrigin:
+    def proposal_origin(
+        dataset: AuthoringDataset, method: DiscoveryMethod, metadata: dict[str, Any]
+    ) -> AuthoringOrigin:
         mapping = {
             DiscoveryMethod.MANUAL: (OriginKind.HUMAN, TrustLevel.HUMAN_ASSERTED),
             DiscoveryMethod.RULE: (OriginKind.TEMPLATE_ASSISTED, TrustLevel.REVIEW_REQUIRED),
             DiscoveryMethod.OLLAMA: (OriginKind.SYNTHETIC, TrustLevel.SYNTHETIC_UNVERIFIED),
             DiscoveryMethod.REMOTE: (OriginKind.SEMI_SYNTHETIC, TrustLevel.SYNTHETIC_UNVERIFIED),
         }
-        kind, trust = mapping[candidate.generation_method]
-        metadata = candidate.provider_metadata
+        kind, trust = mapping[method]
         config = metadata.get("configuration_digest")
         return AuthoringOrigin(
             kind=kind,
             trust_level=trust,
-            generator_identity=str(metadata.get("provider", candidate.generation_method.value)),
+            source_document_ids=(dataset.document_id,) if dataset.document_id else (),
+            generator_identity=str(metadata.get("provider", method.value)),
             generator_version=str(metadata["provider_version"]) if metadata.get("provider_version") is not None else None,
             configuration_digest=config if isinstance(config, str) and len(config) == 64 else None,
             seed=metadata.get("seed") if isinstance(metadata.get("seed"), int) else None,
@@ -993,7 +1010,6 @@ class AuthoringLedger:
 
     @staticmethod
     def case_draft_from_candidate(dataset: AuthoringDataset, candidate: QuestionCandidate, *, case_id: str, origin: AuthoringOrigin) -> CaseDraft:
-        source_document_ids = (dataset.document_id,) if dataset.document_id else ()
         return CaseDraft(
             case_id=case_id,
             target_id=candidate.target_id,
@@ -1003,8 +1019,20 @@ class AuthoringLedger:
             canonical_contract_digest=dataset.canonical_contract_digest,
             canonical_compatibility_digest=candidate.canonical_digest,
             source_object_ids=tuple(candidate.source_object_ids),
-            origin=origin.model_copy(update={"source_document_ids": source_document_ids}),
+            origin=origin,
             legacy_candidate_id=candidate.candidate_id,
+        )
+
+    @staticmethod
+    def gold_answer_from_candidate(value: AnswerEvidenceCandidate) -> GoldAnswer:
+        canonical = value.canonical_answer
+        return GoldAnswer(
+            kind=value.answer_kind,
+            canonical=tuple(canonical) if isinstance(canonical, list) else canonical,
+            accepted_values=tuple(value.accepted_values),
+            locale=value.locale,
+            unit=value.unit,
+            tolerance=str(value.tolerance) if value.tolerance is not None else None,
         )
 
     @staticmethod
@@ -1038,7 +1066,6 @@ class AuthoringLedger:
                     ),
                 ),
             )
-        canonical = tuple(value.canonical_answer) if isinstance(value.canonical_answer, list) else value.canonical_answer
         dependencies: list[EvidenceDependency] = []
         # Legacy dependency graph entries do not have stable node identifiers.
         # Retain their ordered multi-hop assertion with new formal IDs rather
@@ -1053,31 +1080,13 @@ class AuthoringLedger:
                 )
             )
         return GoldPayload(
-            answer=GoldAnswer(
-                kind=value.answer_kind,
-                canonical=canonical,
-                accepted_values=tuple(value.accepted_values),
-                locale=value.locale,
-                unit=value.unit,
-                tolerance=str(value.tolerance) if value.tolerance is not None else None,
-            ),
+            answer=AuthoringLedger.gold_answer_from_candidate(value),
             evidence=evidence,
             mses_paths=paths,
             dependencies=tuple(dependencies),
             negative_scope_object_ids=negative,
             negative_rationale=value.negative_rationale,
         )
-
-    @staticmethod
-    def _legacy_lifecycle(state: CandidateState) -> LifecycleState:
-        return {
-            CandidateState.DRAFT: LifecycleState.DRAFT,
-            CandidateState.ANSWER_RESOLVED: LifecycleState.PROPOSED,
-            CandidateState.REVIEW_REQUIRED: LifecycleState.PROPOSED,
-            CandidateState.APPROVED: LifecycleState.APPROVED,
-            CandidateState.REJECTED: LifecycleState.REJECTED,
-            CandidateState.BLOCKED: LifecycleState.DRAFT,
-        }[state]
 
     def _append_case_revision(self, dataset: AuthoringDataset, current: CaseRevision, *, draft: CaseDraft, actor: str, reason: str, lifecycle: LifecycleState) -> CaseRevision:
         revision = current.revision + 1
@@ -1089,14 +1098,25 @@ class AuthoringLedger:
             lifecycle=lifecycle,
             draft=draft,
             actor=actor,
-            created_at=_now(),
+            created_at=self._clock(),
             reason=reason,
         )
         self._append(self._case_path(dataset.authoring_dataset_id, current.case_id, revision), result)
-        self._event("case_revision_created", TargetKind.CASE, current.case_id, actor, reason, result.case_revision_id)
+        self._event(dataset.authoring_dataset_id, "case_revision_created", TargetKind.CASE, current.case_id, actor, reason, result.case_revision_id)
         return result
 
-    def _append_gold_revision(self, dataset: AuthoringDataset, current: GoldRevision, *, payload: GoldPayload, actor: str, reason: str, lifecycle: LifecycleState, case_revision: CaseRevision | None = None) -> GoldRevision:
+    def _append_gold_revision(
+        self,
+        dataset: AuthoringDataset,
+        current: GoldRevision,
+        *,
+        payload: GoldPayload,
+        actor: str,
+        reason: str,
+        lifecycle: LifecycleState,
+        case_revision: CaseRevision | None = None,
+        proposal_origin: AuthoringOrigin | None = None,
+    ) -> GoldRevision:
         revision = current.revision + 1
         case = case_revision or self.current_case(dataset.authoring_dataset_id, current.case_id)
         result = GoldRevision(
@@ -1108,30 +1128,49 @@ class AuthoringLedger:
             case_revision_id=case.case_revision_id,
             lifecycle=lifecycle,
             payload=payload,
-            origin=current.origin,
+            origin=proposal_origin or current.origin,
             actor=actor,
-            created_at=_now(),
+            created_at=self._clock(),
             reason=reason,
         )
         self._append(self._gold_path(dataset.authoring_dataset_id, current.gold_id, revision), result)
-        self._event("gold_revision_created", TargetKind.GOLD, current.gold_id, actor, reason, result.gold_revision_id)
+        self._event(dataset.authoring_dataset_id, "gold_revision_created", TargetKind.GOLD, current.gold_id, actor, reason, result.gold_revision_id)
         return result
 
-    def _revision_by_id(self, dataset_id: str, target_kind: TargetKind, revision_id: str) -> CaseRevision | GoldRevision:
-        root_name = "cases" if target_kind == TargetKind.CASE else "gold"
-        model: type[CaseRevision] | type[GoldRevision] = CaseRevision if target_kind == TargetKind.CASE else GoldRevision
-        for path in (self._root(dataset_id) / root_name).glob("*/*.json"):
-            value = model.model_validate_json(path.read_text(encoding="utf-8"))
-            if (value.case_revision_id if isinstance(value, CaseRevision) else value.gold_revision_id) == revision_id:
-                return value
-        raise LedgerError("unknown ledger revision")
+    def _revision_by_id(
+        self, dataset_id: str, target_kind: TargetKind, revision_id: str
+    ) -> CaseRevision | GoldRevision:
+        """Address the immutable file directly and verify the identity inside it."""
+        match = re.fullmatch(
+            rf"{target_kind.value}-revision-([A-Za-z0-9_-]+)-([0-9]{{6,}})", revision_id
+        )
+        if match is None:
+            raise LedgerError("unknown ledger revision")
+        entity_id, number = match.groups()
+        is_case = target_kind == TargetKind.CASE
+        root = self._root(dataset_id) / ("cases" if is_case else "gold")
+        path = root / entity_id / f"{number}.json"
+        if not self.store.exists(path):
+            raise LedgerError("unknown ledger revision")
+        if is_case:
+            value = self.store.load_model(path, CaseRevision)
+            stored_id = value.case_revision_id
+        else:
+            value = self.store.load_model(path, GoldRevision)
+            stored_id = value.gold_revision_id
+        if (
+            stored_id != revision_id
+            or self._entity_id(value) != entity_id
+            or _revision_id(target_kind.value, entity_id, value.revision) != revision_id
+        ):
+            raise LedgerError("ledger revision identity does not match its path")
+        return value
 
     @staticmethod
     def _entity_id(value: CaseRevision | GoldRevision) -> str:
         return value.case_id if isinstance(value, CaseRevision) else value.gold_id
 
     def _root(self, dataset_id: str) -> Path:
-        self._active_dataset_id = dataset_id
         root = self.store.workspace(dataset_id) / "ledger"
         for name in ("documents", "cases", "gold", "reviews", "adjudications", "approvals", "invalidations", "supersessions", "releases", "events"):
             (root / name).mkdir(parents=True, exist_ok=True)
@@ -1151,25 +1190,29 @@ class AuthoringLedger:
         return self._root(dataset_id) / "documents" / f"{revision:06d}.json"
 
     def _append(self, path: Path, value: LedgerModel) -> None:
-        if path.exists():
+        if self.store.exists(path):
             raise LedgerError(f"immutable ledger path already exists: {path.name}")
-        atomic_write_json(path, value.model_dump(mode="json"))
+        self.store.save_model(path, value)
 
-    def _event(self, event_type: str, target_kind: TargetKind | Literal["dataset", "document", "release"], entity_id: str, actor: str, reason: str, revision_id: str | None = None) -> LedgerEvent:
+    def _event(
+        self,
+        dataset_id: str,
+        event_type: str,
+        target_kind: TargetKind | Literal["dataset", "document", "release"],
+        entity_id: str,
+        actor: str,
+        reason: str,
+        revision_id: str | None = None,
+    ) -> LedgerEvent:
         value = LedgerEvent(
-            event_id=f"event-{uuid.uuid4().hex}",
+            event_id=f"event-{self._new_id()}",
             event_type=event_type,
             target_kind=target_kind,
             entity_id=entity_id,
             revision_id=revision_id,
             actor=actor,
             reason=reason,
-            created_at=_now(),
+            created_at=self._clock(),
         )
-        self._append(self._root_from_entity(entity_id) / "events" / f"{value.event_id}.json", value)
+        self._append(self._root(dataset_id) / "events" / f"{value.event_id}.json", value)
         return value
-
-    def _root_from_entity(self, entity_id: str) -> Path:
-        if not hasattr(self, "_active_dataset_id"):
-            raise LedgerError("ledger event lacks an active dataset context")
-        return self._root(getattr(self, "_active_dataset_id"))

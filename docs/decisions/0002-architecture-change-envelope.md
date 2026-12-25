@@ -1,6 +1,6 @@
 # ADR 0002: Architecture Change Envelope
 
-- Status: Accepted
+- Status: Superseded in part by ADR 0004
 - Date: 2026-09-08
 - Scope: Evaluation System architecture changes after signal recovery
 
@@ -14,11 +14,11 @@ evaluation semantics while still looking structurally successful.
 
 ## Stable boundaries
 
-The following remain authoritative unless a separate versioned decision and
-compatibility plan explicitly change them:
+The following remain authoritative unless a separate versioned decision
+explicitly changes them:
 
-- Wire Protocol 1.0 and its lifecycle/error semantics.
-- Artifact Contract 1.2, immutable run artifacts, and verification behavior.
+- Direct Worker 2.0 and its lifecycle/error semantics.
+- Artifact 2.0, immutable Run artifacts, and verification behavior.
 - Gold/scorer data never enters a Worker source sandbox.
 - Runtime evidence-item cardinality and rank are not expanded by canonical
   provenance mappings (ADR 0001).
@@ -44,7 +44,8 @@ contract version change:
 | Path | Executable authority |
 | --- | --- |
 | Authoring → formal release | `test_authoring_api_publishes_and_removes_formal_catalog_version_without_erasing_history` |
-| Product draft → queued evaluation job | `test_wizard_draft_compiles_to_existing_experiment_and_job_store` |
+| Product draft → queued evaluation job | `test_wizard_draft_uses_a_lossless_formal_release_without_an_authoring_workspace` |
+| New public Run → exact native DOCX projection | `test_formal_release_preview_and_staging_use_only_the_original_docx`, `test_public_experiment_rejects_presegmented_configuration_without_persisting`, and `test_invalid_release_state_cannot_create_a_job` |
 | Runtime evidence → canonical Gold | ADR 0001's three required Adapter contract nodes |
 | Supervisor process lifecycle | `test_supervisor_can_start_stop_and_start_again` and timeout single-writer test |
 | Platform routes ↔ WebUI client | `contracts/webui-critical-api.json` tested from both packages |
@@ -63,8 +64,8 @@ changes before moving implementation.
 3. Move one ownership surface at a time without changing public outputs.
 4. Run the aggregate required gate and compare the exact Adapter/Platform
    baselines.
-5. If semantics must change, stop the refactor and create a separate ADR,
-   schema/version decision, and migration plan.
+5. If semantics must change, stop the refactor and create a separate ADR and
+   schema/version decision.
 
 ## Non-goals
 

@@ -1,6 +1,8 @@
 [tool.uv.workspace]
 members = [
   "platform",
+  "adapters/closed-book",
+  "adapters/hybrid-rag",
   "adapters/lightrag",
   "adapters/rag-anything",
 ]

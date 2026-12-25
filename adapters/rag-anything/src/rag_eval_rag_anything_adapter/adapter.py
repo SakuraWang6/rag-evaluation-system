@@ -1,62 +1,75 @@
-"""Run-scoped RAG-Anything adapter behind Wire Protocol 1.0."""
+"""Run-scoped RAG-Anything Adapter behind direct Worker Wire 2.0."""
 
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
-import importlib.metadata
 import importlib.util
 import json
 import os
 import subprocess
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Mapping
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from threading import RLock
 from time import monotonic
 from typing import Any, Literal, Protocol
-from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
-from rag_eval.contracts.adapter import (
-    AdapterCapabilities,
-    DocumentInput,
-    HealthReport,
-    IngestionResult,
-    PrepareContext,
-    PreparedSystem,
-    RAGQuery,
-    RAGResult,
-    ResetResult,
-    SegmentTraceSet,
-    SegmentTraceStage,
-    SegmentTraceStatus,
+from rag_eval.adapters.installed import installed_identity, installed_version
+from rag_eval.adapters.native_observation import unavailable_native_result
+from rag_eval.contracts.native import (
+    IngestionReceiptV2,
+    NativeHealthReportV2,
+    NativeQueryV2,
+    OriginalDocumentV2,
+    PreparedSystemV2,
+    ResolvedAdapterConfigV2,
 )
-from rag_eval.contracts.wire import HandshakeResponse
+from rag_eval.contracts.observation import (
+    AdapterRunResultV2,
+    ObservationStatus,
+)
+from rag_eval.contracts.wire import WorkerIdentityV2
 from rag_eval.worker.app import WorkerDefinition
+
+from rag_eval_rag_anything_adapter.native_observation import (
+    NativeObservationSnapshot,
+    RuntimeIngestionCapture,
+    RuntimeQueryCapture,
+    build_native_observation_snapshot,
+    build_native_run_result_v2,
+    build_prepared_identities,
+)
 
 ADAPTER_VERSION = "0.1.0"
 SUPPORTED_RAG_ANYTHING_MAJOR_MINOR = "1.3"
 INGESTION_LIVENESS_FILE = "ingestion-liveness.json"
-CAPABILITIES = AdapterCapabilities(
-    answer=True,
-    raw_retrieval=False,
-    ranked_retrieval=False,
-    final_context=False,
-    object_provenance=False,
-    prompt_trace=False,
-    rerank_trace=False,
-    latency_breakdown=True,
-    token_usage=False,
-    reset=False,
-    # The adapter implements the typed trace envelope so a vNext benchmark can
-    # state its visibility honestly, but its public API does not yet expose
-    # any native retrieval boundary that could be scored strictly.
-    segment_traces=True,
-    strict_segment_ranking=False,
-)
+@dataclass(slots=True)
+class _ActiveQueryCapture:
+    query_results: list[Mapping[str, Any]] = field(default_factory=list)
+    query_parameters: list[dict[str, Any]] = field(default_factory=list)
+    candidate_calls: list[tuple[int, list[Mapping[str, Any]]]] = field(
+        default_factory=list
+    )
+    errors: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True, slots=True)
+class _RuntimePreparation:
+    effective_config: dict[str, Any]
+    system_version: str
+
+
+@dataclass(frozen=True, slots=True)
+class _IngestionOutcome:
+    index_fingerprint: str
+    details: dict[str, object]
 
 
 class OllamaModelConfig(BaseModel):
@@ -101,9 +114,7 @@ class NativeLivenessConfig(BaseModel):
 class RAGAnythingAdapterConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    evaluation_corpus: Literal[
-        "source_document", "canonical_segments", "benchmark_segments"
-    ] = "source_document"
+    connection_mode: Literal["managed_worker"] = "managed_worker"
     parser: Literal["mineru", "docling", "paddleocr"] = "mineru"
     parse_method: Literal["auto", "ocr", "txt"] = "auto"
     query_mode: Literal["local", "global", "hybrid", "naive", "mix"] = "mix"
@@ -136,10 +147,6 @@ class Runtime(Protocol):
     model_digests: dict[str, str]
     prompt_digests: dict[str, str]
 
-    async def insert_text(
-        self, content: str, *, document_id: str, file_name: str
-    ) -> None: ...
-
     async def process_document(
         self,
         path: Path,
@@ -154,6 +161,16 @@ class Runtime(Protocol):
     ) -> str | None: ...
 
     async def close(self) -> None: ...
+
+
+def _query_observer(
+    runtime: Runtime, config: RAGAnythingAdapterConfig
+) -> Callable[..., Awaitable[RuntimeQueryCapture]] | None:
+    """A same-query answer can be observed even if the catalog could not be read."""
+    if config.query_mode != "naive" or config.enable_vlm_query:
+        return None
+    observer = getattr(runtime, "query_with_observation", None)
+    return observer if callable(observer) else None
 
 
 class OfficialRAGAnythingRuntime:
@@ -177,6 +194,16 @@ class OfficialRAGAnythingRuntime:
         self.prompt_digests = prompt_digests
         self.output_dir = output_dir
         self.parse_timeout_seconds = parse_timeout_seconds
+        self._active_query_capture: ContextVar[_ActiveQueryCapture | None] = (
+            ContextVar(
+                f"rag_anything_query_capture_{id(self)}",
+                default=None,
+            )
+        )
+        self._hooked_core: Any | None = None
+        self._hooked_vector_store: Any | None = None
+        self._original_aquery_llm: Any | None = None
+        self._original_vector_query: Any | None = None
 
     @classmethod
     async def create(
@@ -262,16 +289,6 @@ class OfficialRAGAnythingRuntime:
             parse_timeout_seconds=config.native_liveness.parse_timeout_seconds,
         )
 
-    async def insert_text(
-        self, content: str, *, document_id: str, file_name: str
-    ) -> None:
-        await self.rag.insert_content_list(
-            content_list=[{"type": "text", "text": content, "page_idx": 0}],
-            file_path=file_name,
-            doc_id=document_id,
-            display_stats=False,
-        )
-
     async def process_document(
         self,
         path: Path,
@@ -296,8 +313,13 @@ class OfficialRAGAnythingRuntime:
             if callback is not None:
                 self.rag.callback_manager.unregister(callback)
 
-    async def query(
-        self, question: str, *, mode: str, generate_answer: bool, options: dict[str, Any]
+    async def _query_native(
+        self,
+        question: str,
+        *,
+        mode: str,
+        generate_answer: bool,
+        options: dict[str, Any],
     ) -> str | None:
         query_options = dict(options)
         query_options["vlm_enhanced"] = bool(query_options.pop("vlm_enhanced", False))
@@ -310,7 +332,277 @@ class OfficialRAGAnythingRuntime:
             return result
         return None
 
+    async def query(
+        self, question: str, *, mode: str, generate_answer: bool, options: dict[str, Any]
+    ) -> str | None:
+        """Invoke the native RAG-Anything query API without a second execution."""
+
+        return await self._query_native(
+            question,
+            mode=mode,
+            generate_answer=generate_answer,
+            options=options,
+        )
+
+    async def query_with_observation(
+        self,
+        question: str,
+        *,
+        mode: str,
+        generate_answer: bool,
+        options: dict[str, Any],
+    ) -> RuntimeQueryCapture:
+        """Observe one native query without replaying retrieval or generation."""
+
+        declared = {
+            "mode": mode,
+            "vlm_enhanced": bool(options.get("vlm_enhanced", False)),
+            "top_k": options.get("top_k"),
+            "chunk_top_k": options.get("chunk_top_k"),
+            "max_total_tokens": options.get("max_total_tokens"),
+        }
+        if mode != "naive":
+            answer = await self._query_native(
+                question,
+                mode=mode,
+                generate_answer=generate_answer,
+                options=options,
+            )
+            return RuntimeQueryCapture.unavailable(
+                answer=answer,
+                reason="rag_anything_non_naive_stage_derivation_is_not_observable",
+                query_parameters=declared,
+            )
+        if bool(options.get("vlm_enhanced", False)):
+            answer = await self._query_native(
+                question,
+                mode=mode,
+                generate_answer=generate_answer,
+                options=options,
+            )
+            return RuntimeQueryCapture.unavailable(
+                answer=answer,
+                reason="rag_anything_vlm_stage_derivation_is_not_observable",
+                query_parameters=declared,
+            )
+        hook_error = self._ensure_query_capture_hooks()
+        if hook_error is not None:
+            answer = await self._query_native(
+                question,
+                mode=mode,
+                generate_answer=generate_answer,
+                options=options,
+            )
+            return RuntimeQueryCapture.unavailable(
+                answer=answer,
+                reason=hook_error,
+                query_parameters=declared,
+            )
+
+        active = _ActiveQueryCapture()
+        token = self._active_query_capture.set(active)
+        try:
+            answer = await self._query_native(
+                question,
+                mode=mode,
+                generate_answer=generate_answer,
+                options=options,
+            )
+        finally:
+            self._active_query_capture.reset(token)
+
+        # A verified answer can outlive a failed retrieval capture. Never
+        # associate stop metadata across multiple native query executions.
+        query_result = active.query_results[0] if len(active.query_results) == 1 else None
+        if active.errors:
+            return RuntimeQueryCapture.unavailable(
+                answer=answer,
+                query_result=query_result,
+                status=ObservationStatus.CORRUPTED,
+                reason=(
+                    "native query observation capture failed: "
+                    + ", ".join(sorted(set(active.errors)))
+                ),
+                query_parameters=declared,
+            )
+        if query_result is None or len(active.candidate_calls) != 1:
+            return RuntimeQueryCapture.unavailable(
+                answer=answer,
+                query_result=query_result,
+                status=ObservationStatus.CORRUPTED,
+                reason="native query did not expose exactly one query and candidate boundary",
+                query_parameters=declared,
+            )
+        parameters = active.query_parameters[0] if active.query_parameters else {}
+        observed_mode = parameters.get("mode")
+        if observed_mode != "naive":
+            return RuntimeQueryCapture.unavailable(
+                answer=answer,
+                query_result=query_result,
+                status=ObservationStatus.CORRUPTED,
+                reason="captured LightRAG query mode differs from the requested native mode",
+                query_parameters={**declared, **parameters},
+            )
+        if parameters.get("enable_rerank") is not False:
+            return RuntimeQueryCapture.unavailable(
+                answer=answer,
+                query_result=query_result,
+                reason="native rerank intermediate boundary is not observable",
+                query_parameters={**declared, **parameters},
+            )
+        candidate_cutoff, candidate_items = active.candidate_calls[0]
+        llm_response = query_result.get("llm_response")
+        captured_answer = (
+            llm_response.get("content") if isinstance(llm_response, Mapping) else None
+        )
+        if generate_answer and captured_answer != answer:
+            return RuntimeQueryCapture.unavailable(
+                answer=answer,
+                status=ObservationStatus.CORRUPTED,
+                reason="captured native answer differs from RAG-Anything public output",
+                query_parameters={**declared, **parameters},
+            )
+        return RuntimeQueryCapture.observed(
+            answer=answer,
+            candidate_items=candidate_items,
+            query_result=query_result,
+            candidate_cutoff=candidate_cutoff,
+            query_parameters={**declared, **parameters},
+        )
+
+    def _ensure_query_capture_hooks(self) -> str | None:
+        core = getattr(self.rag, "lightrag", None)
+        if core is None:
+            return "rag_anything_lightrag_runtime_is_unavailable"
+        vector_store = getattr(core, "chunks_vdb", None)
+        aquery_llm = getattr(core, "aquery_llm", None)
+        vector_query = getattr(vector_store, "query", None)
+        if not callable(aquery_llm) or not callable(vector_query):
+            return "rag_anything_native_query_hooks_are_unsupported"
+        if self._hooked_core is core and self._hooked_vector_store is vector_store:
+            return None
+        if self._hooked_core is not None:
+            return "rag_anything_native_query_runtime_changed_after_hook_installation"
+
+        self._original_aquery_llm = aquery_llm
+        self._original_vector_query = vector_query
+
+        async def observed_aquery_llm(*args: Any, **kwargs: Any) -> Any:
+            assert self._original_aquery_llm is not None
+            result = await self._original_aquery_llm(*args, **kwargs)
+            active = self._active_query_capture.get()
+            if active is not None:
+                try:
+                    if not isinstance(result, Mapping):
+                        raise TypeError("structured query result is not a mapping")
+                    copied_result = copy.deepcopy(dict(result))
+                    param = kwargs.get("param")
+                    if param is None and len(args) >= 2:
+                        param = args[1]
+                    parameters = {
+                        "mode": getattr(param, "mode", None),
+                        "enable_rerank": getattr(param, "enable_rerank", None),
+                        "top_k": getattr(param, "top_k", None),
+                        "chunk_top_k": getattr(param, "chunk_top_k", None),
+                        "max_total_tokens": getattr(param, "max_total_tokens", None),
+                    }
+                    active.query_results.append(copied_result)
+                    active.query_parameters.append(parameters)
+                except Exception as exc:  # noqa: BLE001 - observation is non-invasive
+                    active.errors.append(
+                        f"aquery_llm_capture:{type(exc).__name__}"
+                    )
+            return result
+
+        async def observed_vector_query(*args: Any, **kwargs: Any) -> Any:
+            assert self._original_vector_query is not None
+            result = await self._original_vector_query(*args, **kwargs)
+            active = self._active_query_capture.get()
+            if active is not None:
+                try:
+                    top_k = kwargs.get("top_k")
+                    if top_k is None and len(args) >= 2:
+                        top_k = args[1]
+                    if (
+                        not isinstance(top_k, int)
+                        or top_k < 1
+                        or not isinstance(result, list)
+                    ):
+                        raise TypeError("candidate boundary has an invalid shape")
+                    active.candidate_calls.append(
+                        (top_k, copy.deepcopy(result))
+                    )
+                except Exception as exc:  # noqa: BLE001 - observation is non-invasive
+                    active.errors.append(
+                        f"candidate_capture:{type(exc).__name__}"
+                    )
+            return result
+
+        try:
+            core.aquery_llm = observed_aquery_llm
+            vector_store.query = observed_vector_query
+        except Exception:  # noqa: BLE001 - a failed hook must restore native behavior
+            core.aquery_llm = aquery_llm
+            vector_store.query = vector_query
+            self._original_aquery_llm = None
+            self._original_vector_query = None
+            return "rag_anything_native_query_hooks_could_not_be_installed"
+        self._hooked_core = core
+        self._hooked_vector_store = vector_store
+        return None
+
+    async def observe_ingestion_catalog(self) -> RuntimeIngestionCapture:
+        """Read the complete run-scoped JsonKV stores after ingestion."""
+
+        core = getattr(self.rag, "lightrag", None)
+        if core is None:
+            raise RuntimeError("RAG-Anything did not initialize LightRAG storage")
+        chunks = await self._snapshot_json_kv(getattr(core, "text_chunks", None))
+        full_rows = await self._snapshot_json_kv(getattr(core, "full_docs", None))
+        full_documents = {
+            key: str(row["content"])
+            for key, row in full_rows.items()
+            if isinstance(row.get("content"), str)
+        }
+        return RuntimeIngestionCapture(
+            chunks=chunks,
+            full_documents=full_documents,
+            storage_identity="JsonKVStorage/complete-run-snapshot",
+        )
+
+    @staticmethod
+    async def _snapshot_json_kv(storage: Any) -> dict[str, Mapping[str, Any]]:
+        if storage is None:
+            raise RuntimeError("required LightRAG JsonKV storage is unavailable")
+        all_keys = getattr(storage, "all_keys", None)
+        get_by_ids = getattr(storage, "get_by_ids", None)
+        if callable(all_keys) and callable(get_by_ids):
+            keys = sorted(await all_keys())
+            rows = await get_by_ids(keys)
+            if len(rows) != len(keys) or any(not isinstance(row, Mapping) for row in rows):
+                raise RuntimeError("LightRAG JsonKV snapshot is incomplete")
+            return {
+                key: copy.deepcopy(dict(row)) for key, row in zip(keys, rows)
+            }
+        # LightRAG 1.4.16's JsonKV backend predates public key enumeration.
+        # This adapter pins that backend and reads its complete in-memory map
+        # only after the ingestion barrier.  Other storage types fail closed.
+        if type(storage).__name__ != "JsonKVStorage":
+            raise RuntimeError("LightRAG storage cannot prove complete enumeration")
+        raw = getattr(storage, "_data", None)
+        if raw is None:
+            raise RuntimeError("LightRAG JsonKV storage is not initialized")
+        return {
+            str(key): copy.deepcopy(dict(value))
+            for key, value in dict(raw).items()
+            if isinstance(value, Mapping)
+        }
+
     async def close(self) -> None:
+        if self._hooked_core is not None and self._original_aquery_llm is not None:
+            self._hooked_core.aquery_llm = self._original_aquery_llm
+        if self._hooked_vector_store is not None and self._original_vector_query is not None:
+            self._hooked_vector_store.query = self._original_vector_query
         await self.rag.finalize_storages()
 
 
@@ -474,32 +766,88 @@ class IngestionLiveness:
 
 class RAGAnythingAdapter:
     def __init__(self) -> None:
-        self._context: PrepareContext | None = None
+        self._resolved_config: ResolvedAdapterConfigV2 | None = None
         self._config: RAGAnythingAdapterConfig | None = None
         self._runtime: Runtime | None = None
         self._closed = False
         self._index_fingerprint: str | None = None
         self._work_dir: Path | None = None
         self._liveness: IngestionLiveness | None = None
+        self._native_observation_snapshot: NativeObservationSnapshot | None = None
+        self._native_observation_status = ObservationStatus.UNOBSERVED
+        self._native_observation_reason = "native ingestion has not completed"
+        self._prepared_system: PreparedSystemV2 | None = None
 
     async def prepare(
-        self, context: PrepareContext, config: dict[str, Any]
-    ) -> PreparedSystem:
+        self,
+        original_docx: OriginalDocumentV2,
+        resolved_config: ResolvedAdapterConfigV2,
+    ) -> PreparedSystemV2:
+        prepared = await self._prepare_runtime(
+            resolved_config,
+            dict(resolved_config.adapter_config),
+        )
+        ingestion = await self._ingest_document(original_docx)
+        runtime = self._require_prepared()[0]
+        runtime_config = self._require_prepared()[1]
+        source, runtime_profile, observation = build_prepared_identities(
+            document=original_docx,
+            runtime_config=runtime_config.model_dump(mode="json"),
+            system_version=runtime.system_version,
+            core_version=runtime.core_version,
+            adapter_version=ADAPTER_VERSION,
+            ingestion_observation_supported=(
+                self._native_observation_status != ObservationStatus.UNSUPPORTED
+            ),
+            query_observation_supported=_query_observer(runtime, runtime_config) is not None,
+        )
+        if self._native_observation_snapshot is not None:
+            snapshot = self._native_observation_snapshot
+            if (source, runtime_profile, observation) != (
+                snapshot.source_identity,
+                snapshot.runtime_profile,
+                snapshot.observation_profile,
+            ):
+                raise RuntimeError(
+                    "RAG-Anything prepared identities drifted after ingest"
+                )
+        artifact_digest = ingestion.details.get("index_artifact_digest")
+        receipt = IngestionReceiptV2.build(
+            document_id=original_docx.document_id,
+            source_sha256=original_docx.source_sha256,
+            index_fingerprint=ingestion.index_fingerprint,
+            index_artifact_digest=(
+                str(artifact_digest) if artifact_digest is not None else None
+            ),
+            details=dict(ingestion.details),
+        )
+        self._prepared_system = PreparedSystemV2.build(
+            effective_config=prepared.effective_config,
+            source_identity=source,
+            runtime_profile=runtime_profile,
+            observation_profile=observation,
+            ingestion_receipt=receipt,
+        )
+        return self._prepared_system
+
+    async def _prepare_runtime(
+        self, resolved_config: ResolvedAdapterConfigV2, config: dict[str, Any]
+    ) -> _RuntimePreparation:
         if self._closed:
             raise RuntimeError("adapter is closed")
         if self._runtime is not None:
             raise RuntimeError("adapter is already prepared")
         effective = resolve_config(config)
-        work_dir = Path(context.work_dir).resolve()
+        work_dir = Path(resolved_config.work_dir).resolve()
         if work_dir.exists() and any(work_dir.iterdir()):
             raise RuntimeError(
                 "run work directory is not empty; refusing stale index reuse"
             )
         work_dir.mkdir(parents=True, exist_ok=True)
-        source_dir = Path(context.source_dir).resolve()
+        source_dir = Path(resolved_config.source_dir).resolve()
         if not source_dir.is_dir():
             raise RuntimeError("source-only sandbox does not exist")
-        self._context = context
+        self._resolved_config = resolved_config
         self._config = effective
         self._work_dir = work_dir
         self._liveness = IngestionLiveness(
@@ -507,9 +855,9 @@ class RAGAnythingAdapter:
             stall_timeout_seconds=effective.native_liveness.stall_timeout_seconds,
         )
         self._runtime = await OfficialRAGAnythingRuntime.create(
-            effective, work_dir, context.run_id
+            effective, work_dir, resolved_config.run_id
         )
-        return PreparedSystem(
+        return _RuntimePreparation(
             effective_config={
                 **effective.model_dump(mode="json"),
                 "runtime": {
@@ -525,149 +873,111 @@ class RAGAnythingAdapter:
                 "cache_policy": {"answer": False, "query": False, "llm": False},
                 "code_identity": code_identity(),
             },
-            capabilities=CAPABILITIES,
             system_version=self._runtime.system_version,
         )
 
-    async def health(self) -> HealthReport:
+    async def health(self) -> NativeHealthReportV2:
         if self._closed:
-            return HealthReport(status="closed", ready=False)
+            return NativeHealthReportV2(status="closed", ready=False)
         liveness = self._liveness.snapshot() if self._liveness is not None else None
         stage = str((liveness or {}).get("stage") or "idle")
         status = stage if stage not in {"idle", "completed"} else (
             "ready" if self._runtime is not None else "initialized"
         )
-        return HealthReport(
+        return NativeHealthReportV2(
             status=status,
             ready=stage not in {"stalled", "failed", "cancelled"},
             details={"prepared": self._runtime is not None, "ingestion": liveness},
         )
 
-    async def ingest(self, documents: list[DocumentInput]) -> IngestionResult:
-        runtime, config, context = self._require_prepared()
-        benchmark_documents = [
-            document
-            for document in documents
-            if document.metadata.get("primary_evaluation_corpus")
-            == "benchmark_segments"
-        ]
-        if benchmark_documents and len(benchmark_documents) != len(documents):
-            raise ValueError("benchmark segment ingestion cannot be mixed with another corpus")
-        if config.evaluation_corpus == "benchmark_segments" and not benchmark_documents:
-            raise ValueError(
-                "RAG-Anything is configured for benchmark_segments but received no benchmark leaf inputs"
-            )
-        if benchmark_documents and config.evaluation_corpus != "benchmark_segments":
-            raise ValueError(
-                "benchmark segment inputs require evaluation_corpus='benchmark_segments'"
-            )
-        benchmark_digest: str | None = None
-        if benchmark_documents:
-            values = [
-                document.metadata.get("benchmark_contract_digest")
-                for document in benchmark_documents
-            ]
-            if any(not isinstance(value, str) for value in values) or len(set(values)) != 1:
-                raise ValueError("benchmark segment inputs must share one contract digest")
-            benchmark_digest = values[0]
+    async def _ingest_document(
+        self, document: OriginalDocumentV2
+    ) -> _IngestionOutcome:
+        runtime, config, resolved_config = self._require_prepared()
         digest = hashlib.sha256()
         digest.update(
             ingestion_identity(
                 config, runtime.system_version, runtime.core_version
             ).encode()
         )
-        source_dir = Path(context.source_dir).resolve()
-        for document in documents:
-            path = verified_source_path(source_dir, document)
-            digest.update(document.document_id.encode())
-            digest.update(b"\0")
-            digest.update(document_digest(document, path).encode())
-            digest.update(b"\0")
-            file_name = str(document.metadata.get("original_name") or path.name)
-            if document.content is not None:
-                self._set_liveness(
-                    "indexing",
-                    document_id=document.document_id,
-                    details={"execution_view": "canonical-text"},
-                )
-                try:
-                    await runtime.insert_text(
-                        document.content,
-                        document_id=document.document_id,
-                        file_name=file_name,
-                    )
-                except Exception as exc:
-                    self._set_liveness(
-                        "failed",
-                        document_id=document.document_id,
-                        details=exception_details(exc, stage="indexing"),
-                    )
-                    raise
-            else:
-                self._set_liveness(
-                    "parsing",
-                    document_id=document.document_id,
-                    details={"execution_view": "native-docx", "event": "submitted"},
-                )
-                monitor_stop = asyncio.Event()
-                monitor = asyncio.create_task(
-                    self._monitor_native_activity(monitor_stop),
-                    name=f"native-liveness-{document.document_id}",
-                )
-                try:
-                    await runtime.process_document(
-                        path,
-                        document_id=document.document_id,
-                        file_name=file_name,
-                        progress=self._native_progress,
-                    )
-                except asyncio.CancelledError:
-                    self._set_liveness(
-                        "cancelling",
-                        document_id=document.document_id,
-                        details={"stage": self._active_liveness_stage()},
-                    )
-                    raise
-                except Exception as exc:
-                    self._set_liveness(
-                        "failed",
-                        document_id=document.document_id,
-                        details=exception_details(
-                            exc, stage=self._active_liveness_stage()
-                        ),
-                    )
-                    raise
-                finally:
-                    monitor_stop.set()
-                    await monitor
+        source_dir = Path(resolved_config.source_dir).resolve()
+        path = verified_source_path(source_dir, document)
+        digest.update(document.document_id.encode())
+        digest.update(b"\0")
+        digest.update(document.source_sha256.encode())
+        digest.update(b"\0")
         self._set_liveness(
-            "completed", details={"ingested_documents": len(documents)}
+            "parsing",
+            document_id=document.document_id,
+            details={"execution_view": "native-document/v2", "event": "submitted"},
+        )
+        monitor_stop = asyncio.Event()
+        monitor = asyncio.create_task(
+            self._monitor_native_activity(monitor_stop),
+            name=f"native-liveness-{document.document_id}",
+        )
+        try:
+            await runtime.process_document(
+                path,
+                document_id=document.document_id,
+                file_name=document.original_name,
+                progress=self._native_progress,
+            )
+        except asyncio.CancelledError:
+            self._set_liveness(
+                "cancelling",
+                document_id=document.document_id,
+                details={"stage": self._active_liveness_stage()},
+            )
+            raise
+        except Exception as exc:
+            self._set_liveness(
+                "failed",
+                document_id=document.document_id,
+                details=exception_details(exc, stage=self._active_liveness_stage()),
+            )
+            raise
+        finally:
+            monitor_stop.set()
+            await monitor
+        self._set_liveness(
+            "completed", details={"ingested_documents": 1}
         )
         self._index_fingerprint = digest.hexdigest()
+        await self._capture_native_observation_snapshot(
+            document=document,
+            runtime=runtime,
+            config=config,
+            resolved_config=resolved_config,
+        )
         details: dict[str, object] = {
             "failed_documents": 0,
             "index_artifact_digest": directory_digest(
                 self._require_work_dir() / "storage"
             ),
+            "native_observation": {
+                "observation_status": self._native_observation_status.value,
+                "reason": self._native_observation_reason,
+                "runtime_chunk_count": (
+                    len(self._native_observation_snapshot.runtime_chunks)
+                    if self._native_observation_snapshot is not None
+                    else None
+                ),
+            },
         }
-        if benchmark_digest is not None:
-            details.update(
-                {
-                    "benchmark_contract_schema_version": "rag-benchmark-contract/1",
-                    "benchmark_contract_digest": benchmark_digest,
-                    "benchmark_segment_mapping_status": "unsupported_stage",
-                    "benchmark_segment_inputs": len(benchmark_documents),
-                    "benchmark_segment_runtime_chunks": None,
-                }
-            )
-        return IngestionResult(
-            ingested_documents=len(documents),
+        return _IngestionOutcome(
             index_fingerprint=self._index_fingerprint,
             details=details,
         )
 
-    async def query(self, request: RAGQuery) -> RAGResult:
-        runtime, config, _context = self._require_prepared()
+    async def query(
+        self,
+        prepared_system: PreparedSystemV2,
+        request: NativeQueryV2,
+    ) -> AdapterRunResultV2:
+        if self._prepared_system is None or prepared_system != self._prepared_system:
+            raise ValueError("query references a different prepared system")
+        runtime, config, _resolved_config = self._require_prepared()
         reserved = {"mode", "only_need_context", "only_need_prompt"}
         invalid = reserved.intersection(request.generation_options)
         if invalid:
@@ -675,56 +985,132 @@ class RAGAnythingAdapter:
         options = generation_options(config, request.generation_options)
         options.update(
             {
-                "top_k": request.retrieval_candidate_k or config.top_k,
-                "chunk_top_k": request.final_context_k or config.chunk_top_k,
-                "max_total_tokens": request.max_context_tokens
-                or config.max_context_tokens,
+                "top_k": request.retrieval_candidate_k,
+                "chunk_top_k": request.final_context_k,
+                "max_total_tokens": request.max_context_tokens,
                 "vlm_enhanced": config.enable_vlm_query,
             }
         )
         started = monotonic()
-        answer = await runtime.query(
-            request.question,
-            mode=config.query_mode,
-            generate_answer=request.generate_answer,
-            options=options,
-        )
-        return RAGResult(
-            answer=answer,
-            raw_retrieval=None,
-            ranked_retrieval=None,
-            final_context=None,
-            segment_traces=SegmentTraceSet(
-                raw=SegmentTraceStage(
-                    stage="raw",
-                    status=SegmentTraceStatus.UNSUPPORTED_STAGE,
-                    reason="RAG-Anything public API does not expose raw retrieval trace items",
+        query_with_observation = _query_observer(runtime, config)
+        if query_with_observation is not None:
+            capture = await query_with_observation(
+                request.question,
+                mode=config.query_mode,
+                generate_answer=request.generate_answer,
+                options=options,
+            )
+            if not isinstance(capture, RuntimeQueryCapture):
+                raise TypeError("runtime query observation has an invalid type")
+        else:
+            answer = await runtime.query(
+                request.question,
+                mode=config.query_mode,
+                generate_answer=request.generate_answer,
+                options=options,
+            )
+            capture = RuntimeQueryCapture.unavailable(
+                answer=answer,
+                reason=(
+                    "RAG-Anything profile does not expose verifiable "
+                    "same-execution query stages"
                 ),
-                ranked=SegmentTraceStage(
-                    stage="ranked",
-                    status=SegmentTraceStatus.UNSUPPORTED_STAGE,
-                    reason="RAG-Anything public API does not expose ranked retrieval trace items",
+                status=(
+                    ObservationStatus.UNOBSERVED
+                    if prepared_system.observation_profile.capabilities.candidate_retrieval
+                    else ObservationStatus.UNSUPPORTED
                 ),
-                context=SegmentTraceStage(
-                    stage="context",
-                    status=SegmentTraceStatus.UNSUPPORTED_STAGE,
-                    reason="RAG-Anything public API does not expose final context trace items",
-                ),
+                query_parameters={
+                    "mode": config.query_mode,
+                    "top_k": options["top_k"],
+                    "chunk_top_k": options["chunk_top_k"],
+                    "max_total_tokens": options["max_total_tokens"],
+                },
+            )
+        elapsed = monotonic() - started
+        snapshot = self._native_observation_snapshot
+        telemetry = {
+            "latency": {"native_query_latency": elapsed},
+            "native_query_executions": 1,
+            "query_mode": config.query_mode,
+            "index_fingerprint": self._index_fingerprint,
+            "retrieval_observability": (
+                capture.observation_status.value
+                if snapshot is not None
+                else self._native_observation_status.value
             ),
-            latency={"native_query_latency": monotonic() - started},
-            native_metadata={
-                "query_mode": config.query_mode,
-                "index_fingerprint": self._index_fingerprint,
-                "retrieval_observability": "unavailable_in_public_api",
-            },
-        )
+        }
+        if snapshot is None:
+            return unavailable_native_result(
+                prepared=prepared_system,
+                query=request,
+                status=self._native_observation_status,
+                reason=self._native_observation_reason,
+                answer=capture.answer_observation,
+                telemetry=telemetry,
+            )
+        try:
+            result = build_native_run_result_v2(
+                snapshot=snapshot,
+                case_id=request.case_id,
+                capture=capture,
+                generate_answer=request.generate_answer,
+                adapter_version=ADAPTER_VERSION,
+            )
+        except (TypeError, ValueError) as exc:
+            return unavailable_native_result(
+                prepared=prepared_system,
+                query=request,
+                status=ObservationStatus.CORRUPTED,
+                reason=f"native Wire 2.0 trace failed validation: {exc}",
+                answer=capture.answer_observation,
+                telemetry=telemetry,
+            )
+        return result.model_copy(update={"telemetry": telemetry})
 
-    async def reset(self) -> ResetResult:
-        return ResetResult(
-            supported=False,
-            reset=False,
-            details={"reason": "adapter instances are run-scoped"},
+    async def _capture_native_observation_snapshot(
+        self,
+        *,
+        document: OriginalDocumentV2,
+        runtime: Runtime,
+        config: RAGAnythingAdapterConfig,
+        resolved_config: ResolvedAdapterConfigV2,
+    ) -> None:
+        self._native_observation_snapshot = None
+        self._native_observation_status = ObservationStatus.UNOBSERVED
+        self._native_observation_reason = (
+            "native observation requires one source-document DOCX with a canonical sidecar"
         )
+        observe_catalog = getattr(runtime, "observe_ingestion_catalog", None)
+        if not callable(observe_catalog):
+            self._native_observation_status = ObservationStatus.UNSUPPORTED
+            self._native_observation_reason = (
+                "runtime does not expose a complete native ingestion catalog"
+            )
+            return
+        try:
+            capture = await observe_catalog()
+            if not isinstance(capture, RuntimeIngestionCapture):
+                raise TypeError("runtime ingestion observation has an invalid type")
+            snapshot = build_native_observation_snapshot(
+                document=document,
+                source_dir=Path(resolved_config.source_dir),
+                capture=capture,
+                runtime_config=config.model_dump(mode="json"),
+                system_version=runtime.system_version,
+                core_version=runtime.core_version,
+                adapter_version=ADAPTER_VERSION,
+                query_observation_supported=_query_observer(runtime, config) is not None,
+            )
+        except (OSError, TypeError, ValueError, RuntimeError) as exc:
+            self._native_observation_status = ObservationStatus.CORRUPTED
+            self._native_observation_reason = (
+                f"native ingestion observation failed validation: {exc}"
+            )
+            return
+        self._native_observation_snapshot = snapshot
+        self._native_observation_status = ObservationStatus.OBSERVED
+        self._native_observation_reason = None
 
     async def close(self) -> None:
         if self._closed:
@@ -777,12 +1163,16 @@ class RAGAnythingAdapter:
 
     def _require_prepared(
         self,
-    ) -> tuple[Runtime, RAGAnythingAdapterConfig, PrepareContext]:
+    ) -> tuple[Runtime, RAGAnythingAdapterConfig, ResolvedAdapterConfigV2]:
         if self._closed:
             raise RuntimeError("adapter is closed")
-        if self._runtime is None or self._config is None or self._context is None:
+        if (
+            self._runtime is None
+            or self._config is None
+            or self._resolved_config is None
+        ):
             raise RuntimeError("adapter is not prepared")
-        return self._runtime, self._config, self._context
+        return self._runtime, self._config, self._resolved_config
 
     def _require_work_dir(self) -> Path:
         if self._work_dir is None:
@@ -878,20 +1268,14 @@ def parse_cpu_time(value: str) -> float:
     return days * 86400 + int(hours) * 3600 + int(minutes) * 60 + float(seconds)
 
 
-def verified_source_path(source_dir: Path, document: DocumentInput) -> Path:
-    if document.source_path is None:
-        raise ValueError("RAG-Anything requires a source-only sandbox path")
+def verified_source_path(source_dir: Path, document: OriginalDocumentV2) -> Path:
     path = (source_dir / document.source_path).resolve()
     if path.parent != source_dir or not path.is_file():
         raise ValueError("document source_path escapes or is absent from the sandbox")
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
-    if document.sha256 is not None and digest != document.sha256:
+    if digest != document.source_sha256:
         raise ValueError(f"source checksum mismatch for {document.document_id}")
     return path
-
-
-def document_digest(document: DocumentInput, path: Path) -> str:
-    return document.sha256 or hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def ingestion_identity(
@@ -950,10 +1334,10 @@ def force_run_scoped_environment(work_dir: Path) -> None:
 
 
 def distribution_version(name: str) -> str:
-    try:
-        return importlib.metadata.version(name)
-    except importlib.metadata.PackageNotFoundError as exc:
-        raise RuntimeError(f"required distribution is not installed: {name}") from exc
+    version = installed_version(name)
+    if not version:
+        raise RuntimeError(f"required distribution is not installed: {name}")
+    return version
 
 
 async def ollama_model_digests(config: OllamaModelConfig) -> dict[str, str]:
@@ -1056,76 +1440,10 @@ def directory_digest(root: Path) -> str:
 
 def code_identity() -> dict[str, dict[str, str | None]]:
     return {
-        "adapter": source_identity("rag_eval_rag_anything_adapter"),
-        "raganything": source_identity("raganything"),
-        "lightrag": source_identity("lightrag"),
+        "adapter": installed_identity("rag-eval-adapter-rag-anything"),
+        "raganything": installed_identity("raganything"),
+        "lightrag": installed_identity("lightrag-hku"),
     }
-
-
-def source_identity(package: str) -> dict[str, str | None]:
-    spec = importlib.util.find_spec(package)
-    source = Path(spec.origin).parent if spec and spec.origin else None
-    root = find_git_root(source) if source else None
-    return {
-        "package_version": distribution_version_or_none(package),
-        "git_commit": git_output(root, ["rev-parse", "HEAD"]) if root else None,
-        "dirty_patch_digest": dirty_digest(root),
-        "direct_url": direct_url(package),
-    }
-
-
-def find_git_root(path: Path) -> Path | None:
-    for candidate in (path, *path.parents):
-        if (candidate / ".git").exists():
-            return candidate
-    return None
-
-
-def git_output(root: Path, arguments: list[str]) -> str | None:
-    result = subprocess.run(
-        ["git", "-C", str(root), *arguments], capture_output=True, text=True, check=False
-    )
-    return (result.stdout.strip() or None) if result.returncode == 0 else None
-
-
-def dirty_digest(root: Path | None) -> str | None:
-    if root is None:
-        return None
-    status = git_output(root, ["status", "--porcelain=v1", "--untracked-files=all"])
-    if not status:
-        return None
-    patch = git_output(root, ["diff", "--binary", "HEAD", "--"]) or ""
-    return hashlib.sha256(f"{status}\0{patch}".encode()).hexdigest()
-
-
-def direct_url(distribution: str) -> str | None:
-    try:
-        raw = importlib.metadata.distribution(distribution).read_text("direct_url.json")
-    except importlib.metadata.PackageNotFoundError:
-        return None
-    if not raw:
-        return None
-    try:
-        value = json.loads(raw).get("url")
-        return safe_direct_url(value) if isinstance(value, str) else None
-    except (TypeError, ValueError):
-        return None
-
-
-def distribution_version_or_none(distribution: str) -> str | None:
-    try:
-        return importlib.metadata.version(distribution)
-    except importlib.metadata.PackageNotFoundError:
-        return None
-
-
-def safe_direct_url(value: str) -> str:
-    parsed = urlsplit(value)
-    if not parsed.scheme:
-        return value
-    hostname = parsed.hostname or ""
-    port = f":{parsed.port}" if parsed.port else ""
-    return urlunsplit((parsed.scheme, hostname + port, parsed.path, "", ""))
 
 
 def identity_digest(binding: str, model: str) -> str:
@@ -1155,11 +1473,10 @@ def create_worker_definition() -> WorkerDefinition:
     version = distribution_version("raganything")
     return WorkerDefinition(
         adapter=RAGAnythingAdapter(),
-        handshake=HandshakeResponse(
+        identity=WorkerIdentityV2(
             adapter_id="rag-anything",
             adapter_version=ADAPTER_VERSION,
             system_id="rag-anything",
             system_version=version,
-            capabilities=CAPABILITIES,
         ),
     )

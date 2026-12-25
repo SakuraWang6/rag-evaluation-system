@@ -3,205 +3,360 @@
 from __future__ import annotations
 
 import json
-import shutil
+import logging
+import sys
 import zipfile
-from asyncio import CancelledError, Task, create_task
+from asyncio import CancelledError, Task, create_task, gather
+from asyncio import Lock as AsyncLock
 from contextlib import asynccontextmanager, suppress
-from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from threading import Event as ThreadEvent
+from typing import Any, Literal
 from urllib.parse import unquote_to_bytes
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
-from pydantic import BaseModel, ConfigDict
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    PlainTextResponse,
+)
 from starlette.concurrency import run_in_threadpool
 
+from rag_eval.api_requests import (
+    AnswerSupportReviewRequest,
+    APIModel,
+    AuthoringBatchGenerationRequest,
+    AuthoringDiscoveryRequest,
+    AuthoringDiscoveryRetryRequest,
+    AuthoringFormalReleaseRequest,
+    AuthoringGenerationRetryRequest,
+    AuthoringQualityJobRequest,
+    AuthoringQualityJobRetryRequest,
+    AuthoringQuestionGenerationRequest,
+    AuthoringQuestionRequest,
+    AuthoringRepresentabilityProfileRequest,
+    AuthoringResolutionGenerationRequest,
+    AuthoringResolutionRequest,
+    AuthoringReviewRequest,
+    AuthoringTargetAdmissionReviewRequest,
+    AuthoringTargetBatchAdmissionRequest,
+    AuthoringTargetRequest,
+    AuthoringTargetRevisionRequest,
+    CaseReviewRequest,
+    ComparisonRequest,
+    EvaluationFinalizeRequest,
+    LLMConfigurationRequest,
+    LLMProviderRequest,
+    LLMStageBindingRequest,
+    NativeEvaluationDraftRequest,
+    RunPresentationRequest,
+    SemanticCaseReviewRequest,
+    SystemConnectionRequest,
+)
+from rag_eval.authoring.ledger import LedgerConflictError
 from rag_eval.authoring.models import (
-    AnswerEvidenceCandidate,
+    AnalysisJobStatus,
     AuthoringState,
     DiscoveryJobStatus,
-    DiscoveryMethod,
     GenerationJobStatus,
 )
-from rag_eval.authoring.storage import AuthoringStorageError
-from rag_eval.authoring.workflow import AuthoringWorkflowError
-from rag_eval.comparison import validate_comparison
-from rag_eval.contracts.research import ComparisonSpec
-from rag_eval.contracts.run import ComparisonTier, ExperimentSpec
-from rag_eval.datasets.drafts import DatasetDraft
+from rag_eval.authoring.providers import ProposalProviderError
+from rag_eval.authoring.quality import AdmissionState
+from rag_eval.authoring.storage import MAX_DOCX_BYTES, AuthoringStorageError
+from rag_eval.authoring.workflow import (
+    AuthoringJobConflictError,
+    AuthoringWorkflowError,
+    CandidateConflictError,
+)
+from rag_eval.comparison import compare_with_evidence
+from rag_eval.contracts.run import ExperimentSpec, RuntimeModelSelection
 from rag_eval.datasets.docx_render import render_docx_html
 from rag_eval.datasets.formal import FormalDatasetError
-from rag_eval.execution_provider import ExecutionRequest, cleanup_managed_run
-from rag_eval.jobs import TERMINAL_JOB_STATUSES
-from rag_eval.products import EvaluationDraft, SystemConnection, canonical_experiment
-from rag_eval.service import PlatformService
-from rag_eval.storage.runs import safe_id
+from rag_eval.execution_provider import cleanup_managed_run
 from rag_eval.llm import (
+    LLMConfigurationConflict,
     LLMProviderConfig,
     LLMProviderKind,
-    LLMStage,
     LLMStageBinding,
     provider_api_view,
     revision_api_view,
+    runtime_provider_config_digest,
 )
+from rag_eval.products import (
+    ConnectionComponentStatus,
+    EvaluationPreview,
+    EvaluationSubmission,
+    SystemConnection,
+    SystemConnectionReadiness,
+    readiness_api_view,
+)
+from rag_eval.review_policy import can_review_answer, support_unavailable_reason
 from rag_eval.reviews import (
-    AnswerSupportVerdict,
     CaseReviewSource,
-    CaseReviewVerdict,
+    ReviewConflict,
     SemanticReviewError,
+    case_review_overlay_api_view,
+    run_review_summary_api_view,
 )
+from rag_eval.runs.plans import digest_json
+from rag_eval.runs.records import RunRecordStateV2
+from rag_eval.runs.views import (
+    RunArtifactCaseCollectionView,
+    RunArtifactCaseIndexView,
+    RunArtifactCaseView,
+    RunArtifactOverviewView,
+    RunRecordViewV2,
+)
+from rag_eval.runtime_admission import NewRunAdmissionError
+from rag_eval.secrets import persist_with_secret_rotation
+from rag_eval.service import PlatformService
+from rag_eval.storage.ids import safe_id
+from rag_eval.systems import probe_model_requirement
+
+# Keep existing imports from rag_eval.api valid for all request types.
+__all__ = [
+    "APIModel",
+    "AnswerSupportReviewRequest",
+    "AuthoringBatchGenerationRequest",
+    "AuthoringDiscoveryRequest",
+    "AuthoringDiscoveryRetryRequest",
+    "AuthoringFormalReleaseRequest",
+    "AuthoringGenerationRetryRequest",
+    "AuthoringQualityJobRequest",
+    "AuthoringQualityJobRetryRequest",
+    "AuthoringQuestionGenerationRequest",
+    "AuthoringQuestionRequest",
+    "AuthoringRepresentabilityProfileRequest",
+    "AuthoringResolutionGenerationRequest",
+    "AuthoringResolutionRequest",
+    "AuthoringReviewRequest",
+    "AuthoringTargetAdmissionReviewRequest",
+    "AuthoringTargetBatchAdmissionRequest",
+    "AuthoringTargetRequest",
+    "AuthoringTargetRevisionRequest",
+    "CaseReviewRequest",
+    "ComparisonRequest",
+    "EvaluationFinalizeRequest",
+    "LLMConfigurationRequest",
+    "LLMProviderRequest",
+    "LLMStageBindingRequest",
+    "NativeEvaluationDraftRequest",
+    "RunPresentationRequest",
+    "SemanticCaseReviewRequest",
+    "SystemConnectionRequest",
+    "create_app",
+]
+
+_LOGGER = logging.getLogger(__name__)
 
 
-class APIModel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+def _validated_product_system_secrets(
+    service: PlatformService,
+    connection: SystemConnection,
+    values: dict[str, str],
+) -> dict[str, str]:
+    assert service.products is not None
+    profile = service.products.profiles.get(connection.profile_id, connection.profile_version)
+    allowed = profile.credential_keys(connection.connection_mode)
+    unknown = sorted(set(values).difference(allowed))
+    if unknown:
+        raise ValueError(
+            "unsupported system credential environment key(s): "
+            + ", ".join(unknown)
+        )
+    empty = sorted(key for key, value in values.items() if not value)
+    if empty:
+        raise ValueError("system credential values cannot be empty: " + ", ".join(empty))
+    return dict(values)
 
 
-class DatasetRegisterRequest(APIModel):
-    path: str
+def _authoring_target_api_view(target: Any) -> dict[str, Any]:
+    latest = target.admission_assessments[-1] if target.admission_assessments else None
+    return {
+        **target.model_dump(mode="json"),
+        "assessment_result": latest.assessment_result.value if latest is not None else None,
+        "admission_state": target.admission_state.value,
+        "generation_eligible": target.generation_eligible,
+        "migration_required": target.target_revision_digest is None,
+    }
 
 
-class SystemConnectionRequest(APIModel):
-    connection: SystemConnection
-    secrets: dict[str, str] = {}
+def _authoring_analysis_job_api_view(job: Any) -> dict[str, Any]:
+    end = job.completed_at or datetime.now(UTC)
+    elapsed = (
+        max(0.0, (end - job.started_at).total_seconds())
+        if job.started_at is not None
+        else 0.0
+    )
+    return {
+        **job.model_dump(mode="json"),
+        "elapsed_seconds": round(elapsed, 3),
+    }
 
 
-class LLMProviderRequest(APIModel):
-    provider_id: str
-    display_name: str
-    kind: LLMProviderKind
-    endpoint: str
-    model: str = ""
-    embedding_model: str | None = None
-    enabled: bool = True
+def _product_system_api_view(
+    service: PlatformService, connection: SystemConnection
+) -> dict[str, Any]:
+    """Project one current, non-secret connection summary for every UI path."""
+
+    assert service.products is not None
+    try:
+        profile = service.products.profiles.get(connection.profile_id, connection.profile_version)
+    except FileNotFoundError:
+        profile = None
+    profile_available = profile is not None
+    observation_current = connection.readiness_observation_is_current
+    status = connection.connection_test_status if observation_current else "not_tested"
+    not_tested = ConnectionComponentStatus.NOT_TESTED.value
+    return {
+        "system_id": connection.system_id,
+        **({"connection_id": connection.key} if connection.connection_id else {}),
+        "display_name": connection.display_name,
+        "profile_id": connection.profile_id,
+        "profile_version": connection.profile_version,
+        "execution_provider": connection.execution_provider,
+        "connection_mode": connection.connection_mode,
+        "service_url": connection.service_url,
+        "provenance_capability": connection.provenance_for(profile) if profile else "answer_only",
+        "logical_endpoint_ref": connection.logical_endpoint_ref,
+        "configuration_digest": connection.configuration_digest(),
+        "secret_keys": sorted(connection.secret_bindings),
+        "configured": True,
+        "profile_available": profile_available,
+        "connection_test_status": status,
+        "last_connection_tested_at": (
+            connection.last_connection_tested_at if observation_current else None
+        ),
+        "connection_test_config_digest": (
+            connection.connection_test_config_digest if observation_current else None
+        ),
+        "worker_test_status": (
+            connection.worker_test_status.value if observation_current else not_tested
+        ),
+        "generation_model_test_status": (
+            connection.generation_model_test_status.value
+            if observation_current
+            else not_tested
+        ),
+        "embedding_model_test_status": (
+            connection.embedding_model_test_status.value
+            if observation_current
+            else not_tested
+        ),
+        "connection_test_messages": (
+            connection.connection_test_messages if observation_current else {}
+        ),
+        "readiness_current": profile_available and connection.readiness_is_current,
+        "updated_at": connection.updated_at,
+    }
 
 
-class LLMStageBindingRequest(APIModel):
-    stage: LLMStage
-    provider_id: str
-    model: str | None = None
-    enabled: bool = True
-    fallback_provider_id: str | None = None
+def _run_product_system_readiness(
+    service: PlatformService,
+    connection: SystemConnection,
+    *,
+    transient_secrets: dict[str, str] | None = None,
+) -> tuple[SystemConnectionReadiness, str, str]:
+    """Run all three readiness checks without mutating product configuration."""
+
+    requirements = service.system_resolver.readiness_requirements(
+        connection,
+        transient_secrets=transient_secrets,
+    )
+    worker_status = ConnectionComponentStatus.FAILED
+    worker_message: str | None = None
+    try:
+        service.check_product_worker(
+            connection, requirements.system, requirements.adapter_config
+        )
+        worker_status = ConnectionComponentStatus.PASSED
+    except Exception as exc:  # noqa: BLE001
+        # Provider-specific startup or health failures must leave both model
+        # probes runnable and the worker check marked as failed.
+        worker_message = str(exc)[:500]
+
+    # Report readiness of a Worker-owned or unused role without claiming a
+    # successful network probe. Mixed local and remote roles are independent.
+    if connection.connection_mode == "direct_service":
+        generation_message = worker_message or (
+            "external service health passed; model identity is service-owned and unverified"
+        )
+        embedding_message = worker_message or (
+            "external index is service-owned; retrieval trace and canonical provenance are unavailable"
+        )
+    else:
+        generation_message = embedding_message = worker_message or (
+            "Worker manages its own models; no separate model probe was performed"
+        )
+        if requirements.system.execution_metadata["provenance_capability"] == "answer_only":
+            embedding_message = worker_message or "Retrieval disabled. No embedding model required."
+    generation_status = embedding_status = worker_status
+    if requirements.generation is not None:
+        generation_status, generation_message = probe_model_requirement(
+            requirements.generation
+        )
+    if requirements.embedding is not None:
+        embedding_status, embedding_message = probe_model_requirement(
+            requirements.embedding
+        )
+    return (
+        SystemConnectionReadiness(
+            configuration_digest=requirements.configuration_digest,
+            effective_endpoint_identity_digest=(
+                requirements.effective_endpoint_identity_digest
+            ),
+            worker_status=worker_status,
+            generation_model_status=generation_status,
+            embedding_model_status=embedding_status,
+            worker_message=worker_message,
+            generation_model_message=generation_message,
+            embedding_model_message=embedding_message,
+        ),
+        requirements.system.command.adapter_id,
+        requirements.system.provider,
+    )
 
 
-class LLMConfigurationRequest(APIModel):
-    providers: list[LLMProviderRequest]
-    bindings: list[LLMStageBindingRequest]
-    actor: str = "local-user"
-    reason: str = "updated model configuration"
-    # Keys are provider IDs. Values are accepted only on the write path and
-    # are immediately moved to the local SecretStore; never echo them back.
-    secrets: dict[str, str] = {}
-
-
-class EvaluationFinalizeRequest(APIModel):
-    queue: bool = True
-
-
-class ComparisonRequest(APIModel):
-    run_ids: list[str]
-    tier: ComparisonTier
-    comparison_spec: ComparisonSpec | None = None
-
-
-class AuthoringDiscoveryRequest(APIModel):
-    provider: DiscoveryMethod = DiscoveryMethod.OLLAMA
-    seed: int = 0
-    remote_consent: bool = False
-
-
-class AuthoringQuestionRequest(APIModel):
-    target_id: str
-    question: str
-    language: str = "zh-CN"
-
-
-class AuthoringTargetRequest(APIModel):
-    capability: str
-    source_object_ids: list[str]
-    retrieval_route: list[str]
-    distractor_object_ids: list[str] = []
-    rationale: str = "manual reviewer target"
-
-
-class AuthoringQuestionGenerationRequest(APIModel):
-    target_id: str
-    provider: DiscoveryMethod = DiscoveryMethod.OLLAMA
-    seed: int = 0
-    remote_consent: bool = False
-
-
-class AuthoringBatchGenerationRequest(APIModel):
-    target_ids: list[str]
-    provider: DiscoveryMethod = DiscoveryMethod.OLLAMA
-    seed: int = 0
-    remote_consent: bool = False
-
-
-class AuthoringGenerationRetryRequest(APIModel):
-    target_ids: list[str] | None = None
-
-
-class AuthoringResolutionRequest(APIModel):
-    resolution: AnswerEvidenceCandidate
-
-
-class AuthoringResolutionGenerationRequest(APIModel):
-    provider: DiscoveryMethod = DiscoveryMethod.OLLAMA
-    seed: int = 0
-    remote_consent: bool = False
-
-
-class AuthoringReviewRequest(APIModel):
-    decision: str
-    reviewer: str
-    note: str = ""
-    edited_question: str | None = None
-    edited_resolution: AnswerEvidenceCandidate | None = None
-
-
-class AuthoringExportRequest(APIModel):
-    name: str
-    version: str
-    approved_case_ids: list[str] | None = None
-
-
-class AuthoringFormalReleaseRequest(APIModel):
-    display_name: str | None = None
-    release_version: str
-    actor: str
-
-
-class AuthoringRepresentabilityProfileRequest(APIModel):
-    profile_id: str
-    system_id: str
-    adapter_id: str
-    execution_profile_digest: str
-    runtime_map: dict[str, Any]
-
-
-class CaseReviewRequest(APIModel):
-    verdict: CaseReviewVerdict
-    reviewer: str = "local-reviewer"
-    note: str = ""
-
-
-class AnswerSupportReviewRequest(APIModel):
-    verdict: AnswerSupportVerdict
-    reviewer: str = "local-reviewer"
-    note: str = ""
-
-
-class SemanticCaseReviewRequest(APIModel):
-    remote_consent: bool = False
-
-
-class RunPresentationRequest(APIModel):
-    display_name: str
-    actor: str = "local-user"
-    note: str = ""
+def _system_readiness_response(
+    readiness: SystemConnectionReadiness,
+    *,
+    system_id: str,
+    connection_id: str | None = None,
+    adapter_id: str,
+    execution_provider: str,
+) -> dict[str, Any]:
+    result = {
+        **readiness_api_view(readiness),
+        **({"connection_id": connection_id} if connection_id else {}),
+        "system_id": system_id,
+        "adapter_id": adapter_id,
+        "execution_provider": execution_provider,
+    }
+    checks = [
+        {
+            "check_id": "worker",
+            "status": readiness.worker_status.value,
+            "detail": readiness.worker_message or "",
+        },
+        {
+            "check_id": "generation_model",
+            "status": readiness.generation_model_status.value,
+            "detail": readiness.generation_model_message or "",
+        },
+        {
+            "check_id": "embedding_model",
+            "status": readiness.embedding_model_status.value,
+            "detail": readiness.embedding_model_message or "",
+        },
+    ]
+    result["checks"] = checks
+    result["detail"] = "; ".join(
+        item["detail"] for item in checks if item["status"] == "failed" and item["detail"]
+    ) or None
+    return result
 
 
 def _upload_filename(request: Request) -> str:
@@ -216,54 +371,243 @@ def _upload_filename(request: Request) -> str:
         raise HTTPException(status_code=400, detail="uploaded filename is not valid UTF-8") from exc
 
 
+def _managed_product_connection_candidate(
+    service: PlatformService,
+    connection: SystemConnection,
+    *,
+    existing_secret_bindings: dict[str, str],
+) -> SystemConnection:
+    """Strip process-launch inputs that are never browser-owned."""
+
+    if service.products is None:
+        raise ValueError("product layer is disabled")
+    profile = service.products.profiles.get(
+        connection.profile_id,
+        connection.profile_version,
+    )
+    if connection.system_id != profile.system_id:
+        raise ValueError("system_id must match the selected standard profile")
+    if connection.logical_endpoint_ref != profile.default_logical_endpoint:
+        raise ValueError(
+            "logical endpoint must match the selected standard profile"
+        )
+    unknown_existing = sorted(
+        set(existing_secret_bindings).difference(profile.all_credential_keys)
+    )
+    if unknown_existing:
+        raise ValueError(
+            "saved system contains unsupported credential environment key(s): "
+            + ", ".join(unknown_existing)
+        )
+    return connection.model_copy(
+        update={
+            # The Basic product route always chooses a trusted interpreter.
+            # A request body cannot turn connection testing into process
+            # execution of an arbitrary local file.
+            "python_executable": service.standard_worker_python(
+                connection.profile_id,
+                sys.executable,
+            ),
+            # Standard profiles and server-resolved runtime model bindings own
+            # their complete launch environment.  Browser-provided environment
+            # variables could otherwise override PYTHONPATH/loader settings or
+            # silently redirect model traffic.
+            "non_secret_environment": {},
+            "secret_bindings": dict(existing_secret_bindings),
+        }
+    )
+
+
 def create_app(
-    service: PlatformService, *, start_supervisor: bool = True
+    service: PlatformService,
+    *,
+    start_supervisor: bool = True,
+    managed: bool = False,
+    control_url: str | None = None,
+    hmac_secret: str | None = None,
 ) -> FastAPI:
+    if managed:
+        from rag_eval.managed.api import create_managed_app
+
+        return create_managed_app(service, control_url=control_url, hmac_secret=hmac_secret)
+
+    service.home_access.standalone()
+    authoring_analysis_tasks: set[Task[None]] = set()
+    authoring_shutdown_requested = ThreadEvent()
+    product_system_test_locks: dict[str, AsyncLock] = {}
+
+    async def run_authoring_analysis_job(
+        authoring_dataset_id: str, job_id: str
+    ) -> None:
+        """Execute durable analysis outside both the loop and request scope."""
+
+        assert service.authoring is not None
+        await run_in_threadpool(
+            service.authoring.run_analysis_job,
+            authoring_dataset_id,
+            job_id=job_id,
+            should_interrupt=authoring_shutdown_requested.is_set,
+        )
+
+    def schedule_authoring_analysis_job(
+        authoring_dataset_id: str, job_id: str
+    ) -> None:
+        # Starlette BackgroundTasks keeps the ASGI request scope (and its
+        # HTTP/1.1 connection) alive until a sync task finishes.  A multi-minute
+        # DOCX parse must instead be owned by the application.  The durable job
+        # record remains the source of truth and startup recovery still resumes
+        # queued/running work after an ungraceful process exit.
+        task = create_task(
+            run_authoring_analysis_job(authoring_dataset_id, job_id),
+            name=f"authoring-analysis:{authoring_dataset_id}:{job_id}",
+        )
+        authoring_analysis_tasks.add(task)
+
+        def finished(completed: Task[None]) -> None:
+            authoring_analysis_tasks.discard(completed)
+            if completed.cancelled():
+                return
+            error = completed.exception()
+            if error is not None:
+                _LOGGER.error(
+                    "authoring analysis task failed outside its durable runner",
+                    exc_info=(type(error), error, error.__traceback__),
+                )
+
+        task.add_done_callback(finished)
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         resume_task: Task[None] | None = None
+        authoring_shutdown_requested.clear()
         if start_supervisor:
             service.supervisor.start()
-            if service.semantic_review_coordinator is not None:
-                # Only resumes persisted queued/running review batches; it
-                # never scans old completed Runs and never rewrites them.
-                service.semantic_review_coordinator.resume_pending()
-            if service.semantic_support_review_coordinator is not None:
-                service.semantic_support_review_coordinator.resume_pending()
+            review_coordinators = tuple(
+                coordinator
+                for coordinator in (
+                    service.semantic_review_coordinator,
+                    service.semantic_support_review_coordinator,
+                )
+                if coordinator is not None
+            )
+            if service.automatic_semantic_reviews_enabled:
+                for coordinator in review_coordinators:
+                    # Opt-in installations resume only interrupted batches;
+                    # completed Runs are never scanned or rewritten.
+                    coordinator.resume_pending()
+            else:
+                for coordinator in review_coordinators:
+                    # The safe default never turns a restart into fresh model
+                    # work. Persist a terminal, observable state instead of
+                    # leaving an orphaned batch looking permanently active.
+                    coordinator.cancel_pending()
         if service.product_enabled and service.authoring is not None:
+            async def resume_dataset_background_jobs(dataset: Any) -> None:
+                if authoring_shutdown_requested.is_set():
+                    return
+                analysis_jobs = await run_in_threadpool(
+                    service.authoring.list_analysis_jobs,
+                    dataset.authoring_dataset_id,
+                )
+                for job in analysis_jobs:
+                    if job.state not in {
+                        AnalysisJobStatus.QUEUED,
+                        AnalysisJobStatus.RUNNING,
+                    }:
+                        continue
+                    result = await run_in_threadpool(
+                        service.authoring.run_analysis_job,
+                        dataset.authoring_dataset_id,
+                        job_id=job.job_id,
+                        should_interrupt=authoring_shutdown_requested.is_set,
+                    )
+                    if (
+                        authoring_shutdown_requested.is_set()
+                        or result.state != AnalysisJobStatus.COMPLETED
+                    ):
+                        return
+
+                generation_jobs = await run_in_threadpool(
+                    service.authoring.workflow.list_generation_jobs, dataset
+                )
+                for job in generation_jobs:
+                    if authoring_shutdown_requested.is_set():
+                        return
+                    if job.state not in {
+                        GenerationJobStatus.QUEUED,
+                        GenerationJobStatus.RUNNING,
+                    }:
+                        continue
+                    await run_in_threadpool(
+                        service.authoring.workflow.run_generation_job,
+                        dataset,
+                        job_id=job.job_id,
+                    )
+
+                discovery_jobs = await run_in_threadpool(
+                    service.authoring.workflow.list_discovery_jobs, dataset
+                )
+                for job in discovery_jobs:
+                    if authoring_shutdown_requested.is_set():
+                        return
+                    if job.state not in {
+                        DiscoveryJobStatus.QUEUED,
+                        DiscoveryJobStatus.RUNNING,
+                    }:
+                        continue
+                    await run_in_threadpool(
+                        service.authoring.workflow.run_discovery_job,
+                        dataset,
+                        job_id=job.job_id,
+                    )
+
+                quality_jobs = await run_in_threadpool(
+                    service.authoring.workflow.list_quality_assessment_jobs,
+                    dataset,
+                )
+                for job in quality_jobs:
+                    if authoring_shutdown_requested.is_set():
+                        return
+                    if job.state not in {
+                        GenerationJobStatus.QUEUED,
+                        GenerationJobStatus.RUNNING,
+                    }:
+                        continue
+                    await run_in_threadpool(
+                        service.authoring.workflow.run_quality_assessment_job,
+                        dataset,
+                        job_id=job.job_id,
+                    )
+
             async def resume_authoring_background_jobs() -> None:
-                for dataset in service.authoring.list():
-                    for job in service.authoring.workflow.list_generation_jobs(dataset):
-                        if job.state not in {
-                            GenerationJobStatus.QUEUED,
-                            GenerationJobStatus.RUNNING,
-                        }:
-                            continue
-                        await run_in_threadpool(
-                            lambda job_id=job.job_id, item=dataset: service.authoring.workflow.run_generation_job(
-                                item, job_id=job_id
-                            )
-                        )
-                    for job in service.authoring.workflow.list_discovery_jobs(dataset):
-                        if job.state not in {
-                            DiscoveryJobStatus.QUEUED,
-                            DiscoveryJobStatus.RUNNING,
-                        }:
-                            continue
-                        await run_in_threadpool(
-                            lambda job_id=job.job_id, item=dataset: service.authoring.workflow.run_discovery_job(
-                                item, job_id=job_id
-                            )
+                datasets = await run_in_threadpool(service.authoring.list)
+                if authoring_shutdown_requested.is_set():
+                    return
+                outcomes = await gather(
+                    *(resume_dataset_background_jobs(dataset) for dataset in datasets),
+                    return_exceptions=True,
+                )
+                for error in outcomes:
+                    if isinstance(error, BaseException):
+                        _LOGGER.error(
+                            "authoring startup recovery failed for one dataset",
+                            exc_info=(type(error), error, error.__traceback__),
                         )
 
             resume_task = create_task(resume_authoring_background_jobs())
         try:
             yield
         finally:
+            authoring_shutdown_requested.set()
             if resume_task is not None and not resume_task.done():
-                resume_task.cancel()
                 with suppress(CancelledError):
                     await resume_task
+            # Graceful shutdown must not abandon a worker that may still be
+            # committing a Canonical snapshot.  Hard process exits remain
+            # covered by the persisted QUEUED/RUNNING recovery path above.
+            for task in tuple(authoring_analysis_tasks):
+                with suppress(CancelledError):
+                    await task
             if start_supervisor:
                 service.supervisor.stop()
 
@@ -302,19 +646,12 @@ def create_app(
         except (AssertionError, FileNotFoundError, OSError, ValueError):
             return item.release_version
 
-    def bundle_display_name(bundle: Any) -> str:
-        """Use a formal release's product name for its legacy Bundle 2.0 view."""
-
-        if service.formal_datasets is None:
-            return bundle.manifest.name
-        projection = bundle.manifest.metadata.get("formal_runtime_projection")
-        release_id = projection.get("release_id") if isinstance(projection, dict) else None
-        if not isinstance(release_id, str):
-            return bundle.manifest.name
-        try:
-            return formal_release_display_name(service.formal_datasets.releases.get(release_id))
-        except (FileNotFoundError, OSError, ValueError):
-            return bundle.manifest.name
+    @app.exception_handler(ProposalProviderError)
+    async def proposal_failure(_request: Request, exc: ProposalProviderError) -> JSONResponse:
+        return JSONResponse(
+            status_code=504 if exc.code == "provider_timeout" else 502,
+            content={"detail": f"{exc.code}: {exc}"},
+        )
 
     def require_authoring():
         if not service.product_enabled or service.authoring is None:
@@ -322,38 +659,8 @@ def create_app(
         return service.authoring
 
     @app.get("/api/v1/authoring/datasets")
-    async def list_authoring_datasets() -> list[dict[str, Any]]:
-        authoring = require_authoring()
-        datasets = authoring.list()
-        # Compatibility migration for workspaces published before the direct
-        # formal-release flow closed their state.  The source workspace stays
-        # private provenance, never a draft the product UI should resume.
-        if service.formal_datasets is not None:
-            release_ids_by_dataset: dict[str, list[str]] = {}
-            for release in service.formal_datasets.releases.list(include_removed=True):
-                release_ids_by_dataset.setdefault(release.dataset_id, []).append(release.release_id)
-            normalized = []
-            for item in datasets:
-                release_ids = release_ids_by_dataset.get(item.authoring_dataset_id, [])
-                if release_ids and item.state is not AuthoringState.FORMAL_RELEASED:
-                    item = authoring.workflow.mark_formal_released(
-                        item, release_id=release_ids[-1]
-                    )
-                    # Retain all linked releases where a prior API user has
-                    # intentionally created immutable successors.
-                    if set(item.formal_release_ids) != set(release_ids):
-                        item = authoring.store.save(
-                            item.model_copy(
-                                update={
-                                    "formal_release_ids": list(
-                                        dict.fromkeys([*item.formal_release_ids, *release_ids])
-                                    )
-                                }
-                            )
-                        )
-                normalized.append(item)
-            datasets = normalized
-        return [item.model_dump(mode="json") for item in datasets]
+    def list_authoring_datasets() -> list[dict[str, Any]]:
+        return [item.model_dump(mode="json") for item in require_authoring().list()]
 
     @app.post("/api/v1/authoring/datasets", status_code=201)
     async def upload_authoring_docx(request: Request) -> dict[str, Any]:
@@ -366,8 +673,38 @@ def create_app(
         authoring = require_authoring()
         filename = _upload_filename(request)
         try:
-            dataset = authoring.upload_docx(filename=filename, payload=await request.body())
+            declared_length = request.headers.get("content-length")
+            if declared_length is not None:
+                try:
+                    if int(declared_length) > MAX_DOCX_BYTES:
+                        raise HTTPException(
+                            status_code=413,
+                            detail="uploaded DOCX exceeds the 128 MiB limit",
+                        )
+                except ValueError as exc:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Content-Length must be an integer",
+                    ) from exc
+            payload = bytearray()
+            async for chunk in request.stream():
+                if len(payload) + len(chunk) > MAX_DOCX_BYTES:
+                    # Stop consuming the request as soon as the bounded raw
+                    # upload contract is violated.  `request.body()` would
+                    # first buffer an attacker-controlled body without limit.
+                    raise HTTPException(
+                        status_code=413,
+                        detail="uploaded DOCX exceeds the 128 MiB limit",
+                    )
+                payload.extend(chunk)
+            dataset = await run_in_threadpool(
+                authoring.upload_docx,
+                filename=filename,
+                payload=bytes(payload),
+            )
             return dataset.model_dump(mode="json")
+        except HTTPException:
+            raise
         except (AuthoringStorageError, OSError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -375,24 +712,110 @@ def create_app(
     async def get_authoring_dataset(authoring_dataset_id: str) -> dict[str, Any]:
         authoring = require_authoring()
         try:
-            return authoring.get(authoring_dataset_id).model_dump(mode="json")
+            return await run_in_threadpool(
+                lambda: authoring.get(authoring_dataset_id).model_dump(mode="json")
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="authoring dataset not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/v1/authoring/datasets/{authoring_dataset_id}/analyze")
+    async def analyze_authoring_dataset(authoring_dataset_id: str) -> dict[str, Any]:
+        """Compatibility endpoint; new clients should use durable analysis jobs."""
+
+        authoring = require_authoring()
+        try:
+            analyzed = await run_in_threadpool(
+                authoring.analyze, authoring_dataset_id
+            )
+            return analyzed.model_dump(mode="json")
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail="authoring dataset not found") from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @app.post("/api/v1/authoring/datasets/{authoring_dataset_id}/analyze")
-    async def analyze_authoring_dataset(authoring_dataset_id: str) -> dict[str, Any]:
+    @app.get("/api/v1/authoring/datasets/{authoring_dataset_id}/analysis-jobs")
+    async def list_authoring_analysis_jobs(
+        authoring_dataset_id: str,
+    ) -> list[dict[str, Any]]:
         authoring = require_authoring()
         try:
-            return authoring.analyze(authoring_dataset_id).model_dump(mode="json")
+            return await run_in_threadpool(
+                lambda: [
+                    _authoring_analysis_job_api_view(item)
+                    for item in authoring.list_analysis_jobs(authoring_dataset_id)
+                ]
+            )
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail="authoring dataset not found") from exc
+
+    @app.post(
+        "/api/v1/authoring/datasets/{authoring_dataset_id}/analysis-jobs",
+        status_code=202,
+    )
+    async def create_authoring_analysis_job(
+        authoring_dataset_id: str,
+    ) -> dict[str, Any]:
+        authoring = require_authoring()
+        try:
+            job = await run_in_threadpool(
+                authoring.create_analysis_job, authoring_dataset_id
+            )
+            schedule_authoring_analysis_job(authoring_dataset_id, job.job_id)
+            return _authoring_analysis_job_api_view(job)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="authoring dataset not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post(
+        "/api/v1/authoring/datasets/{authoring_dataset_id}/analysis-jobs/{job_id}/cancel"
+    )
+    async def cancel_authoring_analysis_job(
+        authoring_dataset_id: str, job_id: str
+    ) -> dict[str, Any]:
+        authoring = require_authoring()
+        try:
+            job = await run_in_threadpool(
+                authoring.cancel_analysis_job,
+                authoring_dataset_id,
+                job_id=job_id,
+            )
+            return _authoring_analysis_job_api_view(job)
+        except FileNotFoundError as exc:
+            raise HTTPException(
+                status_code=404, detail="authoring dataset or analysis job not found"
+            ) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post(
+        "/api/v1/authoring/datasets/{authoring_dataset_id}/analysis-jobs/{job_id}/retry",
+        status_code=202,
+    )
+    async def retry_authoring_analysis_job(
+        authoring_dataset_id: str,
+        job_id: str,
+    ) -> dict[str, Any]:
+        authoring = require_authoring()
+        try:
+            job = await run_in_threadpool(
+                authoring.retry_analysis_job,
+                authoring_dataset_id,
+                job_id=job_id,
+            )
+            schedule_authoring_analysis_job(authoring_dataset_id, job.job_id)
+            return _authoring_analysis_job_api_view(job)
+        except FileNotFoundError as exc:
+            raise HTTPException(
+                status_code=404, detail="authoring dataset or analysis job not found"
+            ) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/v1/authoring/datasets/{authoring_dataset_id}/canonical")
-    async def get_authoring_canonical_view(authoring_dataset_id: str) -> dict[str, Any]:
+    def get_authoring_canonical_view(authoring_dataset_id: str) -> dict[str, Any]:
         authoring = require_authoring()
         try:
             view = authoring.canonical_view(authoring_dataset_id)
@@ -420,7 +843,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/v1/authoring/datasets/{authoring_dataset_id}/source")
-    async def download_authoring_source(authoring_dataset_id: str) -> FileResponse:
+    def download_authoring_source(authoring_dataset_id: str) -> FileResponse:
         authoring = require_authoring()
         try:
             dataset = authoring.get(authoring_dataset_id)
@@ -452,7 +875,7 @@ def create_app(
             raise HTTPException(status_code=422, detail=f"DOCX native rendering failed: {exc}") from exc
 
     @app.delete("/api/v1/authoring/datasets/{authoring_dataset_id}", status_code=204)
-    async def delete_authoring_dataset(authoring_dataset_id: str) -> None:
+    def delete_authoring_dataset(authoring_dataset_id: str) -> None:
         """Permanently remove one archived local authoring workspace only."""
 
         authoring = require_authoring()
@@ -464,7 +887,7 @@ def create_app(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/api/v1/authoring/datasets/{authoring_dataset_id}/archive")
-    async def archive_authoring_dataset(authoring_dataset_id: str) -> dict[str, Any]:
+    def archive_authoring_dataset(authoring_dataset_id: str) -> dict[str, Any]:
         """Soft-archive an editable authoring workspace without losing history."""
 
         authoring = require_authoring()
@@ -473,20 +896,59 @@ def create_app(
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail="authoring dataset not found") from exc
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.get("/api/v1/authoring/datasets/{authoring_dataset_id}/targets")
-    async def list_authoring_targets(authoring_dataset_id: str) -> list[dict[str, Any]]:
+    async def list_authoring_targets(
+        authoring_dataset_id: str,
+        generation_eligible: bool | None = None,
+        admission_state: AdmissionState | None = None,
+    ) -> list[dict[str, Any]]:
         authoring = require_authoring()
         try:
-            return [item.model_dump(mode="json") for item in authoring.workflow.list_targets(authoring.get(authoring_dataset_id))]
+            def load_targets() -> list[dict[str, Any]]:
+                targets = authoring.workflow.list_targets(
+                    authoring.get(authoring_dataset_id)
+                )
+                if generation_eligible is not None:
+                    targets = [
+                        item
+                        for item in targets
+                        if item.generation_eligible is generation_eligible
+                    ]
+                if admission_state is not None:
+                    targets = [
+                        item
+                        for item in targets
+                        if item.admission_state == admission_state
+                    ]
+                return [_authoring_target_api_view(item) for item in targets]
+
+            return await run_in_threadpool(load_targets)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="authoring dataset not found") from exc
+        except (ValueError, AuthoringWorkflowError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get(
+        "/api/v1/authoring/datasets/{authoring_dataset_id}/targets/successor-pilot-selection"
+    )
+    def select_authoring_successor_pilot_targets(
+        authoring_dataset_id: str,
+    ) -> dict[str, object]:
+        authoring = require_authoring()
+        try:
+            selection = authoring.workflow.select_successor_pilot_targets(
+                authoring.get(authoring_dataset_id)
+            )
+            return selection.api_view()
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail="authoring dataset not found") from exc
         except (ValueError, AuthoringWorkflowError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/v1/authoring/datasets/{authoring_dataset_id}/targets/{target_id}/preview")
-    async def get_authoring_target_preview(authoring_dataset_id: str, target_id: str) -> dict[str, Any]:
+    def get_authoring_target_preview(authoring_dataset_id: str, target_id: str) -> dict[str, Any]:
         """Read-only source projection used by the authoring review screen."""
 
         authoring = require_authoring()
@@ -508,10 +970,13 @@ def create_app(
                 provider=request.provider,
                 seed=request.seed,
                 remote_consent=request.remote_consent,
+                timeout_seconds=request.timeout_seconds,
             )
-            return [item.model_dump(mode="json") for item in targets]
+            return [_authoring_target_api_view(item) for item in targets]
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail="authoring dataset not found") from exc
+        except CandidateConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except (ValueError, AuthoringWorkflowError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -521,18 +986,21 @@ def create_app(
 
         authoring = require_authoring()
         try:
-            dataset = authoring.get(authoring_dataset_id)
-            return [
-                item.model_dump(mode="json")
-                for item in authoring.workflow.list_discovery_jobs(dataset)
-            ]
+            return await run_in_threadpool(
+                lambda: [
+                    item.model_dump(mode="json")
+                    for item in authoring.workflow.list_discovery_jobs(
+                        authoring.get(authoring_dataset_id)
+                    )
+                ]
+            )
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail="authoring dataset not found") from exc
         except (ValueError, AuthoringWorkflowError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/v1/authoring/datasets/{authoring_dataset_id}/discovery-jobs", status_code=202)
-    async def create_authoring_discovery_job(
+    def create_authoring_discovery_job(
         authoring_dataset_id: str,
         request: AuthoringDiscoveryRequest,
         background_tasks: BackgroundTasks,
@@ -547,6 +1015,7 @@ def create_app(
                 provider=request.provider,
                 seed=request.seed,
                 remote_consent=request.remote_consent,
+                timeout_seconds=request.timeout_seconds,
             )
             background_tasks.add_task(
                 authoring.workflow.run_discovery_job,
@@ -556,22 +1025,50 @@ def create_app(
             return job.model_dump(mode="json")
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail="authoring dataset not found") from exc
+        except AuthoringJobConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except (ValueError, AuthoringWorkflowError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post(
+        "/api/v1/authoring/datasets/{authoring_dataset_id}/discovery-jobs/{job_id}/cancel"
+    )
+    def cancel_authoring_discovery_job(
+        authoring_dataset_id: str, job_id: str
+    ) -> dict[str, Any]:
+        authoring = require_authoring()
+        try:
+            dataset = authoring.get(authoring_dataset_id)
+            return authoring.workflow.cancel_discovery_job(
+                dataset, job_id=job_id
+            ).model_dump(mode="json")
+        except FileNotFoundError as exc:
+            raise HTTPException(
+                status_code=404, detail="authoring dataset or target discovery job not found"
+            ) from exc
+        except (ValueError, AuthoringWorkflowError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    default_discovery_retry = AuthoringDiscoveryRetryRequest()
 
     @app.post(
         "/api/v1/authoring/datasets/{authoring_dataset_id}/discovery-jobs/{job_id}/retry",
         status_code=202,
     )
-    async def retry_authoring_discovery_job(
+    def retry_authoring_discovery_job(
         authoring_dataset_id: str,
         job_id: str,
         background_tasks: BackgroundTasks,
+        request: AuthoringDiscoveryRetryRequest = default_discovery_retry,
     ) -> dict[str, Any]:
         authoring = require_authoring()
         try:
             dataset = authoring.get(authoring_dataset_id)
-            job = authoring.workflow.retry_discovery_job(dataset, job_id=job_id)
+            job = authoring.workflow.retry_discovery_job(
+                dataset,
+                job_id=job_id,
+                remote_consent=request.remote_consent,
+            )
             background_tasks.add_task(
                 authoring.workflow.run_discovery_job,
                 dataset,
@@ -582,11 +1079,13 @@ def create_app(
             raise HTTPException(
                 status_code=404, detail="authoring dataset or target discovery job not found"
             ) from exc
+        except AuthoringJobConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except (ValueError, AuthoringWorkflowError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/v1/authoring/datasets/{authoring_dataset_id}/targets", status_code=201)
-    async def create_authoring_target(
+    def create_authoring_target(
         authoring_dataset_id: str, request: AuthoringTargetRequest
     ) -> dict[str, Any]:
         authoring = require_authoring()
@@ -597,12 +1096,118 @@ def create_app(
                 capability=request.capability,
                 source_object_ids=request.source_object_ids,
                 retrieval_route=request.retrieval_route,
+                primary_object_ids=request.primary_object_ids,
+                context_object_ids=request.context_object_ids,
                 distractor_object_ids=request.distractor_object_ids,
                 rationale=request.rationale,
             )
-            return target.model_dump(mode="json")
+            return _authoring_target_api_view(target)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail="authoring dataset not found") from exc
+        except CandidateConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (ValueError, AuthoringWorkflowError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post(
+        "/api/v1/authoring/datasets/{authoring_dataset_id}/targets/{target_id}/admission-reviews"
+    )
+    def review_authoring_target_admission(
+        authoring_dataset_id: str,
+        target_id: str,
+        request: AuthoringTargetAdmissionReviewRequest,
+    ) -> dict[str, Any]:
+        authoring = require_authoring()
+        try:
+            target = authoring.workflow.review_target_admission(
+                authoring.get(authoring_dataset_id),
+                target_id=target_id,
+                decision=request.decision,
+                reviewer=request.reviewer,
+                reason=request.reason,
+            )
+            return _authoring_target_api_view(target)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="authoring dataset not found") from exc
+        except CandidateConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (ValueError, AuthoringWorkflowError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post(
+        "/api/v1/authoring/datasets/{authoring_dataset_id}/targets/admission-reviews/batch"
+    )
+    def batch_admit_authoring_targets(
+        authoring_dataset_id: str,
+        request: AuthoringTargetBatchAdmissionRequest,
+    ) -> dict[str, Any]:
+        authoring = require_authoring()
+        try:
+            targets = authoring.workflow.batch_admit_targets(
+                authoring.get(authoring_dataset_id),
+                target_ids=request.target_ids,
+                reviewer=request.reviewer,
+                reason=request.reason,
+            )
+            return {
+                "targets": [_authoring_target_api_view(item) for item in targets]
+            }
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="authoring dataset not found") from exc
+        except CandidateConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (ValueError, AuthoringWorkflowError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post(
+        "/api/v1/authoring/datasets/{authoring_dataset_id}/targets/{target_id}/revisions",
+        status_code=201,
+    )
+    def create_authoring_target_revision(
+        authoring_dataset_id: str,
+        target_id: str,
+        request: AuthoringTargetRevisionRequest,
+    ) -> dict[str, Any]:
+        authoring = require_authoring()
+        try:
+            original, successor = authoring.workflow.create_target_revision(
+                authoring.get(authoring_dataset_id),
+                target_id=target_id,
+                reviewer=request.reviewer,
+                reason=request.reason,
+            )
+            return {
+                "superseded": _authoring_target_api_view(original),
+                "successor": _authoring_target_api_view(successor),
+            }
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="authoring dataset not found") from exc
+        except CandidateConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (ValueError, AuthoringWorkflowError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post(
+        "/api/v1/authoring/datasets/{authoring_dataset_id}/targets/reassess"
+    )
+    def reassess_legacy_authoring_targets(
+        authoring_dataset_id: str,
+    ) -> dict[str, Any]:
+        """Atomically migrate and structurally reassess legacy target metadata."""
+
+        authoring = require_authoring()
+        try:
+            targets, summary = authoring.workflow.migrate_and_reassess_targets(
+                authoring.get(authoring_dataset_id)
+            )
+            return {
+                "summary": summary,
+                "targets": [_authoring_target_api_view(item) for item in targets],
+            }
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="authoring dataset not found") from exc
+        except CandidateConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except (ValueError, AuthoringWorkflowError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -610,14 +1215,189 @@ def create_app(
     async def list_authoring_candidates(authoring_dataset_id: str) -> list[dict[str, Any]]:
         authoring = require_authoring()
         try:
-            return [item.model_dump(mode="json") for item in authoring.workflow.list_candidates(authoring.get(authoring_dataset_id))]
+            return await run_in_threadpool(
+                lambda: [
+                    item.model_dump(mode="json")
+                    for item in authoring.workflow.list_candidates(
+                        authoring.get(authoring_dataset_id)
+                    )
+                ]
+            )
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail="authoring dataset not found") from exc
         except (ValueError, AuthoringWorkflowError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.get(
+        "/api/v1/authoring/datasets/{authoring_dataset_id}/candidates/{candidate_id}/quality-assessments"
+    )
+    def list_authoring_candidate_quality_assessments(
+        authoring_dataset_id: str, candidate_id: str
+    ) -> list[dict[str, Any]]:
+        authoring = require_authoring()
+        try:
+            dataset = authoring.get(authoring_dataset_id)
+            authoring.workflow.get_candidate(dataset, candidate_id)
+            return [
+                {
+                    **item.model_dump(mode="json"),
+                    "stale": authoring.workflow.quality_assessment_is_stale(
+                        dataset, item
+                    ),
+                }
+                for item in authoring.workflow.list_quality_assessments(
+                    dataset, candidate_id=candidate_id
+                )
+            ]
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="authoring dataset or candidate not found") from exc
+        except (ValueError, AuthoringWorkflowError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post(
+        "/api/v1/authoring/datasets/{authoring_dataset_id}/candidates/{candidate_id}/quality-assessments/structural"
+    )
+    async def refresh_authoring_candidate_structural_quality_assessment(
+        authoring_dataset_id: str, candidate_id: str
+    ) -> dict[str, Any]:
+        authoring = require_authoring()
+        try:
+            def refresh() -> dict[str, Any]:
+                assessment = authoring.workflow.refresh_structural_quality_assessment(
+                    authoring.get(authoring_dataset_id), candidate_id=candidate_id
+                )
+                return {**assessment.model_dump(mode="json"), "stale": False}
+
+            return await run_in_threadpool(
+                refresh
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(
+                status_code=404, detail="authoring dataset or candidate not found"
+            ) from exc
+        except (ValueError, AuthoringWorkflowError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/v1/authoring/datasets/{authoring_dataset_id}/quality-jobs")
+    async def list_authoring_quality_jobs(
+        authoring_dataset_id: str,
+    ) -> list[dict[str, Any]]:
+        authoring = require_authoring()
+        try:
+            return await run_in_threadpool(
+                lambda: [
+                    item.model_dump(mode="json")
+                    for item in authoring.workflow.list_quality_assessment_jobs(
+                        authoring.get(authoring_dataset_id)
+                    )
+                ]
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="authoring dataset not found") from exc
+
+    @app.get(
+        "/api/v1/authoring/datasets/{authoring_dataset_id}/quality-jobs/{job_id}/assessments"
+    )
+    def authoring_quality_job_assessments(
+        authoring_dataset_id: str, job_id: str
+    ) -> list[dict[str, Any]]:
+        authoring = require_authoring()
+        try:
+            results = authoring.workflow.quality_job_results(
+                authoring.get(authoring_dataset_id), job_id
+            )
+            return [
+                {**assessment.model_dump(mode="json"), "stale": stale}
+                for assessment, stale in results
+            ]
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="quality job or input not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post(
+        "/api/v1/authoring/datasets/{authoring_dataset_id}/quality-jobs",
+        status_code=202,
+    )
+    def create_authoring_quality_job(
+        authoring_dataset_id: str,
+        request: AuthoringQualityJobRequest,
+        background_tasks: BackgroundTasks,
+    ) -> dict[str, Any]:
+        authoring = require_authoring()
+        try:
+            dataset = authoring.get(authoring_dataset_id)
+            job = authoring.workflow.create_quality_assessment_job(
+                dataset,
+                candidate_ids=request.candidate_ids,
+                provider=request.provider,
+                seed=request.seed,
+                remote_consent=request.remote_consent,
+                timeout_seconds=request.timeout_seconds,
+            )
+            background_tasks.add_task(
+                authoring.workflow.run_quality_assessment_job,
+                dataset,
+                job_id=job.job_id,
+            )
+            return job.model_dump(mode="json")
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="authoring dataset not found") from exc
+        except AuthoringJobConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (ValueError, AuthoringWorkflowError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post(
+        "/api/v1/authoring/datasets/{authoring_dataset_id}/quality-jobs/{job_id}/cancel"
+    )
+    def cancel_authoring_quality_job(
+        authoring_dataset_id: str, job_id: str
+    ) -> dict[str, Any]:
+        authoring = require_authoring()
+        try:
+            return authoring.workflow.cancel_quality_assessment_job(
+                authoring.get(authoring_dataset_id), job_id=job_id
+            ).model_dump(mode="json")
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="quality assessment job not found") from exc
+        except (ValueError, AuthoringWorkflowError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post(
+        "/api/v1/authoring/datasets/{authoring_dataset_id}/quality-jobs/{job_id}/retry",
+        status_code=202,
+    )
+    def retry_authoring_quality_job(
+        authoring_dataset_id: str,
+        job_id: str,
+        request: AuthoringQualityJobRetryRequest,
+        background_tasks: BackgroundTasks,
+    ) -> dict[str, Any]:
+        authoring = require_authoring()
+        try:
+            dataset = authoring.get(authoring_dataset_id)
+            job = authoring.workflow.retry_quality_assessment_job(
+                dataset,
+                job_id=job_id,
+                candidate_ids=request.candidate_ids,
+                remote_consent=request.remote_consent,
+            )
+            background_tasks.add_task(
+                authoring.workflow.run_quality_assessment_job,
+                dataset,
+                job_id=job.job_id,
+            )
+            return job.model_dump(mode="json")
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="quality assessment job not found") from exc
+        except AuthoringJobConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (ValueError, AuthoringWorkflowError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.get("/api/v1/authoring/datasets/{authoring_dataset_id}/representability-profiles")
-    async def list_authoring_representability_profiles(authoring_dataset_id: str) -> list[dict[str, Any]]:
+    def list_authoring_representability_profiles(authoring_dataset_id: str) -> list[dict[str, Any]]:
         authoring = require_authoring()
         try:
             dataset = authoring.get(authoring_dataset_id)
@@ -631,7 +1411,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/v1/authoring/datasets/{authoring_dataset_id}/representability-profiles", status_code=201)
-    async def register_authoring_representability_profile(
+    def register_authoring_representability_profile(
         authoring_dataset_id: str,
         request: AuthoringRepresentabilityProfileRequest,
     ) -> dict[str, Any]:
@@ -653,10 +1433,16 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/v1/authoring/datasets/{authoring_dataset_id}/candidates", status_code=201)
-    async def create_authoring_question(authoring_dataset_id: str, request: AuthoringQuestionRequest) -> dict[str, Any]:
+    def create_authoring_question(authoring_dataset_id: str, request: AuthoringQuestionRequest) -> dict[str, Any]:
         authoring = require_authoring()
         try:
-            candidate = authoring.workflow.create_question(authoring.get(authoring_dataset_id), target_id=request.target_id, question=request.question, language=request.language)
+            candidate = authoring.workflow.create_question(
+                authoring.get(authoring_dataset_id),
+                target_id=request.target_id,
+                question=request.question,
+                language=request.language,
+                editor=request.editor,
+            )
             return candidate.model_dump(mode="json")
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail="authoring dataset not found") from exc
@@ -664,7 +1450,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/v1/authoring/datasets/{authoring_dataset_id}/candidates/generate", status_code=201)
-    async def generate_authoring_question(authoring_dataset_id: str, request: AuthoringQuestionGenerationRequest) -> dict[str, Any]:
+    def generate_authoring_question(authoring_dataset_id: str, request: AuthoringQuestionGenerationRequest) -> dict[str, Any]:
         authoring = require_authoring()
         try:
             candidate = authoring.workflow.generate_question(authoring.get(authoring_dataset_id), target_id=request.target_id, provider=request.provider, seed=request.seed, remote_consent=request.remote_consent)
@@ -675,7 +1461,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/v1/authoring/datasets/{authoring_dataset_id}/candidates/generate-proposal", status_code=201)
-    async def generate_authoring_question_and_answer(
+    def generate_authoring_question_and_answer(
         authoring_dataset_id: str,
         request: AuthoringQuestionGenerationRequest,
     ) -> dict[str, Any]:
@@ -702,18 +1488,21 @@ def create_app(
 
         authoring = require_authoring()
         try:
-            dataset = authoring.get(authoring_dataset_id)
-            return [
-                item.model_dump(mode="json")
-                for item in authoring.workflow.list_generation_jobs(dataset)
-            ]
+            return await run_in_threadpool(
+                lambda: [
+                    item.model_dump(mode="json")
+                    for item in authoring.workflow.list_generation_jobs(
+                        authoring.get(authoring_dataset_id)
+                    )
+                ]
+            )
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail="authoring dataset not found") from exc
         except (ValueError, AuthoringWorkflowError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/v1/authoring/datasets/{authoring_dataset_id}/generation-jobs", status_code=202)
-    async def create_authoring_generation_job(
+    def create_authoring_generation_job(
         authoring_dataset_id: str,
         request: AuthoringBatchGenerationRequest,
         background_tasks: BackgroundTasks,
@@ -729,6 +1518,7 @@ def create_app(
                 provider=request.provider,
                 seed=request.seed,
                 remote_consent=request.remote_consent,
+                timeout_seconds=request.timeout_seconds,
             )
             background_tasks.add_task(
                 authoring.workflow.run_generation_job,
@@ -738,11 +1528,13 @@ def create_app(
             return job.model_dump(mode="json")
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail="authoring dataset not found") from exc
+        except AuthoringJobConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except (ValueError, AuthoringWorkflowError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/v1/authoring/datasets/{authoring_dataset_id}/generation-jobs/{job_id}/cancel")
-    async def cancel_authoring_generation_job(
+    def cancel_authoring_generation_job(
         authoring_dataset_id: str, job_id: str
     ) -> dict[str, Any]:
         authoring = require_authoring()
@@ -757,7 +1549,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/v1/authoring/datasets/{authoring_dataset_id}/generation-jobs/{job_id}/retry", status_code=202)
-    async def retry_authoring_generation_job(
+    def retry_authoring_generation_job(
         authoring_dataset_id: str,
         job_id: str,
         request: AuthoringGenerationRetryRequest,
@@ -767,7 +1559,10 @@ def create_app(
         try:
             dataset = authoring.get(authoring_dataset_id)
             job = authoring.workflow.retry_generation_job(
-                dataset, job_id=job_id, target_ids=request.target_ids
+                dataset,
+                job_id=job_id,
+                target_ids=request.target_ids,
+                remote_consent=request.remote_consent,
             )
             background_tasks.add_task(
                 authoring.workflow.run_generation_job,
@@ -777,11 +1572,13 @@ def create_app(
             return job.model_dump(mode="json")
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail="authoring dataset or generation job not found") from exc
+        except AuthoringJobConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except (ValueError, AuthoringWorkflowError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/v1/authoring/datasets/{authoring_dataset_id}/candidates/{candidate_id}")
-    async def get_authoring_candidate(authoring_dataset_id: str, candidate_id: str) -> dict[str, Any]:
+    def get_authoring_candidate(authoring_dataset_id: str, candidate_id: str) -> dict[str, Any]:
         authoring = require_authoring()
         try:
             return authoring.workflow.get_candidate(authoring.get(authoring_dataset_id), candidate_id).model_dump(mode="json")
@@ -791,40 +1588,69 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/v1/authoring/datasets/{authoring_dataset_id}/candidates/{candidate_id}/resolve")
-    async def resolve_authoring_answer_evidence(authoring_dataset_id: str, candidate_id: str, request: AuthoringResolutionRequest) -> dict[str, Any]:
+    def resolve_authoring_answer_evidence(authoring_dataset_id: str, candidate_id: str, request: AuthoringResolutionRequest) -> dict[str, Any]:
         authoring = require_authoring()
         try:
-            candidate = authoring.workflow.resolve_answer_evidence(authoring.get(authoring_dataset_id), candidate_id=candidate_id, resolution=request.resolution)
+            candidate = authoring.workflow.resolve_answer_evidence(
+                authoring.get(authoring_dataset_id),
+                candidate_id=candidate_id,
+                resolution=request.resolution,
+                editor=request.editor,
+                expected_candidate_version=request.expected_candidate_version,
+            )
             return candidate.model_dump(mode="json")
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail="authoring dataset or candidate not found") from exc
+        except CandidateConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except (ValueError, AuthoringWorkflowError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/v1/authoring/datasets/{authoring_dataset_id}/candidates/{candidate_id}/resolve/generate")
-    async def generate_authoring_answer_evidence(authoring_dataset_id: str, candidate_id: str, request: AuthoringResolutionGenerationRequest) -> dict[str, Any]:
+    def generate_authoring_answer_evidence(authoring_dataset_id: str, candidate_id: str, request: AuthoringResolutionGenerationRequest) -> dict[str, Any]:
         authoring = require_authoring()
         try:
-            candidate = authoring.workflow.generate_answer_evidence(authoring.get(authoring_dataset_id), candidate_id=candidate_id, provider=request.provider, seed=request.seed, remote_consent=request.remote_consent)
+            candidate = authoring.workflow.generate_answer_evidence(
+                authoring.get(authoring_dataset_id),
+                candidate_id=candidate_id,
+                provider=request.provider,
+                seed=request.seed,
+                remote_consent=request.remote_consent,
+                expected_candidate_version=request.expected_candidate_version,
+            )
             return candidate.model_dump(mode="json")
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail="authoring dataset or candidate not found") from exc
+        except CandidateConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except (ValueError, AuthoringWorkflowError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/v1/authoring/datasets/{authoring_dataset_id}/candidates/{candidate_id}/review")
-    async def review_authoring_candidate(authoring_dataset_id: str, candidate_id: str, request: AuthoringReviewRequest) -> dict[str, Any]:
+    def review_authoring_candidate(authoring_dataset_id: str, candidate_id: str, request: AuthoringReviewRequest) -> dict[str, Any]:
         authoring = require_authoring()
         try:
-            candidate = authoring.workflow.review(authoring.get(authoring_dataset_id), candidate_id=candidate_id, decision=request.decision, reviewer=request.reviewer, note=request.note, edited_question=request.edited_question, edited_resolution=request.edited_resolution)
+            candidate = authoring.workflow.review(
+                authoring.get(authoring_dataset_id),
+                candidate_id=candidate_id,
+                decision=request.decision,
+                reviewer=request.reviewer,
+                note=request.note,
+                edited_question=request.edited_question,
+                edited_resolution=request.edited_resolution,
+                quality_decision=request.quality_decision,
+                expected_candidate_version=request.expected_candidate_version,
+            )
             return candidate.model_dump(mode="json")
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail="authoring dataset or candidate not found") from exc
+        except CandidateConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except (ValueError, AuthoringWorkflowError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/v1/authoring/datasets/{authoring_dataset_id}/reviews")
-    async def list_authoring_reviews(authoring_dataset_id: str) -> list[dict[str, Any]]:
+    def list_authoring_reviews(authoring_dataset_id: str) -> list[dict[str, Any]]:
         authoring = require_authoring()
         try:
             return [item.model_dump(mode="json") for item in authoring.workflow.list_reviews(authoring.get(authoring_dataset_id))]
@@ -832,145 +1658,125 @@ def create_app(
             raise HTTPException(status_code=404, detail="authoring dataset not found") from exc
 
     @app.get("/api/v1/authoring/datasets/{authoring_dataset_id}/approved")
-    async def list_authoring_approved(authoring_dataset_id: str) -> list[dict[str, Any]]:
+    def list_authoring_approved(authoring_dataset_id: str) -> list[dict[str, Any]]:
         authoring = require_authoring()
         try:
             return [item.model_dump(mode="json") for item in authoring.workflow.list_approved(authoring.get(authoring_dataset_id))]
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail="authoring dataset not found") from exc
 
-    @app.post("/api/v1/authoring/datasets/{authoring_dataset_id}/exports", status_code=201)
-    async def export_authoring_dataset(authoring_dataset_id: str, request: AuthoringExportRequest) -> dict[str, Any]:
-        authoring = require_authoring()
-        try:
-            return authoring.workflow.export(authoring.get(authoring_dataset_id), name=request.name, version=request.version, approved_case_ids=request.approved_case_ids).model_dump(mode="json")
-        except FileNotFoundError as exc:
-            raise HTTPException(status_code=404, detail="authoring dataset not found") from exc
-        except (ValueError, AuthoringWorkflowError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    @app.post("/api/v1/authoring/datasets/{authoring_dataset_id}/exports/{release_id}/register/{view}")
-    async def register_authoring_export(authoring_dataset_id: str, release_id: str, view: str) -> dict[str, Any]:
-        """The sole composition-layer crossing from mutable Authoring to Evaluation."""
-
+    @app.get("/api/v1/authoring/datasets/{authoring_dataset_id}/publication-plan")
+    def authoring_publication_plan(authoring_dataset_id: str) -> dict[str, Any]:
         authoring = require_authoring()
         try:
             dataset = authoring.get(authoring_dataset_id)
-            export = authoring.workflow.get_export(dataset, release_id)
-            relative = export.views.get(view)
-            if not relative:
-                raise AuthoringWorkflowError("unknown execution view")
-            bundle = service.datasets.register(authoring.store.workspace(authoring_dataset_id) / relative)
-            updated = authoring.workflow.mark_registered(dataset, release_id=release_id, view=view, bundle_id=bundle.bundle_id)
-            return {"bundle_id": bundle.bundle_id, "export": updated.model_dump(mode="json")}
+            return authoring.workflow.publication_plan(dataset).model_dump(mode="json")
         except FileNotFoundError as exc:
-            raise HTTPException(status_code=404, detail="authoring dataset or export not found") from exc
-        except (ValueError, AuthoringWorkflowError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail="authoring dataset not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/api/v1/authoring/datasets/{authoring_dataset_id}/formal-releases", status_code=201)
-    async def publish_authoring_formal_release(
+    def publish_authoring_formal_release(
         authoring_dataset_id: str,
         request: AuthoringFormalReleaseRequest,
     ) -> dict[str, Any]:
-        """Freeze all currently approved Cases as one immutable Dataset Release."""
+        """Publish exactly the approved selection verified under the dataset lock."""
 
         authoring = require_authoring()
         if service.formal_datasets is None:
             raise HTTPException(status_code=404, detail="formal Data Layer is disabled")
         try:
-            dataset = authoring.get(authoring_dataset_id)
-            approved = authoring.workflow.list_approved(dataset)
-            if not approved:
-                raise AuthoringWorkflowError("at least one approved question is required before publication")
-            predecessors = [
-                item
-                for item in service.formal_datasets.releases.list(include_removed=True)
-                if item.dataset_id == authoring_dataset_id
-            ]
-            parent_release_id = (
-                max(predecessors, key=lambda item: item.created_at).release_id
-                if predecessors
-                else None
-            )
-            release = service.formal_datasets.freeze(
-                authoring_dataset_id,
-                display_name=request.display_name,
-                release_version=request.release_version,
-                case_ids=tuple(item.case_id for item in approved),
-                actor=request.actor,
-                parent_release_id=parent_release_id,
-            )
-            authoring.workflow.mark_formal_released(dataset, release_id=release.release_id)
-            return {
-                "release_id": release.release_id,
-                "dataset_id": release.dataset_id,
-                "name": release.display_name,
-                "version": release.release_version,
-                "case_count": len(release.cases),
-                "gold_count": len(release.gold),
-            }
+            # Publication and background-job creation share this lock.  The
+            # active-job check therefore protects both sides of the freeze:
+            # no queued/running writer can already exist and none can be
+            # enqueued between the check and FORMAL_RELEASED transition.
+            with authoring.store.mutation(authoring_dataset_id):
+                dataset = authoring.get(authoring_dataset_id)
+                if dataset.state in {AuthoringState.ARCHIVED, AuthoringState.DELETED}:
+                    raise HTTPException(status_code=409, detail="archived workspaces cannot be published")
+                active = authoring.active_background_jobs(authoring_dataset_id)
+                if active:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            "authoring workspace has active background job(s): "
+                            + ", ".join(active)
+                        ),
+                    )
+                plan = authoring.workflow.publication_plan(dataset)
+                selected = plan.select(request.selection_digest, request.case_ids)
+                parent_release_id = service.formal_datasets.publication_parent(
+                    authoring_dataset_id, request.release_version
+                )
+                release = service.formal_datasets.freeze(
+                    authoring_dataset_id,
+                    display_name=request.display_name,
+                    release_version=request.release_version,
+                    case_ids=selected,
+                    actor=request.actor,
+                    parent_release_id=parent_release_id,
+                    quality_profile=request.quality_profile,
+                    known_p0_regressions=tuple(request.known_p0_regressions),
+                    close_workspace=True,
+                    selection_digest=plan.selection_digest,
+                )
+                return {
+                    "release_id": release.release_id,
+                    "dataset_id": release.dataset_id,
+                    "name": release.display_name,
+                    "version": release.release_version,
+                    "case_ids": [case.case_id for case in release.cases],
+                    "case_count": len(release.cases),
+                    "gold_count": len(release.gold),
+                }
+        except LedgerConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail="authoring dataset not found") from exc
         except (ValueError, AuthoringWorkflowError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @app.get("/api/v1/datasets")
-    async def datasets() -> list[dict[str, Any]]:
-        return [
-            {
-                "bundle_id": bundle.bundle_id,
-                "name": bundle_display_name(bundle),
-                "version": bundle.manifest.version,
-                "cases": len(bundle.questions),
-            }
-            for bundle in service.datasets.list()
-        ]
-
     @app.get("/api/v1/product/formal-datasets")
     async def formal_datasets() -> dict[str, Any]:
-        """Expose immutable formal releases and their standard-runtime status."""
+        """Expose immutable Benchmark Releases and direct-native readiness."""
         if service.formal_datasets is None:
-            return {"releases": [], "bundles_v3": []}
-        releases = [
-            {
-                "release_id": item.release_id,
-                "dataset_id": item.dataset_id,
-                "name": formal_release_display_name(item),
-                "version": item.release_version,
-                "release_digest": item.release_digest,
-                "parent_release_id": item.parent_release_id,
-                "case_count": len(item.cases),
-                "gold_count": len(item.gold),
-                "canonical_digest": item.document.canonical_digest,
-                "validation_report_digest": item.validation_report_digest,
-                # The execution projection is generated only at preview/finalise
-                # time from immutable release pins, never from a workspace.
-                # It preserves formal MSES alternatives when the legacy Bundle
-                # 2.0 view would be lossy.
-                "runnable": bool(item.bundle_projection.projections),
-                "runtime_reason": None
-                if item.bundle_projection.projections
-                else "no runtime projection assessment",
-            }
-            for item in service.formal_datasets.releases.list()
-        ]
-        bundles: list[dict[str, Any]] = []
-        if service.bundles_v3 is not None:
-            for bundle_id, manifest in service.bundles_v3.list_manifest_records():
-                bundles.append(
+            return {"releases": []}
+
+        def build_catalog() -> dict[str, Any]:
+            assert service.formal_datasets is not None
+            releases: list[dict[str, Any]] = []
+            for item in service.formal_datasets.releases.list():
+                runnable = True
+                runtime_reason: str | None = None
+                try:
+                    service.formal_datasets.native_benchmark_catalog_readiness(
+                        item.release_id
+                    )
+                except (OSError, ValueError) as exc:
+                    runnable = False
+                    runtime_reason = str(exc)
+                releases.append(
                     {
-                        "bundle_id": bundle_id,
-                        "target_release_id": manifest.target_release_id,
-                        "dataset_id": manifest.dataset_id,
-                        "case_count": manifest.case_count,
-                        "gold_count": manifest.gold_count,
-                        "evidence_count": manifest.evidence_count,
-                        "runnable": False,
-                        "visibility": "bundle_v3_private_and_runtime_exports",
+                        "release_id": item.release_id,
+                        "dataset_id": item.dataset_id,
+                        "name": formal_release_display_name(item),
+                        "version": item.release_version,
+                        "release_digest": item.release_digest,
+                        "parent_release_id": item.parent_release_id,
+                        "case_count": len(item.cases),
+                        "gold_count": len(item.gold),
+                        "canonical_digest": item.document.canonical_digest,
+                        "validation_report_digest": item.validation_report_digest,
+                        "runnable": runnable,
+                        "runtime_reason": runtime_reason,
                     }
                 )
-        return {"releases": sorted(releases, key=lambda value: value["release_id"]), "bundles_v3": sorted(bundles, key=lambda value: value["bundle_id"])}
+            return {
+                "releases": sorted(releases, key=lambda value: value["release_id"])
+            }
+
+        return await run_in_threadpool(build_catalog)
 
     @app.get("/api/v1/product/formal-datasets/{release_id}/content")
     async def formal_dataset_content(release_id: str) -> dict[str, Any]:
@@ -994,56 +1800,6 @@ def create_app(
             ) from exc
         except (FileNotFoundError, OSError, ValueError, KeyError) as exc:
             raise HTTPException(status_code=404, detail=f"formal Dataset Release not found: {release_id}") from exc
-
-    @app.get("/api/v1/product/formal-datasets/{release_id}/benchmark-contract")
-    async def formal_dataset_benchmark_contract(release_id: str) -> dict[str, Any]:
-        """Read the verified immutable rag-benchmark-contract/1 package."""
-
-        if service.formal_datasets is None:
-            raise HTTPException(status_code=404, detail="formal Data Layer is disabled")
-        try:
-            dataset = await run_in_threadpool(
-                lambda: service.formal_datasets.get_benchmark_contract(release_id)
-            )
-            return {
-                "manifest": dataset.manifest.model_dump(mode="json"),
-                "segment_count": len(dataset.segments),
-                "case_count": len(dataset.questions),
-                "artifact_path": str(dataset.root),
-            }
-        except FileNotFoundError as exc:
-            raise HTTPException(
-                status_code=404,
-                detail=f"benchmark contract not published for formal Dataset Release: {release_id}",
-            ) from exc
-        except (FormalDatasetError, ValueError) as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-
-    @app.post("/api/v1/product/formal-datasets/{release_id}/benchmark-contract", status_code=201)
-    async def publish_formal_dataset_benchmark_contract(release_id: str) -> dict[str, Any]:
-        """Publish the Release-adjacent immutable segment-native benchmark package."""
-
-        if service.formal_datasets is None:
-            raise HTTPException(status_code=404, detail="formal Data Layer is disabled")
-        try:
-            dataset = await run_in_threadpool(
-                lambda: service.formal_datasets.publish_benchmark_contract(
-                    release_id, service.datasets
-                )
-            )
-            return {
-                "schema_version": dataset.manifest.schema_version,
-                "dataset_id": dataset.manifest.dataset_id,
-                "name": dataset.manifest.name,
-                "version": dataset.manifest.version,
-                "contract_digest": dataset.manifest.contract_digest,
-                "segment_count": len(dataset.segments),
-                "case_count": len(dataset.questions),
-            }
-        except FileNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=f"formal Dataset Release not found: {release_id}") from exc
-        except (FormalDatasetError, ValueError) as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @app.get("/api/v1/product/formal-datasets/{release_id}/cases")
     async def formal_dataset_case_index(release_id: str) -> dict[str, Any]:
@@ -1081,12 +1837,12 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"formal Dataset Release not found: {release_id}") from exc
 
     @app.delete("/api/v1/product/formal-datasets/{release_id}")
-    async def remove_formal_dataset_from_catalog(release_id: str) -> dict[str, Any]:
+    def remove_formal_dataset_from_catalog(release_id: str) -> dict[str, Any]:
         """Remove one frozen version from the current product dataset list.
 
-        Immutable release artifacts remain available to historical runs; this
-        operation does not mutate a release, Gold, Canonical snapshot, or
-        Bundle.
+        Immutable release artifacts remain addressable by existing Native v2
+        Run plans; this operation does not mutate a release, Gold, Canonical
+        snapshot, or Bundle.
         """
 
         if service.formal_datasets is None:
@@ -1116,7 +1872,7 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"formal Dataset Release not found: {release_id}") from exc
 
     @app.get("/api/v1/product/formal-datasets/{release_id}/source")
-    async def download_formal_source(release_id: str) -> FileResponse:
+    def download_formal_source(release_id: str) -> FileResponse:
         """Download the immutable source snapshot pinned by a formal release."""
 
         if service.formal_datasets is None:
@@ -1146,14 +1902,6 @@ def create_app(
         except (FileNotFoundError, OSError, ValueError, KeyError, zipfile.BadZipFile) as exc:
             raise HTTPException(status_code=404, detail=f"formal Dataset Release not found: {release_id}") from exc
 
-    @app.post("/api/v1/datasets")
-    async def register_dataset(request: DatasetRegisterRequest) -> dict[str, Any]:
-        try:
-            bundle = service.datasets.register(Path(request.path))
-        except (OSError, ValueError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {"bundle_id": bundle.bundle_id}
-
     @app.get("/api/v1/systems")
     async def systems() -> list[dict[str, Any]]:
         return [
@@ -1176,39 +1924,51 @@ def create_app(
         ]
 
     @app.post("/api/v1/experiments")
-    async def create_experiment(experiment: ExperimentSpec) -> dict[str, Any]:
+    def create_experiment(experiment: ExperimentSpec) -> dict[str, Any]:
         try:
-            service.datasets.get(experiment.bundle_id)
-            if not service.system_resolver.exists(experiment.system_id):
-                raise FileNotFoundError(experiment.system_id)
+            service.admit_new_public_experiment(experiment)
+            if not service.system_resolver.exists(experiment.connection_key):
+                raise FileNotFoundError(experiment.connection_key)
             service.experiments.create(experiment)
         except (OSError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return experiment.model_dump(mode="json")
 
     @app.post("/api/v1/experiments/{experiment_id}/runs")
-    async def queue_run(experiment_id: str) -> dict[str, Any]:
+    def queue_run(experiment_id: str) -> dict[str, Any]:
         try:
             experiment = service.experiments.get(experiment_id)
-            job = service.jobs.create(experiment)
+            job = service.queue_new_public_experiment(experiment)
+        except NewRunAdmissionError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except (OSError, ValueError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         service.supervisor.notify()
         return job.model_dump(mode="json")
 
     @app.get("/api/v1/jobs")
-    async def jobs() -> list[dict[str, Any]]:
-        return [item.model_dump(mode="json") for item in service.jobs.list()]
+    def jobs(
+        cursor: str | None = None, limit: int = Query(default=100, ge=1, le=100)
+    ) -> dict[str, Any]:
+        try:
+            items, next_cursor = service.jobs.page(cursor, limit)
+            return {"items": items, "next_cursor": next_cursor}
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/v1/jobs/active")
+    def active_jobs() -> list[dict[str, Any]]:
+        return [item.model_dump(mode="json") for item in service.jobs.active()]
 
     @app.get("/api/v1/jobs/{job_id}")
-    async def job(job_id: str) -> dict[str, Any]:
+    def job(job_id: str) -> dict[str, Any]:
         try:
             return service.jobs.get(job_id).model_dump(mode="json")
         except (OSError, ValueError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.post("/api/v1/jobs/{job_id}/cancel")
-    async def cancel_job(job_id: str) -> dict[str, Any]:
+    def cancel_job(job_id: str) -> dict[str, Any]:
         try:
             record = service.jobs.request_cancel(job_id)
         except (OSError, ValueError) as exc:
@@ -1216,11 +1976,17 @@ def create_app(
         return record.model_dump(mode="json")
 
     @app.get("/api/v1/runs")
-    async def runs() -> list[dict[str, Any]]:
-        return await run_in_threadpool(service.run_history.list_views)
+    def runs(
+        cursor: str | None = None, limit: int = Query(default=100, ge=1, le=100)
+    ) -> dict[str, Any]:
+        try:
+            items, next_cursor = service.run_history.page_views(cursor, limit)
+            return {"items": items, "next_cursor": next_cursor}
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/v1/runs/{run_id}")
-    async def run(run_id: str) -> dict[str, Any]:
+    async def run(run_id: str) -> RunRecordViewV2:
         try:
             return await run_in_threadpool(lambda: service.run_history.run_view(run_id))
         except (OSError, ValueError) as exc:
@@ -1236,6 +2002,9 @@ def create_app(
             raise HTTPException(status_code=404, detail="run presentation is unavailable in this Platform mode")
         try:
             await run_in_threadpool(lambda: service.run_history.get(run_id))
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=404, detail="run does not exist") from exc
+        try:
             record = await run_in_threadpool(
                 lambda: service.run_presentations.append(
                     run_id=run_id,
@@ -1259,6 +2028,10 @@ def create_app(
             run_dir = service.paths.runs / safe_id(run_id)
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        try:
+            await run_in_threadpool(lambda: service.run_history.get(run_id))
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=404, detail="run does not exist") from exc
         if not run_dir.is_dir():
             raise HTTPException(status_code=404, detail="run does not exist")
         repetitions: list[dict[str, Any]] = []
@@ -1281,39 +2054,168 @@ def create_app(
         }
 
     @app.get("/api/v1/runs/{run_id}/cases")
-    async def run_cases(run_id: str) -> list[dict[str, Any]]:
+    async def run_cases(run_id: str) -> RunArtifactCaseCollectionView:
         try:
             return await run_in_threadpool(
-                lambda: [
-                    service.run_history.case_view(
-                        run_id, item.case_id, repetition=item.repetition
-                    )
-                    for item in service.run_history.cases(run_id)
-                ]
+                service.run_history.artifact_cases, run_id
             )
-        except (OSError, ValueError) as exc:
+        except (OSError, TypeError, ValueError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.get("/api/v1/runs/{run_id}/cases/index")
-    async def run_case_index(run_id: str) -> list[dict[str, object]]:
+    async def run_case_index(run_id: str) -> RunArtifactCaseIndexView:
         try:
-            return await run_in_threadpool(service.run_history.case_index, run_id)
-        except (OSError, ValueError) as exc:
+            return await run_in_threadpool(
+                service.run_history.artifact_case_index, run_id
+            )
+        except (OSError, TypeError, ValueError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.get("/api/v1/runs/{run_id}/summary")
-    async def run_summary(run_id: str) -> dict[str, Any]:
+    async def run_summary(run_id: str) -> RunArtifactOverviewView:
         try:
-            return await run_in_threadpool(service.run_history.summary, run_id)
+            return await run_in_threadpool(
+                service.run_history.artifact_overview, run_id
+            )
         except (OSError, TypeError, ValueError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/v1/runs/{run_id}/reviews/progress")
+    def review_progress(run_id: str, response: Response) -> dict[str, str]:
+        """Cheap invalidation hint. Scores still require the verified case or summary."""
+        if service.case_reviews is None or service.answer_support_reviews is None:
+            raise HTTPException(status_code=404, detail="case review is unavailable")
+        try:
+            record = service.run_records.get(run_id)
+        except (OSError, TypeError, ValueError) as exc:
+            raise HTTPException(status_code=404, detail="run does not exist") from exc
+        if record.run_id != run_id or record.state != RunRecordStateV2.COMPLETED:
+            raise HTTPException(status_code=409, detail="reviews require a completed Run")
+        axes = []
+        try:
+            for store in (service.case_reviews, service.answer_support_reviews):
+                status = store.review_run_status(run_id)
+                axes.append((status.api_view(), store.ledger_revision(run_id)))
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=409, detail="review progress unavailable") from exc
+        response.headers["Cache-Control"] = "no-store"
+        return {
+            "run_id": run_id,
+            "revision": digest_json([record.artifact_digest, *axes]),
+        }
+
+    @app.get("/api/v1/runs/{run_id}/reviews/summary")
+    async def run_reviews_summary(run_id: str) -> dict[str, object]:
+        """Project effective review outcomes beside immutable raw metrics."""
+
+        if service.case_reviews is None or service.answer_support_reviews is None:
+            raise HTTPException(
+                status_code=404,
+                detail="case review is unavailable in this Platform mode",
+            )
+        try:
+            await run_in_threadpool(lambda: service.run_history.get(run_id))
+            cases = await run_in_threadpool(
+                lambda: service.run_history.artifact_case_models(run_id)
+            )
+        except (OSError, TypeError, ValueError) as exc:
+            raise HTTPException(status_code=404, detail="run does not exist") from exc
+        try:
+            return await run_in_threadpool(
+                lambda: run_review_summary_api_view(
+                    run_id=run_id,
+                    cases=cases,
+                    case_reviews=service.case_reviews,
+                    answer_support_reviews=service.answer_support_reviews,
+                )
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail="review overlay does not match the immutable Artifact Case",
+            ) from exc
+
+    @app.post(
+        "/api/v1/runs/{run_id}/semantic-reviews/{axis}",
+        status_code=202,
+        responses={
+            200: {"description": "Current batch returned without starting new work"},
+            409: {"description": "Artifact unavailable or an individual review is in progress"},
+        },
+    )
+    async def start_run_semantic_reviews(
+        run_id: str,
+        axis: Literal["answer-correctness", "answer-support"],
+        response: Response,
+        retry_of: int | None = Query(default=None, ge=1),
+    ) -> dict[str, object]:
+        """Start a batch or explicitly retry the current failed or cancelled batch by ID."""
+
+        coordinator = (
+            service.semantic_review_coordinator
+            if axis == "answer-correctness"
+            else service.semantic_support_review_coordinator
+        )
+        if coordinator is None:
+            raise HTTPException(
+                status_code=404, detail="semantic review is unavailable in this Platform mode"
+            )
+        try:
+            record = await run_in_threadpool(service.run_history.get, run_id)
+        except (OSError, TypeError, ValueError) as exc:
+            raise HTTPException(status_code=404, detail="run does not exist") from exc
+        if record.state != RunRecordStateV2.COMPLETED:
+            raise HTTPException(status_code=409, detail="semantic review requires a completed Run")
+        try:
+            status, accepted = await run_in_threadpool(
+                coordinator.schedule, run_id, retry_of=retry_of
+            )
+            response.status_code = 202 if accepted else 200
+            return status.api_view()
+        except SemanticReviewError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/v1/runs/{run_id}/semantic-reviews/{axis}/cancel")
+    async def cancel_run_semantic_reviews(
+        run_id: str,
+        axis: Literal["answer-correctness", "answer-support"],
+        batch_id: int = Query(ge=1),
+    ) -> dict[str, object]:
+        """Cancel only the observed batch. A stale ID returns current progress."""
+
+        coordinator = (
+            service.semantic_review_coordinator
+            if axis == "answer-correctness"
+            else service.semantic_support_review_coordinator
+        )
+        if coordinator is None:
+            raise HTTPException(
+                status_code=404, detail="semantic review is unavailable in this Platform mode"
+            )
+        try:
+            await run_in_threadpool(lambda: service.run_history.get(run_id))
+        except (OSError, TypeError, ValueError) as exc:
+            raise HTTPException(status_code=404, detail="run does not exist") from exc
+        try:
+            status = await run_in_threadpool(coordinator.cancel, run_id, batch_id=batch_id)
+            return status.api_view()
+        except SemanticReviewError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.get("/api/v1/runs/{run_id}/artifacts/verify")
     async def verify_run_artifacts(run_id: str) -> dict[str, Any]:
         try:
-            return await run_in_threadpool(
-                lambda: asdict(service.run_history.verify_artifacts(run_id))
+            presentation = await run_in_threadpool(
+                service.run_history.artifact_presentation, run_id
             )
+            verification = await run_in_threadpool(
+                lambda: presentation.overview().verification
+            )
+            return verification.model_dump(mode="json")
         except (OSError, ValueError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -1329,14 +2231,21 @@ def create_app(
         if service.case_reviews is None:
             raise HTTPException(status_code=404, detail="case review is unavailable in this Platform mode")
         try:
-            await run_in_threadpool(
-                lambda: service.run_history.case(run_id, case_id, repetition=repetition)
+            artifact_case = await run_in_threadpool(
+                lambda: service.run_history.artifact_case_model(
+                    run_id, case_id, repetition=repetition
+                )
             )
+            if not can_review_answer(artifact_case):
+                raise HTTPException(
+                    status_code=422, detail="review requires a complete, observed answer"
+                )
             record = await run_in_threadpool(
                 lambda: service.case_reviews.append(
                     run_id=run_id,
                     case_id=case_id,
                     repetition=repetition,
+                    artifact_case_digest=artifact_case.case_digest,
                     verdict=payload.verdict,
                     source=CaseReviewSource.HUMAN,
                     reviewer=payload.reviewer,
@@ -1344,6 +2253,8 @@ def create_app(
                 )
             )
             return record.api_view()
+        except ReviewConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except (OSError, ValueError) as exc:
             raise HTTPException(status_code=404, detail="case not found") from exc
 
@@ -1360,7 +2271,9 @@ def create_app(
             raise HTTPException(status_code=404, detail="semantic review is unavailable in this Platform mode")
         try:
             case = await run_in_threadpool(
-                lambda: service.run_history.case(run_id, case_id, repetition=repetition)
+                lambda: service.run_history.artifact_case_model(
+                    run_id, case_id, repetition=repetition
+                )
             )
             record = await run_in_threadpool(
                 lambda: service.semantic_reviewer.review(
@@ -1370,6 +2283,8 @@ def create_app(
                 )
             )
             return record.api_view()
+        except ReviewConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except (OSError, ValueError) as exc:
             raise HTTPException(status_code=404, detail="case not found") from exc
         except SemanticReviewError as exc:
@@ -1390,14 +2305,19 @@ def create_app(
                 detail="answer support review is unavailable in this Platform mode",
             )
         try:
-            await run_in_threadpool(
-                lambda: service.run_history.case(run_id, case_id, repetition=repetition)
+            artifact_case = await run_in_threadpool(
+                lambda: service.run_history.artifact_case_model(
+                    run_id, case_id, repetition=repetition
+                )
             )
+            if reason := support_unavailable_reason(artifact_case):
+                raise HTTPException(status_code=422, detail=f"support review unavailable ({reason})")
             record = await run_in_threadpool(
                 lambda: service.answer_support_reviews.append(
                     run_id=run_id,
                     case_id=case_id,
                     repetition=repetition,
+                    artifact_case_digest=artifact_case.case_digest,
                     verdict=payload.verdict,
                     source=CaseReviewSource.HUMAN,
                     reviewer=payload.reviewer,
@@ -1405,6 +2325,8 @@ def create_app(
                 )
             )
             return record.api_view()
+        except ReviewConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except (OSError, ValueError) as exc:
             raise HTTPException(status_code=404, detail="case not found") from exc
 
@@ -1424,7 +2346,9 @@ def create_app(
             )
         try:
             case = await run_in_threadpool(
-                lambda: service.run_history.case(run_id, case_id, repetition=repetition)
+                lambda: service.run_history.artifact_case_model(
+                    run_id, case_id, repetition=repetition
+                )
             )
             record = await run_in_threadpool(
                 lambda: service.semantic_support_reviewer.review(
@@ -1434,6 +2358,8 @@ def create_app(
                 )
             )
             return record.api_view()
+        except ReviewConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except (OSError, ValueError) as exc:
             raise HTTPException(status_code=404, detail="case not found") from exc
         except SemanticReviewError as exc:
@@ -1442,39 +2368,72 @@ def create_app(
     @app.get("/api/v1/runs/{run_id}/cases/{case_id}")
     async def run_case(
         run_id: str, case_id: str, repetition: int = 1
-    ) -> dict[str, Any]:
+    ) -> RunArtifactCaseView:
         try:
             return await run_in_threadpool(
-                lambda: service.run_history.case_view(
+                lambda: service.run_history.artifact_case(
                     run_id, case_id, repetition=repetition
                 )
             )
-        except (OSError, ValueError) as exc:
+        except (OSError, TypeError, ValueError) as exc:
+            raise HTTPException(status_code=404, detail="case not found") from exc
+
+    @app.get("/api/v1/runs/{run_id}/cases/{case_id}/presentation")
+    async def run_case_presentation(
+        run_id: str, case_id: str, repetition: int = 1
+    ) -> dict[str, Any]:
+        try:
+            return await run_in_threadpool(
+                lambda: service.run_history.artifact_case_presentation(
+                    run_id, case_id, repetition=repetition
+                )
+            )
+        except (OSError, TypeError, ValueError) as exc:
+            raise HTTPException(status_code=404, detail="case not found") from exc
+
+    @app.get("/api/v1/runs/{run_id}/cases/{case_id}/reviews")
+    async def run_case_reviews(
+        run_id: str, case_id: str, repetition: int = 1
+    ) -> dict[str, Any]:
+        """Read digest-bound review overlays without changing the Artifact."""
+
+        if service.case_reviews is None or service.answer_support_reviews is None:
+            raise HTTPException(
+                status_code=404,
+                detail="case review is unavailable in this Platform mode",
+            )
+        try:
+            artifact_case = await run_in_threadpool(
+                lambda: service.run_history.artifact_case_model(
+                    run_id, case_id, repetition=repetition
+                )
+            )
+            return await run_in_threadpool(
+                lambda: case_review_overlay_api_view(
+                    run_id=run_id,
+                    case=artifact_case,
+                    case_reviews=service.case_reviews,
+                    answer_support_reviews=service.answer_support_reviews,
+                )
+            )
+        except (OSError, TypeError, ValueError) as exc:
             raise HTTPException(status_code=404, detail="case not found") from exc
 
     @app.get("/api/v1/runs/{run_id}/report", response_class=PlainTextResponse)
-    async def report(run_id: str) -> str:
+    def report(run_id: str) -> str:
         try:
             return service.run_history.report(run_id)
         except (OSError, ValueError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.post("/api/v1/comparisons/validate")
-    async def compare(request: ComparisonRequest) -> dict[str, Any]:
+    def compare(request: ComparisonRequest) -> dict[str, Any]:
         try:
-            manifests = [service.run_history.get(run_id) for run_id in request.run_ids]
+            decision, evidence = compare_with_evidence(
+                service, request.run_ids, request.tier, spec=request.comparison_spec
+            )
         except (OSError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        summaries = {
-            manifest.run_id: service.run_history.summary(manifest.run_id)
-            for manifest in manifests
-        }
-        decision = validate_comparison(
-            manifests,
-            request.tier,
-            summaries=summaries,
-            spec=request.comparison_spec,
-        )
         return {
             "tier": decision.tier,
             "compatible": decision.compatible,
@@ -1491,19 +2450,14 @@ def create_app(
                 for item in decision.metric_decisions
             ],
             "runs": [
-                {
-                    # Presentation metadata is an append-only product overlay;
-                    # preserve the raw manifest for comparison validation but
-                    # return the readable label to the UI.
-                    "run": service.run_history.run_view(manifest.run_id),
-                    "summary": summaries[manifest.run_id],
-                }
-                for manifest in manifests
+                # The UI receives a label only after eligibility is determined.
+                service.run_history.comparison_view(evidence[run_id])
+                for run_id in request.run_ids
             ],
         }
 
     def require_product() -> None:
-        if not service.product_enabled or service.products is None or service.dataset_drafts is None:
+        if not service.product_enabled or service.products is None:
             raise HTTPException(status_code=404, detail="product layer is disabled")
 
     def require_llm():
@@ -1531,49 +2485,153 @@ def create_app(
         return [revision_api_view(item) for item in configuration.revisions()]
 
     @app.put("/api/v1/product/llm/config")
-    async def save_llm_configuration(request: LLMConfigurationRequest) -> dict[str, Any]:
+    def save_llm_configuration(request: LLMConfigurationRequest) -> dict[str, Any]:
         configuration = require_llm()
         assert service.secrets is not None
         try:
-            existing = configuration.current()
-            existing_by_id = {item.provider_id: item for item in existing.providers}
-            provider_ids = {item.provider_id for item in request.providers}
-            unknown_secrets = sorted(set(request.secrets).difference(provider_ids))
-            if unknown_secrets:
-                raise ValueError(f"secret supplied for unknown provider(s): {', '.join(unknown_secrets)}")
-            providers: list[LLMProviderConfig] = []
-            for item in request.providers:
-                previous = existing_by_id.get(item.provider_id)
-                api_key_ref = previous.api_key_ref if previous is not None else None
-                if item.provider_id in request.secrets:
-                    value = request.secrets[item.provider_id]
-                    if not value:
-                        raise ValueError(f"secret for provider {item.provider_id!r} is empty")
-                    replacement = service.secrets.set(value)
-                    if api_key_ref and api_key_ref != replacement:
-                        service.secrets.delete(api_key_ref)
-                    api_key_ref = replacement
-                if item.kind == LLMProviderKind.OPENAI_COMPATIBLE and not api_key_ref:
-                    raise ValueError(f"external provider {item.display_name!r} requires an API key")
-                providers.append(
-                    LLMProviderConfig(
-                        provider_id=item.provider_id,
-                        display_name=item.display_name,
-                        kind=item.kind,
-                        endpoint=item.endpoint,
-                        model=item.model,
-                        embedding_model=item.embedding_model,
-                        enabled=item.enabled,
-                        api_key_ref=api_key_ref,
+            with service.configuration_mutation_lock:
+
+                def update(existing):
+                    existing_by_id = {
+                        item.provider_id: item for item in existing.providers
+                    }
+                    provider_ids = {
+                        item.provider_id for item in request.providers
+                    }
+                    unknown_secrets = sorted(
+                        set(request.secrets).difference(provider_ids)
                     )
+                    if unknown_secrets:
+                        raise ValueError(
+                            "secret supplied for unknown provider(s): "
+                            + ", ".join(unknown_secrets)
+                        )
+                    providers: list[LLMProviderConfig] = []
+                    for item in request.providers:
+                        previous = existing_by_id.get(item.provider_id)
+                        providers.append(
+                            LLMProviderConfig(
+                                provider_id=item.provider_id,
+                                display_name=item.display_name,
+                                kind=item.kind,
+                                endpoint=item.endpoint,
+                                model=item.model,
+                                embedding_model=item.embedding_model,
+                                enabled=item.enabled,
+                                api_key_ref=(
+                                    previous.api_key_ref
+                                    if previous is not None
+                                    else None
+                                ),
+                            )
+                        )
+                    bindings = [
+                        LLMStageBinding(**item.model_dump())
+                        for item in request.bindings
+                    ]
+                    candidate_by_id = {
+                        item.provider_id: item for item in providers
+                    }
+                    active_bindings = [
+                        (job, binding)
+                        for job in service.jobs.active()
+                        if job.experiment.runtime_model_selection is not None
+                        for binding in (
+                            job.experiment.runtime_model_selection.generation,
+                            job.experiment.runtime_model_selection.embedding,
+                        )
+                    ]
+                    conflicts: list[str] = []
+                    for job, binding in active_bindings:
+                        candidate = candidate_by_id.get(binding.provider_id)
+                        if candidate is None:
+                            conflicts.append(
+                                f"{job.job_id}: provider {binding.provider_id!r} removed"
+                            )
+                            continue
+                        if binding.provider_id in request.secrets:
+                            conflicts.append(
+                                f"{job.job_id}: provider {binding.provider_id!r} credential rotated"
+                            )
+                        if (
+                            runtime_provider_config_digest(candidate)
+                            != binding.provider_config_digest
+                        ):
+                            conflicts.append(
+                                f"{job.job_id}: provider {binding.provider_id!r} route changed"
+                            )
+                    if conflicts:
+                        raise HTTPException(
+                            status_code=409,
+                            detail=(
+                                "LLM provider configuration is frozen while referenced "
+                                "evaluation jobs are active: " + "; ".join(conflicts)
+                            ),
+                        )
+
+                    # Validate the complete non-secret graph before allocating
+                    # any replacement credential reference.  Active-reference
+                    # deletion is classified above as a conflict rather than
+                    # being hidden behind an ordinary graph-validation error.
+                    configuration.prepare_candidate(providers, bindings)
+
+                    existing_secret_bindings = {
+                        provider_id: provider.api_key_ref
+                        for provider_id, provider in existing_by_id.items()
+                        if provider.api_key_ref is not None
+                    }
+
+                    def persist_provider_configuration(
+                        secret_bindings: dict[str, str],
+                    ):
+                        configured: list[LLMProviderConfig] = []
+                        for provider in providers:
+                            api_key_ref = secret_bindings.get(
+                                provider.provider_id
+                            )
+                            if (
+                                provider.kind
+                                == LLMProviderKind.OPENAI_COMPATIBLE
+                                and not api_key_ref
+                            ):
+                                raise ValueError(
+                                    f"external provider {provider.display_name!r} requires an API key"
+                                )
+                            configured.append(
+                                provider.model_copy(
+                                    update={"api_key_ref": api_key_ref}
+                                )
+                            )
+                        return configuration.save(
+                            configured,
+                            bindings,
+                            actor=request.actor,
+                            reason=request.reason,
+                        )
+
+                    saved = persist_with_secret_rotation(
+                        service.secrets,
+                        existing_secret_bindings,
+                        request.secrets,
+                        persist_provider_configuration,
+                    )
+                    for provider_id, previous in existing_by_id.items():
+                        if provider_id not in provider_ids and previous.api_key_ref:
+                            # The new configuration is already durable. Failure
+                            # to remove an unreferenced old credential must not
+                            # be reported as if the save itself failed.
+                            with suppress(Exception):
+                                service.secrets.delete(previous.api_key_ref)
+                    return saved
+
+                saved = configuration.compare_and_update(
+                    request.base_revision_id,
+                    update,
                 )
-            bindings = [LLMStageBinding(**item.model_dump()) for item in request.bindings]
-            saved = configuration.save(providers, bindings, actor=request.actor, reason=request.reason)
-            for provider_id, previous in existing_by_id.items():
-                if provider_id not in provider_ids and previous.api_key_ref:
-                    service.secrets.delete(previous.api_key_ref)
             return revision_api_view(saved)
-        except (ValueError, OSError) as exc:
+        except LLMConfigurationConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (KeyError, OSError, RuntimeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/v1/product/llm/providers/{provider_id}/health")
@@ -1617,6 +2675,17 @@ def create_app(
                 "adapter_id": item.adapter_id,
                 "default_logical_endpoint": item.default_logical_endpoint,
                 "docker_available": item.docker_image is not None,
+                "query_modes": item.query_modes,
+                "query_timeout_min_seconds": item.query_timeout_min_seconds,
+                "direct_service_supported": item.direct_service_supported,
+                "direct_service_credential_key": item.direct_service_credential_key,
+                "managed_credential_keys": item.managed_credential_keys,
+                "model_binding": item.model_binding,
+                "retrieval_supported": item.retrieval_supported,
+                "offline_bindings": item.offline_bindings,
+                "is_latest": service.products.profiles.is_latest(
+                    item.profile_id, item.profile_version
+                ),
             }
             for item in service.products.profiles.list()
         ]
@@ -1629,351 +2698,383 @@ def create_app(
         for item in service.products.connections.list():
             connection = item
             assert isinstance(connection, SystemConnection)
-            values.append(
-                {
-                    "system_id": connection.system_id,
-                    "display_name": connection.display_name,
-                    "profile_id": connection.profile_id,
-                    "profile_version": connection.profile_version,
-                    "execution_provider": connection.execution_provider,
-                    "logical_endpoint_ref": connection.logical_endpoint_ref,
-                    "secret_keys": sorted(connection.secret_bindings),
-                    "configured": True,
-                    "connection_test_status": connection.connection_test_status,
-                    "last_connection_tested_at": connection.last_connection_tested_at,
-                    "updated_at": connection.updated_at,
-                }
-            )
+            values.append(_product_system_api_view(service, connection))
         return values
 
     @app.post("/api/v1/product/systems")
-    async def save_product_system(request: SystemConnectionRequest) -> dict[str, Any]:
+    def save_product_system(request: SystemConnectionRequest) -> dict[str, Any]:
         require_product()
         assert service.products is not None and service.secrets is not None
-        connection = request.connection
-        profile = service.products.profiles.get(connection.profile_id, connection.profile_version)
-        if connection.system_id != profile.system_id:
-            raise HTTPException(status_code=400, detail="system_id must match the selected standard profile")
-        if "python_executable" not in connection.model_fields_set:
-            connection = connection.model_copy(
-                update={
-                    "python_executable": service.standard_worker_python(
-                        connection.profile_id,
-                        connection.python_executable,
-                    )
-                }
-            )
-        # Basic submissions deliberately omit secret references.  Preserve
-        # existing references, then rotate only keys that carry a new value.
         try:
-            existing = service.products.get_connection(connection.system_id)
-        except FileNotFoundError:
-            existing = None
-        bindings = dict(existing.secret_bindings) if existing is not None else {}
-        bindings.update(connection.secret_bindings)
-        replaced_references: list[str] = []
-        for environment_key, value in request.secrets.items():
-            if not value:
-                raise HTTPException(status_code=400, detail=f"secret {environment_key!r} is empty")
-            previous = bindings.get(environment_key)
-            bindings[environment_key] = service.secrets.set(value)
-            if previous is not None and previous != bindings[environment_key]:
-                replaced_references.append(previous)
-        saved = service.products.save_connection(connection.model_copy(update={"secret_bindings": bindings}))
-        for reference in replaced_references:
-            service.secrets.delete(reference)
-        return {
-            "system_id": saved.system_id,
-            "display_name": saved.display_name,
-            "profile_id": saved.profile_id,
-            "profile_version": saved.profile_version,
-            "execution_provider": saved.execution_provider,
-            "logical_endpoint_ref": saved.logical_endpoint_ref,
-            "secret_keys": sorted(saved.secret_bindings),
-            "configured": True,
-            "connection_test_status": saved.connection_test_status,
-            "last_connection_tested_at": saved.last_connection_tested_at,
-        }
+            with service.configuration_mutation_lock:
+                connection = request.connection
+                # Basic submissions deliberately omit secret references.
+                # Preserve existing references, then rotate only keys that
+                # carry a new value.
+                try:
+                    existing = service.products.get_connection(
+                        connection.key
+                    )
+                except FileNotFoundError:
+                    existing = None
+                if existing and existing.system_id != connection.system_id:
+                    raise ValueError("connection belongs to a different system")
+                existing_bindings = (
+                    dict(existing.secret_bindings)
+                    if existing is not None
+                    else {}
+                )
+                # Secret references and readiness observations are
+                # server-owned. A browser may rotate plaintext values, but
+                # cannot inject references or claim a successful test.
+                replacements = _validated_product_system_secrets(
+                    service, connection, request.secrets
+                )
+                candidate = _managed_product_connection_candidate(
+                    service,
+                    connection,
+                    existing_secret_bindings=existing_bindings,
+                )
+                service.products.validate_connection_candidate(candidate)
+                active_jobs = [
+                    job
+                    for job in service.jobs.active()
+                    if job.experiment.connection_key == connection.key
+                ]
+                changes_runtime = (
+                    existing is None
+                    or candidate.configuration_digest()
+                    != existing.configuration_digest()
+                    or bool(replacements)
+                )
+                if active_jobs and changes_runtime:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            f"system {connection.key!r} configuration is "
+                            "frozen while used by active job(s): "
+                            + ", ".join(job.job_id for job in active_jobs)
+                        ),
+                    )
+                if existing is None:
+                    if request.expected_updated_at is not None:
+                        raise HTTPException(
+                            status_code=409,
+                            detail=(
+                                f"system {connection.key!r} no longer exists; "
+                                "refresh before saving"
+                            ),
+                        )
+                elif (
+                    request.expected_updated_at is None
+                    or request.expected_updated_at != existing.updated_at
+                ):
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            f"system {connection.key!r} changed since it was loaded; "
+                            "refresh before saving"
+                        ),
+                    )
+                saved = persist_with_secret_rotation(
+                    service.secrets,
+                    existing_bindings,
+                    replacements,
+                    lambda bindings: service.products.save_connection(
+                        candidate.model_copy(
+                            update={"secret_bindings": bindings}
+                        )
+                    ),
+                )
+        except (KeyError, OSError, RuntimeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _product_system_api_view(service, saved)
 
     @app.delete("/api/v1/product/systems/{system_id}/secrets/{environment_key}")
-    async def remove_product_system_secret(system_id: str, environment_key: str) -> dict[str, Any]:
+    def remove_product_system_secret(
+        system_id: str,
+        environment_key: str,
+        expected_updated_at: datetime,
+    ) -> dict[str, Any]:
         require_product()
         assert service.products is not None and service.secrets is not None
-        try:
-            connection = service.products.get_connection(system_id)
-        except FileNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=f"unknown product system {system_id!r}") from exc
-        bindings = dict(connection.secret_bindings)
-        try:
-            reference = bindings.pop(environment_key)
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=f"secret {environment_key!r} is not configured") from exc
-        saved = service.products.save_connection(connection.model_copy(update={"secret_bindings": bindings}))
-        service.secrets.delete(reference)
-        return {
-            "system_id": saved.system_id,
-            "secret_keys": sorted(saved.secret_bindings),
-            "configured": True,
-        }
+        with service.configuration_mutation_lock:
+            active_jobs = [
+                job
+                for job in service.jobs.active()
+                if job.experiment.connection_key == system_id
+            ]
+            if active_jobs:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"system {system_id!r} credentials are frozen while used "
+                        "by active job(s): "
+                        + ", ".join(job.job_id for job in active_jobs)
+                    ),
+                )
+            try:
+                connection = service.products.get_connection(system_id)
+            except FileNotFoundError as exc:
+                raise HTTPException(status_code=404, detail=f"unknown product system {system_id!r}") from exc
+            if connection.updated_at != expected_updated_at:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"system {system_id!r} changed since it was loaded; "
+                        "refresh before revoking credentials"
+                    ),
+                )
+            bindings = dict(connection.secret_bindings)
+            try:
+                reference = bindings.pop(environment_key)
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=f"secret {environment_key!r} is not configured") from exc
+            saved = service.products.save_connection(connection.model_copy(update={"secret_bindings": bindings}))
+            # The binding is already revoked. Backend cleanup cannot undo it.
+            with suppress(Exception):
+                service.secrets.delete(reference)
+        return _product_system_api_view(service, saved)
 
     @app.delete("/api/v1/product/systems/{system_id}")
-    async def delete_product_system(system_id: str) -> dict[str, Any]:
-        """Delete one editable product system configuration.
-
-        Local and Docker are execution providers for the same product system
-        identity; they are never separate records.  Deleting the connection
-        therefore removes the one active provider selection, while immutable
-        runs, datasets, releases, and bundles remain untouched.  Refuse the
-        operation while a queued/running job still depends on this system so
-        a live evaluation cannot lose its resolver input.
-        """
+    def delete_product_system(
+        system_id: str,
+        expected_updated_at: datetime,
+    ) -> dict[str, Any]:
+        """Delete one editable connection unless an active job depends on it."""
 
         require_product()
         assert service.products is not None and service.secrets is not None
-        active_jobs = [
-            job
-            for job in service.jobs.list()
-            if job.experiment.system_id == system_id and job.status not in TERMINAL_JOB_STATUSES
-        ]
-        if active_jobs:
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    f"system {system_id!r} is used by active job(s): "
-                    + ", ".join(job.job_id for job in active_jobs)
-                ),
-            )
-        try:
+        with service.configuration_mutation_lock:
+            active_jobs = [
+                job
+                for job in service.jobs.active()
+                if job.experiment.connection_key == system_id
+            ]
+            if active_jobs:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"system {system_id!r} is used by active job(s): "
+                        + ", ".join(job.job_id for job in active_jobs)
+                    ),
+                )
+            try:
+                connection = service.products.get_connection(system_id)
+            except FileNotFoundError as exc:
+                raise HTTPException(status_code=404, detail=f"unknown product system {system_id!r}") from exc
+            if connection.updated_at != expected_updated_at:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"system {system_id!r} changed since it was loaded; "
+                        "refresh before deleting"
+                    ),
+                )
             removed = service.products.delete_connection(system_id)
-        except FileNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=f"unknown product system {system_id!r}") from exc
-        # Remove only the exact, label-verified legacy connection-test worker.
-        # A current run-scoped worker is independently named and is not
-        # affected by deleting editable configuration.
-        if removed.execution_provider == "docker":
-            cleanup_managed_run(f"connection-test-{system_id}")
-        for reference in sorted(set(removed.secret_bindings.values())):
-            service.secrets.delete(reference)
+            # Remove only the exact, label-verified legacy connection-test
+            # worker. A run-scoped worker is independently named.
+            if removed.execution_provider == "docker":
+                cleanup_managed_run(f"connection-test-{system_id}")
+            # Deletion is committed. Try every credential even if one backend
+            # deletion fails, without exposing secret-store errors.
+            for reference in sorted(set(removed.secret_bindings.values())):
+                with suppress(Exception):
+                    service.secrets.delete(reference)
         return {
             "system_id": removed.system_id,
+            **({"connection_id": removed.key} if removed.connection_id else {}),
             "deleted": True,
             "previous_execution_provider": removed.execution_provider,
             "secret_keys": sorted(removed.secret_bindings),
         }
 
+    @app.post("/api/v1/product/systems/test-draft")
+    async def test_product_system_draft(
+        request: SystemConnectionRequest,
+    ) -> dict[str, Any]:
+        """Test unsaved fields and credentials without changing stored state."""
+
+        require_product()
+        assert service.products is not None
+        connection = request.connection
+        try:
+            existing = service.products.get_connection(connection.key)
+        except FileNotFoundError:
+            existing = None
+        # The client never receives or supplies secret references.  Reuse the
+        # server-owned bindings for an edited connection, then overlay only
+        # this request's unsaved plaintext values in the ephemeral Worker env.
+        try:
+            if existing and existing.system_id != connection.system_id:
+                raise ValueError("connection belongs to a different system")
+            transient_secrets = _validated_product_system_secrets(service, connection, request.secrets)
+            connection = _managed_product_connection_candidate(
+                service,
+                connection,
+                existing_secret_bindings=(
+                    dict(existing.secret_bindings) if existing is not None else {}
+                ),
+            )
+            readiness, adapter_id, execution_provider = await run_in_threadpool(
+                lambda: _run_product_system_readiness(
+                    service,
+                    connection,
+                    transient_secrets=transient_secrets,
+                )
+            )
+        except (KeyError, OSError, RuntimeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _system_readiness_response(
+            readiness,
+            system_id=connection.system_id,
+            connection_id=connection.connection_id,
+            adapter_id=adapter_id,
+            execution_provider=execution_provider,
+        )
+
     @app.post("/api/v1/product/systems/{system_id}/test")
     async def test_product_system(system_id: str) -> dict[str, Any]:
         require_product()
         assert service.products is not None
-        connection: SystemConnection | None = None
-        sandbox: Path | None = None
-        try:
-            connection = service.products.get_connection(system_id)
-            resolved = service.system_resolver.resolve(system_id, provider=connection.execution_provider)
-            if resolved.provider == "docker":
-                # Clean up the deterministic name used by older Platform
-                # builds, but only when Docker labels prove that it is the
-                # abandoned connection-test worker owned by this app.
-                cleanup_managed_run(f"connection-test-{system_id}")
-            # A connection test is a real, short-lived Worker launch.  Give
-            # every attempt a unique run ID so a failed Docker handshake can
-            # never collide with the previous attempt's container name.
-            test_run_id = f"connection-test-{safe_id(system_id)}-{uuid4_hex()}"
-            sandbox = service.paths.product_uploads / test_run_id
-            source, work = sandbox / "source", sandbox / "work"
-            handle = service.providers.get(resolved.provider).start(
-                ExecutionRequest(
-                    command=resolved.command,
-                    run_id=test_run_id,
-                    log_path=sandbox / "worker.log",
-                    source_dir=source,
-                    work_dir=work,
-                )
+        test_lock = product_system_test_locks.setdefault(system_id, AsyncLock())
+        if test_lock.locked():
+            raise HTTPException(
+                status_code=409,
+                detail=f"system {system_id!r} connection test is already running",
             )
+        async with test_lock:
             try:
-                handshake = handle.client.handshake()
-            finally:
-                handle.stop()
-            service.products.save_connection(
-                connection.model_copy(
-                    update={
-                        "connection_test_status": "passed",
-                        "last_connection_tested_at": datetime.now(UTC),
-                    }
+                connection = service.products.get_connection(system_id)
+            except FileNotFoundError as exc:
+                raise HTTPException(
+                    status_code=404, detail=f"unknown product system {system_id!r}"
+                ) from exc
+            try:
+                readiness, adapter_id, execution_provider = await run_in_threadpool(
+                    lambda: _run_product_system_readiness(service, connection)
                 )
-            )
-            return {
-                "status": "ok",
-                "system_id": handshake.system_id,
-                "adapter_id": handshake.adapter_id,
-                "execution_provider": resolved.provider,
-            }
-        except (OSError, ValueError, RuntimeError, KeyError) as exc:
-            if connection is not None:
-                service.products.save_connection(
-                    connection.model_copy(
-                        update={
-                            "connection_test_status": "failed",
-                            "last_connection_tested_at": datetime.now(UTC),
-                        }
-                    )
+                await run_in_threadpool(
+                    service.products.record_connection_readiness, connection, readiness
                 )
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        finally:
-            if sandbox is not None:
-                shutil.rmtree(sandbox, ignore_errors=True)
-
-    @app.post("/api/v1/product/datasets/upload")
-    async def upload_dataset_bundle(request: Request) -> dict[str, Any]:
-        require_product()
-        filename = _upload_filename(request)
-        if filename and not filename.lower().endswith(".zip"):
-            raise HTTPException(status_code=400, detail="dataset upload must be one .zip file")
-        target = service.paths.product_uploads / f"bundle-upload-{uuid4_hex()}"
-        archive = target.with_suffix(".zip")
-        target.mkdir(parents=True)
-        try:
-            content = await request.body()
-            if not content:
-                raise ValueError("uploaded Bundle ZIP is empty")
-            if len(content) > 1024 * 1024 * 1024:
-                raise ValueError("uploaded Bundle ZIP exceeds the 1 GiB limit")
-            archive.write_bytes(content)
-            _safe_extract_zip(archive, target)
-            root = _bundle_root(target)
-            bundle = service.datasets.register(root)
-            return {"bundle_id": bundle.bundle_id}
-        except (OSError, ValueError, zipfile.BadZipFile) as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        finally:
-            shutil.rmtree(target, ignore_errors=True)
-            archive.unlink(missing_ok=True)
-
-    @app.post("/api/v1/product/dataset-drafts")
-    async def create_dataset_draft(draft: DatasetDraft) -> dict[str, Any]:
-        require_product()
-        assert service.dataset_drafts is not None
-        return service.dataset_drafts.save(draft).model_dump(mode="json")
-
-    @app.post("/api/v1/product/dataset-drafts/{draft_id}/seal")
-    async def seal_dataset_draft(draft_id: str) -> dict[str, Any]:
-        require_product()
-        assert service.dataset_drafts is not None
-        try:
-            bundle = service.dataset_drafts.seal(service.dataset_drafts.get(draft_id), service.datasets)
-            return {"bundle_id": bundle.bundle_id, "sealed": True}
-        except (OSError, ValueError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            except (KeyError, OSError, RuntimeError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _system_readiness_response(
+            readiness,
+            system_id=connection.system_id,
+            connection_id=connection.connection_id,
+            adapter_id=adapter_id,
+            execution_provider=execution_provider,
+        )
 
     @app.get("/api/v1/product/evaluation-drafts")
     async def evaluation_drafts() -> list[dict[str, Any]]:
         require_product()
         assert service.products is not None
-        return [item.model_dump(mode="json") for item in service.products.drafts.list()]
+        return [service.products.draft_view(item) for item in service.products.drafts.list()]
 
     @app.post("/api/v1/product/evaluation-drafts")
-    async def save_evaluation_draft(draft: EvaluationDraft) -> dict[str, Any]:
+    def save_evaluation_draft(
+        draft: NativeEvaluationDraftRequest,
+    ) -> dict[str, Any]:
         require_product()
         assert service.products is not None
-        return service.products.save_draft(draft).model_dump(mode="json")
+        try:
+            draft_connection = service.products.get_connection(draft.connection_id or draft.system_id)
+        except FileNotFoundError:
+            draft_connection = None
+        if draft.connection_id and (
+            draft_connection is None or draft_connection.system_id != draft.system_id
+        ):
+            raise HTTPException(status_code=400, detail="unknown or mismatched system connection")
+        if draft_connection is not None and draft.generation_provider_id is not None:
+            try:
+                profile = service.products.profiles.get(
+                    draft_connection.profile_id, draft_connection.profile_version
+                )
+            except FileNotFoundError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            if not profile.uses_platform_models(draft_connection.connection_mode):
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "the selected system owns its model configuration; "
+                        "Platform runtime model selections must be omitted"
+                    ),
+                )
+        runtime_model_selection: RuntimeModelSelection | None = None
+        if draft.generation_provider_id is not None:
+            if service.llm is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="runtime LLM configuration is unavailable",
+                )
+            try:
+                runtime_model_selection = service.llm.runtime_model_selection(
+                    generation_provider_id=draft.generation_provider_id,
+                    generation_model=draft.generation_model or "",
+                    embedding_provider_id=draft.embedding_provider_id or "",
+                    embedding_model=draft.embedding_model or "",
+                )
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        try:
+            saved = service.products.save_draft(
+                draft.to_stored_draft(
+                    runtime_model_selection=runtime_model_selection,
+                )
+            )
+            return service.products.draft_view(saved)
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/v1/product/evaluation-drafts/{draft_id}/preview")
-    async def preview_evaluation_draft(draft_id: str) -> dict[str, Any]:
+    def preview_evaluation_draft(draft_id: str) -> dict[str, Any]:
         require_product()
+        assert service.products is not None
         try:
-            return _canonical_draft(service, draft_id).model_dump(mode="json")
+            preview, job = service.preview_evaluation(draft_id)
+            finalized = isinstance(preview, EvaluationSubmission)
+            return {
+                **preview.model_dump(mode="json", include=set(EvaluationPreview.model_fields)),
+                "finalized": finalized,
+                "queue_requested": preview.queue_requested if finalized else None,
+                "job": job.model_dump(mode="json") if job else None,
+            }
         except (OSError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/v1/product/evaluation-drafts/{draft_id}/finalize")
-    async def finalize_evaluation_draft(
+    def finalize_evaluation_draft(
         draft_id: str,
-        request: EvaluationFinalizeRequest = EvaluationFinalizeRequest(),
+        request: EvaluationFinalizeRequest,
     ) -> dict[str, Any]:
         require_product()
+        assert service.products is not None
         try:
-            spec = _canonical_draft(service, draft_id)
-            service.experiments.create(spec)
-            response: dict[str, Any] = {"experiment": spec.model_dump(mode="json")}
-            if request.queue:
-                assert service.products is not None
-                connection = service.products.get_connection(spec.system_id)
-                job = service.jobs.create(spec, execution_provider=connection.execution_provider)
-                service.supervisor.notify()
+            submission, job, replayed = service.submit_evaluation(
+                draft_id,
+                preview_digest=request.preview_digest,
+                queue=request.queue,
+                confirm_remote=request.confirm_remote,
+            )
+            response = {
+                "submission": submission.model_dump(mode="json"),
+                "experiment": submission.experiment.model_dump(mode="json"),
+                "replayed": replayed,
+            }
+            if job is not None:
                 response["job"] = job.model_dump(mode="json")
             return response
-        except (OSError, ValueError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="submission storage unavailable; reload this draft before retrying",
+            ) from exc
 
     return app
-
-
-def _canonical_draft(service: PlatformService, draft_id: str) -> ExperimentSpec:
-    if service.products is None:
-        raise ValueError("product layer is disabled")
-    draft = service.products.get_draft(draft_id)
-    if (
-        not (draft.bundle_id or draft.dataset_release_id)
-        or not draft.system_id
-        or not draft.profile_id
-        or not draft.profile_version
-    ):
-        raise ValueError("Dataset, System, and profile version are required before creating an evaluation")
-    if draft.dataset_release_id:
-        if service.formal_datasets is None:
-            raise ValueError("formal Dataset Releases are unavailable in this Platform mode")
-        bundle = service.formal_datasets.materialize_runtime_bundle(
-            draft.dataset_release_id, service.datasets
-        )
-        # A formal Dataset Release is evaluated only through its immutable
-        # canonical-segment corpus.  Keeping this explicit in the frozen
-        # ExperimentSpec (rather than relying solely on the Bundle metadata)
-        # makes the LightRAG chunk -> segment acceptance contract visible and
-        # reproducible for every newly created evaluation.
-        draft = draft.model_copy(
-            update={
-                "adapter_overrides": {
-                    **draft.adapter_overrides,
-                    "evaluation_corpus": "canonical_segments",
-                }
-            }
-        )
-    else:
-        assert draft.bundle_id is not None
-        bundle = service.datasets.get(draft.bundle_id)
-    connection = service.products.get_connection(draft.system_id)
-    profile = service.products.profiles.get(draft.profile_id, draft.profile_version)
-    return canonical_experiment(
-        draft,
-        connection,
-        profile,
-        case_ids=[item.case_id for item in bundle.questions],
-        bundle_id=bundle.bundle_id,
-    )
-
-
-def _safe_extract_zip(archive: Path, target: Path) -> None:
-    expanded = 0
-    with zipfile.ZipFile(archive) as value:
-        for info in value.infolist():
-            member = Path(info.filename)
-            is_link = (info.external_attr >> 16) & 0o170000 == 0o120000
-            if member.is_absolute() or ".." in member.parts or is_link:
-                raise ValueError("Bundle ZIP contains an unsafe path")
-            expanded += info.file_size
-            if expanded > 4 * 1024 * 1024 * 1024:
-                raise ValueError("Bundle ZIP expands beyond the 4 GiB limit")
-        value.extractall(target)
-
-
-def _bundle_root(target: Path) -> Path:
-    if (target / "manifest.json").is_file():
-        return target
-    directories = [path for path in target.iterdir() if path.is_dir()]
-    files = [path for path in target.iterdir() if path.is_file()]
-    if len(directories) == 1 and not files and (directories[0] / "manifest.json").is_file():
-        return directories[0]
-    raise ValueError("Bundle ZIP must contain one Bundle root with manifest.json")
 
 
 def uuid4_hex() -> str:

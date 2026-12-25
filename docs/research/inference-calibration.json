@@ -1,0 +1,670 @@
+{
+  "bootstrap_seeds_alternating": [
+    17,
+    29
+  ],
+  "confidence_level": 0.95,
+  "domains": [
+    "qasper",
+    "tatqa"
+  ],
+  "minimum_documents": 8,
+  "minimum_gain": 0.03,
+  "ordered_positive_sequences": {
+    "bootstrap_seed": 17,
+    "current_v1_both": 0,
+    "current_v2_both": 0,
+    "documents_per_domain": 8,
+    "historical_v1_both": 254,
+    "historical_v1_false_both_probability_lower_bound": 0.18241798477777926,
+    "population": "rare_large_loss",
+    "sequences": 256
+  },
+  "populations": {
+    "margin": {
+      "percentage_points": [
+        -7,
+        13
+      ],
+      "weights": [
+        1,
+        1
+      ]
+    },
+    "negative_skew": {
+      "percentage_points": [
+        -36,
+        8,
+        10
+      ],
+      "weights": [
+        1,
+        2,
+        2
+      ]
+    },
+    "positive_control": {
+      "percentage_points": [
+        40,
+        60
+      ],
+      "weights": [
+        1,
+        1
+      ]
+    },
+    "rare_large_loss": {
+      "percentage_points": [
+        -90,
+        8,
+        12
+      ],
+      "weights": [
+        2,
+        9,
+        9
+      ]
+    },
+    "symmetric_null": {
+      "percentage_points": [
+        -10,
+        10
+      ],
+      "weights": [
+        1,
+        1
+      ]
+    }
+  },
+  "resamples": 2000,
+  "sample_seed": 431,
+  "scope": "synthetic_independent_documents_only",
+  "simulations": [
+    {
+      "claims": {
+        "current_v1": {
+          "both_gain_rate": 0.0,
+          "either_gain_rate": 0.0,
+          "false_both_gain_rate": 0.0,
+          "familywise_false_gain_rate": 0.0
+        },
+        "current_v2": {
+          "both_gain_rate": 0.0,
+          "either_gain_rate": 0.0,
+          "false_both_gain_rate": 0.0,
+          "familywise_false_gain_rate": 0.0
+        },
+        "historical_v1": {
+          "both_gain_rate": 0.0,
+          "either_gain_rate": 0.085,
+          "false_both_gain_rate": 0.0,
+          "familywise_false_gain_rate": 0.085
+        }
+      },
+      "documents_per_domain": 8,
+      "intervals_v1": {
+        "both_estimated_and_covered_rate": 0.86,
+        "domain_coverage_when_estimated": 0.928571,
+        "domain_unestimated_rate": 0.0025,
+        "either_unestimated_rate": 0.005,
+        "joint_coverage_when_both_estimated": 0.864322
+      },
+      "intervals_v2": {
+        "both_estimated_and_covered_rate": 0.995,
+        "domain_coverage_when_estimated": 1.0,
+        "domain_unestimated_rate": 0.0025,
+        "either_unestimated_rate": 0.005,
+        "joint_coverage_when_both_estimated": 1.0
+      },
+      "population": "symmetric_null",
+      "population_mean": 0.0
+    },
+    {
+      "claims": {
+        "current_v1": {
+          "both_gain_rate": 0.0,
+          "either_gain_rate": 0.0,
+          "false_both_gain_rate": 0.0,
+          "familywise_false_gain_rate": 0.0
+        },
+        "current_v2": {
+          "both_gain_rate": 0.0,
+          "either_gain_rate": 0.0,
+          "false_both_gain_rate": 0.0,
+          "familywise_false_gain_rate": 0.0
+        },
+        "historical_v1": {
+          "both_gain_rate": 0.0,
+          "either_gain_rate": 0.0,
+          "false_both_gain_rate": 0.0,
+          "familywise_false_gain_rate": 0.0
+        }
+      },
+      "documents_per_domain": 32,
+      "intervals_v1": {
+        "both_estimated_and_covered_rate": 0.9475,
+        "domain_coverage_when_estimated": 0.9725,
+        "domain_unestimated_rate": 0.0,
+        "either_unestimated_rate": 0.0,
+        "joint_coverage_when_both_estimated": 0.9475
+      },
+      "intervals_v2": {
+        "both_estimated_and_covered_rate": 1.0,
+        "domain_coverage_when_estimated": 1.0,
+        "domain_unestimated_rate": 0.0,
+        "either_unestimated_rate": 0.0,
+        "joint_coverage_when_both_estimated": 1.0
+      },
+      "population": "symmetric_null",
+      "population_mean": 0.0
+    },
+    {
+      "claims": {
+        "current_v1": {
+          "both_gain_rate": 0.0,
+          "either_gain_rate": 0.0,
+          "false_both_gain_rate": 0.0,
+          "familywise_false_gain_rate": 0.0
+        },
+        "current_v2": {
+          "both_gain_rate": 0.0,
+          "either_gain_rate": 0.0,
+          "false_both_gain_rate": 0.0,
+          "familywise_false_gain_rate": 0.0
+        },
+        "historical_v1": {
+          "both_gain_rate": 0.0,
+          "either_gain_rate": 0.0,
+          "false_both_gain_rate": 0.0,
+          "familywise_false_gain_rate": 0.0
+        }
+      },
+      "documents_per_domain": 64,
+      "intervals_v1": {
+        "both_estimated_and_covered_rate": 0.94,
+        "domain_coverage_when_estimated": 0.96875,
+        "domain_unestimated_rate": 0.0,
+        "either_unestimated_rate": 0.0,
+        "joint_coverage_when_both_estimated": 0.94
+      },
+      "intervals_v2": {
+        "both_estimated_and_covered_rate": 1.0,
+        "domain_coverage_when_estimated": 1.0,
+        "domain_unestimated_rate": 0.0,
+        "either_unestimated_rate": 0.0,
+        "joint_coverage_when_both_estimated": 1.0
+      },
+      "population": "symmetric_null",
+      "population_mean": 0.0
+    },
+    {
+      "claims": {
+        "current_v1": {
+          "both_gain_rate": 0.0,
+          "either_gain_rate": 0.0,
+          "false_both_gain_rate": 0.0,
+          "familywise_false_gain_rate": 0.0
+        },
+        "current_v2": {
+          "both_gain_rate": 0.0,
+          "either_gain_rate": 0.0,
+          "false_both_gain_rate": 0.0,
+          "familywise_false_gain_rate": 0.0
+        },
+        "historical_v1": {
+          "both_gain_rate": 0.0,
+          "either_gain_rate": 0.0575,
+          "false_both_gain_rate": 0.0,
+          "familywise_false_gain_rate": 0.0575
+        }
+      },
+      "documents_per_domain": 8,
+      "intervals_v1": {
+        "both_estimated_and_covered_rate": 0.8725,
+        "domain_coverage_when_estimated": 0.940657,
+        "domain_unestimated_rate": 0.01,
+        "either_unestimated_rate": 0.02,
+        "joint_coverage_when_both_estimated": 0.890306
+      },
+      "intervals_v2": {
+        "both_estimated_and_covered_rate": 0.98,
+        "domain_coverage_when_estimated": 1.0,
+        "domain_unestimated_rate": 0.01,
+        "either_unestimated_rate": 0.02,
+        "joint_coverage_when_both_estimated": 1.0
+      },
+      "population": "margin",
+      "population_mean": 0.03
+    },
+    {
+      "claims": {
+        "current_v1": {
+          "both_gain_rate": 0.0,
+          "either_gain_rate": 0.0,
+          "false_both_gain_rate": 0.0,
+          "familywise_false_gain_rate": 0.0
+        },
+        "current_v2": {
+          "both_gain_rate": 0.0,
+          "either_gain_rate": 0.0,
+          "false_both_gain_rate": 0.0,
+          "familywise_false_gain_rate": 0.0
+        },
+        "historical_v1": {
+          "both_gain_rate": 0.0,
+          "either_gain_rate": 0.0275,
+          "false_both_gain_rate": 0.0,
+          "familywise_false_gain_rate": 0.0275
+        }
+      },
+      "documents_per_domain": 32,
+      "intervals_v1": {
+        "both_estimated_and_covered_rate": 0.9475,
+        "domain_coverage_when_estimated": 0.97375,
+        "domain_unestimated_rate": 0.0,
+        "either_unestimated_rate": 0.0,
+        "joint_coverage_when_both_estimated": 0.9475
+      },
+      "intervals_v2": {
+        "both_estimated_and_covered_rate": 1.0,
+        "domain_coverage_when_estimated": 1.0,
+        "domain_unestimated_rate": 0.0,
+        "either_unestimated_rate": 0.0,
+        "joint_coverage_when_both_estimated": 1.0
+      },
+      "population": "margin",
+      "population_mean": 0.03
+    },
+    {
+      "claims": {
+        "current_v1": {
+          "both_gain_rate": 0.0,
+          "either_gain_rate": 0.0,
+          "false_both_gain_rate": 0.0,
+          "familywise_false_gain_rate": 0.0
+        },
+        "current_v2": {
+          "both_gain_rate": 0.0,
+          "either_gain_rate": 0.0,
+          "false_both_gain_rate": 0.0,
+          "familywise_false_gain_rate": 0.0
+        },
+        "historical_v1": {
+          "both_gain_rate": 0.0,
+          "either_gain_rate": 0.025,
+          "false_both_gain_rate": 0.0,
+          "familywise_false_gain_rate": 0.025
+        }
+      },
+      "documents_per_domain": 64,
+      "intervals_v1": {
+        "both_estimated_and_covered_rate": 0.945,
+        "domain_coverage_when_estimated": 0.9725,
+        "domain_unestimated_rate": 0.0,
+        "either_unestimated_rate": 0.0,
+        "joint_coverage_when_both_estimated": 0.945
+      },
+      "intervals_v2": {
+        "both_estimated_and_covered_rate": 1.0,
+        "domain_coverage_when_estimated": 1.0,
+        "domain_unestimated_rate": 0.0,
+        "either_unestimated_rate": 0.0,
+        "joint_coverage_when_both_estimated": 1.0
+      },
+      "population": "margin",
+      "population_mean": 0.03
+    },
+    {
+      "claims": {
+        "current_v1": {
+          "both_gain_rate": 0.0,
+          "either_gain_rate": 0.0,
+          "false_both_gain_rate": 0.0,
+          "familywise_false_gain_rate": 0.0
+        },
+        "current_v2": {
+          "both_gain_rate": 0.0,
+          "either_gain_rate": 0.0,
+          "false_both_gain_rate": 0.0,
+          "familywise_false_gain_rate": 0.0
+        },
+        "historical_v1": {
+          "both_gain_rate": 0.025,
+          "either_gain_rate": 0.2875,
+          "false_both_gain_rate": 0.025,
+          "familywise_false_gain_rate": 0.2875
+        }
+      },
+      "documents_per_domain": 8,
+      "intervals_v1": {
+        "both_estimated_and_covered_rate": 0.6925,
+        "domain_coverage_when_estimated": 0.83229,
+        "domain_unestimated_rate": 0.00125,
+        "either_unestimated_rate": 0.0025,
+        "joint_coverage_when_both_estimated": 0.694236
+      },
+      "intervals_v2": {
+        "both_estimated_and_covered_rate": 0.9975,
+        "domain_coverage_when_estimated": 1.0,
+        "domain_unestimated_rate": 0.00125,
+        "either_unestimated_rate": 0.0025,
+        "joint_coverage_when_both_estimated": 1.0
+      },
+      "population": "negative_skew",
+      "population_mean": 0.0
+    },
+    {
+      "claims": {
+        "current_v1": {
+          "both_gain_rate": 0.0,
+          "either_gain_rate": 0.0,
+          "false_both_gain_rate": 0.0,
+          "familywise_false_gain_rate": 0.0
+        },
+        "current_v2": {
+          "both_gain_rate": 0.0,
+          "either_gain_rate": 0.0,
+          "false_both_gain_rate": 0.0,
+          "familywise_false_gain_rate": 0.0
+        },
+        "historical_v1": {
+          "both_gain_rate": 0.0,
+          "either_gain_rate": 0.04,
+          "false_both_gain_rate": 0.0,
+          "familywise_false_gain_rate": 0.04
+        }
+      },
+      "documents_per_domain": 32,
+      "intervals_v1": {
+        "both_estimated_and_covered_rate": 0.8025,
+        "domain_coverage_when_estimated": 0.89625,
+        "domain_unestimated_rate": 0.0,
+        "either_unestimated_rate": 0.0,
+        "joint_coverage_when_both_estimated": 0.8025
+      },
+      "intervals_v2": {
+        "both_estimated_and_covered_rate": 1.0,
+        "domain_coverage_when_estimated": 1.0,
+        "domain_unestimated_rate": 0.0,
+        "either_unestimated_rate": 0.0,
+        "joint_coverage_when_both_estimated": 1.0
+      },
+      "population": "negative_skew",
+      "population_mean": 0.0
+    },
+    {
+      "claims": {
+        "current_v1": {
+          "both_gain_rate": 0.0,
+          "either_gain_rate": 0.0,
+          "false_both_gain_rate": 0.0,
+          "familywise_false_gain_rate": 0.0
+        },
+        "current_v2": {
+          "both_gain_rate": 0.0,
+          "either_gain_rate": 0.0,
+          "false_both_gain_rate": 0.0,
+          "familywise_false_gain_rate": 0.0
+        },
+        "historical_v1": {
+          "both_gain_rate": 0.0,
+          "either_gain_rate": 0.005,
+          "false_both_gain_rate": 0.0,
+          "familywise_false_gain_rate": 0.005
+        }
+      },
+      "documents_per_domain": 64,
+      "intervals_v1": {
+        "both_estimated_and_covered_rate": 0.905,
+        "domain_coverage_when_estimated": 0.95125,
+        "domain_unestimated_rate": 0.0,
+        "either_unestimated_rate": 0.0,
+        "joint_coverage_when_both_estimated": 0.905
+      },
+      "intervals_v2": {
+        "both_estimated_and_covered_rate": 1.0,
+        "domain_coverage_when_estimated": 1.0,
+        "domain_unestimated_rate": 0.0,
+        "either_unestimated_rate": 0.0,
+        "joint_coverage_when_both_estimated": 1.0
+      },
+      "population": "negative_skew",
+      "population_mean": 0.0
+    },
+    {
+      "claims": {
+        "current_v1": {
+          "both_gain_rate": 0.0,
+          "either_gain_rate": 0.0,
+          "false_both_gain_rate": 0.0,
+          "familywise_false_gain_rate": 0.0
+        },
+        "current_v2": {
+          "both_gain_rate": 0.0,
+          "either_gain_rate": 0.0,
+          "false_both_gain_rate": 0.0,
+          "familywise_false_gain_rate": 0.0
+        },
+        "historical_v1": {
+          "both_gain_rate": 0.1825,
+          "either_gain_rate": 0.6525,
+          "false_both_gain_rate": 0.1825,
+          "familywise_false_gain_rate": 0.6525
+        }
+      },
+      "documents_per_domain": 8,
+      "intervals_v1": {
+        "both_estimated_and_covered_rate": 0.3375,
+        "domain_coverage_when_estimated": 0.576441,
+        "domain_unestimated_rate": 0.0025,
+        "either_unestimated_rate": 0.005,
+        "joint_coverage_when_both_estimated": 0.339196
+      },
+      "intervals_v2": {
+        "both_estimated_and_covered_rate": 0.995,
+        "domain_coverage_when_estimated": 1.0,
+        "domain_unestimated_rate": 0.0025,
+        "either_unestimated_rate": 0.005,
+        "joint_coverage_when_both_estimated": 1.0
+      },
+      "population": "rare_large_loss",
+      "population_mean": 0.0
+    },
+    {
+      "claims": {
+        "current_v1": {
+          "both_gain_rate": 0.0,
+          "either_gain_rate": 0.0,
+          "false_both_gain_rate": 0.0,
+          "familywise_false_gain_rate": 0.0
+        },
+        "current_v2": {
+          "both_gain_rate": 0.0,
+          "either_gain_rate": 0.0,
+          "false_both_gain_rate": 0.0,
+          "familywise_false_gain_rate": 0.0
+        },
+        "historical_v1": {
+          "both_gain_rate": 0.015,
+          "either_gain_rate": 0.1875,
+          "false_both_gain_rate": 0.015,
+          "familywise_false_gain_rate": 0.1875
+        }
+      },
+      "documents_per_domain": 32,
+      "intervals_v1": {
+        "both_estimated_and_covered_rate": 0.7125,
+        "domain_coverage_when_estimated": 0.845,
+        "domain_unestimated_rate": 0.0,
+        "either_unestimated_rate": 0.0,
+        "joint_coverage_when_both_estimated": 0.7125
+      },
+      "intervals_v2": {
+        "both_estimated_and_covered_rate": 1.0,
+        "domain_coverage_when_estimated": 1.0,
+        "domain_unestimated_rate": 0.0,
+        "either_unestimated_rate": 0.0,
+        "joint_coverage_when_both_estimated": 1.0
+      },
+      "population": "rare_large_loss",
+      "population_mean": 0.0
+    },
+    {
+      "claims": {
+        "current_v1": {
+          "both_gain_rate": 0.0,
+          "either_gain_rate": 0.0,
+          "false_both_gain_rate": 0.0,
+          "familywise_false_gain_rate": 0.0
+        },
+        "current_v2": {
+          "both_gain_rate": 0.0,
+          "either_gain_rate": 0.0,
+          "false_both_gain_rate": 0.0,
+          "familywise_false_gain_rate": 0.0
+        },
+        "historical_v1": {
+          "both_gain_rate": 0.0025,
+          "either_gain_rate": 0.0775,
+          "false_both_gain_rate": 0.0025,
+          "familywise_false_gain_rate": 0.0775
+        }
+      },
+      "documents_per_domain": 64,
+      "intervals_v1": {
+        "both_estimated_and_covered_rate": 0.805,
+        "domain_coverage_when_estimated": 0.89875,
+        "domain_unestimated_rate": 0.0,
+        "either_unestimated_rate": 0.0,
+        "joint_coverage_when_both_estimated": 0.805
+      },
+      "intervals_v2": {
+        "both_estimated_and_covered_rate": 1.0,
+        "domain_coverage_when_estimated": 1.0,
+        "domain_unestimated_rate": 0.0,
+        "either_unestimated_rate": 0.0,
+        "joint_coverage_when_both_estimated": 1.0
+      },
+      "population": "rare_large_loss",
+      "population_mean": 0.0
+    },
+    {
+      "claims": {
+        "current_v1": {
+          "both_gain_rate": 0.0,
+          "either_gain_rate": 0.0,
+          "false_both_gain_rate": null,
+          "familywise_false_gain_rate": null
+        },
+        "current_v2": {
+          "both_gain_rate": 0.0,
+          "either_gain_rate": 0.0,
+          "false_both_gain_rate": null,
+          "familywise_false_gain_rate": null
+        },
+        "historical_v1": {
+          "both_gain_rate": 0.985,
+          "either_gain_rate": 1.0,
+          "false_both_gain_rate": null,
+          "familywise_false_gain_rate": null
+        }
+      },
+      "documents_per_domain": 8,
+      "intervals_v1": {
+        "both_estimated_and_covered_rate": 0.89,
+        "domain_coverage_when_estimated": 0.948363,
+        "domain_unestimated_rate": 0.0075,
+        "either_unestimated_rate": 0.015,
+        "joint_coverage_when_both_estimated": 0.903553
+      },
+      "intervals_v2": {
+        "both_estimated_and_covered_rate": 0.985,
+        "domain_coverage_when_estimated": 1.0,
+        "domain_unestimated_rate": 0.0075,
+        "either_unestimated_rate": 0.015,
+        "joint_coverage_when_both_estimated": 1.0
+      },
+      "population": "positive_control",
+      "population_mean": 0.5
+    },
+    {
+      "claims": {
+        "current_v1": {
+          "both_gain_rate": 0.0,
+          "either_gain_rate": 0.0,
+          "false_both_gain_rate": null,
+          "familywise_false_gain_rate": null
+        },
+        "current_v2": {
+          "both_gain_rate": 0.0,
+          "either_gain_rate": 0.0025,
+          "false_both_gain_rate": null,
+          "familywise_false_gain_rate": null
+        },
+        "historical_v1": {
+          "both_gain_rate": 1.0,
+          "either_gain_rate": 1.0,
+          "false_both_gain_rate": null,
+          "familywise_false_gain_rate": null
+        }
+      },
+      "documents_per_domain": 32,
+      "intervals_v1": {
+        "both_estimated_and_covered_rate": 0.9225,
+        "domain_coverage_when_estimated": 0.96125,
+        "domain_unestimated_rate": 0.0,
+        "either_unestimated_rate": 0.0,
+        "joint_coverage_when_both_estimated": 0.9225
+      },
+      "intervals_v2": {
+        "both_estimated_and_covered_rate": 1.0,
+        "domain_coverage_when_estimated": 1.0,
+        "domain_unestimated_rate": 0.0,
+        "either_unestimated_rate": 0.0,
+        "joint_coverage_when_both_estimated": 1.0
+      },
+      "population": "positive_control",
+      "population_mean": 0.5
+    },
+    {
+      "claims": {
+        "current_v1": {
+          "both_gain_rate": 0.0,
+          "either_gain_rate": 0.0,
+          "false_both_gain_rate": null,
+          "familywise_false_gain_rate": null
+        },
+        "current_v2": {
+          "both_gain_rate": 1.0,
+          "either_gain_rate": 1.0,
+          "false_both_gain_rate": null,
+          "familywise_false_gain_rate": null
+        },
+        "historical_v1": {
+          "both_gain_rate": 1.0,
+          "either_gain_rate": 1.0,
+          "false_both_gain_rate": null,
+          "familywise_false_gain_rate": null
+        }
+      },
+      "documents_per_domain": 64,
+      "intervals_v1": {
+        "both_estimated_and_covered_rate": 0.945,
+        "domain_coverage_when_estimated": 0.97125,
+        "domain_unestimated_rate": 0.0,
+        "either_unestimated_rate": 0.0,
+        "joint_coverage_when_both_estimated": 0.945
+      },
+      "intervals_v2": {
+        "both_estimated_and_covered_rate": 1.0,
+        "domain_coverage_when_estimated": 1.0,
+        "domain_unestimated_rate": 0.0,
+        "either_unestimated_rate": 0.0,
+        "joint_coverage_when_both_estimated": 1.0
+      },
+      "population": "positive_control",
+      "population_mean": 0.5
+    }
+  ],
+  "trials_per_cell": 400
+}

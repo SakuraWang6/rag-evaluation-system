@@ -20,4 +20,4 @@ playwright-report/
 test-results/
 .workspace/
 platform-home/
-
+control-plane/target/

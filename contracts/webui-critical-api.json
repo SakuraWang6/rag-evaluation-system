@@ -27,13 +27,21 @@
       "client": {"method": "analyzeAuthoringDocument", "args": ["dataset-1"], "path": "/authoring/datasets/dataset-1/analyze"}
     },
     {
+      "id": "formal-release-plan",
+      "method": "GET",
+      "server_path": "/api/v1/authoring/datasets/{authoring_dataset_id}/publication-plan",
+      "success_status": "200",
+      "response_type": "object",
+      "client": {"method": "authoringPublicationPlan", "args": ["dataset-1"], "path": "/authoring/datasets/dataset-1/publication-plan"}
+    },
+    {
       "id": "formal-release-publish",
       "method": "POST",
       "server_path": "/api/v1/authoring/datasets/{authoring_dataset_id}/formal-releases",
       "success_status": "201",
       "request_schema": "AuthoringFormalReleaseRequest",
       "response_type": "object",
-      "client": {"method": "publishAuthoringFormalRelease", "args": ["dataset-1", "Fixture", "1.0.0", "contract-test"], "path": "/authoring/datasets/dataset-1/formal-releases"}
+      "client": {"method": "publishAuthoringFormalRelease", "args": ["dataset-1", {"display_name": "Fixture", "release_version": "1.0.0", "actor": "contract-test", "case_ids": ["case-1"], "selection_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}], "path": "/authoring/datasets/dataset-1/formal-releases"}
     },
     {
       "id": "formal-release-list",
@@ -105,7 +113,7 @@
       "method": "POST",
       "server_path": "/api/v1/product/evaluation-drafts",
       "success_status": "200",
-      "request_schema": "EvaluationDraft",
+      "request_schema": "NativeEvaluationDraftRequest",
       "response_type": "object",
       "client": {"method": "saveEvaluationDraft", "args": [{"draft_id": "draft-1"}], "path": "/product/evaluation-drafts"}
     },
@@ -124,23 +132,39 @@
       "success_status": "200",
       "request_schema": "EvaluationFinalizeRequest",
       "response_type": "object",
-      "client": {"method": "finalizeEvaluationDraft", "args": ["draft-1"], "path": "/product/evaluation-drafts/draft-1/finalize"}
-    },
-    {
-      "id": "run-queue",
-      "method": "POST",
-      "server_path": "/api/v1/experiments/{experiment_id}/runs",
-      "success_status": "200",
-      "response_type": "object",
-      "client": {"method": "queueRun", "args": ["experiment-1"], "path": "/experiments/experiment-1/runs"}
+      "client": {"method": "finalizeEvaluationDraft", "args": ["draft-1", "sha256:1111111111111111111111111111111111111111111111111111111111111111", false], "path": "/product/evaluation-drafts/draft-1/finalize"}
     },
     {
       "id": "job-list",
       "method": "GET",
       "server_path": "/api/v1/jobs",
       "success_status": "200",
-      "response_type": "array",
+      "response_type": "object",
       "client": {"method": "jobs", "args": [], "path": "/jobs"}
+    },
+    {
+      "id": "active-jobs",
+      "method": "GET",
+      "server_path": "/api/v1/jobs/active",
+      "success_status": "200",
+      "response_type": "array",
+      "client": {"method": "activeJobs", "args": [], "path": "/jobs/active"}
+    },
+    {
+      "id": "job-detail",
+      "method": "GET",
+      "server_path": "/api/v1/jobs/{job_id}",
+      "success_status": "200",
+      "response_type": "object",
+      "client": {"method": "job", "args": ["job-1"], "path": "/jobs/job-1"}
+    },
+    {
+      "id": "run-list",
+      "method": "GET",
+      "server_path": "/api/v1/runs",
+      "success_status": "200",
+      "response_type": "object",
+      "client": {"method": "runs", "args": [], "path": "/runs"}
     },
     {
       "id": "run-summary",
@@ -155,7 +179,7 @@
       "method": "GET",
       "server_path": "/api/v1/runs/{run_id}/cases",
       "success_status": "200",
-      "response_type": "array",
+      "response_type": "object",
       "client": {"method": "cases", "args": ["run-1"], "path": "/runs/run-1/cases"}
     },
     {
@@ -166,5 +190,27 @@
       "response_type": "object",
       "client": {"method": "verify", "args": ["run-1"], "path": "/runs/run-1/artifacts/verify"}
     }
+  ],
+  "managed_operations": [
+    {"id": "session", "method": "GET", "server_path": "/api/v1/session", "success_status": "200", "response_type": "application/json"},
+    {"id": "jobs", "method": "GET", "server_path": "/api/v1/jobs", "query": ["cursor"],"success_status": "200", "response_type": "application/json"},
+    {"id": "studies", "method": "GET", "server_path": "/api/v1/studies", "success_status": "200", "response_type": "application/json"},
+    {"id": "run", "method": "GET", "server_path": "/api/v1/runs/{runId}/progress", "success_status": "200", "response_type": "application/json"},
+    {"id": "runEvents", "method": "GET", "server_path": "/api/v1/runs/{runId}/events", "query": ["after"],"success_status": "200", "response_type": "text/event-stream"},
+    {"id": "study", "method": "GET", "server_path": "/api/v1/studies/{id}", "success_status": "200", "response_type": "application/json"},
+    {"id": "preview", "method": "GET", "server_path": "/api/v1/studies/{id}/preview", "success_status": "200", "response_type": "application/json"},
+    {"id": "studyEvents", "method": "GET", "server_path": "/api/v1/studies/{id}/events", "query": ["after"],"success_status": "200", "response_type": "text/event-stream"},
+    {"id": "disclosures", "method": "GET", "server_path": "/api/v1/disclosures", "query": ["study_id"], "recipient_header": "If-Disclosure-Recipient", "success_status": "200", "response_type": "application/json"},
+    {"id": "report", "method": "GET", "server_path": "/api/v1/studies/{id}/report", "query": ["disclosure_id", "report_digest"],"success_status": "200", "response_type": "application/json"},
+    {"id": "inspect", "method": "GET", "server_path": "/api/v1/runs/{run}/cases/{caseId}", "query": ["disclosure_id", "report_digest", "repetition"],"success_status": "200", "response_type": "application/json"},
+    {"id": "history", "method": "GET", "server_path": "/api/v1/registration-history", "success_status": "200", "response_type": "application/json"},
+    {"id": "registration", "method": "GET", "server_path": "/api/v1/registrations/{id}", "success_status": "200", "response_type": "application/json"},
+    {"id": "audit", "method": "GET", "server_path": "/api/v1/audit-logs", "query": ["registration_id", "after"],"success_status": "200", "response_type": "application/json"},
+    {"id": "versions", "method": "GET", "server_path": "/api/v1/registrations/{id}/reports", "success_status": "200", "response_type": "application/json"},
+    {"id": "approve", "method": "POST", "server_path": "/api/v1/grants", "success_status": "200", "response_type": "application/json"},
+    {"id": "reject", "method": "POST", "server_path": "/api/v1/registrations/{id}/reject", "success_status": "200", "response_type": "application/json"},
+    {"id": "freeze", "method": "POST", "server_path": "/api/v1/reports", "success_status": "201", "response_type": "application/json"},
+    {"id": "disclose", "method": "POST", "server_path": "/api/v1/disclosures", "success_status": "201", "response_type": "application/json"},
+    {"id": "revoke", "method": "POST", "server_path": "/api/v1/disclosures/{id}/revoke", "success_status": "200", "response_type": "application/json"}
   ]
 }

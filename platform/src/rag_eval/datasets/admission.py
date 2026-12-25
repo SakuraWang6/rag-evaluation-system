@@ -19,6 +19,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from rag_eval.authoring.disclosure import disclosed_answers
 from rag_eval.authoring.ledger import (
     CaseRevision,
     EvidenceRole,
@@ -34,10 +35,10 @@ from rag_eval.datasets.portfolio import (
     PortfolioUsage,
 )
 from rag_eval.storage.atomic import atomic_write_json
-from rag_eval.storage.runs import safe_id
+from rag_eval.storage.ids import safe_id
 
 
-DATA_GENERATION_POLICY_VERSION = "benchmark-data-generation-policy/1.0"
+DATA_GENERATION_POLICY_VERSION = "benchmark-data-generation-policy/1.1"
 ADMISSION_REPORT_SCHEMA_VERSION = "benchmark-admission-report/1.0"
 CALIBRATION_PROCESS_VERSION = "benchmark-calibration-reference-process/1.0"
 
@@ -857,14 +858,15 @@ class BenchmarkAdmissionService:
     def _answer_leakage(case: CaseRevision, gold: GoldRevision) -> PolicyFinding:
         if gold.payload.answer.kind == "abstain":
             return _finding("case.answer_leakage", PolicySeverity.INFO, PolicyResult.NOT_APPLICABLE, "abstention Gold has no canonical answer string")
-        answer = gold.payload.answer.canonical
-        candidates = answer if isinstance(answer, tuple) else (answer,)
-        question = re.sub(r"\s+", "", case.draft.question).casefold()
-        leaked = any(
-            isinstance(item, str) and len(re.sub(r"\s+", "", item)) >= 3 and re.sub(r"\s+", "", item).casefold() in question
-            for item in candidates
+        answer = gold.payload.answer
+        leaked = disclosed_answers(case.draft.question, answer.canonical, answer.accepted_values, answer.unit)
+        return _finding(
+            "case.answer_leakage", PolicySeverity.ERROR,
+            PolicyResult.FAIL if leaked else PolicyResult.PASS,
+            "question contains a Gold answer or an accepted alias"
+            if leaked else "no direct answer or alias in the question",
+            (case.case_revision_id,),
         )
-        return _finding("case.answer_leakage", PolicySeverity.ERROR, PolicyResult.FAIL if leaked else PolicyResult.PASS, "question has no direct canonical-answer leak" if not leaked else "question contains a canonical Gold answer", (case.case_revision_id,))
 
     @staticmethod
     def _question_similarity(slot: PortfolioSlot, comparisons: tuple[QuestionSimilarityAssessment, ...]) -> PolicyFinding:

@@ -1,0 +1,92 @@
+{
+  "profile_id": "rag-anything",
+  "display_name": "RAG-Anything",
+  "system_id": "rag-anything",
+  "adapter_id": "rag-anything",
+  "adapter_factory": "rag_eval_rag_anything_adapter.adapter:create_worker_definition",
+  "default_logical_endpoint": "ollama.local",
+  "docker_image": "rag-eval-adapter-rag-anything:0.1.0",
+  "query_modes": [
+    "naive",
+    "mix"
+  ],
+  "query_timeout_min_seconds": null,
+  "model_binding": "shared_ollama",
+  "retrieval_supported": true,
+  "offline_bindings": [],
+  "managed_credential_keys": [],
+  "versions": [
+    {
+      "profile_version": "1.0.0",
+      "defaults": {
+        "adapter_config": {
+          "parser": "mineru",
+          "parse_method": "txt",
+          "query_mode": "mix",
+          "chunk_top_k": 20,
+          "max_context_tokens": 12000,
+          "model": {
+            "binding": "ollama",
+            "llm_model": "qwen3:4b-instruct",
+            "embedding_model": "bge-m3:latest"
+          },
+          "generation": {}
+        },
+        "query_config": {
+          "generate_answer": true,
+          "retrieval_candidate_k": 20,
+          "final_context_k": 5,
+          "max_context_tokens": 12000,
+          "generation_options": {}
+        },
+        "metric_config": {
+          "k_values": [
+            1,
+            3,
+            5
+          ]
+        }
+      }
+    },
+    {
+      "profile_version": "1.0.1",
+      "defaults": {
+        "adapter_config": {
+          "parser": "mineru",
+          "parse_method": "txt",
+          "query_mode": "naive",
+          "chunking": {
+            "chunk_token_size": 120,
+            "chunk_overlap_token_size": 20
+          },
+          "top_k": 3,
+          "chunk_top_k": 1,
+          "max_context_tokens": 2000,
+          "enable_image_processing": false,
+          "enable_table_processing": false,
+          "enable_equation_processing": false,
+          "model": {
+            "binding": "ollama",
+            "llm_model": "qwen3:4b-instruct",
+            "embedding_model": "bge-m3:latest"
+          },
+          "generation": {}
+        },
+        "query_config": {
+          "generate_answer": true,
+          "retrieval_candidate_k": 3,
+          "final_context_k": 1,
+          "max_context_tokens": 2000,
+          "generation_options": {}
+        },
+        "metric_config": {
+          "k_values": [
+            1,
+            3,
+            5
+          ]
+        }
+      }
+    }
+  ]
+}

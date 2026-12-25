@@ -1,0 +1,67 @@
+spring:
+  application:
+    name: control-plane
+  threads:
+    virtual:
+      enabled: true
+  datasource:
+    url: ${JDBC_URL:jdbc:postgresql://localhost:5432/rag_eval}
+    username: ${DB_USER:rag_eval}
+    password: ${DB_PASSWORD:}
+    hikari:
+      connection-timeout: 2500
+  data:
+    redis:
+      connect-timeout: 1s
+      timeout: 1s
+  jackson:
+    parser:
+      strict-duplicate-detection: true
+    deserialization:
+      fail-on-trailing-tokens: true
+      use-big-decimal-for-floats: true
+
+jobs:
+  metrics-secret: ${JOBS_METRICS_SECRET:}
+  governance-enabled: ${JOBS_GOVERNANCE_ENABLED:false}
+  diagnostics-enabled: ${JOBS_DIAGNOSTICS_ENABLED:false}
+  dispatch-enabled: ${JOBS_DISPATCH_ENABLED:false}
+  python-url: ${JOBS_PYTHON_URL:http://127.0.0.1:8765}
+  proxy-secret: ${JOBS_PROXY_SECRET:}
+  hmac-secret: ${JOBS_HMAC_SECRET:}
+  max-active: ${JOBS_MAX_ACTIVE:2}
+  max-cases: ${JOBS_MAX_CASES:16}
+  poll-ms: ${JOBS_POLL_MS:1000}
+  lease-seconds: ${JOBS_LEASE_SECONDS:90}
+
+gateway:
+  hmac-secret: ${GATEWAY_HMAC_SECRET:}
+  connect-timeout: 2s
+  read-timeout: 30s
+  call-timeout: 45s
+  max-attempts: 3
+  initial-backoff: 100ms
+  max-backoff: 2s
+  cache-ttl: 5m
+
+resilience4j:
+  circuitbreaker:
+    configs:
+      default:
+        sliding-window-size: 10
+        minimum-number-of-calls: 5
+        failure-rate-threshold: 50
+        wait-duration-in-open-state: 30s
+        automatic-transition-from-open-to-half-open-enabled: true
+        permitted-number-of-calls-in-half-open-state: 2
+
+# Expose only explicitly registered, bounded operational series.
+management:
+  metrics:
+    enable:
+      all: false
+      rag: true
+
+logging:
+  pattern:
+    correlation: "[%X{trace_id:-}] "

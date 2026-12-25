@@ -2,30 +2,74 @@
 
 Run artifacts are research records and therefore immutable.  A reviewer (or a
 configured semantic-review assistant) writes a separate, revisioned decision
-stream here; the read model can then present a final product verdict without
-rewriting the original CaseResult.
+stream here.  Every overlay is bound to the exact Artifact 2.0 case digest and
+never rewrites the persisted evaluation case.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
-import threading
+import logging
 from datetime import UTC, datetime
 from enum import StrEnum
+from math import isfinite
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Generic, TypedDict, TypeVar
+from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from rag_eval.contracts.dataset import GoldAnswerKind
-from rag_eval.contracts.run import CaseResult, MetricStatus
-from rag_eval.evaluation.answers import AnswerVerdict, score_answer
-from rag_eval.storage.atomic import atomic_write_json
-from rag_eval.storage.runs import safe_id
+from rag_eval._review_batches import (
+    ModelResponseError,
+    ReviewBatchStore,
+    ReviewConflict,
+    SemanticReviewCoordinator,
+    SemanticReviewError,
+    SemanticReviewRunState,
+    SemanticReviewRunStatus,
+    review_lock,
+)
+from rag_eval.contracts.benchmark import BenchmarkAnswerKindV2
+from rag_eval.evaluation.unified.answer_observation import has_visible_text
+from rag_eval.review_policy import (
+    SupportUnavailable,
+    can_review_answer,
+    support_summary,
+    support_unavailable_reason,
+)
+from rag_eval.runs.models import ArtifactAnswerStatus, RunArtifactCaseV2
+from rag_eval.storage.atomic import atomic_write_bytes, atomic_write_json
+from rag_eval.storage.ids import safe_id
 
 if TYPE_CHECKING:
+    from rag_eval.authoring.providers import StructuredProposalProvider
     from rag_eval.llm import LLMConfigurationService
+
+
+__all__ = [
+    "ANSWER_SUPPORT_REVIEWER_DIGEST",
+    "AnswerSupportReviewDecision",
+    "AnswerSupportReviewRecord",
+    "AnswerSupportReviewStore",
+    "AnswerSupportVerdict",
+    "CaseReviewDecision",
+    "CaseReviewRecord",
+    "CaseReviewSource",
+    "CaseReviewStore",
+    "CaseReviewVerdict",
+    "ReviewConflict",
+    "SemanticAnswerReviewer",
+    "SemanticAnswerSupportReviewer",
+    "SemanticReviewCoordinator",
+    "SemanticReviewError",
+    "SemanticReviewRunState",
+    "SemanticReviewRunStatus",
+    "answer_support_reviewer_digest",
+    "can_review_answer",
+    "case_review_overlay_api_view",
+    "run_review_summary_api_view",
+]
 
 
 class ReviewModel(BaseModel):
@@ -41,18 +85,6 @@ class CaseReviewVerdict(StrEnum):
 class CaseReviewSource(StrEnum):
     HUMAN = "human"
     LLM = "llm"
-
-
-class SemanticReviewRunState(StrEnum):
-    """Lifecycle of a non-blocking post-run semantic review pass."""
-
-    NOT_STARTED = "not_started"
-    NOT_CONFIGURED = "not_configured"
-    QUEUED = "queued"
-    RUNNING = "running"
-    COMPLETED = "completed"
-    COMPLETED_WITH_ERRORS = "completed_with_errors"
-    SKIPPED = "skipped"
 
 
 class CaseReviewDecision(ReviewModel):
@@ -73,6 +105,7 @@ class CaseReviewRecord(ReviewModel):
     run_id: str = Field(min_length=1)
     case_id: str = Field(min_length=1)
     repetition: int = Field(ge=1)
+    artifact_case_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
     decisions: list[CaseReviewDecision] = Field(default_factory=list)
 
     @property
@@ -103,6 +136,7 @@ class CaseReviewRecord(ReviewModel):
             "run_id": self.run_id,
             "case_id": self.case_id,
             "repetition": self.repetition,
+            "artifact_case_digest": self.artifact_case_digest,
             "latest": latest.model_dump(mode="json") if latest is not None else None,
             "history": [item.model_dump(mode="json") for item in self.decisions],
         }
@@ -111,9 +145,8 @@ class CaseReviewRecord(ReviewModel):
 class AnswerSupportVerdict(StrEnum):
     """Whether the generated answer is supported by its final RAG context.
 
-    This is deliberately not an answer-correctness verdict.  A response can
-    be supported by an incomplete context and still be incorrect relative to
-    Gold, or it can be correct while relying on unavailable context.
+    The captured context can lack Gold evidence even when its observation is
+    complete. A correct answer can equally be unsupported by that context.
     """
 
     SUPPORTED = "supported"
@@ -139,6 +172,7 @@ class AnswerSupportReviewRecord(ReviewModel):
     run_id: str = Field(min_length=1)
     case_id: str = Field(min_length=1)
     repetition: int = Field(ge=1)
+    artifact_case_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
     decisions: list[AnswerSupportReviewDecision] = Field(default_factory=list)
 
     @property
@@ -163,134 +197,68 @@ class AnswerSupportReviewRecord(ReviewModel):
             "run_id": self.run_id,
             "case_id": self.case_id,
             "repetition": self.repetition,
+            "artifact_case_digest": self.artifact_case_digest,
             "latest": latest.model_dump(mode="json") if latest is not None else None,
             "history": [item.model_dump(mode="json") for item in self.decisions],
         }
 
 
-class SemanticReviewRunStatus(ReviewModel):
-    """Small, durable progress view separate from immutable Run artifacts."""
-
-    schema_version: int = 1
-    run_id: str = Field(min_length=1)
-    state: SemanticReviewRunState = SemanticReviewRunState.NOT_STARTED
-    candidate_count: int = Field(default=0, ge=0)
-    processed_count: int = Field(default=0, ge=0)
-    adjudicated_count: int = Field(default=0, ge=0)
-    needs_human_count: int = Field(default=0, ge=0)
-    error_count: int = Field(default=0, ge=0)
-    detail: str | None = Field(default=None, max_length=1200)
-    started_at: datetime | None = None
-    completed_at: datetime | None = None
-
-    def api_view(self) -> dict[str, object]:
-        return self.model_dump(mode="json")
+_Record = TypeVar("_Record", CaseReviewRecord, AnswerSupportReviewRecord)
+_Verdict = TypeVar("_Verdict", CaseReviewVerdict, AnswerSupportVerdict)
 
 
-class CaseReviewStore:
-    """Small append-only review ledger separate from immutable run files."""
+class _ReviewStore(ReviewBatchStore, Generic[_Record, _Verdict]):
+    """One revision stream per axis, run, case and repetition."""
+
+    record_type: type[_Record]
+    decision_type: type[CaseReviewDecision | AnswerSupportReviewDecision]
+    human_label: str
 
     def __init__(self, root: Path) -> None:
         self.root = root
         self.root.mkdir(parents=True, exist_ok=True)
 
-    def get(self, run_id: str, case_id: str, repetition: int) -> CaseReviewRecord:
-        path = self._path(run_id, case_id, repetition)
-        if not path.is_file():
-            return CaseReviewRecord(run_id=run_id, case_id=case_id, repetition=repetition)
-        return CaseReviewRecord.model_validate_json(path.read_text(encoding="utf-8"))
+    def ledger_revision(self, run_id: str) -> tuple[int | None, str | None]:
+        """Cheap change hint for every repetition, never a source of decisions."""
+        directory = self.root / safe_id(run_id)
+        try:
+            changed = directory.stat().st_mtime_ns
+        except FileNotFoundError:
+            return None, None
+        try:
+            with (directory / ".revision").open("rb") as stream:
+                return changed, stream.read(16).hex()
+        except FileNotFoundError:
+            return changed, None
 
-    def append(
+    def get(
         self,
-        *,
         run_id: str,
         case_id: str,
         repetition: int,
-        verdict: CaseReviewVerdict,
-        source: CaseReviewSource,
-        reviewer: str,
-        note: str = "",
-        model: str | None = None,
-        prompt_digest: str | None = None,
-    ) -> CaseReviewRecord:
-        record = self.get(run_id, case_id, repetition)
-        if source == CaseReviewSource.LLM and record.latest_human is not None:
-            raise ValueError(
-                "a human adjudication already exists; automated review cannot replace it"
-            )
-        decision = CaseReviewDecision(
-            revision=len(record.decisions) + 1,
-            verdict=verdict,
-            source=source,
-            reviewer=reviewer.strip() or "local-reviewer",
-            note=note.strip(),
-            created_at=datetime.now(UTC),
-            model=model,
-            prompt_digest=prompt_digest,
-        )
-        updated = record.model_copy(update={"decisions": [*record.decisions, decision]})
-        atomic_write_json(self._path(run_id, case_id, repetition), updated.model_dump(mode="json"))
-        return updated
-
-    def review_run_status(self, run_id: str) -> SemanticReviewRunStatus:
-        path = self._review_run_path(run_id)
-        if not path.is_file():
-            return SemanticReviewRunStatus(run_id=run_id)
-        return SemanticReviewRunStatus.model_validate_json(path.read_text(encoding="utf-8"))
-
-    def save_review_run_status(
-        self, status: SemanticReviewRunStatus
-    ) -> SemanticReviewRunStatus:
-        atomic_write_json(
-            self._review_run_path(status.run_id), status.model_dump(mode="json")
-        )
-        return status
-
-    def review_run_statuses(self) -> list[SemanticReviewRunStatus]:
-        root = self.root / "_runs"
-        if not root.is_dir():
-            return []
-        values: list[SemanticReviewRunStatus] = []
-        for path in sorted(root.glob("*.json")):
-            try:
-                values.append(
-                    SemanticReviewRunStatus.model_validate_json(
-                        path.read_text(encoding="utf-8")
-                    )
-                )
-            except (OSError, ValueError):
-                # A malformed product-side progress file cannot invalidate a
-                # completed immutable evaluation Run.
-                continue
-        return values
-
-    def _path(self, run_id: str, case_id: str, repetition: int) -> Path:
-        return (
-            self.root
-            / safe_id(run_id)
-            / f"rep-{repetition:04d}-{safe_id(case_id)}.json"
-        )
-
-    def _review_run_path(self, run_id: str) -> Path:
-        return self.root / "_runs" / f"{safe_id(run_id)}.json"
-
-
-class AnswerSupportReviewStore:
-    """Append-only support-review ledger kept apart from answer correctness."""
-
-    def __init__(self, root: Path) -> None:
-        self.root = root
-        self.root.mkdir(parents=True, exist_ok=True)
-
-    def get(self, run_id: str, case_id: str, repetition: int) -> AnswerSupportReviewRecord:
+        *,
+        artifact_case_digest: str,
+    ) -> _Record:
         path = self._path(run_id, case_id, repetition)
-        if not path.is_file():
-            return AnswerSupportReviewRecord(
+        try:
+            content = path.read_bytes()
+        except FileNotFoundError:
+            return self.record_type(
                 run_id=run_id,
                 case_id=case_id,
                 repetition=repetition,
+                artifact_case_digest=artifact_case_digest,
             )
-        return AnswerSupportReviewRecord.model_validate_json(path.read_text(encoding="utf-8"))
+        record = self.record_type.model_validate_json(content)
+        if (
+            record.artifact_case_digest != artifact_case_digest
+            or (record.run_id, record.case_id, record.repetition)
+            != (run_id, case_id, repetition)
+        ):
+            raise ReviewConflict("review overlay is bound to another Artifact case")
+        if any(item.revision != i for i, item in enumerate(record.decisions, 1)):
+            raise ReviewConflict("invalid review history")
+        return record
 
     def append(
         self,
@@ -298,75 +266,276 @@ class AnswerSupportReviewStore:
         run_id: str,
         case_id: str,
         repetition: int,
-        verdict: AnswerSupportVerdict,
+        artifact_case_digest: str,
+        verdict: _Verdict,
         source: CaseReviewSource,
         reviewer: str,
         note: str = "",
         model: str | None = None,
         prompt_digest: str | None = None,
-    ) -> AnswerSupportReviewRecord:
-        record = self.get(run_id, case_id, repetition)
-        if source == CaseReviewSource.LLM and record.latest_human is not None:
-            raise ValueError(
-                "a human support adjudication already exists; automated review cannot replace it"
+    ) -> _Record:
+        path = self._path(run_id, case_id, repetition)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Provider calls happen before this short cross-process critical section.
+        with review_lock(path):
+            record = self.get(
+                run_id, case_id, repetition, artifact_case_digest=artifact_case_digest
             )
-        decision = AnswerSupportReviewDecision(
-            revision=len(record.decisions) + 1,
-            verdict=verdict,
-            source=source,
-            reviewer=reviewer.strip() or "local-reviewer",
-            note=note.strip(),
-            created_at=datetime.now(UTC),
-            model=model,
-            prompt_digest=prompt_digest,
-        )
-        updated = record.model_copy(update={"decisions": [*record.decisions, decision]})
-        atomic_write_json(self._path(run_id, case_id, repetition), updated.model_dump(mode="json"))
-        return updated
-
-    def review_run_status(self, run_id: str) -> SemanticReviewRunStatus:
-        path = self._review_run_path(run_id)
-        if not path.is_file():
-            return SemanticReviewRunStatus(run_id=run_id)
-        return SemanticReviewRunStatus.model_validate_json(path.read_text(encoding="utf-8"))
-
-    def save_review_run_status(
-        self, status: SemanticReviewRunStatus
-    ) -> SemanticReviewRunStatus:
-        atomic_write_json(
-            self._review_run_path(status.run_id), status.model_dump(mode="json")
-        )
-        return status
-
-    def review_run_statuses(self) -> list[SemanticReviewRunStatus]:
-        root = self.root / "_runs"
-        if not root.is_dir():
-            return []
-        values: list[SemanticReviewRunStatus] = []
-        for path in sorted(root.glob("*.json")):
-            try:
-                values.append(
-                    SemanticReviewRunStatus.model_validate_json(
-                        path.read_text(encoding="utf-8")
+            if source == CaseReviewSource.LLM:
+                if record.latest_human is not None:
+                    raise ReviewConflict(
+                        f"a human {self.human_label} already exists"
                     )
-                )
-            except (OSError, ValueError):
-                continue
-        return values
+                if record.latest is not None:
+                    # Two proposals may have been computed concurrently.
+                    return record
+            decision = self.decision_type(
+                revision=len(record.decisions) + 1,
+                verdict=verdict,
+                source=source,
+                reviewer=reviewer.strip() or "local-reviewer",
+                note=note.strip(),
+                created_at=datetime.now(UTC),
+                model=model,
+                prompt_digest=prompt_digest,
+            )
+            updated = record.model_copy(update={"decisions": [*record.decisions, decision]})
+            atomic_write_json(path, updated.model_dump(mode="json"))
+            # Directory timestamps alone can coincide on fast writes. Each
+            # publisher replaces a tiny hint without locking other repetitions.
+            try:
+                atomic_write_bytes(path.parent / ".revision", uuid4().bytes)
+            except OSError:
+                # The decision is durable. Keep the timestamp as a fallback.
+                logging.getLogger(__name__).warning("review progress hint unavailable")
+            return updated
 
-    def _path(self, run_id: str, case_id: str, repetition: int) -> Path:
-        return (
-            self.root
-            / safe_id(run_id)
-            / f"rep-{repetition:04d}-{safe_id(case_id)}.json"
+
+class CaseReviewStore(_ReviewStore[CaseReviewRecord, CaseReviewVerdict]):
+    """Small append-only review ledger separate from immutable run files."""
+
+    record_type = CaseReviewRecord
+    decision_type = CaseReviewDecision
+    human_label = "adjudication"
+
+
+class AnswerSupportReviewStore(_ReviewStore[AnswerSupportReviewRecord, AnswerSupportVerdict]):
+    """Append-only support-review ledger kept apart from answer correctness."""
+
+    record_type = AnswerSupportReviewRecord
+    decision_type = AnswerSupportReviewDecision
+    human_label = "support adjudication"
+
+
+def _can_request_semantic_review(case: RunArtifactCaseV2, *, support: bool) -> bool:
+    """Share model eligibility between the batch queue and the review UI."""
+    if support:
+        return support_unavailable_reason(case) is None
+    if not can_review_answer(case):
+        return False
+    return (
+        case.gold_answer.kind in {BenchmarkAnswerKindV2.TEXT, BenchmarkAnswerKindV2.FORMULA}
+        and case.answer_judgment.status == ArtifactAnswerStatus.NEEDS_REVIEW
+    )
+
+
+class _Outcome(TypedDict):
+    reviewable: bool
+    unavailable_reason: SupportUnavailable | None
+    semantic_reviewable: bool
+    effective_verdict: str
+    effective_source: str
+    review_revision: int | None
+
+
+def _outcome(
+    case: RunArtifactCaseV2,
+    record: CaseReviewRecord | AnswerSupportReviewRecord,
+) -> _Outcome:
+    correctness = isinstance(record, CaseReviewRecord)
+    reason: SupportUnavailable | None
+    if correctness:
+        reason = None if can_review_answer(case) else "answer_unavailable"
+    else:
+        reason = support_unavailable_reason(case)
+    reviewable = reason is None
+    decision = (record.latest_human or record.latest) if reviewable else None
+    if decision:
+        return _Outcome(
+            reviewable=True,
+            unavailable_reason=None,
+            semantic_reviewable=False,
+            effective_verdict=decision.verdict.value,
+            effective_source=decision.source.value,
+            review_revision=decision.revision,
         )
+    verdict = "not_reviewed"
+    if correctness:
+        verdict = (
+            case.answer_judgment.value or case.answer_judgment.status.value
+            if reviewable else "unavailable"
+        )
+    return _Outcome(
+        reviewable=reviewable,
+        unavailable_reason=reason,
+        semantic_reviewable=reviewable and (
+            not correctness or _can_request_semantic_review(case, support=False)
+        ),
+        effective_verdict=verdict,
+        effective_source="rule" if correctness else "none",
+        review_revision=None,
+    )
 
-    def _review_run_path(self, run_id: str) -> Path:
-        return self.root / "_runs" / f"{safe_id(run_id)}.json"
+
+def case_review_overlay_api_view(
+    *,
+    run_id: str,
+    case: RunArtifactCaseV2,
+    case_reviews: CaseReviewStore,
+    answer_support_reviews: AnswerSupportReviewStore,
+) -> dict[str, object]:
+    """Project mutable review ledgers beside one immutable Artifact Case.
+
+    The digest-bound stores remain the authority for post-run decisions.  This
+    function only reads them and deliberately keeps the overlay outside the
+    Artifact presentation contract, so retrieving a review can never rewrite
+    or reinterpret the persisted evaluation result.
+    """
+
+    # Terminal progress is committed after the last decision. Reading
+    # progress first prevents a stale ledger from appearing beside it.
+    correctness_status = case_reviews.review_run_status(run_id)
+    support_status = answer_support_reviews.review_run_status(run_id)
+    correctness_review = case_reviews.get(
+        run_id,
+        case.case_id,
+        case.repetition,
+        artifact_case_digest=case.case_digest,
+    )
+    support_review = answer_support_reviews.get(
+        run_id,
+        case.case_id,
+        case.repetition,
+        artifact_case_digest=case.case_digest,
+    )
+    return {
+        "schema_version": "case-review-overlay/3",
+        "run_id": run_id,
+        "case_id": case.case_id,
+        "repetition": case.repetition,
+        "artifact_case_digest": case.case_digest,
+        "answer_correctness": {
+            **_outcome(case, correctness_review),
+            "rule_judgment": case.answer_judgment.model_dump(mode="json"),
+            "review": correctness_review.api_view(),
+            "batch_status": correctness_status.api_view(),
+        },
+        "answer_support": {
+            **_outcome(case, support_review),
+            "review": support_review.api_view(),
+            "batch_status": support_status.api_view(),
+        },
+    }
 
 
-class SemanticReviewError(RuntimeError):
-    pass
+def run_review_summary_api_view(
+    *,
+    run_id: str,
+    cases: list[RunArtifactCaseV2],
+    case_reviews: CaseReviewStore,
+    answer_support_reviews: AnswerSupportReviewStore,
+) -> dict[str, object]:
+    """Derive effective review outcomes without mutating research artifacts.
+
+    Correctness precedence is human, then LLM, then the persisted rule result.
+    Support remains a separate axis and has no invented rule fallback.
+    Loading each ledger with the Artifact Case digest also makes stale overlays
+    fail closed instead of being projected onto different evidence.
+    """
+
+    # Do not label a snapshot completed if a worker finished mid-scan.
+    correctness_status = case_reviews.review_run_status(run_id)
+    support_status = answer_support_reviews.review_run_status(run_id)
+    correctness_cases: list[dict[str, object]] = []
+    support_cases: list[dict[str, object]] = []
+    correctness_counts: dict[str, int] = {
+        "correct": 0,
+        "incorrect": 0,
+        "needs_review": 0,
+        "unavailable": 0,
+    }
+
+    for case in sorted(cases, key=lambda item: (item.repetition, item.case_id)):
+        correctness = case_reviews.get(
+            run_id,
+            case.case_id,
+            case.repetition,
+            artifact_case_digest=case.case_digest,
+        )
+        support = answer_support_reviews.get(
+            run_id, case.case_id, case.repetition, artifact_case_digest=case.case_digest
+        )
+        identity = {
+            "case_id": case.case_id,
+            "repetition": case.repetition,
+            "artifact_case_digest": case.case_digest,
+        }
+        answer = _outcome(case, correctness)
+        grounding = _outcome(case, support)
+        correctness_counts[answer["effective_verdict"]] += 1
+        correctness_cases.append({
+            **identity, **answer,
+            "rule_judgment": case.answer_judgment.model_dump(mode="json"),
+        })
+        support_cases.append({**identity, **grounding})
+
+    return {
+        "schema_version": "run-review-summary/3",
+        "run_id": run_id,
+        "raw_artifact_metrics_immutable": True,
+        "correctness": {
+            "counts": correctness_counts,
+            "cases": correctness_cases,
+            "batch_status": correctness_status.api_view(),
+        },
+        "answer_support": {
+            **support_summary(
+                (row["effective_verdict"], row["unavailable_reason"]) for row in support_cases
+            ),
+            "cases": support_cases,
+            "batch_status": support_status.api_view(),
+        },
+    }
+
+
+def _request_proposal(
+    provider: StructuredProposalProvider,
+    *,
+    task: str,
+    source: list[dict],
+    prompt: str,
+    verdicts: dict[str, _Verdict],
+) -> tuple[_Verdict, str]:
+    """Validate a bounded, structured response before appending either decision."""
+    try:
+        value = provider.propose(task=task, source=source, prompt=prompt, seed=0)
+    except Exception as exc:
+        # Provider messages can include credentials or text from the prompt.
+        raise ModelResponseError("the semantic-review model did not complete") from exc
+    if not isinstance(value, dict):
+        raise ModelResponseError("semantic-review model returned an invalid response")
+    proposed = value.get("verdict")
+    if not isinstance(proposed, str) or proposed not in verdicts:
+        raise ModelResponseError("semantic-review model returned an invalid verdict")
+    reason = value.get("reason")
+    if (
+        not isinstance(reason, str)
+        or len(reason) > 4000
+        or not has_visible_text(reason)
+        or any(0xD800 <= ord(char) <= 0xDFFF for char in reason)
+    ):
+        raise ModelResponseError("semantic-review model returned an invalid reason")
+    return verdicts[proposed], reason.strip()
 
 
 def answer_support_reviewer_digest() -> str:
@@ -382,7 +551,76 @@ def answer_support_reviewer_digest() -> str:
 ANSWER_SUPPORT_REVIEWER_DIGEST = answer_support_reviewer_digest()
 
 
-class SemanticAnswerReviewer:
+_Store = TypeVar("_Store", CaseReviewStore, AnswerSupportReviewStore)
+
+
+class _SemanticReviewer(Generic[_Store]):
+    """Resolve one binding at admission and again for every actual proposal."""
+
+    def __init__(
+        self,
+        store: _Store,
+        llm: LLMConfigurationService | None,
+        *,
+        timeout_seconds: float = 120.0,
+    ) -> None:
+        if not isfinite(timeout_seconds) or not 0 < timeout_seconds <= 3600:
+            raise ValueError("semantic-review timeout must be between 0 and 3600 seconds")
+        self.store = store
+        self.llm = llm
+        self.timeout_seconds = timeout_seconds
+
+    def _provider(self, *, remote_consent: bool) -> StructuredProposalProvider:
+        from rag_eval.authoring.providers import (
+            LocalOllamaProvider,
+            OpenAIProposalProvider,
+        )
+        from rag_eval.llm import (
+            LLMStage,
+            _compatible_endpoint,
+            _ollama_generate_endpoint,
+            review_transport,
+        )
+
+        if self.llm is None:
+            raise SemanticReviewError("LLM review configuration is unavailable")
+        try:
+            config, binding = self.llm.provider_for_stage(LLMStage.REVIEW_ASSIST)
+        except (OSError, ValueError, StopIteration) as exc:
+            raise SemanticReviewError("LLM review configuration is invalid") from exc
+        if not config.enabled or not binding.enabled:
+            raise SemanticReviewError("the semantic-review model binding is disabled")
+        model = (binding.model or config.model).strip()
+        if not model:
+            raise SemanticReviewError("the semantic-review model is not selected")
+        transport = review_transport(config)
+        if transport == "local":
+            return LocalOllamaProvider(
+                endpoint=_ollama_generate_endpoint(config.endpoint),
+                model=model,
+                provider_id=config.provider_id,
+                timeout_seconds=self.timeout_seconds,
+            )
+        if transport == "remote":
+            if remote_consent is not True:
+                raise SemanticReviewError("remote semantic review requires explicit consent")
+            return OpenAIProposalProvider(
+                endpoint=_compatible_endpoint(config.endpoint, "chat/completions"),
+                model=model,
+                provider_id=config.provider_id,
+                timeout_seconds=self.timeout_seconds,
+            )
+        raise SemanticReviewError("this endpoint is unavailable for semantic review")
+
+    def automatically_available(self) -> tuple[bool, str]:
+        try:
+            self._provider(remote_consent=False)
+        except SemanticReviewError as exc:
+            return False, str(exc)
+        return True, "local semantic review is available"
+
+
+class SemanticAnswerReviewer(_SemanticReviewer[CaseReviewStore]):
     """Configured LLM second-pass for non-deterministic text answers.
 
     It never replaces numeric, set, abstention, or deterministic-pass rules.
@@ -390,60 +628,46 @@ class SemanticAnswerReviewer:
     ``uncertain`` proposal keeps the Case in human-review state.
     """
 
-    def __init__(self, store: CaseReviewStore, llm: "LLMConfigurationService | None") -> None:
-        self.store = store
-        self.llm = llm
-
-    def automatically_available(self) -> tuple[bool, str]:
-        """Whether this host can safely start local automatic review.
-
-        Remote providers remain an explicit per-user action because their use
-        requires consent.  A local Ollama binding has no arbitrary request
-        timeout; the background coordinator reports progress independently of
-        the completed evaluation job.
-        """
-
-        if self.llm is None:
-            return False, "LLM review configuration is unavailable"
-        try:
-            from rag_eval.llm import LLMProviderKind, LLMStage
-
-            provider, binding = self.llm.provider_for_stage(LLMStage.REVIEW_ASSIST)
-        except (OSError, ValueError) as exc:
-            return False, str(exc) or "LLM review configuration is invalid"
-        if not provider.enabled or not binding.enabled:
-            return False, "the semantic-review model binding is disabled"
-        if provider.kind != LLMProviderKind.OLLAMA:
-            return False, "automatic semantic review uses only a local Ollama binding"
-        if not (binding.model or provider.model).strip():
-            return False, "the semantic-review model is not selected"
-        return True, "local semantic review is available"
-
-    def eligible(self, run_id: str, case: CaseResult) -> bool:
+    def eligible(self, run_id: str, case: RunArtifactCaseV2) -> bool:
         """Return whether one Case still needs a first semantic proposal."""
 
-        if case.status != "completed" or case.gold_answer is None:
+        if not _can_request_semantic_review(case, support=False):
             return False
-        if case.gold_answer.kind not in {GoldAnswerKind.TEXT, GoldAnswerKind.FORMULA}:
-            return False
-        if score_answer(
-            case.rag_result.answer if case.rag_result else None, case.gold_answer
-        ).verdict != AnswerVerdict.NEEDS_REVIEW:
-            return False
-        record = self.store.get(run_id, case.case_id, case.repetition)
-        return record.latest_human is None and not any(
-            decision.source == CaseReviewSource.LLM
-            for decision in record.decisions
+        record = self.store.get(
+            run_id,
+            case.case_id,
+            case.repetition,
+            artifact_case_digest=case.case_digest,
         )
+        return not record.decisions
 
     def review(
-        self, run_id: str, case: CaseResult, *, remote_consent: bool = False
+        self,
+        run_id: str,
+        case: RunArtifactCaseV2,
+        *,
+        remote_consent: bool = False,
+        batch_id: int | None = None,
     ) -> CaseReviewRecord:
-        if case.status != "completed" or case.gold_answer is None:
-            raise SemanticReviewError("only completed Cases with a Gold answer can be semantically reviewed")
-        if case.gold_answer.kind not in {GoldAnswerKind.TEXT, GoldAnswerKind.FORMULA}:
+        if not can_review_answer(case):
+            raise SemanticReviewError("semantic review requires a complete, observed answer")
+        if case.gold_answer.kind not in {
+            BenchmarkAnswerKindV2.TEXT,
+            BenchmarkAnswerKindV2.FORMULA,
+        }:
             raise SemanticReviewError("semantic review is limited to text and formula answers")
-        existing = self.store.get(run_id, case.case_id, case.repetition)
+        with self.store.reserve_proposal(run_id, case, batch_id=batch_id):
+            return self._propose(run_id, case, remote_consent=remote_consent)
+
+    def _propose(
+        self, run_id: str, case: RunArtifactCaseV2, *, remote_consent: bool
+    ) -> CaseReviewRecord:
+        existing = self.store.get(
+            run_id,
+            case.case_id,
+            case.repetition,
+            artifact_case_digest=case.case_digest,
+        )
         if existing.latest_human is not None:
             raise SemanticReviewError(
                 "a human adjudication already exists; it remains the final verdict"
@@ -454,51 +678,11 @@ class SemanticAnswerReviewer:
         if any(decision.source == CaseReviewSource.LLM for decision in existing.decisions):
             return existing
 
-        score = score_answer(case.rag_result.answer if case.rag_result else None, case.gold_answer)
-        if score.verdict != AnswerVerdict.NEEDS_REVIEW:
+        if case.answer_judgment.status != ArtifactAnswerStatus.NEEDS_REVIEW:
             raise SemanticReviewError(
-                "the deterministic rule already produced a final answer verdict"
+                "the persisted Artifact already contains a final answer verdict"
             )
-        if self.llm is None:
-            raise SemanticReviewError("LLM review configuration is unavailable")
-
-        from rag_eval.authoring.providers import (
-            ConfiguredRemoteProvider,
-            LocalOllamaProvider,
-            ProposalProviderError,
-        )
-        from rag_eval.llm import LLMProviderKind, LLMStage, _ollama_generate_endpoint
-
-        provider_config, binding = self.llm.provider_for_stage(LLMStage.REVIEW_ASSIST)
-        if not provider_config.enabled or not binding.enabled:
-            raise SemanticReviewError("the semantic-review model binding is disabled")
-        model = (binding.model or provider_config.model).strip()
-        if not model:
-            raise SemanticReviewError("the semantic-review model is not selected")
-        if provider_config.kind == LLMProviderKind.OLLAMA:
-            provider = LocalOllamaProvider(
-                endpoint=_ollama_generate_endpoint(provider_config.endpoint),
-                model=model,
-                provider_id=provider_config.provider_id,
-                # Review is explicitly user initiated and its UI has an active
-                # progress state. Do not impose an arbitrary local-model cap.
-                timeout_seconds=None,
-            )
-        elif provider_config.kind == LLMProviderKind.OPENAI_COMPATIBLE:
-            if not remote_consent:
-                raise SemanticReviewError("remote semantic review requires explicit consent")
-            authorization = None
-            if provider_config.api_key_ref is not None:
-                # The secret itself remains server-side and is never returned.
-                raise SemanticReviewError("remote semantic review is not enabled in this local product build")
-            provider = ConfiguredRemoteProvider(
-                endpoint=provider_config.endpoint,
-                model=model,
-                authorization=authorization,
-                provider_id=provider_config.provider_id,
-            )
-        else:  # pragma: no cover - exhaustiveness guard for future providers
-            raise SemanticReviewError("unsupported semantic-review provider")
+        provider = self._provider(remote_consent=remote_consent)
 
         prompt = (
             "You are a strict answer-equivalence adjudicator. Return only one JSON object "
@@ -514,32 +698,25 @@ class SemanticAnswerReviewer:
                 "gold_answer": case.gold_answer.canonical,
                 "accepted_answers": case.gold_answer.accepted_values,
                 "answer_kind": case.gold_answer.kind.value,
-                "generated_answer": case.rag_result.answer if case.rag_result else None,
-                "deterministic_reason": score.reason,
+                "generated_answer": (
+                    case.adapter_result.trace.answer.content
+                    if case.adapter_result is not None
+                    else None
+                ),
+                "deterministic_reason": case.answer_judgment.reason,
             }
         ]
-        try:
-            value = provider.propose(
-                task="semantic_answer_adjudication",
-                source=source,
-                prompt=prompt,
-                seed=0,
-            )
-        except ProposalProviderError as exc:
-            raise SemanticReviewError(
-                "the semantic-review model did not complete; check its model configuration"
-            ) from exc
-        proposed = value.get("verdict")
-        reason = value.get("reason")
-        if proposed not in {"equivalent", "not_equivalent", "uncertain"}:
-            raise SemanticReviewError("semantic-review model returned an invalid verdict")
-        if not isinstance(reason, str) or not reason.strip():
-            raise SemanticReviewError("semantic-review model returned no reason")
-        verdict = {
-            "equivalent": CaseReviewVerdict.CORRECT,
-            "not_equivalent": CaseReviewVerdict.INCORRECT,
-            "uncertain": CaseReviewVerdict.NEEDS_REVIEW,
-        }[proposed]
+        verdict, reason = _request_proposal(
+            provider,
+            task="semantic_answer_adjudication",
+            source=source,
+            prompt=prompt,
+            verdicts={
+                "equivalent": CaseReviewVerdict.CORRECT,
+                "not_equivalent": CaseReviewVerdict.INCORRECT,
+                "uncertain": CaseReviewVerdict.NEEDS_REVIEW,
+            },
+        )
         digest_source = json.dumps(
             {"prompt": prompt, "source": source},
             ensure_ascii=False,
@@ -550,16 +727,17 @@ class SemanticAnswerReviewer:
             run_id=run_id,
             case_id=case.case_id,
             repetition=case.repetition,
+            artifact_case_digest=case.case_digest,
             verdict=verdict,
             source=CaseReviewSource.LLM,
-            reviewer=f"{provider_config.provider_id}:{model}",
-            note=reason.strip(),
-            model=model,
+            reviewer=provider.provider_id,
+            note=reason,
+            model=provider.model,
             prompt_digest=hashlib.sha256(digest_source.encode("utf-8")).hexdigest(),
         )
 
 
-class SemanticAnswerSupportReviewer:
+class SemanticAnswerSupportReviewer(_SemanticReviewer[AnswerSupportReviewStore]):
     """LLM proposal for whether an answer is supported by final RAG context.
 
     This reviewer intentionally receives no Gold answer.  It judges only the
@@ -568,102 +746,46 @@ class SemanticAnswerSupportReviewer:
     Human support decisions remain terminal in their own append-only ledger.
     """
 
-    def __init__(
-        self,
-        store: AnswerSupportReviewStore,
-        llm: "LLMConfigurationService | None",
-    ) -> None:
-        self.store = store
-        self.llm = llm
-
-    def automatically_available(self) -> tuple[bool, str]:
-        if self.llm is None:
-            return False, "LLM review configuration is unavailable"
-        try:
-            from rag_eval.llm import LLMProviderKind, LLMStage
-
-            provider, binding = self.llm.provider_for_stage(LLMStage.REVIEW_ASSIST)
-        except (OSError, ValueError) as exc:
-            return False, str(exc) or "LLM review configuration is invalid"
-        if not provider.enabled or not binding.enabled:
-            return False, "the semantic-review model binding is disabled"
-        if provider.kind != LLMProviderKind.OLLAMA:
-            return False, "automatic semantic review uses only a local Ollama binding"
-        if not (binding.model or provider.model).strip():
-            return False, "the semantic-review model is not selected"
-        return True, "local semantic review is available"
-
-    @staticmethod
-    def _requires_review(case: CaseResult) -> bool:
-        return any(
-            metric.metric_id == "answer_hallucination"
-            and metric.status == MetricStatus.NEEDS_REVIEW
-            for metric in case.metrics
-        )
-
-    def eligible(self, run_id: str, case: CaseResult) -> bool:
-        if case.status != "completed" or case.rag_result is None:
+    def eligible(self, run_id: str, case: RunArtifactCaseV2) -> bool:
+        if not _can_request_semantic_review(case, support=True):
             return False
-        if not (case.rag_result.answer or "").strip() or not self._requires_review(case):
-            return False
-        record = self.store.get(run_id, case.case_id, case.repetition)
-        return record.latest_human is None and not any(
-            decision.source == CaseReviewSource.LLM
-            for decision in record.decisions
+        record = self.store.get(
+            run_id,
+            case.case_id,
+            case.repetition,
+            artifact_case_digest=case.case_digest,
         )
+        return not record.decisions
 
     def review(
-        self, run_id: str, case: CaseResult, *, remote_consent: bool = False
+        self,
+        run_id: str,
+        case: RunArtifactCaseV2,
+        *,
+        remote_consent: bool = False,
+        batch_id: int | None = None,
     ) -> AnswerSupportReviewRecord:
-        if case.status != "completed" or case.rag_result is None:
-            raise SemanticReviewError("only completed Cases with a generated answer can be support-reviewed")
-        if not (case.rag_result.answer or "").strip():
-            raise SemanticReviewError("an empty answer has no affirmative claim to support-review")
-        if not self._requires_review(case):
-            raise SemanticReviewError("the deterministic support rule already produced a final verdict")
-        existing = self.store.get(run_id, case.case_id, case.repetition)
+        if reason := support_unavailable_reason(case):
+            raise SemanticReviewError(f"support review unavailable ({reason})")
+        with self.store.reserve_proposal(run_id, case, batch_id=batch_id):
+            return self._propose(run_id, case, remote_consent=remote_consent)
+
+    def _propose(
+        self, run_id: str, case: RunArtifactCaseV2, *, remote_consent: bool
+    ) -> AnswerSupportReviewRecord:
+        existing = self.store.get(
+            run_id,
+            case.case_id,
+            case.repetition,
+            artifact_case_digest=case.case_digest,
+        )
         if existing.latest_human is not None:
             raise SemanticReviewError(
                 "a human support adjudication already exists; it remains the final verdict"
             )
         if any(decision.source == CaseReviewSource.LLM for decision in existing.decisions):
             return existing
-        if self.llm is None:
-            raise SemanticReviewError("LLM review configuration is unavailable")
-
-        from rag_eval.authoring.providers import (
-            ConfiguredRemoteProvider,
-            LocalOllamaProvider,
-            ProposalProviderError,
-        )
-        from rag_eval.llm import LLMProviderKind, LLMStage, _ollama_generate_endpoint
-
-        provider_config, binding = self.llm.provider_for_stage(LLMStage.REVIEW_ASSIST)
-        if not provider_config.enabled or not binding.enabled:
-            raise SemanticReviewError("the semantic-review model binding is disabled")
-        model = (binding.model or provider_config.model).strip()
-        if not model:
-            raise SemanticReviewError("the semantic-review model is not selected")
-        if provider_config.kind == LLMProviderKind.OLLAMA:
-            provider = LocalOllamaProvider(
-                endpoint=_ollama_generate_endpoint(provider_config.endpoint),
-                model=model,
-                provider_id=provider_config.provider_id,
-                timeout_seconds=None,
-            )
-        elif provider_config.kind == LLMProviderKind.OPENAI_COMPATIBLE:
-            if not remote_consent:
-                raise SemanticReviewError("remote semantic review requires explicit consent")
-            if provider_config.api_key_ref is not None:
-                raise SemanticReviewError("remote semantic review is not enabled in this local product build")
-            provider = ConfiguredRemoteProvider(
-                endpoint=provider_config.endpoint,
-                model=model,
-                authorization=None,
-                provider_id=provider_config.provider_id,
-            )
-        else:  # pragma: no cover - exhaustiveness guard for future providers
-            raise SemanticReviewError("unsupported semantic-review provider")
+        provider = self._provider(remote_consent=remote_consent)
 
         prompt = (
             "You are a strict evidence-support adjudicator. Return only one JSON object "
@@ -679,41 +801,31 @@ class SemanticAnswerSupportReviewer:
         source = [
             {
                 "question": case.question,
-                "generated_answer": case.rag_result.answer,
+                "generated_answer": case.adapter_result.trace.answer.content,
                 "final_context": [
                     {
-                        "rank": item.rank,
-                        "segment_id": item.document_id,
+                        "rank": item.native_rank,
+                        "native_chunk_id": item.native_chunk_id,
                         "content": item.content,
                     }
                     for item in sorted(
-                        case.rag_result.final_context or [], key=lambda item: item.rank
+                        case.adapter_result.trace.final_context.items,
+                        key=lambda item: item.native_rank,
                     )
                 ],
             }
         ]
-        try:
-            value = provider.propose(
-                task="semantic_answer_support_adjudication",
-                source=source,
-                prompt=prompt,
-                seed=0,
-            )
-        except ProposalProviderError as exc:
-            raise SemanticReviewError(
-                "the semantic-review model did not complete; check its model configuration"
-            ) from exc
-        proposed = value.get("verdict")
-        reason = value.get("reason")
-        if proposed not in {"supported", "unsupported", "uncertain"}:
-            raise SemanticReviewError("semantic-review model returned an invalid support verdict")
-        if not isinstance(reason, str) or not reason.strip():
-            raise SemanticReviewError("semantic-review model returned no reason")
-        verdict = {
-            "supported": AnswerSupportVerdict.SUPPORTED,
-            "unsupported": AnswerSupportVerdict.UNSUPPORTED,
-            "uncertain": AnswerSupportVerdict.NEEDS_REVIEW,
-        }[proposed]
+        verdict, reason = _request_proposal(
+            provider,
+            task="semantic_answer_support_adjudication",
+            source=source,
+            prompt=prompt,
+            verdicts={
+                "supported": AnswerSupportVerdict.SUPPORTED,
+                "unsupported": AnswerSupportVerdict.UNSUPPORTED,
+                "uncertain": AnswerSupportVerdict.NEEDS_REVIEW,
+            },
+        )
         digest_source = json.dumps(
             {"prompt": prompt, "source": source},
             ensure_ascii=False,
@@ -724,196 +836,11 @@ class SemanticAnswerSupportReviewer:
             run_id=run_id,
             case_id=case.case_id,
             repetition=case.repetition,
+            artifact_case_digest=case.case_digest,
             verdict=verdict,
             source=CaseReviewSource.LLM,
-            reviewer=f"{provider_config.provider_id}:{model}",
-            note=reason.strip(),
-            model=model,
+            reviewer=provider.provider_id,
+            note=reason,
+            model=provider.model,
             prompt_digest=hashlib.sha256(digest_source.encode("utf-8")).hexdigest(),
-        )
-
-
-class SemanticReviewCoordinator:
-    """Run rule → local LLM → human review without delaying evaluation jobs.
-
-    The coordinator writes progress to the review ledger, starts only after a
-    Run has completed, and intentionally leaves unanswered/uncertain cases in
-    ``needs_review``.  It never changes a Run artifact or retries a human
-    decision.
-    """
-
-    def __init__(
-        self,
-        reviewer: SemanticAnswerReviewer,
-        cases_for_run: Callable[[str], list[CaseResult]],
-    ) -> None:
-        self.reviewer = reviewer
-        self.cases_for_run = cases_for_run
-        self._threads: dict[str, threading.Thread] = {}
-        self._lock = threading.Lock()
-
-    def schedule(self, run_id: str) -> SemanticReviewRunStatus:
-        store = self.reviewer.store
-        current = store.review_run_status(run_id)
-        if current.state in {
-            SemanticReviewRunState.COMPLETED,
-            SemanticReviewRunState.COMPLETED_WITH_ERRORS,
-            SemanticReviewRunState.SKIPPED,
-        }:
-            return current
-        if current.state in {
-            SemanticReviewRunState.QUEUED,
-            SemanticReviewRunState.RUNNING,
-        }:
-            with self._lock:
-                prior = self._threads.get(run_id)
-                if prior is not None and prior.is_alive():
-                    return current
-        available, detail = self.reviewer.automatically_available()
-        if not available:
-            return store.save_review_run_status(
-                current.model_copy(
-                    update={
-                        "state": SemanticReviewRunState.NOT_CONFIGURED,
-                        "detail": detail,
-                    }
-                )
-            )
-        try:
-            candidates = [
-                case for case in self.cases_for_run(run_id)
-                if self.reviewer.eligible(run_id, case)
-            ]
-        except (OSError, ValueError) as exc:
-            return store.save_review_run_status(
-                current.model_copy(
-                    update={
-                        "state": SemanticReviewRunState.COMPLETED_WITH_ERRORS,
-                        "detail": str(exc) or "could not load completed cases",
-                        "error_count": 1,
-                        "completed_at": datetime.now(UTC),
-                    }
-                )
-            )
-        if not candidates:
-            return store.save_review_run_status(
-                current.model_copy(
-                    update={
-                        "state": SemanticReviewRunState.SKIPPED,
-                        "detail": "no text/formula answers require semantic adjudication",
-                        "completed_at": datetime.now(UTC),
-                    }
-                )
-            )
-        queued = store.save_review_run_status(
-            current.model_copy(
-                update={
-                    "state": SemanticReviewRunState.QUEUED,
-                    "candidate_count": len(candidates),
-                    "processed_count": 0,
-                    "adjudicated_count": 0,
-                    "needs_human_count": 0,
-                    "error_count": 0,
-                    "detail": "waiting for the local semantic-review model",
-                    "started_at": None,
-                    "completed_at": None,
-                }
-            )
-        )
-        with self._lock:
-            prior = self._threads.get(run_id)
-            if prior is not None and prior.is_alive():
-                return queued
-            thread = threading.Thread(
-                target=self.review_cases,
-                args=(run_id, candidates),
-                name=f"rag-eval-semantic-review-{run_id[:12]}",
-                daemon=True,
-            )
-            self._threads[run_id] = thread
-            thread.start()
-        return queued
-
-    def resume_pending(self) -> list[SemanticReviewRunStatus]:
-        """Resume only interrupted queued/running local review batches."""
-
-        resumed: list[SemanticReviewRunStatus] = []
-        for status in self.reviewer.store.review_run_statuses():
-            if status.state not in {
-                SemanticReviewRunState.QUEUED,
-                SemanticReviewRunState.RUNNING,
-            }:
-                continue
-            resumed.append(self.schedule(status.run_id))
-        return resumed
-
-    def review_cases(
-        self, run_id: str, cases: list[CaseResult]
-    ) -> SemanticReviewRunStatus:
-        """Perform one already-selected review batch; public for deterministic tests."""
-
-        store = self.reviewer.store
-        status = store.review_run_status(run_id).model_copy(
-            update={
-                "state": SemanticReviewRunState.RUNNING,
-                "candidate_count": len(cases),
-                "detail": "the local semantic-review model is adjudicating answers",
-                "started_at": datetime.now(UTC),
-                "completed_at": None,
-            }
-        )
-        store.save_review_run_status(status)
-        for case in cases:
-            # A human may have reviewed this Case while the previous local
-            # model request was running. Respect that decision and move on.
-            if not self.reviewer.eligible(run_id, case):
-                status = status.model_copy(
-                    update={"processed_count": status.processed_count + 1}
-                )
-                store.save_review_run_status(status)
-                continue
-            try:
-                record = self.reviewer.review(run_id, case)
-                decision = record.latest
-                status = status.model_copy(
-                    update={
-                        "processed_count": status.processed_count + 1,
-                        "adjudicated_count": status.adjudicated_count + 1,
-                        "needs_human_count": status.needs_human_count
-                        + int(
-                            decision is None
-                            or str(decision.verdict)
-                            == CaseReviewVerdict.NEEDS_REVIEW.value
-                        ),
-                    }
-                )
-            except SemanticReviewError as exc:
-                # A semantic-review error must not fail or relabel the Run.
-                # Retain the deterministic needs-review state for a human.
-                status = status.model_copy(
-                    update={
-                        "processed_count": status.processed_count + 1,
-                        "needs_human_count": status.needs_human_count + 1,
-                        "error_count": status.error_count + 1,
-                        "detail": str(exc),
-                    }
-                )
-            store.save_review_run_status(status)
-        final_state = (
-            SemanticReviewRunState.COMPLETED_WITH_ERRORS
-            if status.error_count
-            else SemanticReviewRunState.COMPLETED
-        )
-        return store.save_review_run_status(
-            status.model_copy(
-                update={
-                    "state": final_state,
-                    "detail": (
-                        "semantic review completed with cases left for human confirmation"
-                        if status.needs_human_count
-                        else "semantic review completed"
-                    ),
-                    "completed_at": datetime.now(UTC),
-                }
-            )
         )

@@ -13,22 +13,26 @@ import json
 import re
 import unicodedata
 from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping
-
-from rag_eval.datasets.canonical_segments import CanonicalSegmentManifest
+from typing import Any
 
 MAP_SCHEMA_VERSION = 2
-CANONICAL_SEGMENT_MAPPING_MODE = "canonical_segment"
 SUPPORTED_CANONICALIZER = "rag-eval-authoring-canonicalizer/1"
 SUPPORTED_NATIVE_DOCX_CANONICALIZER = "rag-eval-authoring-canonicalizer/2"
-# The platform's current OOXML canonicalizer keeps the same structural
-# coordinates as the native /2 contract while publishing the contract as /5.
-# Accept both identities here; the source SHA and locator checks below remain
-# mandatory for either version.
+# The platform's later OOXML canonicalizers keep the same structural
+# coordinates as the native /2 contract. Version /5 added richer object
+# coverage, while /6 added platform-owned Gold eligibility metadata without
+# changing the native locator contract. Accept those identities here; the
+# source SHA, sidecar digest, locator, and witness checks below remain
+# mandatory for every version.
 SUPPORTED_NATIVE_DOCX_CANONICALIZERS = frozenset(
-    {SUPPORTED_NATIVE_DOCX_CANONICALIZER, "rag-eval-authoring-canonicalizer/5"}
+    {
+        SUPPORTED_NATIVE_DOCX_CANONICALIZER,
+        "rag-eval-authoring-canonicalizer/5",
+        "rag-eval-authoring-canonicalizer/6",
+    }
 )
 NATIVE_WITNESS_SCHEMA = "nfkc-whitespace-v1"
 
@@ -119,7 +123,7 @@ def _native_witness_matches(
     item: NativeDocxCanonicalObject,
     *,
     content: str | None = None,
-    document: NativeDocxDocumentMap | None = None,
+    document: _NativeSourceIndex | None = None,
 ) -> bool:
     """Require parser and canonical witnesses to agree for one edge.
 
@@ -149,18 +153,15 @@ def _native_witness_matches(
             # This is a known representation transform, but it is accepted
             # only when the continuation points to a catalogued origin and
             # the parser witness equals that origin exactly.
+            origin_id = item.raw_record.get("merged_cell_origin_physical_id")
             if not (
                 canonical_text == ""
                 and item.locator.get("v_merge") == "continue"
                 and document is not None
-                and isinstance(
-                    item.raw_record.get("merged_cell_origin_physical_id"), str
-                )
+                and isinstance(origin_id, str)
                 and any(
-                    origin.object_id
-                    == item.raw_record.get("merged_cell_origin_physical_id")
-                    and origin.canonical_value == parser_text
-                    for origin in document.objects
+                    origin.canonical_value == parser_text
+                    for origin in document.by_id.get(origin_id, ())
                 )
             ):
                 return False
@@ -669,191 +670,6 @@ def build_provenance_manifest(
     }
 
 
-def build_canonical_segment_provenance_manifest(
-    *,
-    manifest: CanonicalSegmentManifest,
-    document_by_file: Mapping[str, str],
-    stored_chunks: Mapping[str, Mapping[str, Any]],
-) -> dict[str, Any]:
-    """Build a strict, non-heuristic chunk-to-segment provenance map.
-
-    A canonical input batch is deliberately small enough to be one LightRAG
-    text chunk.  We verify that observed fact rather than assuming a tokenizer
-    conversion.  A split/merged/transformed batch is rejected here, before a
-    caller can execute a query or call an evidence result a retrieval miss.
-    """
-
-    batches_by_input = {item.input_document_id: item for item in manifest.batches}
-    batches_by_id = {item.batch_id: item for item in manifest.batches}
-    segment_by_id = {item.segment_id: item for item in manifest.segments}
-    source_by_document = {item.document_id: item for item in manifest.sources}
-    catalog_by_id = {item.object_id: item for item in manifest.object_catalog}
-
-    chunks_by_batch: dict[str, list[tuple[str, Mapping[str, Any]]]] = {
-        item.batch_id: [] for item in manifest.batches
-    }
-    unknown_chunks: list[str] = []
-    for chunk_id, record in sorted(stored_chunks.items()):
-        if not isinstance(record, Mapping):
-            raise ValueError(f"LightRAG stored chunk {chunk_id!r} is malformed")
-        file_name = Path(str(record.get("file_path") or "")).name
-        input_document_id = document_by_file.get(file_name)
-        batch = batches_by_input.get(input_document_id or "")
-        if batch is None:
-            unknown_chunks.append(str(chunk_id))
-            continue
-        chunks_by_batch[batch.batch_id].append((str(chunk_id), record))
-    if unknown_chunks:
-        preview = ", ".join(unknown_chunks[:8])
-        suffix = " …" if len(unknown_chunks) > 8 else ""
-        raise ValueError(
-            "LightRAG persisted chunks outside the canonical input manifest: "
-            f"{preview}{suffix}"
-        )
-
-    runtime_chunks: dict[str, dict[str, Any]] = {}
-    reverse_index: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    batch_to_runtime_chunks: dict[str, list[str]] = {}
-    runtime_chunk_to_segment_ids: dict[str, list[str]] = {}
-    segment_to_runtime_chunks: dict[str, list[str]] = {
-        segment_id: [] for segment_id in segment_by_id
-    }
-    for batch_id, batch in sorted(batches_by_id.items()):
-        observed = chunks_by_batch.get(batch_id, [])
-        if len(observed) != 1:
-            raise ValueError(
-                f"canonical batch {batch_id!r} must persist as exactly one LightRAG "
-                f"chunk, observed {len(observed)}"
-            )
-        runtime_chunk_id, record = observed[0]
-        content = record.get("content")
-        if not isinstance(content, str) or content != batch.content:
-            raise ValueError(
-                f"LightRAG chunk {runtime_chunk_id!r} does not preserve canonical "
-                f"batch {batch_id!r} bytes"
-            )
-        source_span = normalize_source_span(record.get("source_span"))
-        if source_span != (0, len(batch.content)):
-            raise ValueError(
-                f"LightRAG chunk {runtime_chunk_id!r} does not expose the complete "
-                f"canonical batch source span"
-            )
-        source = source_by_document[batch.document_id]
-        edges: list[dict[str, Any]] = []
-        for segment_id in batch.segment_ids:
-            segment = segment_by_id[segment_id]
-            for segment_edge in segment.edges:
-                catalog = catalog_by_id.get(segment_edge.object_id)
-                if catalog is None:
-                    raise ValueError(
-                        f"segment {segment_id!r} references an unknown canonical object"
-                    )
-                if catalog.document_id != batch.document_id:
-                    raise ValueError(
-                        f"segment {segment_id!r} crosses source document identities"
-                    )
-                edge = {
-                    "runtime_chunk_id": runtime_chunk_id,
-                    "object_id": catalog.object_id,
-                    "object_type": catalog.object_type,
-                    "document_id": catalog.document_id,
-                    "locator": catalog.locator,
-                    "expected_extent": catalog.expected_extent,
-                    "source_sha256": catalog.source_sha256,
-                    "witness_sha256": catalog.witness_sha256,
-                    "coverage": segment_edge.coverage,
-                    "segment_id": segment_id,
-                }
-                # Omit nulls to retain the strict, simple evidence envelope.
-                edge = {key: value for key, value in edge.items() if value is not None}
-                edges.append(edge)
-                reverse_index[catalog.object_id].append(dict(edge))
-        runtime_chunks[runtime_chunk_id] = {
-            "runtime_chunk_id": runtime_chunk_id,
-            "document_id": batch.document_id,
-            "input_document_id": batch.input_document_id,
-            "full_doc_id": record.get("full_doc_id"),
-            "batch_id": batch_id,
-            "segment_ids": list(batch.segment_ids),
-            "mapping_mode": CANONICAL_SEGMENT_MAPPING_MODE,
-            "canonical_segment_manifest_digest": manifest.manifest_digest,
-            "source_sha256": source.source_sha256,
-            "canonical_sidecar_sha256": source.canonical_sidecar_sha256,
-            "content_sha256": sha256_text(content),
-            "source_span": {"start": source_span[0], "end": source_span[1]},
-            "source_span_status": "verified",
-            "provenance_status": "full",
-            "attribution_status": "full",
-            "canonical_objects": edges,
-        }
-        batch_to_runtime_chunks[batch_id] = [runtime_chunk_id]
-        runtime_chunk_to_segment_ids[runtime_chunk_id] = list(batch.segment_ids)
-        for segment_id in batch.segment_ids:
-            segment_to_runtime_chunks[segment_id].append(runtime_chunk_id)
-
-    missing_segments = [
-        segment_id
-        for segment_id, runtime_ids in segment_to_runtime_chunks.items()
-        if len(runtime_ids) != 1
-    ]
-    if missing_segments:
-        preview = ", ".join(missing_segments[:8])
-        suffix = " …" if len(missing_segments) > 8 else ""
-        raise ValueError(
-            "canonical segment(s) lack exactly one persisted runtime chunk: "
-            f"{preview}{suffix}"
-        )
-
-    object_catalog = {
-        item.object_id: item.model_dump(mode="json") for item in manifest.object_catalog
-    }
-    segment_catalog = {
-        item.segment_id: {
-            "segment_id": item.segment_id,
-            "document_id": item.document_id,
-            "root_object_id": item.root_object_id,
-            "content_sha256": item.content_sha256,
-            "batch_id": next(
-                batch.batch_id
-                for batch in manifest.batches
-                if item.segment_id in batch.segment_ids
-            ),
-            "canonical_object_ids": [edge.object_id for edge in item.edges],
-        }
-        for item in manifest.segments
-    }
-    return {
-        "schema_version": MAP_SCHEMA_VERSION,
-        "primary_corpus": {
-            "mode": "canonical-segments/v1",
-            "manifest_digest": manifest.manifest_digest,
-            "acceptance": "one_persisted_chunk_per_declared_batch",
-        },
-        "documents": {
-            item.document_id: {
-                "document_id": item.document_id,
-                "source_sha256": item.source_sha256,
-                "canonical_sidecar_sha256": item.canonical_sidecar_sha256,
-            }
-            for item in manifest.sources
-        },
-        "segment_catalog": segment_catalog,
-        "runtime_chunks": runtime_chunks,
-        "runtime_chunk_to_segment_ids": runtime_chunk_to_segment_ids,
-        "batch_to_runtime_chunks": batch_to_runtime_chunks,
-        "segment_to_runtime_chunks": segment_to_runtime_chunks,
-        "object_catalog": object_catalog,
-        "object_to_runtime_chunks": {
-            object_id: sorted(values, key=lambda value: str(value["runtime_chunk_id"]))
-            for object_id, values in sorted(reverse_index.items())
-        },
-        "reverse_index": {
-            object_id: sorted(values, key=lambda value: str(value["runtime_chunk_id"]))
-            for object_id, values in sorted(reverse_index.items())
-        },
-    }
-
-
 def load_native_docx_document_map(
     *,
     document_id: str,
@@ -1072,13 +888,36 @@ def load_native_docx_document_map(
     )
 
 
+class _NativeSourceIndex:
+    """Keep all candidates at a coordinate so ambiguity survives indexing."""
+
+    def __init__(self, document: NativeDocxDocumentMap) -> None:
+        self.document_id = document.document_id
+        self.source_sha256 = document.source_sha256
+        self.by_id: dict[str, list[NativeDocxCanonicalObject]] = defaultdict(list)
+        self.by_body: dict[int, list[NativeDocxCanonicalObject]] = defaultdict(list)
+        self.cells: dict[tuple[int, int, int], list[NativeDocxCanonicalObject]] = (
+            defaultdict(list)
+        )
+        for item in document.objects:
+            self.by_id[item.object_id].append(item)
+            body = item.locator.get("body_ordinal")
+            if type(body) is not int:
+                continue
+            self.by_body[body].append(item)
+            row = item.locator.get("row")
+            column = item.locator.get("column")
+            if type(row) is int and type(column) is int:
+                self.cells[body, row, column].append(item)
+
+
 def build_native_docx_provenance_manifest(
     *,
     documents: dict[str, NativeDocxDocumentMap],
     document_by_file: dict[str, str],
     stored_chunks: dict[str, dict[str, Any]],
-    allow_historical_fallback: bool = False,
 ) -> dict[str, Any]:
+    indexes = {key: _NativeSourceIndex(document) for key, document in documents.items()}
     runtime_chunks: dict[str, dict[str, Any]] = {}
     object_to_runtime_chunks: dict[str, list[dict[str, Any]]] = {}
     for chunk_id in sorted(stored_chunks):
@@ -1087,14 +926,13 @@ def build_native_docx_provenance_manifest(
         document_id = document_by_file.get(file_name)
         if document_id is None or document_id not in documents:
             continue
-        mapping = native_docx_runtime_chunk_mapping(
+        mapping = _indexed_chunk_mapping(
             chunk_id=chunk_id,
-            document=documents[document_id],
+            document=indexes[document_id],
             content=str(record.get("content") or ""),
             source_span=record.get("source_span"),
             lineage=record.get("lineage"),
             source_sha256=documents[document_id].source_sha256,
-            allow_historical_fallback=allow_historical_fallback,
         )
         runtime_document_id = record.get("full_doc_id")
         if isinstance(runtime_document_id, str) and runtime_document_id:
@@ -1287,13 +1125,16 @@ def _native_kind_matches(atom_kind: str, object_item: NativeDocxCanonicalObject)
 
 
 def _native_candidates_for_atom(
-    atom: dict[str, Any], document: NativeDocxDocumentMap
+    atom: dict[str, Any], document: _NativeSourceIndex
 ) -> list[NativeDocxCanonicalObject]:
     atom_kind = str(atom.get("kind") or "")
     atom_locator = _native_locator_coordinates(atom)
+    body = atom_locator.get("body_ordinal")
+    if type(body) is not int:
+        return []
     candidates = [
         item
-        for item in document.objects
+        for item in document.by_body.get(body, ())
         if _native_kind_matches(atom_kind, item)
         and item.source_sha256 == document.source_sha256
         and _native_coordinate_matches(atom_locator, item.locator)
@@ -1330,7 +1171,7 @@ def _native_cell_candidates(
     cell: dict[str, Any],
     *,
     table_atom: dict[str, Any],
-    document: NativeDocxDocumentMap,
+    document: _NativeSourceIndex,
 ) -> list[NativeDocxCanonicalObject]:
     locator = cell.get("source_locator")
     if not isinstance(locator, dict):
@@ -1338,22 +1179,42 @@ def _native_cell_candidates(
     table_locator = table_atom.get("source_locator")
     if not isinstance(table_locator, dict):
         return []
-    merged_locator = {
-        **table_locator,
-        "row": locator.get("row"),
-        "column": locator.get("column"),
-    }
+    key = (table_locator.get("body_ordinal"), locator.get("row"), locator.get("column"))
+    if any(type(value) is not int for value in key):
+        return []
     candidates = [
         item
-        for item in document.objects
+        for item in document.cells.get(key, ())
         if item.object_type in {"cell", "table_cell", "logical_cell"}
         and item.source_sha256 == document.source_sha256
-        and _native_coordinate_matches(merged_locator, item.locator)
-        and item.locator.get("row") == locator.get("row")
-        and item.locator.get("column") == locator.get("column")
+        and _native_coordinate_matches(table_locator, item.locator)
     ]
     physical = [item for item in candidates if item.object_type in {"cell", "table_cell"}]
     return physical or candidates
+
+
+def _verified_fragment(
+    atom: dict[str, Any], item: NativeDocxCanonicalObject, content: str
+) -> tuple[int, int] | None:
+    """Locate a clipped slice only within its already verified source object."""
+    value = item.canonical_value
+    parsed = normalize_source_span(atom.get("parsed_span"))
+    if (
+        atom.get("kind") != "paragraph"
+        or atom.get("coverage_status") != "partial"
+        or not isinstance(value, str)
+        or atom.get("source_value") != value
+        or parsed is None
+        or parsed[1] > len(content)
+    ):
+        return None
+    fragment = content[parsed[0] : parsed[1]]
+    if not fragment.strip() or len(fragment) >= len(value):
+        return None
+    start = value.find(fragment)
+    if start < 0 or start != value.rfind(fragment):
+        return None
+    return start, start + len(fragment)
 
 
 def _native_runtime_edge(
@@ -1362,6 +1223,7 @@ def _native_runtime_edge(
     atom: dict[str, Any],
     cell: dict[str, Any] | None,
     content_length: int,
+    verified_fragment: tuple[int, int] | None = None,
 ) -> dict[str, Any]:
     source = cell if cell is not None else atom
     raw_parsed_span = source.get("parsed_span")
@@ -1371,6 +1233,13 @@ def _native_runtime_edge(
         covered_ranges = {}
     else:
         covered_ranges = dict(covered_ranges)
+    # Canonical offsets are derived here, never accepted from a parser row.
+    covered_ranges.pop("canonical_text", None)
+    if verified_fragment is not None:
+        covered_ranges["canonical_text"] = {
+            "start": verified_fragment[0],
+            "end": verified_fragment[1],
+        }
     # ``normalize_source_span`` rejects negative starts before the range can
     # be inspected.  Check the raw producer value as well so an invalid
     # negative/end-overflow span gets a diagnostic and can never be mistaken
@@ -1407,11 +1276,12 @@ def _native_runtime_edge(
     # renderer happened to expose.  Partial/unsupported objects (including
     # empty merge continuations and drawing carriers) remain diagnosable via
     # the edge's reason/coverage, but must not publish a runtime witness that
-    # disagrees with the canonical value.  Only a fully verified serialized
-    # span gets the normalized witness digest.
-    canonical_witness_sha256 = item.witness_sha256 if full else None
+    # disagrees with the canonical value. A verified fragment pins the same
+    # object witness, but carries only its proved canonical interval.
+    proved = full or verified_fragment is not None
+    canonical_witness_sha256 = item.witness_sha256 if proved else None
     source_witness_sha256 = (
-        _native_witness_sha256(source.get("source_value")) if full else None
+        _native_witness_sha256(source.get("source_value")) if proved else None
     )
     edge: dict[str, Any] = {
         "object_id": item.object_id,
@@ -1458,6 +1328,8 @@ def _native_runtime_edge(
     elif span_out_of_bounds:
         edge["mapping_status"] = "partial"
         edge["reason"] = "runtime_parsed_span_out_of_bounds"
+    elif verified_fragment is not None:
+        edge["reason"] = "verified_native_text_fragment"
     elif source_status != "complete":
         edge["reason"] = str(source.get("missing_reason") or "runtime_source_partial")
     elif cell is None and atom_status != "complete":
@@ -1466,20 +1338,13 @@ def _native_runtime_edge(
 
 
 def _native_formal_edge(edge: Mapping[str, Any]) -> bool:
-    """Return whether an edge is safe for the run-level proof index.
-
-    Partial/unsupported scopes are useful diagnostics on a runtime item, but
-    putting them in ``canonical_objects`` would make the platform treat them
-    as forward identity projections.  In particular, empty merge
-    continuations and renderer-only drawing carriers must not poison a
-    complete object elsewhere in the stream.  Only a full serialized witness
-    with a complete expected extent enters the formal forward/reverse maps.
-    """
+    """Require a verified complete witness or a verified slice of that witness."""
 
     expected = edge.get("expected_extent")
+    full = edge.get("coverage") == "full" and edge.get("mapping_status") == "complete"
+    text_range = normalize_source_span(edge["covered_ranges"].get("canonical_text"))
     return bool(
-        edge.get("coverage") == "full"
-        and edge.get("mapping_status") in {"complete", "verified"}
+        (full or text_range is not None)
         and isinstance(expected, dict)
         and expected.get("status") in {"complete", "verified"}
         and _is_sha256(edge.get("witness_sha256"))
@@ -1490,7 +1355,7 @@ def _native_formal_edge(edge: Mapping[str, Any]) -> bool:
 def _native_lineage_runtime_chunk_mapping(
     base: dict[str, Any],
     *,
-    document: NativeDocxDocumentMap,
+    document: _NativeSourceIndex,
     content: str,
     lineage: dict[str, Any],
     source_sha256: str,
@@ -1622,6 +1487,11 @@ def _native_lineage_runtime_chunk_mapping(
                         atom=atom_for_edge,
                         cell=None,
                         content_length=len(content),
+                        verified_fragment=(
+                            _verified_fragment(atom, item, content)
+                            if witness_matches and canonical_complete
+                            else None
+                        ),
                     )
                 )
                 seen.add(item.object_id)
@@ -1682,13 +1552,14 @@ def _native_lineage_runtime_chunk_mapping(
             seen.add(item.object_id)
     if ambiguous_atoms:
         base["ambiguous_objects"] = ambiguous_atoms
+    witness_failures.extend(table_witness_failures)
     if witness_failures:
         base["witness_failures"] = witness_failures
     if unmatched_objects:
         base["unmatched_objects"] = unmatched_objects
     # Keep diagnostic projections visible without exposing them as formal
     # forward edges.  The evaluator's run-level round-trip validator walks
-    # ``canonical_objects``/``edges``; partial entries belong in this
+    # ``canonical_objects``/``edges``; unproved partial entries belong in this
     # explicitly non-proof field instead.
     formal_edges = [edge for edge in edges if _native_formal_edge(edge)]
     diagnostic_edges = [edge for edge in edges if not _native_formal_edge(edge)]
@@ -1717,7 +1588,6 @@ def _native_lineage_runtime_chunk_mapping(
     base["lineage_status"] = base["provenance_status"]
     if table_witness_failures:
         base["reason"] = "native_table_source_value_witness_mismatch"
-        base["witness_failures"] = table_witness_failures
     elif ambiguous_atoms:
         base["reason"] = "ambiguous_native_structural_locator"
     elif witness_failures:
@@ -1759,7 +1629,6 @@ def native_docx_runtime_chunk_mapping(
     source_span: Any,
     lineage: Any = None,
     source_sha256: str | None = None,
-    allow_historical_fallback: bool = False,
 ) -> dict[str, Any]:
     """Attribute one native-parser runtime chunk without using execution text.
 
@@ -1769,6 +1638,25 @@ def native_docx_runtime_chunk_mapping(
     whole table grid matches exactly and uniquely.
     """
 
+    return _indexed_chunk_mapping(
+        chunk_id=chunk_id,
+        document=_NativeSourceIndex(document),
+        content=content,
+        source_span=source_span,
+        lineage=lineage,
+        source_sha256=source_sha256,
+    )
+
+
+def _indexed_chunk_mapping(
+    *,
+    chunk_id: str,
+    document: _NativeSourceIndex,
+    content: str,
+    source_span: Any,
+    lineage: Any,
+    source_sha256: str | None,
+) -> dict[str, Any]:
     base: dict[str, Any] = {
         "runtime_chunk_id": chunk_id,
         "document_id": document.document_id,
@@ -1793,57 +1681,8 @@ def native_docx_runtime_chunk_mapping(
             source_sha256=trusted_source_sha,
             source_span=source_span,
         )
-    if not allow_historical_fallback:
-        base["mapping_mode"] = "native_docx_lineage"
-        base["reason"] = "native_lineage_missing"
-        return base
-    base["mapping_mode"] = "native_docx_grid_historical_fallback"
-    span = normalize_source_span(source_span)
-    if span is None:
-        base["reason"] = "missing_or_malformed_source_span"
-        return base
-    base["source_span"] = {"start": span[0], "end": span[1]}
-    runtime_tables = _runtime_json_tables(content)
-    if not runtime_tables:
-        base["reason"] = "native_docx_runtime_table_not_found"
-        return base
-    canonical_objects: list[dict[str, Any]] = []
-    ambiguous = False
-    for runtime_grid in runtime_tables:
-        candidates = [table for table in document.tables if table.grid == runtime_grid]
-        if len(candidates) != 1:
-            ambiguous = ambiguous or len(candidates) > 1
-            continue
-        for item in candidates[0].cells:
-            canonical_objects.append(
-                {
-                    **item,
-                    "source_span": {"start": span[0], "end": span[1]},
-                    "overlap_span": {"start": span[0], "end": span[1]},
-                    "coverage": "full",
-                    "witness_sha256": sha256_text(content),
-                }
-            )
-    if not canonical_objects:
-        base["reason"] = (
-            "ambiguous_native_docx_table_grid"
-            if ambiguous
-            else "native_docx_table_grid_not_in_canonical_sidecar"
-        )
-        return base
-    base["canonical_objects"] = canonical_objects
-    base["provenance_status"] = "full"
-    base["reason"] = None
-    base["structure"] = {
-        "metadata_status": "partial",
-        "missing_fields": ["section_mapping", "execution_text_span"],
-        "section_ids": [],
-        "canonical_object_count": len(canonical_objects),
-        "canonical_object_types": ["cell"],
-        "table_ids": sorted(
-            {str(item["locator"]["table_id"]) for item in canonical_objects}
-        ),
-    }
+    base["mapping_mode"] = "native_docx_lineage"
+    base["reason"] = "native_lineage_missing"
     return base
 
 
@@ -2088,37 +1927,6 @@ def _native_typed_locator(record: dict[str, Any], locator: dict[str, Any]) -> di
 
 def _normalize_table_cell(value: Any) -> str:
     return " ".join(unicodedata.normalize("NFKC", str(value or "")).split())
-
-
-_RUNTIME_JSON_TABLE = re.compile(
-    r"<table\b(?P<attributes>[^>]*)>(?P<body>\s*\[\[.*?\]\]\s*)</table>",
-    flags=re.IGNORECASE | re.DOTALL,
-)
-
-
-def _runtime_json_tables(content: str) -> list[tuple[tuple[str, ...], ...]]:
-    tables: list[tuple[tuple[str, ...], ...]] = []
-    for match in _RUNTIME_JSON_TABLE.finditer(content):
-        attributes = match.group("attributes")
-        if not re.search(r"\bformat\s*=\s*['\"]json['\"]", attributes, re.I):
-            continue
-        try:
-            raw_grid = json.loads(match.group("body"))
-        except json.JSONDecodeError:
-            continue
-        if (
-            not isinstance(raw_grid, list)
-            or not raw_grid
-            or any(not isinstance(row, list) or not row for row in raw_grid)
-        ):
-            continue
-        width = len(raw_grid[0])
-        if width < 1 or any(len(row) != width for row in raw_grid):
-            continue
-        tables.append(
-            tuple(tuple(_normalize_table_cell(value) for value in row) for row in raw_grid)
-        )
-    return tables
 
 
 def write_provenance_manifest(path: Path, manifest: dict[str, Any]) -> str:

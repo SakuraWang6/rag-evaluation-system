@@ -7,14 +7,129 @@ import json
 import os
 import secrets
 import stat
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, TypeVar
+
+SAFE_ENVIRONMENT_KEYS = {
+    "EMBEDDING_BINDING",
+    "EMBEDDING_MODEL",
+    "LLM_BINDING",
+    "LLM_MODEL",
+    "QUERY_LLM_BINDING",
+    "QUERY_LLM_MODEL",
+    "RAG_EVAL_SEED",
+}
+
+
+def safe_environment(values: os._Environ[str] | dict[str, str]) -> dict[str, str]:
+    """Return the non-secret environment allowlist safe for diagnostics."""
+
+    return {
+        key: str(values[key])
+        for key in sorted(SAFE_ENVIRONMENT_KEYS.intersection(values))
+    }
 
 
 class SecretStore(Protocol):
     def set(self, value: str) -> str: ...
     def get(self, reference: str) -> str: ...
     def delete(self, reference: str) -> None: ...
+
+
+def _delete_references(store: SecretStore, references: tuple[str, ...]) -> tuple[str, ...]:
+    """Attempt each deletion without masking a configuration write or its failure."""
+    failures: list[str] = []
+    for reference in references:
+        try:
+            store.delete(reference)
+        except Exception as exc:  # noqa: BLE001 - store backends have independent exception types
+            failures.append(f"{reference}: {exc}")
+    return tuple(failures)
+
+
+@dataclass(slots=True)
+class StagedSecretRotation:
+    """Allocated replacement references awaiting a durable config write."""
+
+    store: SecretStore
+    bindings: dict[str, str]
+    created_references: tuple[str, ...]
+    replaced_references: tuple[str, ...]
+    _finished: bool = False
+    cleanup_failures: tuple[str, ...] = ()
+
+    def commit(self) -> None:
+        if self._finished:
+            return
+        self._finished = True
+        self.cleanup_failures = _delete_references(self.store, self.replaced_references)
+
+    def rollback(self) -> None:
+        if self._finished:
+            return
+        self._finished = True
+        self.cleanup_failures = _delete_references(self.store, self.created_references)
+
+
+def stage_secret_rotation(
+    store: SecretStore,
+    existing_bindings: dict[str, str],
+    replacements: dict[str, str],
+) -> StagedSecretRotation:
+    """Allocate replacements without deleting any live reference.
+
+    Callers must validate their non-secret candidate first, persist a copy
+    carrying ``rotation.bindings``, then ``commit``.  On any persistence error
+    they call ``rollback`` so the former configuration remains usable and no
+    new secret is orphaned.
+    """
+
+    empty = sorted(key for key, value in replacements.items() if not value)
+    if empty:
+        raise ValueError(f"secret values cannot be empty: {empty}")
+    bindings = dict(existing_bindings)
+    created: list[str] = []
+    replaced: list[str] = []
+    try:
+        for key, value in sorted(replacements.items()):
+            previous = bindings.get(key)
+            reference = store.set(value)
+            created.append(reference)
+            bindings[key] = reference
+            if previous is not None and previous != reference:
+                replaced.append(previous)
+    except Exception:
+        _delete_references(store, tuple(created))
+        raise
+    return StagedSecretRotation(
+        store=store,
+        bindings=bindings,
+        created_references=tuple(created),
+        replaced_references=tuple(sorted(set(replaced))),
+    )
+
+
+_Persisted = TypeVar("_Persisted")
+
+
+def persist_with_secret_rotation(
+    store: SecretStore,
+    existing_bindings: dict[str, str],
+    replacements: dict[str, str],
+    persist: Callable[[dict[str, str]], _Persisted],
+) -> _Persisted:
+    """Commit config and credential rotation as one recoverable operation."""
+
+    rotation = stage_secret_rotation(store, existing_bindings, replacements)
+    try:
+        persisted = persist(rotation.bindings)
+    except Exception:
+        rotation.rollback()
+        raise
+    rotation.commit()
+    return persisted
 
 
 class DeferredSecretStore:

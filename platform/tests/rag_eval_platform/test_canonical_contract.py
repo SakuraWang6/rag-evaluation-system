@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import json
 from pathlib import Path
+from time import monotonic
 import zipfile
 
 import pytest
@@ -11,6 +12,7 @@ from pydantic import ValidationError
 
 from rag_eval.authoring.canonical import DocxCanonicalizer
 from rag_eval.authoring.service import AuthoringService
+from rag_eval.canonical.conformance import CanonicalConformanceSuite
 from rag_eval.contracts.canonical import (
     CANONICAL_SCHEMA_VERSION,
     CanonicalContractError,
@@ -26,14 +28,6 @@ from rag_eval.contracts.canonical import (
     RepresentationStatus,
     SourceSpan,
     build_canonical_manifest,
-)
-from rag_eval.datasets.registry import (
-    DatasetLifecycle,
-    DatasetRegistryError,
-    DatasetRegistryRecord,
-    DatasetUsage,
-    FROZEN_20_CASE_BUNDLE_ID,
-    FROZEN_20_CASE_REFERENCE,
 )
 from rag_eval.service import PlatformService
 from rag_eval.storage.layout import PlatformPaths
@@ -95,6 +89,48 @@ def relation(
             source_object_ids=(source, target),
         ),
     )
+
+
+def test_canonical_conformance_large_flat_document_has_bounded_latency() -> None:
+    """Per-object validation must use shared indexes, not rescan all edges."""
+
+    paragraph_count = 10_000
+    objects = (
+        canonical_object("doc", CanonicalObjectType.DOCUMENT, 0),
+        *(
+            canonical_object(
+                f"paragraph-{index}",
+                CanonicalObjectType.PARAGRAPH,
+                index + 1,
+            )
+            for index in range(paragraph_count)
+        ),
+    )
+    relations = tuple(
+        relation(
+            f"parent-{index}",
+            CanonicalRelationType.PARENT_CHILD,
+            "doc",
+            f"paragraph-{index}",
+        )
+        for index in range(paragraph_count)
+    )
+    document = CanonicalDocument.build(
+        document_id="doc-1",
+        source_sha256=SOURCE_DIGEST,
+        parser_identity="docx-parser/1",
+        canonicalizer_identity="canonicalizer/1",
+        configuration_digest=CONFIG_DIGEST,
+        objects=objects,
+        relations=relations,
+    )
+
+    started_at = monotonic()
+    report = CanonicalConformanceSuite().evaluate(document)
+    elapsed = monotonic() - started_at
+
+    assert len(report.object_results) == paragraph_count + 1
+    assert elapsed < 2.0
 
 
 def test_canonical_contract_validates_hierarchy_siblings_and_table_topology() -> None:
@@ -413,23 +449,8 @@ def test_ooxml_non_breaking_hyphen_is_preserved_in_source_text() -> None:
     assert DocxCanonicalizer._paragraph_text(paragraph) == "表 2-7 网络设备"
 
 
-def test_frozen_20_case_external_registry_is_immutable_and_does_not_touch_bundle(tmp_path: Path) -> None:
+def test_platform_has_no_retired_runtime_dataset_registry(tmp_path: Path) -> None:
     service = PlatformService(PlatformPaths(tmp_path / "platform"), product_enabled=False)
-    record = service.dataset_registry.get(FROZEN_20_CASE_BUNDLE_ID)
-    assert record == FROZEN_20_CASE_REFERENCE
-    assert record.lifecycle.value == "frozen"
-    assert record.usage.value == "development/reference_diagnostic"
-    assert record.held_out is False
-    assert record.generalization_claim_allowed is False
-    assert not (service.paths.datasets / FROZEN_20_CASE_BUNDLE_ID).exists()
-    changed = DatasetRegistryRecord.build(
-        bundle_id=FROZEN_20_CASE_BUNDLE_ID,
-        lifecycle=DatasetLifecycle.RETIRED,
-        usage=DatasetUsage.DEVELOPMENT_REFERENCE_DIAGNOSTIC,
-        held_out=False,
-        generalization_claim_allowed=False,
-    )
-    with pytest.raises(DatasetRegistryError, match="immutable"):
-        service.dataset_registry.register(changed)
-    source_record = Path(__file__).resolve().parents[2] / "registries" / "reference-datasets" / f"{FROZEN_20_CASE_BUNDLE_ID}.json"
-    assert json.loads(source_record.read_text()) == FROZEN_20_CASE_REFERENCE.model_dump(mode="json")
+    assert not hasattr(service, "datasets")
+    assert not hasattr(service, "dataset_registry")
+    assert not hasattr(service.paths, "datasets")

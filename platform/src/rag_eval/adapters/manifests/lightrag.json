@@ -1,0 +1,178 @@
+{
+  "profile_id": "lightrag",
+  "display_name": "LightRAG",
+  "system_id": "lightrag",
+  "adapter_id": "lightrag",
+  "adapter_factory": "rag_eval_lightrag_adapter.adapter:create_worker_definition",
+  "default_logical_endpoint": "ollama.local",
+  "docker_image": "rag-eval-adapter-lightrag:0.1.0",
+  "query_modes": [
+    "naive",
+    "local",
+    "global",
+    "hybrid",
+    "mix"
+  ],
+  "query_timeout_min_seconds": 30,
+  "model_binding": "independent",
+  "retrieval_supported": true,
+  "offline_bindings": [],
+  "managed_credential_keys": [
+    "LLM_BINDING_API_KEY",
+    "QUERY_LLM_BINDING_API_KEY",
+    "EMBEDDING_BINDING_API_KEY"
+  ],
+  "direct_service_credential_key": "LIGHTRAG_API_KEY",
+  "direct_service_supported": true,
+  "versions": [
+    {
+      "profile_version": "1.0.0",
+      "defaults": {
+        "adapter_config": {
+          "profile": "legacy",
+          "query_mode": "naive",
+          "retrieval_candidate_k": 20,
+          "final_context_k": 5,
+          "max_context_tokens": 12000,
+          "model": {
+            "llm_binding": "ollama",
+            "embedding_binding": "ollama"
+          },
+          "generation": {}
+        },
+        "query_config": {
+          "generate_answer": true,
+          "retrieval_candidate_k": 20,
+          "final_context_k": 5,
+          "max_context_tokens": 12000,
+          "generation_options": {}
+        },
+        "metric_config": {
+          "k_values": [
+            1,
+            3,
+            5
+          ]
+        }
+      },
+      "query_modes": [
+        "naive"
+      ]
+    },
+    {
+      "profile_version": "1.0.1",
+      "defaults": {
+        "adapter_config": {
+          "profile": "legacy",
+          "query_mode": "naive",
+          "retrieval_candidate_k": 20,
+          "final_context_k": 5,
+          "max_context_tokens": 12000,
+          "model": {
+            "llm_binding": "ollama",
+            "embedding_binding": "ollama",
+            "llm_model": "qwen3:4b-instruct",
+            "embedding_model": "bge-m3:latest"
+          },
+          "generation": {}
+        },
+        "query_config": {
+          "generate_answer": true,
+          "retrieval_candidate_k": 20,
+          "final_context_k": 5,
+          "max_context_tokens": 12000,
+          "generation_options": {}
+        },
+        "metric_config": {
+          "k_values": [
+            1,
+            3,
+            5
+          ]
+        }
+      },
+      "query_modes": [
+        "naive"
+      ]
+    },
+    {
+      "profile_version": "1.0.2",
+      "defaults": {
+        "adapter_config": {
+          "profile": "legacy",
+          "query_mode": "naive",
+          "retrieval_candidate_k": 20,
+          "final_context_k": 5,
+          "max_context_tokens": 12000,
+          "model": {
+            "llm_binding": "ollama",
+            "embedding_binding": "ollama",
+            "llm_model": "qwen3:4b-instruct",
+            "embedding_model": "bge-m3:latest"
+          },
+          "generation": {
+            "user_prompt": "When a short label, value, or phrase fully answers the question, output only that answer. Otherwise answer directly in at most one or two concise sentences, using only facts supported by the provided context. Do not restate the question or add introductions, background, speculation, headings, bullet lists, a references section, or unrelated details.",
+            "response_type": "A direct short answer: one value or phrase, or at most two concise sentences"
+          }
+        },
+        "query_config": {
+          "generate_answer": true,
+          "retrieval_candidate_k": 20,
+          "final_context_k": 5,
+          "max_context_tokens": 12000,
+          "generation_options": {}
+        },
+        "metric_config": {
+          "k_values": [
+            1,
+            3,
+            5
+          ]
+        }
+      },
+      "query_modes": [
+        "naive"
+      ]
+    },
+    {
+      "profile_version": "1.1.0",
+      "defaults": {
+        "adapter_config": {
+          "profile": "legacy",
+          "query_mode": "naive",
+          "retrieval_candidate_k": 20,
+          "final_context_k": 5,
+          "max_context_tokens": 12000,
+          "model": {
+            "llm_binding": "ollama",
+            "embedding_binding": "ollama",
+            "llm_model": "qwen3:4b-instruct",
+            "embedding_model": "bge-m3:latest"
+          },
+          "generation": {
+            "user_prompt": "When a short label, value, or phrase fully answers the question, output only that answer. Otherwise answer directly in at most one or two concise sentences, using only facts supported by the provided context. Do not restate the question or add introductions, background, speculation, headings, bullet lists, a references section, or unrelated details.",
+            "response_type": "A direct short answer: one value or phrase, or at most two concise sentences"
+          },
+          "context_policy": "native",
+          "protected_text_tokens": null,
+          "max_entity_tokens": null,
+          "max_relation_tokens": null
+        },
+        "query_config": {
+          "generate_answer": true,
+          "retrieval_candidate_k": 20,
+          "final_context_k": 5,
+          "max_context_tokens": 12000,
+          "generation_options": {}
+        },
+        "metric_config": {
+          "k_values": [
+            1,
+            3,
+            5
+          ]
+        }
+      }
+    }
+  ]
+}

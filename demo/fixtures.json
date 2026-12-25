@@ -1,0 +1,7 @@
+{
+  "revision": 6,
+  "suites": {
+    "quick-demo-qasper": "3a866025d29f43d64babf507d2e7a9f02c8baba40db5466faf7bbe98f9c3336f",
+    "quick-demo-tatqa": "066cdd56ae5ae6cc79137ce8a93117dc224b1bb24863cf1d3d74ecf3361347a9"
+  }
+}

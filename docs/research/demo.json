@@ -1,0 +1,192 @@
+{
+  "quick-demo-qasper": {
+    "answers": {
+      "incorrect": 1,
+      "needs_review": 4
+    },
+    "example": {
+      "case_id": "basin",
+      "repetition": 1,
+      "stages": {
+        "candidate": {
+          "items": 7,
+          "locations": [
+            {
+              "body_ordinal": 4,
+              "text_end": 92,
+              "text_start": 0
+            }
+          ],
+          "rank": 1
+        },
+        "context": {
+          "items": 5,
+          "locations": [
+            {
+              "body_ordinal": 4,
+              "text_end": 92,
+              "text_start": 0
+            }
+          ],
+          "rank": 1
+        },
+        "ranked": {
+          "items": 7,
+          "locations": [
+            {
+              "body_ordinal": 4,
+              "text_end": 92,
+              "text_start": 0
+            }
+          ],
+          "rank": 1
+        }
+      }
+    },
+    "manifest_digest": "3a866025d29f43d64babf507d2e7a9f02c8baba40db5466faf7bbe98f9c3336f",
+    "mock_usage": {
+      "ingestion": {
+        "calls": 1,
+        "input_tokens": 21,
+        "output_tokens": 0
+      },
+      "query": {
+        "calls": 10,
+        "input_tokens": 210,
+        "output_tokens": 25
+      }
+    },
+    "progress": {
+      "completed": 5,
+      "status": "COMPLETED",
+      "total": 5,
+      "visibility": "DEV"
+    },
+    "retrieval": {
+      "candidate_evidence_coverage@20": {
+        "observed": 5,
+        "value": 1.0
+      },
+      "ranked_complete_evidence_mrr@5": {
+        "observed": 5,
+        "value": 0.5166666666666667
+      }
+    }
+  },
+  "quick-demo-tatqa": {
+    "answers": {
+      "incorrect": 4,
+      "needs_review": 1
+    },
+    "example": {
+      "case_id": "expense-increase",
+      "repetition": 1,
+      "stages": {
+        "candidate": {
+          "items": 3,
+          "locations": [
+            {
+              "body_ordinal": 0,
+              "text_end": 115,
+              "text_start": 0
+            },
+            {
+              "body_ordinal": 0,
+              "column_index": 1,
+              "row_index": 1,
+              "text_end": 24,
+              "text_start": 0
+            },
+            {
+              "body_ordinal": 0,
+              "column_index": 2,
+              "row_index": 1,
+              "text_end": 6,
+              "text_start": 0
+            }
+          ],
+          "rank": 1
+        },
+        "context": {
+          "items": 3,
+          "locations": [
+            {
+              "body_ordinal": 0,
+              "text_end": 115,
+              "text_start": 0
+            },
+            {
+              "body_ordinal": 0,
+              "column_index": 1,
+              "row_index": 1,
+              "text_end": 24,
+              "text_start": 0
+            },
+            {
+              "body_ordinal": 0,
+              "column_index": 2,
+              "row_index": 1,
+              "text_end": 6,
+              "text_start": 0
+            }
+          ],
+          "rank": 1
+        },
+        "ranked": {
+          "items": 3,
+          "locations": [
+            {
+              "body_ordinal": 0,
+              "text_end": 115,
+              "text_start": 0
+            },
+            {
+              "body_ordinal": 0,
+              "column_index": 1,
+              "row_index": 1,
+              "text_end": 24,
+              "text_start": 0
+            },
+            {
+              "body_ordinal": 0,
+              "column_index": 2,
+              "row_index": 1,
+              "text_end": 6,
+              "text_start": 0
+            }
+          ],
+          "rank": 1
+        }
+      }
+    },
+    "manifest_digest": "066cdd56ae5ae6cc79137ce8a93117dc224b1bb24863cf1d3d74ecf3361347a9",
+    "mock_usage": {
+      "ingestion": {
+        "calls": 1,
+        "input_tokens": 21,
+        "output_tokens": 0
+      },
+      "query": {
+        "calls": 10,
+        "input_tokens": 210,
+        "output_tokens": 25
+      }
+    },
+    "progress": {
+      "completed": 5,
+      "status": "COMPLETED",
+      "total": 5,
+      "visibility": "DEV"
+    },
+    "retrieval": {
+      "candidate_evidence_coverage@20": {
+        "observed": 5,
+        "value": 1.0
+      },
+      "ranked_complete_evidence_mrr@5": {
+        "observed": 5,
+        "value": 0.7666666666666667
+      }
+    }
+  }
+}

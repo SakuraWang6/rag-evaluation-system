@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import logging
 import threading
-from typing import Callable, Self
+from collections.abc import Callable
+from typing import Self
 
-from rag_eval.contracts.run import RunStatus
 from rag_eval.execution import RunExecutor
-from rag_eval.jobs import JobStatus, JobStore
-from rag_eval.systems import SystemResolver
 from rag_eval.execution_provider import ExecutionProviderRegistry
+from rag_eval.jobs import JobStatus, JobStore
+from rag_eval.runs.plans import (
+    ResolvedRunPlanReferenceV2,
+    ResolvedRunPlanStore,
+)
+from rag_eval.runs.records import RunRecordStateV2, RunRecordStoreV2
+from rag_eval.systems import SystemResolver
 
 logger = logging.getLogger(__name__)
 _STOP_TIMEOUT_SECONDS = 5.0
@@ -20,12 +25,16 @@ class JobSupervisor:
     def __init__(
         self,
         jobs: JobStore,
+        resolved_run_plans: ResolvedRunPlanStore,
+        run_records: RunRecordStoreV2,
         systems: SystemResolver,
         executor: RunExecutor,
         providers: ExecutionProviderRegistry,
         on_run_completed: Callable[[str], object] | None = None,
     ) -> None:
         self.jobs = jobs
+        self.resolved_run_plans = resolved_run_plans
+        self.run_records = run_records
         self.systems = systems
         self.executor = executor
         self.providers = providers
@@ -41,7 +50,9 @@ class JobSupervisor:
                 raise RuntimeError("supervisor is already running")
             self._stop.clear()
             self._wake.clear()
-            self.jobs.recover()
+            for recovered in self.jobs.recover():
+                if recovered.status == JobStatus.COMPLETED and recovered.run_id:
+                    self._notify_completed(recovered.run_id)
             thread = threading.Thread(
                 target=self._loop, name="rag-eval-supervisor", daemon=True
             )
@@ -72,64 +83,88 @@ class JobSupervisor:
         if job is None:
             return False
         try:
-            resolved = self.systems.resolve(
-                job.experiment.system_id,
-                provider=job.execution_provider,
+            plan = self.resolved_run_plans.get(
+                ResolvedRunPlanReferenceV2(
+                    path=job.resolved_plan_path,
+                    digest=job.resolved_plan_digest,
+                )
             )
+            if not plan.matches_experiment(job.experiment):
+                raise ValueError(
+                    "queued Experiment does not match its immutable resolved plan"
+                )
+            if job.execution_provider != plan.system.execution_provider:
+                raise ValueError(
+                    "queued execution provider does not match the resolved plan"
+                )
+            key = self.systems.experiment_key(job.experiment)
+            resolved = self.systems.resolve(
+                key,
+                provider=job.execution_provider,
+                runtime_model_selection=job.experiment.runtime_model_selection,
+            )
+            current_system_identity = self.systems.plan_identity(
+                key,
+                expected_adapter_id=job.experiment.adapter_id,
+                provider=job.execution_provider,
+                runtime_model_selection=job.experiment.runtime_model_selection,
+            )
+            if current_system_identity != plan.system:
+                raise ValueError(
+                    "queued system/worker profile drifted from the resolved plan"
+                )
 
             def cancelled() -> bool:
                 return self.jobs.get(job.job_id).status == JobStatus.CANCELLING
 
-            def worker_started(run_id: str, pid: int) -> None:
+            def worker_started(run_id: str, pid: int | None) -> None:
                 self.jobs.update_worker(job.job_id, run_id=run_id, worker_pid=pid)
 
             executor = RunExecutor(
-                self.executor.dataset_store,
-                self.executor.run_store,
+                self.executor.benchmark_service,
+                self.run_records,
                 self.providers.get(resolved.provider),
-                # A queued run must retain the formal-release authority used
-                # by its preview; otherwise formal releases look unavailable
-                # only after the supervisor claims the job.
-                dataset_release_store=self.executor.dataset_release_store,
+                require_active_release=self.executor.require_active_release,
             )
-            manifest = executor.execute(
+            record = executor.execute(
                 job.experiment,
                 resolved.command,
                 cancelled=cancelled,
                 worker_started=worker_started,
-                execution_metadata=resolved.execution_metadata,
+                commit_guard=self.jobs.publication(job.job_id),
+                resolved_plan=plan,
+                resolved_plan_reference=ResolvedRunPlanReferenceV2(
+                    path=job.resolved_plan_path,
+                    digest=job.resolved_plan_digest,
+                ),
             )
-            current = self.jobs.get(job.job_id)
-            if manifest.status == RunStatus.CANCELLED or current.status == JobStatus.CANCELLING:
+            if record.state == RunRecordStateV2.CANCELLED:
                 self.jobs.transition(
-                    job.job_id, JobStatus.CANCELLED, run_id=manifest.run_id
+                    job.job_id, JobStatus.CANCELLED, run_id=record.run_id
                 )
             else:
-                self.jobs.transition(
-                    job.job_id, JobStatus.COMPLETED, run_id=manifest.run_id
-                )
-                if self.on_run_completed is not None:
-                    # Semantic review is scheduled only after the immutable
-                    # Run and its job are complete. The callback must return
-                    # quickly (it owns any background model work), so a slow
-                    # local LLM cannot block the single-writer supervisor.
-                    try:
-                        self.on_run_completed(manifest.run_id)
-                    except Exception:  # pragma: no cover - defensive callback boundary
-                        logger.exception(
-                            "could not schedule post-run review for %s",
-                            manifest.run_id,
-                        )
+                if record.state != RunRecordStateV2.COMPLETED:
+                    raise ValueError(
+                        "executor returned without a completed RunRecordV2"
+                    )
+                self.jobs.complete(job.job_id, record.run_id)
+                self._notify_completed(record.run_id)
         except Exception as exc:
-            current = self.jobs.get(job.job_id)
-            target = (
-                JobStatus.CANCELLED
-                if current.status == JobStatus.CANCELLING
-                else JobStatus.FAILED
-            )
-            self.jobs.transition(job.job_id, target, error=str(exc) or type(exc).__name__)
-            logger.exception("RAG evaluation job %s failed", job.job_id)
+            resolved = self.jobs.resolve_error(job.job_id, str(exc) or type(exc).__name__)
+            if resolved.status == JobStatus.COMPLETED and resolved.run_id:
+                self._notify_completed(resolved.run_id)
+            elif resolved.status == JobStatus.FAILED:
+                logger.exception("RAG evaluation job %s failed", job.job_id)
         return True
+
+    def _notify_completed(self, run_id: str) -> None:
+        """Review scheduling follows the durable Job and never retries execution."""
+        if self.on_run_completed is None:
+            return
+        try:
+            self.on_run_completed(run_id)
+        except Exception:
+            logger.exception("could not schedule post-run review for %s", run_id)
 
     def _loop(self) -> None:
         while not self._stop.is_set():

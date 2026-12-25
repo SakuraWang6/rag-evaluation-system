@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import re
 from collections import defaultdict
+from collections.abc import Callable
 from typing import Any
 
 from rag_eval.contracts.canonical import (
@@ -40,22 +41,33 @@ class LegacyDocxCanonicalAdapter:
         parser_identity: str,
         canonicalizer_identity: str,
         configuration_digest: str,
+        checkpoint: Callable[[], None] | None = None,
     ) -> CanonicalDocument:
-        objects = tuple(
-            self._object(
-                document_id=document_id,
-                source_sha256=source_sha256,
-                record=record,
-                document_order=order,
-                parser_identity=parser_identity,
-                canonicalizer_identity=canonicalizer_identity,
-                configuration_digest=configuration_digest,
+        object_values: list[CanonicalObject] = []
+        for order, record in enumerate(records):
+            if checkpoint is not None and order % 256 == 0:
+                checkpoint()
+            object_values.append(
+                self._object(
+                    document_id=document_id,
+                    source_sha256=source_sha256,
+                    record=record,
+                    document_order=order,
+                    parser_identity=parser_identity,
+                    canonicalizer_identity=canonicalizer_identity,
+                    configuration_digest=configuration_digest,
+                )
             )
-            for order, record in enumerate(records)
-        )
+        objects = tuple(object_values)
         by_id = {item.object_id: item for item in objects}
         raw_by_id = {str(record["object_id"]): record for record in records}
-        relations = self._relations(document_id, objects, by_id, raw_by_id)
+        relations = self._relations(
+            document_id,
+            objects,
+            by_id,
+            raw_by_id,
+            checkpoint=checkpoint,
+        )
         return CanonicalDocument.build(
             document_id=document_id,
             source_sha256=source_sha256,
@@ -180,6 +192,8 @@ class LegacyDocxCanonicalAdapter:
         objects: tuple[CanonicalObject, ...],
         by_id: dict[str, CanonicalObject],
         raw_by_id: dict[str, dict[str, Any]],
+        *,
+        checkpoint: Callable[[], None] | None = None,
     ) -> list[CanonicalRelation]:
         relations: dict[tuple[CanonicalRelationType, str, str], CanonicalRelation] = {}
 
@@ -219,7 +233,9 @@ class LegacyDocxCanonicalAdapter:
 
         sections = [item for item in objects if item.object_type == CanonicalObjectType.SECTION]
         headings_by_body: dict[int, CanonicalObject] = {}
-        for item in objects:
+        for index, item in enumerate(objects):
+            if checkpoint is not None and index % 256 == 0:
+                checkpoint()
             if item.object_type == CanonicalObjectType.HEADING:
                 body = raw_locator[item.object_id].get("body_ordinal")
                 if isinstance(body, int):
@@ -246,13 +262,17 @@ class LegacyDocxCanonicalAdapter:
             stack.append((level, section))
 
         paragraph_by_body: dict[int, CanonicalObject] = {}
-        for item in objects:
+        for index, item in enumerate(objects):
+            if checkpoint is not None and index % 256 == 0:
+                checkpoint()
             locator = raw_locator[item.object_id]
             body = locator.get("body_ordinal")
             if item.object_type in {CanonicalObjectType.PARAGRAPH, CanonicalObjectType.CAPTION, CanonicalObjectType.HEADING} and isinstance(body, int):
                 paragraph_by_body.setdefault(body, item)
 
-        for item in objects:
+        for index, item in enumerate(objects):
+            if checkpoint is not None and index % 256 == 0:
+                checkpoint()
             record = raw_by_id[item.object_id]
             locator = raw_locator[item.object_id]
             if item.object_type in {CanonicalObjectType.DOCUMENT, CanonicalObjectType.SECTION, CanonicalObjectType.HEADING}:
@@ -347,7 +367,9 @@ class LegacyDocxCanonicalAdapter:
             else:
                 add(CanonicalRelationType.PARENT_CHILD, document.object_id, item.object_id)
 
-        for item in objects:
+        for index, item in enumerate(objects):
+            if checkpoint is not None and index % 256 == 0:
+                checkpoint()
             if item.object_type != CanonicalObjectType.LOGICAL_CELL:
                 continue
             for header_id in item.attributes.get("effective_header_ids", ()):
@@ -358,7 +380,9 @@ class LegacyDocxCanonicalAdapter:
             for item in objects
             if item.object_type == CanonicalObjectType.REFERENCE and item.attributes.get("reference_kind") == "bookmark"
         }
-        for item in objects:
+        for index, item in enumerate(objects):
+            if checkpoint is not None and index % 256 == 0:
+                checkpoint()
             if item.object_type != CanonicalObjectType.REFERENCE:
                 continue
             target_id = item.attributes.get("reference_target_object_id")
@@ -373,7 +397,9 @@ class LegacyDocxCanonicalAdapter:
                     add(CanonicalRelationType.REFERENCE_TO, item.object_id, bookmarks[match.group(1)])
 
         children: dict[str, list[CanonicalObject]] = defaultdict(list)
-        for relation in relations.values():
+        for index, relation in enumerate(relations.values()):
+            if checkpoint is not None and index % 256 == 0:
+                checkpoint()
             if relation.relation_type == CanonicalRelationType.PARENT_CHILD:
                 children[relation.source_object_id].append(by_id[relation.target_object_id])
         for siblings in children.values():
@@ -382,6 +408,12 @@ class LegacyDocxCanonicalAdapter:
                 add(CanonicalRelationType.SIBLING, first.object_id, second.object_id)
 
         ordered_objects = sorted(objects, key=lambda item: item.document_order)
-        for first, second in zip(ordered_objects, ordered_objects[1:]):
+        for index, (first, second) in enumerate(
+            zip(ordered_objects, ordered_objects[1:])
+        ):
+            if checkpoint is not None and index % 256 == 0:
+                checkpoint()
             add(CanonicalRelationType.DOCUMENT_ORDER, first.object_id, second.object_id, adjacent=True)
+        if checkpoint is not None:
+            checkpoint()
         return sorted(relations.values(), key=lambda item: item.relation_id)

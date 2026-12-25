@@ -51,3 +51,13 @@ def test_critical_webui_operations_match_platform_openapi(tmp_path: Path) -> Non
                 "schema"
             ]["$ref"]
             assert observed == f"#/components/schemas/{request_schema}", expected["id"]
+
+
+def test_webui_discovers_baselines_without_adapter_specific_branches() -> None:
+    root = CONTRACT.parents[1] / "webui/src"
+    sources = [path for path in root.rglob("*") if path.suffix in {".ts", ".tsx"}]
+    assert sources
+    for path in sources:
+        content = path.read_text(encoding="utf-8").casefold()
+        for name in ("hybrid-rag", "hybrid_rag", "closed-book", "closed_book"):
+            assert name not in content, path

@@ -3,46 +3,18 @@
 #
 # Adapter Workers remain run-scoped: the Platform starts them when an
 # evaluation is queued and persists the resulting run in the standard Runs
-# store. This launcher does not start a second, detached LightRAG service.
+# store. Connections are configured explicitly by the operator.
 
 set -Eeuo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PLATFORM_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 MONOREPO_ROOT="$(cd "$PLATFORM_ROOT/.." && pwd)"
-WORKSPACE_ROOT="$(cd "$MONOREPO_ROOT/.." && pwd)"
 
 WEBUI_ROOT="${RAG_EVAL_WEBUI_DIR:-$MONOREPO_ROOT/webui}"
-PLATFORM_HOME="${RAG_EVAL_HOME:-$WORKSPACE_ROOT/data/evaluation-system/platform-home}"
 API_PORT="${RAG_EVAL_API_PORT:-8765}"
 WEBUI_PORT="${RAG_EVAL_WEBUI_PORT:-4178}"
 API_URL="http://127.0.0.1:${API_PORT}/api/v1"
-
-# Completed E2E runs live in their immutable rehearsal homes.  The Platform
-# starts normally from the real benchmark home, while the standard Runs API
-# reads these existing schema-v2 manifests through a read-only compatibility
-# layer. Nothing is copied or mutated.
-if [[ -z "${RAG_EVAL_RUN_ARCHIVES:-}" ]]; then
-  shopt -s nullglob
-  RUN_ARCHIVES=()
-  for archive in "$WORKSPACE_ROOT"/.rag-eval-e2e-rehearsal-v*; do
-    [[ -d "$archive/runs" ]] && RUN_ARCHIVES+=("$archive")
-  done
-  shopt -u nullglob
-  if (( ${#RUN_ARCHIVES[@]} )); then
-    RAG_EVAL_RUN_ARCHIVES="$(IFS=:; echo "${RUN_ARCHIVES[*]}")"
-    export RAG_EVAL_RUN_ARCHIVES
-  fi
-fi
-
-# The bundled local launcher has one concrete LightRAG runtime on this
-# workstation.  Record it as a normal product connection so the Systems and
-# New Evaluation pages are immediately usable; startup still does not launch
-# a Worker or a LightRAG server.
-if [[ -z "${RAG_EVAL_LIGHTRAG_WORKER_PYTHON:-}" && -x "/Users/sakura/miniconda3/envs/lightrag-memory-eval/bin/python" ]]; then
-  export RAG_EVAL_LIGHTRAG_WORKER_PYTHON="/Users/sakura/miniconda3/envs/lightrag-memory-eval/bin/python"
-fi
-export RAG_EVAL_BOOTSTRAP_LOCAL_SYSTEM="${RAG_EVAL_BOOTSTRAP_LOCAL_SYSTEM:-1}"
 
 api_ready() {
   curl --noproxy '*' --fail --silent --max-time 1 "$API_URL/health" >/dev/null
@@ -108,6 +80,8 @@ fi
 
 if [[ -x "$PLATFORM_ROOT/.venv/bin/rag-eval" ]]; then
   RAG_EVAL_COMMAND=("$PLATFORM_ROOT/.venv/bin/rag-eval")
+elif [[ -x "$MONOREPO_ROOT/.venv/bin/rag-eval" ]]; then
+  RAG_EVAL_COMMAND=("$MONOREPO_ROOT/.venv/bin/rag-eval")
 elif command -v rag-eval >/dev/null 2>&1; then
   RAG_EVAL_COMMAND=("$(command -v rag-eval)")
 else
@@ -139,12 +113,9 @@ trap cleanup EXIT INT TERM
 echo "Starting RAG Evaluation Platform"
 echo "  API:    $API_URL"
 echo "  WebUI:  http://127.0.0.1:${WEBUI_PORT}"
-echo "  Home:   $PLATFORM_HOME"
-if [[ -n "${RAG_EVAL_RUN_ARCHIVES:-}" ]]; then
-  echo "  Historical runs: enabled (read-only compatibility)"
-fi
+echo "  Home:   ${RAG_EVAL_HOME:-$HOME/.rag_eval_platform}"
 
-"${RAG_EVAL_COMMAND[@]}" --home "$PLATFORM_HOME" serve --host 127.0.0.1 --port "$API_PORT" &
+"${RAG_EVAL_COMMAND[@]}" serve --host 127.0.0.1 --port "$API_PORT" &
 API_PID=$!
 
 for _attempt in $(seq 1 50); do

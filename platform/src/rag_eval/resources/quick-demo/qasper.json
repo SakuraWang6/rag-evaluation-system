@@ -1,0 +1,85 @@
+{
+  "synthetic-paper-reedbank": {
+    "title": "Finding False Flood Alerts in the Reedbank Basin",
+    "abstract": "We tested a filter for false flood alerts on a network of river gauges in the Reedbank Basin.",
+    "full_text": [
+      {
+        "section_name": "Methods",
+        "paragraphs": [
+          "We used manual inspection of time-stamped photographs to label each alert.",
+          "The filter compared water levels at neighboring stations. It did not use rainfall forecasts."
+        ]
+      },
+      {
+        "section_name": "Results",
+        "paragraphs": [
+          "Wind shook one gauge loose. Its readings diverged from both upstream stations, so the filter flagged its alerts for review."
+        ]
+      }
+    ],
+    "qas": [
+      {
+        "question_id": "basin",
+        "question": "Where did the team test the flood alert filter?",
+        "answers": [
+          {
+            "answer": {
+              "extractive_spans": ["Reedbank Basin"],
+              "evidence": ["We tested a filter for false flood alerts on a network of river gauges in the Reedbank Basin."]
+            }
+          }
+        ]
+      },
+      {
+        "question_id": "labels",
+        "question": "How did the researchers examine the photographs to label alerts?",
+        "accepted_answers": ["manual inspection", "human review"],
+        "answers": [
+          {
+            "answer": {
+              "extractive_spans": ["manual inspection"],
+              "evidence": ["We used manual inspection of time-stamped photographs to label each alert."]
+            }
+          },
+          {
+            "answer": {
+              "free_form_answer": "human review",
+              "evidence": ["We used manual inspection of time-stamped photographs to label each alert."]
+            }
+          }
+        ]
+      },
+      {
+        "question_id": "forecasts",
+        "question": "Did the filter use rainfall forecasts?",
+        "answers": [
+          {
+            "answer": {
+              "yes_no": false,
+              "evidence": ["The filter compared water levels at neighboring stations. It did not use rainfall forecasts."]
+            }
+          }
+        ]
+      },
+      {
+        "question_id": "flagged",
+        "question": "Why did the filter flag alerts from the loose gauge?",
+        "answers": [
+          {
+            "answer": {
+              "free_form_answer": "Its readings disagreed with both upstream gauges.",
+              "evidence": ["Wind shook one gauge loose. Its readings diverged from both upstream stations, so the filter flagged its alerts for review."]
+            }
+          }
+        ]
+      },
+      {
+        "question_id": "manufacturer",
+        "question": "Which company manufactured the river gauges?",
+        "answers": [
+          {"answer": {"unanswerable": true, "evidence": []}}
+        ]
+      }
+    ]
+  }
+}

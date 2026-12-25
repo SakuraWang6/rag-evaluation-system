@@ -8,20 +8,14 @@ import pytest
 from pydantic import ValidationError
 
 from rag_eval.artifact_contract import artifact_digest
-from rag_eval.contracts.adapter import (
-    AdapterCapabilities,
-    DocumentInput,
-    PreparedSystem,
-    RAGEvidenceItem,
-    RAGResult,
+from rag_eval.contracts.benchmark import (
+    BenchmarkAnswerKindV2,
+    BenchmarkAnswerV2,
+    BenchmarkGoldV2,
+    BenchmarkMsesClauseV2,
+    BenchmarkMsesPathV2,
 )
-from rag_eval.contracts.dataset import (
-    GoldAnswer,
-    GoldAnswerKind,
-    GoldEvidence,
-    GoldEvidenceSet,
-    ObjectLocator,
-)
+from rag_eval.contracts.native import IngestionReceiptV2
 from rag_eval.contracts.research import (
     AnalysisContract,
     ComparisonSpec,
@@ -29,112 +23,161 @@ from rag_eval.contracts.research import (
     ModelArtifactIdentity,
     ModelLock,
 )
-from rag_eval.contracts.run import ExperimentSpec, MetricResult, MetricStatus
+from rag_eval.contracts.run import ExperimentSpec
 from rag_eval.contracts.schema import PUBLIC_MODELS
 from rag_eval.execution import (
     run_latency_warmup,
     validate_latency_runtime,
-    validate_prepared,
+    validate_prepared_v2,
 )
+from tests.rag_eval_platform.test_run_artifact_v2 import (
+    _observed_fixture,
+    _prepared_fixture,
+)
+from tests.rag_eval_platform.test_unified_evaluation_v2 import _gold
+
+EXAMPLES_ROOT = Path(__file__).resolve().parents[2] / "examples"
 
 
-def test_none_and_empty_retrieval_round_trip_have_distinct_meanings() -> None:
-    unavailable = RAGResult(raw_retrieval=None)
-    observed_empty = RAGResult(raw_retrieval=[])
-
-    unavailable_round_trip = RAGResult.model_validate_json(
-        unavailable.model_dump_json()
-    )
-    empty_round_trip = RAGResult.model_validate_json(
-        observed_empty.model_dump_json()
-    )
-
-    assert unavailable_round_trip.raw_retrieval is None
-    assert empty_round_trip.raw_retrieval == []
-
-
-def test_evidence_groups_are_non_empty_and_reference_known_ids() -> None:
-    evidence = GoldEvidence(
-        evidence_id="e-1",
-        document_id="doc-1",
-        locator=ObjectLocator(object_type="fact", object_id="FACT-1"),
-        canonical_value="42",
-    )
-    valid = GoldEvidenceSet(
-        gold_evidence_set_id="set-1",
-        evidence=[evidence],
-        required_groups=[["e-1"]],
-    )
-    assert valid.required_groups == [["e-1"]]
-
-    with pytest.raises(ValidationError, match="unknown evidence"):
-        GoldEvidenceSet(
-            gold_evidence_set_id="set-1",
-            evidence=[evidence],
-            required_groups=[["missing"]],
+def test_ingestion_receipt_cannot_mislabel_external_index_as_managed_ingestion() -> None:
+    with pytest.raises(ValidationError, match="external no-ingest policy"):
+        IngestionReceiptV2.build(
+            document_id="doc-1",
+            source_sha256="a" * 64,
+            index_fingerprint="external-index",
+            ingested_documents=1,
+            details={
+                "ingestion_performed": False,
+                "external_preexisting_index": True,
+            },
         )
 
 
-def test_evidence_cannot_inflate_multiple_required_groups() -> None:
-    evidence = GoldEvidence(
-        evidence_id="e-1",
+@pytest.mark.parametrize("policy", ["external_preexisting_index", "closed_book_no_retrieval"])
+def test_zero_ingestion_receipts_bind_the_declared_policy(policy: str) -> None:
+    receipt = IngestionReceiptV2.build(
         document_id="doc-1",
-        locator=ObjectLocator(object_type="fact", object_id="FACT-1"),
-        canonical_value="42",
+        source_sha256="a" * 64,
+        index_fingerprint="no-ingest",
+        ingested_documents=0,
+        details={"ingestion_performed": False, policy: True},
     )
-    with pytest.raises(ValidationError, match="only one required group"):
-        GoldEvidenceSet(
-            gold_evidence_set_id="set-1",
-            evidence=[evidence],
-            required_groups=[["e-1"], ["e-1"]],
+    assert IngestionReceiptV2.model_validate_json(receipt.model_dump_json()) == receipt
+    other = (
+        "closed_book_no_retrieval"
+        if policy == "external_preexisting_index"
+        else "external_preexisting_index"
+    )
+    with pytest.raises(ValidationError, match="digest does not match"):
+        IngestionReceiptV2.model_validate(
+            receipt.model_dump() | {"details": {"ingestion_performed": False, other: True}}
+        )
+
+
+@pytest.mark.parametrize(
+    ("count", "details", "artifact"),
+    [
+        (0, {"ingestion_performed": False}, None),
+        (0, {"closed_book_no_retrieval": True}, None),
+        (0, {"ingestion_performed": True, "closed_book_no_retrieval": True}, None),
+        (0, {"ingestion_performed": False, "closed_book_no_retrieval": 1}, None),
+        (
+            0,
+            {
+                "ingestion_performed": False,
+                "closed_book_no_retrieval": True,
+                "external_preexisting_index": True,
+            },
+            None,
+        ),
+        (0, {"ingestion_performed": False, "closed_book_no_retrieval": True}, "a" * 64),
+        (1, {"closed_book_no_retrieval": True}, None),
+    ],
+)
+def test_ingestion_receipt_rejects_ambiguous_or_contradictory_policies(
+    count: int, details: dict, artifact: str | None
+) -> None:
+    with pytest.raises(ValidationError, match="receipt|policy"):
+        IngestionReceiptV2.build(
+            document_id="doc-1",
+            source_sha256="a" * 64,
+            index_fingerprint="no-ingest",
+            ingested_documents=count,
+            details=details,
+            index_artifact_digest=artifact,
+        )
+
+
+def test_evidence_groups_are_non_empty_and_reference_known_ids() -> None:
+    valid = _gold(("e-1",))
+    assert valid.mses_paths[0].clauses[0].alternatives == ("e-1",)
+
+    with pytest.raises(ValidationError, match="unknown evidence"):
+        BenchmarkGoldV2.model_validate(
+            valid.model_dump(mode="json")
+            | {
+                "mses_paths": [
+                    {
+                        "path_id": "path-1",
+                        "clauses": [
+                            {"clause_id": "clause-1", "alternatives": ["missing"]}
+                        ],
+                    }
+                ]
+            }
+        )
+
+
+def test_mses_rejects_duplicate_clause_identity() -> None:
+    with pytest.raises(ValidationError, match="clause IDs"):
+        BenchmarkMsesPathV2(
+            path_id="path-1",
+            clauses=(
+                BenchmarkMsesClauseV2(
+                    clause_id="clause-1", alternatives=("e-1",)
+                ),
+                BenchmarkMsesClauseV2(
+                    clause_id="clause-1", alternatives=("e-2",)
+                ),
+            ),
         )
 
 
 def test_gold_evidence_rejects_blank_witnesses() -> None:
-    with pytest.raises(ValidationError, match="requires canonical_value"):
-        GoldEvidence(
-            evidence_id="e-1",
-            document_id="doc-1",
-            locator=ObjectLocator(object_type="fact", object_id="FACT-1"),
-            canonical_value=" ",
-            quote_anchor="\t",
-        )
+    payload = _gold(("e-1",)).model_dump(mode="json")
+    payload["evidence"][0]["canonical_value"] = ""
+    with pytest.raises(ValidationError, match="at least 1 character"):
+        BenchmarkGoldV2.model_validate(payload)
 
 
 def test_non_abstain_answer_requires_canonical_value() -> None:
     with pytest.raises(ValidationError, match="canonical"):
-        GoldAnswer(gold_answer_id="a-1", kind=GoldAnswerKind.TEXT)
+        BenchmarkAnswerV2(kind=BenchmarkAnswerKindV2.TEXT)
 
 
-def test_metric_status_never_conflates_unavailable_with_zero() -> None:
-    unavailable = MetricResult(
-        metric_id="raw_recall@5",
-        status=MetricStatus.UNAVAILABLE,
-        scorer_id="retrieval-groups",
-        scorer_version="1.0",
-        scorer_digest="sha256:test",
-        reason="raw retrieval is not observable",
+def test_answer_kind_and_canonical_shape_cannot_diverge() -> None:
+    with pytest.raises(ValidationError, match="non-empty canonical tuple"):
+        BenchmarkAnswerV2(kind=BenchmarkAnswerKindV2.SET, canonical="甲；乙")
+    with pytest.raises(ValidationError, match="scalar canonical answer"):
+        BenchmarkAnswerV2(
+            kind=BenchmarkAnswerKindV2.TEXT,
+            canonical=("甲", "乙"),
+        )
+
+    answer = BenchmarkAnswerV2(
+        kind=BenchmarkAnswerKindV2.SET,
+        canonical=("甲", "乙"),
     )
-    zero = MetricResult(
-        metric_id="raw_recall@5",
-        status=MetricStatus.OBSERVED,
-        value=0.0,
-        numerator=0,
-        denominator=1,
-        scorer_id="retrieval-groups",
-        scorer_version="1.0",
-        scorer_digest="sha256:test",
-    )
-    assert unavailable.value is None
-    assert zero.value == 0.0
+    assert answer.canonical == ("甲", "乙")
 
 
 def test_all_public_contracts_emit_json_schema() -> None:
+    schemas = EXAMPLES_ROOT.parent / "schemas" / "2.0"
     for name, model in PUBLIC_MODELS.items():
         schema = model.model_json_schema()
         assert schema["title"]
-        json.dumps(schema)
-        assert name
+        checked_in = schemas / f"{name}.schema.json"
+        assert json.loads(checked_in.read_text(encoding="utf-8")) == schema, name
 
 
 def test_platform_source_has_no_lightrag_or_raganything_imports() -> None:
@@ -152,9 +195,13 @@ def test_platform_source_has_no_lightrag_or_raganything_imports() -> None:
             assert all(not name.startswith(forbidden) for name in names), path
 
 
-def test_evidence_item_requires_positive_rank() -> None:
-    with pytest.raises(ValidationError):
-        RAGEvidenceItem(item_id="x", rank=0, content="")
+def test_worker_and_plan_json_digests_preserve_existing_receipts() -> None:
+    from rag_eval.contracts.canonical import digest_json
+    from rag_eval.runs.plans import digest_json as plan_digest
+
+    payload = {"β": [None, True, {"title": "单位：元 / 金额", "zero": -0.0}], "A": 1}
+    expected = "sha256:ad84ca528332b91ec5ab7ca3aae3521758889f3e1ffb6bf6b2b0c0e0f358a68f"
+    assert digest_json(payload) == plan_digest(payload) == expected
 
 
 def test_contract_does_not_define_hallucination_metric() -> None:
@@ -167,7 +214,7 @@ def test_contract_does_not_define_hallucination_metric() -> None:
 def test_formal_experiment_requires_verified_immutable_model_identity() -> None:
     base = {
         "experiment_id": "formal",
-        "bundle_id": "bundle",
+        "dataset_release_id": "release",
         "system_id": "system",
         "adapter_id": "adapter",
         "case_selection_id": "selection",
@@ -199,7 +246,7 @@ def test_formal_experiment_requires_verified_immutable_model_identity() -> None:
         experiment_ids=["formal", "other"],
         tier="strict_controlled",
         controlled_factors=["adapter.profile"],
-        primary_metrics=["context_recall@5"],
+        primary_metrics=["ranked_complete_evidence_recall@5"],
         model_lock_digest=artifact_digest(ModelLock(models={"llm": artifact})),
         latency_protocol_digest=artifact_digest(latency_protocol),
         analysis_contract_digest=artifact_digest(analysis_contract),
@@ -235,14 +282,14 @@ def test_formal_prepare_fails_before_ingestion_when_model_identity_is_missing() 
         experiment_ids=["formal", "other"],
         tier="strict_controlled",
         controlled_factors=["adapter.profile"],
-        primary_metrics=["context_recall@5"],
+        primary_metrics=["ranked_complete_evidence_recall@5"],
         model_lock_digest=artifact_digest(ModelLock(models={"llm": artifact})),
         latency_protocol_digest=artifact_digest(latency_protocol),
         analysis_contract_digest=artifact_digest(analysis_contract),
     )
     experiment = ExperimentSpec(
         experiment_id="formal",
-        bundle_id="bundle",
+        dataset_release_id="release",
         system_id="system",
         adapter_id="adapter",
         case_selection_id="selection",
@@ -256,11 +303,11 @@ def test_formal_prepare_fails_before_ingestion_when_model_identity_is_missing() 
         latency_protocol=latency_protocol,
         latency_protocol_digest=artifact_digest(latency_protocol),
     )
-    prepared = PreparedSystem(
-        effective_config={}, capabilities=AdapterCapabilities(answer=True), system_version="1"
+    prepared = _prepared_fixture(_observed_fixture()[3]).model_copy(
+        update={"effective_config": {}}
     )
     with pytest.raises(ValueError, match="lacks model artifact"):
-        validate_prepared(prepared, experiment, None)
+        validate_prepared_v2(prepared, experiment, None)
 
 
 def test_latency_protocol_requires_observed_cache_policy_and_warms_once() -> None:
@@ -281,49 +328,44 @@ def test_latency_protocol_requires_observed_cache_policy_and_warms_once() -> Non
         def __init__(self) -> None:
             self.requests = []
 
-        def query(self, request):
+        def query(self, prepared, request):
+            assert prepared == prepared_system
             self.requests.append(request)
-            return RAGResult(
-                raw_retrieval=[],
-                ranked_retrieval=[],
-                final_context=[],
-                latency={"native_query_latency": 0.0},
-            )
+            return _observed_fixture(request.case_id)[3]
 
     client = WarmupClient()
+    prepared_system = _prepared_fixture(_observed_fixture()[3])
     experiment = ExperimentSpec(
         experiment_id="latency",
-        bundle_id="bundle",
+        dataset_release_id="release",
         system_id="system",
         adapter_id="adapter",
         case_selection_id="selection",
+        query_config={
+            "retrieval_candidate_k": 5,
+            "final_context_k": 1,
+            "max_context_tokens": 4096,
+            "generation_options": {},
+        },
         latency_protocol=protocol,
     )
     run_latency_warmup(
         client,
-        AdapterCapabilities(
-            answer=True,
-            raw_retrieval=True,
-            ranked_retrieval=True,
-            final_context=True,
-            latency_breakdown=True,
-        ),
+        prepared_system,
         experiment,
     )
     assert len(client.requests) == 1
     assert client.requests[0].generate_answer is False
 
 
-def test_binary_document_uses_safe_source_only_reference() -> None:
-    document = DocumentInput(
-        document_id="pdf-1",
-        source_path="source-00000.pdf",
-        mime_type="application/pdf",
-    )
-    assert document.content is None
-    with pytest.raises(ValidationError, match="safe relative"):
-        DocumentInput(
-            document_id="pdf-1",
-            source_path="../gold_answers.jsonl",
-            mime_type="application/pdf",
-        )
+def test_checked_in_research_examples_match_current_contracts() -> None:
+    examples = {
+        "comparison-spec.strict.example.json": ComparisonSpec,
+        "latency-protocol.v1.json": LatencyProtocol,
+        "model-lock.example.json": ModelLock,
+    }
+    for filename, model in examples.items():
+        model.model_validate_json((EXAMPLES_ROOT / filename).read_text(encoding="utf-8"))
+
+    assert not (EXAMPLES_ROOT / "query-request.json").exists()
+    assert not (EXAMPLES_ROOT / "worker-handshake.json").exists()
